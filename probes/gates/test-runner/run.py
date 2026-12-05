@@ -13,10 +13,21 @@ import shutil
 import threading
 
 
+def finish_report(compiler, output, records):
+    report=dict(compiler=str(compiler),compiler_sha256=hashlib.sha256(compiler.read_bytes()).hexdigest(),
+                passed=sum(r['passed'] for r in records),total=len(records),records=records)
+    (output/'verification.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+    print(f'{report["passed"]}/{report["total"]} test runner checks passed',flush=True)
+    if report['passed'] != report['total']:
+        raise SystemExit(1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--output',type=Path)
+    parser.add_argument('--only-output-limits',action='store_true',
+                        help='Run only the output-limit cancellation and report regressions')
     args = parser.parse_args()
     compiler = args.compiler.resolve(strict=True)
     gate = Path(__file__).resolve().parent
@@ -41,13 +52,19 @@ def main() -> None:
             command = [str(compiler), kind, *map(str, arguments)]
             case_env=dict(env)
             if codegen_units is not None:case_env['VYX_CODEGEN_UNITS']=str(codegen_units)
-            result = subprocess.run(command, cwd=cwd, env=case_env, capture_output=True, timeout=120)
+            timed_out = False
+            try:
+                result = subprocess.run(command, cwd=cwd, env=case_env, capture_output=True, timeout=120)
+            except subprocess.TimeoutExpired as error:
+                timed_out = True
+                result = subprocess.CompletedProcess(command, None, error.stdout or b'',
+                    (error.stderr or b'') + b'\ngate: command timed out after 120 seconds\n')
             text = (result.stdout + result.stderr).decode('utf-8', errors='replace')
             valid_exit = result.returncode in expected if isinstance(expected,tuple) else result.returncode == expected
-            passed = (valid_exit and all(t in text for t in contains) and all(t not in text for t in absent)
+            passed = (not timed_out and valid_exit and all(t in text for t in contains) and all(t not in text for t in absent)
                       and (not any_diagnostic or any(t in text for t in any_diagnostic)))
             record = dict(name=name, command=command, exit=result.returncode, expected=expected,
-                          passed=passed, codegen_units=codegen_units, any_diagnostic=any_diagnostic,
+                          passed=passed, timed_out=timed_out, codegen_units=codegen_units, any_diagnostic=any_diagnostic,
                           stdout=result.stdout.decode(errors='replace'), stderr=result.stderr.decode(errors='replace'))
             with report_lock:
                 records.append(record)
@@ -59,6 +76,49 @@ def main() -> None:
             if not passed:
                 print(text, flush=True)
             return record
+
+        def output_limit_checks():
+            import xml.etree.ElementTree as ET
+            noisy=project('noisy',{'tests/a.vyx':'@[test] fn excessive(){var n:i32=0;while(n<10000){print("'+('x'*1024)+'");n=n+1;}}\n@[test] fn after_output(){assert(true);}\n'})
+            checks = [('output-limit-isolation', noisy)]
+            # Polling a busy child can overshoot 1 MiB, where the report only
+            # links to its raw log. Also force a fixed-size log below that
+            # threshold so binary reading, byte-buffer destruction and report
+            # serialization always run, irrespective of runner scheduling.
+            for fd, stream in [(1, 'stdout'), (2, 'stderr')]:
+                declaration = ('fn _write(fd:i32,data:rawptr,size:u32)->i32;' if os.name=='nt'
+                               else 'fn write(fd:i32,data:rawptr,size:u64)->i64;')
+                writer = '_write' if os.name=='nt' else 'write'
+                source = ('use std.time;\nextern "C" { fn memset(data:rawptr,value:i32,size:u64)->rawptr; '
+                          + declaration + ' }\n@[test] fn excessive(){var bytes:[u8;262144];'
+                          'memset(to_rawptr(&bytes),120,262144);'
+                          + writer + '('+str(fd)+',to_rawptr(&bytes),262144);'
+                          + ('sleep_ms(2000);' if fd==2 else '') + '}\n'
+                          '@[test] fn after_output(){assert(true);}\n')
+                directory=project('bulk-'+stream,{'tests/a.vyx':source})
+                checks.append(('output-limit-bulk-'+stream, directory))
+            for name, directory in checks:
+                record=check(name,directory,['--output-limit-kb','64','--report','noise.json','--junit','noise.xml'],1,
+                             contains=('output_limit','::after_output ... ok','1 passed; 1 failed'))
+                if not record['passed']:
+                    continue
+                report=json.loads((directory/'noise.json').read_text(encoding='utf-8'))
+                assert report['results'][0]['status']=='output_limit' and report['summary']['failed']==1
+                xml=ET.parse(directory/'noise.xml').getroot()
+                assert xml.get('failures')=='1'
+                if name.startswith('output-limit-bulk-'):
+                    stream=name.removeprefix('output-limit-bulk-')
+                    result=report['results'][0]
+                    raw=(directory/result[stream+'_path']).read_bytes()
+                    # Cancellation can interrupt the writer after the limit.
+                    assert 65536<len(raw)<=262144 and raw==b'x'*len(raw)
+                    assert result[stream]==raw.decode('ascii')
+                    assert xml.find('testcase/system-'+('out' if stream=='stdout' else 'err')).text==raw.decode('ascii')
+
+        if args.only_output_limits:
+            output_limit_checks()
+            finish_report(compiler, output, records)
+            return
 
         good = project('good', {
             'src/unit.vyx': '@[test]\nfn unit_assertion() { assert(2 + 2 == 4); }\n',
@@ -343,11 +403,7 @@ fn main()->i32{return 9;}
         active=peak=0
         for _,delta in sorted(events):active+=delta;peak=max(peak,active)
         assert 2<=peak<=3,peak
-        noisy=project('noisy',{'tests/a.vyx':'@[test] fn excessive(){var n:i32=0;while(n<10000){print("'+('x'*1024)+'");n=n+1;}}\n@[test] fn after_output(){assert(true);}\n'})
-        check('output-limit-isolation',noisy,['--output-limit-kb','64','--report','noise.json','--junit','noise.xml'],1,contains=('output_limit','::after_output ... ok','1 passed; 1 failed'))
-        noise_report=json.loads((noisy/'noise.json').read_text(encoding='utf-8'))
-        assert noise_report['results'][0]['status']=='output_limit' and noise_report['summary']['failed']==1
-        assert ET.parse(noisy/'noise.xml').getroot().get('failures')=='1'
+        output_limit_checks()
         nul=project('nul-source',{'tests/a.vyx':'@[test] fn valid(){}\x00garbage'})
         # A reader can reject NUL explicitly, or preserve all bytes and let the
         # lexer reject the actual NUL. Both must fail discovery, even when an
@@ -410,12 +466,7 @@ use std.collections;
             assert len(set(executables))==4,executables
             for index,left in enumerate(executables):
                 assert all(not os.path.samefile(left,right) for right in executables[index+1:])
-    report=dict(compiler=str(compiler),compiler_sha256=hashlib.sha256(compiler.read_bytes()).hexdigest(),
-                passed=sum(r['passed'] for r in records),total=len(records),records=records)
-    (output/'verification.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
-    print(f'{report["passed"]}/{report["total"]} test runner checks passed',flush=True)
-    if report['passed'] != report['total']:
-        raise SystemExit(1)
+    finish_report(compiler, output, records)
 
 
 if __name__=='__main__':

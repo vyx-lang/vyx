@@ -20,6 +20,9 @@ separate shaped descriptor, checks stale handles after address reuse, and
 checks balanced deletion of a shared owner descriptor. A fresh process also
 creates and deletes 32,768 distinct keys to check compaction. Each memory test keeps
 the original 4 MiB bound. Outputs include tool hashes, commands and logs.
+The dense-key process inserts and revisits 131,072 consecutive byte addresses,
+then invalidates and reuses the buffer. This catches probe-chain growth that an
+aligned-word corpus misses while retaining stale-handle checks.
 
 The native stack cases compile at O0 and O2 with 64 KiB and 256 KiB byte
 arrays. They check default zero initialization and accesses at both ends.

@@ -144,6 +144,7 @@ fn main() -> i32 { var graph=graph(); return graph as i32; }
                                       runtime, "-o", registry]):
             check("registry-run", [registry], cwd=borrow)
             check("registry-churn-run", [registry, "churn"], cwd=borrow)
+            check("registry-dense-run", [registry, "dense"], cwd=borrow)
 
     stack = output / "stack"
     stack.mkdir()

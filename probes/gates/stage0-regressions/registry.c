@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <string.h>
 
 void *vyx_pointer_region_create(void *, int64_t, int32_t, int32_t);
 void *vyx_pointer_region_delete(void *);
@@ -29,8 +30,35 @@ static int check_deleted_keys(void) {
     return growth >= 0 && growth <= 4 * 1024 * 1024 ? 0 : 4;
 }
 
+static int check_dense_keys(void) {
+    enum { KEYS = 131072 };
+    static uint8_t values[KEYS];
+    static void *handles[KEYS];
+
+    vyx_pointer_allocation_register(values, sizeof values);
+    for (int i = 0; i < KEYS; ++i) {
+        handles[i] = vyx_pointer_region_create(&values[i], 1, 0, 1);
+        if (!handles[i] || !vyx_pointer_handle_alive(&values[i], handles[i])) return 1;
+    }
+    // Revisit all keys after table growth, including byte offsets that share
+    // the same aligned word. Their descriptor identities must stay distinct.
+    for (int i = KEYS - 1; i >= 0; --i) {
+        if (handles[i] != vyx_pointer_region_create(&values[i], 1, 0, 1)) return 2;
+        if (i && handles[i] == handles[i - 1]) return 3;
+    }
+    vyx_pointer_allocation_unregister(values);
+    vyx_pointer_allocation_register(values, sizeof values);
+    for (int i = 0; i < KEYS; i += 257) {
+        if (vyx_pointer_handle_alive(&values[i], handles[i])) return 4;
+        void *fresh = vyx_pointer_region_create(&values[i], 1, 0, 1);
+        if (!fresh || fresh == handles[i] || !vyx_pointer_handle_alive(&values[i], fresh)) return 5;
+    }
+    vyx_pointer_allocation_unregister(values);
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    (void)argv;
+    if (argc > 1 && strcmp(argv[1], "dense") == 0) return check_dense_keys();
     if (argc > 1) return check_deleted_keys();
     if (vxc_test_memory_begin()) return 1;
     for (int i = 0; i < CELLS; ++i) {
