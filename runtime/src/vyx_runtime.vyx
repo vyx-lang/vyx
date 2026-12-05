@@ -41,10 +41,7 @@ var runtime_empty_storage: i64 = 0;
 var runtime_pointer_regions: rawptr = null;
 var runtime_pointer_allocations: rawptr = null;
 var runtime_pointer_registry_lock: i64 = 0;
-// Region dedup cache (see rt_region_cache_lookup).  `gen` pins every slot to
-// the state of the allocation registry; any register/unregister bumps it
-// because a registry change can change the span rt_registered_remaining
-// reports for a given base.
+// The registry lock also protects the live-descriptor index and its revision.
 var runtime_region_cache: rawptr = null;
 var runtime_region_cache_gen: i64 = 0;
 
@@ -982,129 +979,93 @@ fn rt_registry_release() {
     __vyx_atomic_fetch_add_i64_intrinsic(to_rawptr(&runtime_pointer_registry_lock), -1);
 }
 
-// ---------------------------------------------------------------------------
-// Region dedup cache.
+// Each shapeless descriptor is indexed by its requested base, byte count,
+// ownership flag and capability. The registry revision invalidates the cached
+// bounds calculation, not the descriptor. An unrelated allocation does not
+// require a new descriptor if this key still has the same bounds.
 //
-// vyx_pointer_region_create used to take the full slow path on every call:
-// registry lock, rt_registered_remaining walk, vyx_runtime_malloc(56), memset and a
-// splice into runtime_pointer_regions -- about 60ns, and every one of those
-// descriptors leaked, because a borrowed region (capability 1 or 2) is never
-// passed to vyx_pointer_region_delete (that function aborts on those tags).
-// A borrow site inside a loop re-creates a region with identical arguments on
-// every iteration, so pointer-heavy loops ran an order of magnitude slower
-// than the equivalent C.
-//
-// A region is an immutable descriptor of (base, span, owned) whose only
-// mutable field is the refcount at +24 -- exactly what
-// vyx_pointer_region_delete and vyx_pointer_handle_alive observe.  Returning
-// the same descriptor for identical arguments and bumping that refcount keeps
-// the create/delete pairing intact: N creates are matched by N deletes, and
-// the descriptor is invalidated only when the last delete drives the count to
-// zero.  A handle that outlives its frame therefore still reports dead rather
-// than resurrecting a stale descriptor.
-//
-// Slot layout, 56 bytes: seq(0) base(8) bytes(16) owned(24) capability(32)
-// region(40) gen(48).  Keying on the *requested* bytes (not the clamped span)
-// is what makes the lookup hit; `gen` keeps that sound, since a matching gen
-// proves the registry is unchanged, so rt_registered_remaining would clamp to
-// the same span it clamped to when the slot was filled.
-//
-// Writes bump seq to odd before touching the payload and to even after, so a
-// concurrent reader that observes a changing seq discards the slot and falls
-// back to the (mutex protected) slow path instead of returning a half-updated
-// region.
-fn rt_region_cache_slot(index: i64) -> rawptr {
-    if (runtime_region_cache == null) { return null; }
-    return runtime_region_cache + index * 56;
+// Table header: capacity, count. Slot: descriptor, base, bytes, key, revision.
+// All table operations run under runtime_pointer_registry_lock.
+fn rt_region_cache_slot(table: rawptr, index: i64) -> rawptr {
+    return table + 16 + index * 40;
 }
 
-fn rt_region_cache_index(base: rawptr) -> i64 {
-    let mixed = ((base as u64) >> 4) * (2654435761 as u64);
-    return ((mixed >> 12) & (511 as u64)) as i64;
-}
-
-fn rt_region_cache_lookup(base: rawptr,
-                          bytes: i64,
-                          owned: i32,
-                          capability: i32) -> rawptr {
-    let slot = rt_region_cache_slot(rt_region_cache_index(base));
-    if (slot == null) { return null; }
-    let seq = rt_read_i64(slot);
-    if ((seq & 1) != 0) { return null; }
-    if (rt_read_i64(slot + 48) != runtime_region_cache_gen) { return null; }
-    if (rt_read_ptr(slot + 8) != base) { return null; }
-    if (rt_read_i64(slot + 16) != bytes) { return null; }
-    if (rt_read_i64(slot + 24) != (owned as i64)) { return null; }
-    if (rt_read_i64(slot + 32) != (capability as i64)) { return null; }
-    let region = rt_read_ptr(slot + 40);
-    if (region == null) { return null; }
-    if (rt_read_i64(slot) != seq) { return null; }
-    if (capability >= 1) {
-        // A borrowed region can never be released: vyx_pointer_region_delete
-        // aborts on capability 1/2, so the compiler never emits a release for
-        // one and the refcount only ever grows.  Its sole role is the liveness
-        // bit vyx_pointer_handle_alive reads, so a plain (atomic) load is
-        // enough -- a lock xadd here cost ~6ns and dominated every hit.  The
-        // load still catches rt_invalidate_span zeroing the count.
-        if (__vyx_atomic_load_i64_intrinsic(region + 24) <= 0) { return null; }
-        return region;
+fn rt_region_cache_find(table: rawptr, base: rawptr, bytes: i64, key: i64) -> rawptr {
+    let mask = (rt_read_i64(table) - 1) as u64;
+    let address = base as u64;
+    let hash = (address >> 3) ^ (address >> 17) ^ (address >> 31)
+        ^ ((bytes as u64) << 3) ^ ((key as u64) << 1);
+    var index = (hash & mask) as i64;
+    while (true) {
+        let slot = rt_region_cache_slot(table, index);
+        if (rt_read_ptr(slot) == null
+            || (rt_read_ptr(slot + 8) == base && rt_read_i64(slot + 16) == bytes
+                && rt_read_i64(slot + 24) == key)) { return slot; }
+        index = (((index + 1) as u64) & mask) as i64;
     }
-    let prior = __vyx_atomic_fetch_add_i64_intrinsic(region + 24, 1);
-    if (prior <= 0) {
-        // The descriptor was invalidated by its last release; drop the extra
-        // reference we just took and let the slow path build a fresh one.
-        __vyx_atomic_fetch_add_i64_intrinsic(region + 24, -1);
-        return null;
+    return null;
+}
+
+fn rt_region_cache_entry_live(slot: rawptr) -> bool {
+    let region = rt_read_ptr(slot);
+    return region != null && rt_read_ptr(region) != null && rt_read_i64(region + 32) == 0;
+}
+
+fn rt_region_cache_rebuild() -> bool {
+    let old = runtime_region_cache;
+    var capacity: i64 = 512;
+    if (old != null) {
+        capacity = rt_read_i64(old);
+        // Dead entries remain probe-chain markers until rehashing. Compact a
+        // sparse table at its current size so deleted keys do not force growth.
+        var live: i64 = 0;
+        var index: i64 = 0;
+        while (index < capacity && live < capacity / 4) {
+            if (rt_region_cache_entry_live(rt_region_cache_slot(old, index))) {
+                live = live + 1;
+            }
+            index = index + 1;
+        }
+        if (live >= capacity / 4) {
+            if (capacity > 115292150460684697) { return false; }
+            capacity = capacity * 2;
+        }
     }
-    return region;
-}
-
-fn rt_region_cache_store(base: rawptr,
-                         bytes: i64,
-                         owned: i32,
-                         capability: i32,
-                         region: rawptr) {
-    if (runtime_region_cache == null) {
-        runtime_region_cache = rt_alloc_bytes(512 * 56);
-        if (runtime_region_cache == null) { return; }
-        memset(runtime_region_cache, 0, (512 * 56) as u64);
+    let length = 16 + capacity * 40;
+    let table = rt_alloc_bytes(length);
+    if (table == null) { return false; }
+    memset(table, 0, length as u64);
+    rt_write_i64(table, capacity);
+    var count: i64 = 0;
+    if (old != null) {
+        let old_capacity = rt_read_i64(old);
+        var index: i64 = 0;
+        while (index < old_capacity) {
+            let slot = rt_region_cache_slot(old, index);
+            if (rt_region_cache_entry_live(slot)) {
+                let target = rt_region_cache_find(table, rt_read_ptr(slot + 8),
+                    rt_read_i64(slot + 16), rt_read_i64(slot + 24));
+                memcpy(target, slot, 40);
+                count = count + 1;
+            }
+            index = index + 1;
+        }
+        vyx_runtime_free(old);
     }
-    let slot = rt_region_cache_slot(rt_region_cache_index(base));
-    if (slot == null) { return; }
-    rt_write_i64(slot, rt_read_i64(slot) + 1);
-    rt_write_i64(slot + 48, runtime_region_cache_gen);
-    rt_write_ptr(slot + 8, base);
-    rt_write_i64(slot + 16, bytes);
-    rt_write_i64(slot + 24, owned as i64);
-    rt_write_i64(slot + 32, capability as i64);
-    rt_write_ptr(slot + 40, region);
-    rt_write_i64(slot, rt_read_i64(slot) + 1);
+    rt_write_i64(table + 8, count);
+    runtime_region_cache = table;
+    return true;
 }
 
-// A region that received an array shape (vyx_pointer_region_set_dimension)
-// must not be shared: two borrows of the same base with different shapes
-// would fight over the descriptor's dimension array, and the loser's handle
-// would end up describing the winner's shape.  Evicting on shape
-// configuration keeps sharing confined to shapeless (scalar/struct) regions,
-// which is exactly the case that matters -- the arrays live in setup code,
-// not in the measured loops.
-fn rt_region_cache_evict(region: rawptr) {
-    if (runtime_region_cache == null || region == null) { return; }
-    let base = rt_read_ptr(region);
-    if (base == null) { return; }
-    let slot = rt_region_cache_slot(rt_region_cache_index(base));
-    if (slot == null) { return; }
-    if (rt_read_ptr(slot + 40) != region) { return; }
-    rt_write_i64(slot, rt_read_i64(slot) + 1);
-    rt_write_ptr(slot + 40, null);
-    rt_write_i64(slot + 48, -1);
-    rt_write_i64(slot, rt_read_i64(slot) + 1);
-}
-
-// Any change to the allocation registry can change the span
-// rt_registered_remaining would report, so it invalidates every slot.
-fn rt_region_cache_bump_epoch() {
-    runtime_region_cache_gen = runtime_region_cache_gen + 1;
+fn rt_region_cache_prepare(base: rawptr, bytes: i64, key: i64) -> rawptr {
+    if (runtime_region_cache == null && !rt_region_cache_rebuild()) { return null; }
+    let slot = rt_region_cache_find(runtime_region_cache, base, bytes, key);
+    let capacity = rt_read_i64(runtime_region_cache);
+    if (rt_read_ptr(slot) != null || rt_read_i64(runtime_region_cache + 8) < capacity / 2) {
+        return slot;
+    }
+    if (!rt_region_cache_rebuild()) { return null; }
+    return rt_region_cache_find(runtime_region_cache, base, bytes, key);
 }
 
 fn rt_atomic_store_zero(value: rawptr) {
@@ -1138,9 +1099,9 @@ fn rt_address_in_span(address: rawptr, base: rawptr, bytes: i64) -> bool {
     return current >= start && current - start < (bytes as u64);
 }
 
+// Caller holds the registry lock while establishing and publishing bounds.
 fn rt_registered_remaining(address: rawptr) -> i64 {
     if (address == null) { return 0; }
-    rt_registry_acquire();
     var best: i64 = 0;
     var current = runtime_pointer_allocations;
     while (current != null) {
@@ -1149,22 +1110,18 @@ fn rt_registered_remaining(address: rawptr) -> i64 {
         let alive = rt_read_i64(current + 16);
         if (alive != 0 && rt_address_in_span(address, base, bytes)) {
             let remaining = bytes - (((address as u64) - (base as u64)) as i64);
-            if (base == address) {
-                rt_registry_release();
-                return remaining;
-            }
+            if (base == address) { return remaining; }
             if (best == 0 || remaining < best) { best = remaining; }
         }
         current = rt_read_ptr(current + 24);
     }
-    rt_registry_release();
     return best;
 }
 
 fn rt_invalidate_span(base: rawptr, bytes: i64) {
     if (base == null || bytes <= 0) { return; }
-    rt_region_cache_bump_epoch();
     rt_registry_acquire();
+    runtime_region_cache_gen = runtime_region_cache_gen + 1;
     var allocation = runtime_pointer_allocations;
     while (allocation != null) {
         if (rt_read_i64(allocation + 16) != 0
@@ -1888,6 +1845,9 @@ fn rt_sort_i64_radix(data: rawptr, size: i64) {
         rt_write_ptr(mark, runtime_pointer_regions);
         rt_write_ptr(mark + 8, runtime_pointer_allocations);
         rt_write_ptr(mark + 16, runtime_region_cache);
+        // The request allocator reclaims its own table. Growth inside the
+        // request must never free the outer scope's table.
+        runtime_region_cache = null;
         rt_registry_release();
         return mark;
     }
@@ -1897,47 +1857,76 @@ fn rt_sort_i64_radix(data: rawptr, size: i64) {
         runtime_pointer_regions = rt_read_ptr(mark);
         runtime_pointer_allocations = rt_read_ptr(mark + 8);
         runtime_region_cache = rt_read_ptr(mark + 16);
-        if (runtime_region_cache != null) { memset(runtime_region_cache, 0, (512 * 56) as u64); }
         runtime_region_cache_gen = runtime_region_cache_gen + 1;
         rt_registry_release();
     }
 
     public fn vyx_pointer_region_create(base: rawptr,
                                          bytes: i64,
-                                         owned: i32,
+                                         flags: i32,
                                          capability: i32) -> rawptr {
         if (base == null) { return null; }
-        if (capability < 0 || capability > 2) {
+        if (capability < 0 || capability > 2 || flags < 0 || flags > 3) {
             abort();
             return null;
         }
-        if (bytes > 0) {
-            let cached = rt_region_cache_lookup(base, bytes, owned, capability);
-            if (cached != null) { return rt_pointer_tag(cached, capability); }
+        // Bit 0 grants allocation ownership. Bit 1 reserves an independent
+        // descriptor for the caller's subsequent shape initialization.
+        let owned = flags & 1;
+        let key = ((owned * 3) + capability) as i64;
+        rt_registry_acquire();
+        var slot: rawptr = null;
+        if ((flags & 2) == 0) {
+            slot = rt_region_cache_prepare(base, bytes, key);
+            if (slot == null) { rt_registry_release(); return null; }
         }
-        let registered = rt_registered_remaining(base);
+        let prior = rt_read_ptr(slot);
+        let reusable = prior != null && rt_read_ptr(prior) == base
+            && rt_read_i64(prior + 32) == 0
+            && __vyx_atomic_load_i64_intrinsic(prior + 24) > 0;
         var span = bytes;
-        if (registered > 0) { span = registered; }
-        if (span <= 0) { return null; }
+        if (reusable && rt_read_i64(slot + 32) == runtime_region_cache_gen) {
+            span = rt_read_i64(prior + 8);
+        } else {
+            let registered = rt_registered_remaining(base);
+            if (registered > 0) { span = registered; }
+        }
+        if (span <= 0) { rt_registry_release(); return null; }
+        if (reusable && span == rt_read_i64(prior + 8)) {
+            // Shared and exclusive borrow descriptors are observed by their
+            // capability tag and do not own a reference-counted release.
+            if (capability == 0) { __vyx_atomic_fetch_add_i64_intrinsic(prior + 24, 1); }
+            rt_write_i64(slot + 32, runtime_region_cache_gen);
+            rt_registry_release();
+            return rt_pointer_tag(prior, capability);
+        }
         let region = rt_alloc_bytes(56);
-        if (region == null) { return null; }
+        if (region == null) { rt_registry_release(); return null; }
         memset(region, 0, 56);
         rt_write_ptr(region, base);
         rt_write_i64(region + 8, span);
-        if (owned != 0) { rt_write_i64(region + 16, 1); }
+        rt_write_i64(region + 16, owned as i64);
         rt_write_i64(region + 24, 1);
-        rt_registry_acquire();
         rt_write_ptr(region + 48, runtime_pointer_regions);
         runtime_pointer_regions = region;
+        if (slot != null) {
+            if (prior == null) {
+                rt_write_i64(runtime_region_cache + 8, rt_read_i64(runtime_region_cache + 8) + 1);
+            }
+            rt_write_ptr(slot, region);
+            rt_write_ptr(slot + 8, base);
+            rt_write_i64(slot + 16, bytes);
+            rt_write_i64(slot + 24, key);
+            rt_write_i64(slot + 32, runtime_region_cache_gen);
+        }
         rt_registry_release();
-        rt_region_cache_store(base, bytes, owned, capability, region);
         return rt_pointer_tag(region, capability);
     }
 
     public fn vyx_pointer_allocation_register(base: rawptr, bytes: i64) -> rawptr {
         if (base == null || bytes <= 0) { return base; }
-        rt_region_cache_bump_epoch();
         rt_registry_acquire();
+        runtime_region_cache_gen = runtime_region_cache_gen + 1;
         var allocation = runtime_pointer_allocations;
         while (allocation != null) {
             if (rt_read_ptr(allocation) == base) {
@@ -2013,8 +2002,8 @@ fn rt_sort_i64_radix(data: rawptr, size: i64) {
             return;
         }
         rt_registry_acquire();
-        var dimensions = rt_read_ptr(region + 40);
-        if (rt_read_i64(region + 32) != (rank as i64) || dimensions == null) {
+        let previous_dimensions = rt_read_ptr(region + 40);
+        let dimensions = if (rt_read_i64(region + 32) != (rank as i64) || previous_dimensions == null) {
             let replacement = rt_alloc_bytes((rank as i64) * 16);
             if (replacement == null) {
                 rt_registry_release();
@@ -2022,15 +2011,16 @@ fn rt_sort_i64_radix(data: rawptr, size: i64) {
                 return;
             }
             memset(replacement, 0, ((rank as i64) * 16) as u64);
-            if (dimensions != null) { vyx_runtime_free(dimensions); }
-            dimensions = replacement;
-            rt_write_ptr(region + 40, dimensions);
+            if (previous_dimensions != null) { vyx_runtime_free(previous_dimensions); }
+            rt_write_ptr(region + 40, replacement);
             rt_write_i64(region + 32, rank as i64);
-        }
+            replacement
+        } else {
+            previous_dimensions
+        };
         rt_write_i64(dimensions + (level as i64) * 16, extent);
         rt_write_i64(dimensions + (level as i64) * 16 + 8, stride);
         rt_registry_release();
-        rt_region_cache_evict(region);
     }
 
     public fn vyx_pointer_handle_alive(address: rawptr, metadata: rawptr) -> i32 {
@@ -2075,15 +2065,20 @@ fn rt_sort_i64_radix(data: rawptr, size: i64) {
             abort();
             return null;
         }
-        let prior = __vyx_atomic_fetch_add_i64_intrinsic(region + 24, -1);
-        if (prior != 1) {
-            __vyx_atomic_fetch_add_i64_intrinsic(region + 24, 1);
+        rt_registry_acquire();
+        let prior = __vyx_atomic_load_i64_intrinsic(region + 24);
+        if (prior <= 0) { rt_registry_release(); return null; }
+        if (prior > 1) {
+            __vyx_atomic_fetch_add_i64_intrinsic(region + 24, -1);
+            rt_registry_release();
             return null;
         }
         var released: rawptr = null;
         if (rt_read_i64(region + 16) != 0) { released = rt_read_ptr(region); }
         rt_write_ptr(region, null);
         rt_write_i64(region + 8, 0);
+        rt_atomic_store_zero(region + 24);
+        rt_registry_release();
         return released;
     }
 }

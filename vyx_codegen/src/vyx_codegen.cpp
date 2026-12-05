@@ -2771,6 +2771,24 @@ extern "C" VYX_API void* vyx_rt_build_store(void* h, void* val, void* ptr) {
     if (!h || !val || !ptr) return nullptr;
     auto* m = asMod(h);
     if (!m->builder) { m->lastError = "build_store: no builder"; return nullptr; }
+    auto* value = asVal(val);
+    if (llvm::isa<llvm::ConstantAggregateZero>(value)) {
+        // Lower zero initialization of numeric arrays as a memory operation.
+        // SelectionDAG expands aggregate stores per element at O0, which can
+        // exhaust its stack on ordinary large buffers.
+        auto* type = value->getType();
+        auto* element = type;
+        while (auto* array = llvm::dyn_cast<llvm::ArrayType>(element)) {
+            element = array->getElementType();
+        }
+        if (element != type && (element->isIntegerTy() || element->isFloatingPointTy())) {
+            const auto bytes = m->mod->getDataLayout().getTypeStoreSize(type);
+            if (bytes.getFixedValue() != 0) {
+                return m->builder->CreateMemSet(asVal(ptr), m->builder->getInt8(0),
+                                               bytes.getFixedValue(), llvm::Align(1));
+            }
+        }
+    }
     return vyx_rt_build_store_instruction(h, val, ptr);
 }
 

@@ -201,10 +201,13 @@ void* vyx_pointer_checked_address_impl(void* address,
 extern "C" VYX_POINTER_RT_ABI void* vyx_pointer_region_create(
     void* base,
     std::int64_t bytes,
-    std::int32_t owned,
+    std::int32_t flags,
     std::int32_t capability) noexcept {
     if (!base) {
         return nullptr;
+    }
+    if (flags < 0 || flags > 3) {
+        vyx_pointer_fail("vyx: invalid pointer region flags");
     }
     const auto registered_bytes = vyx_pointer_registered_remaining(base);
     if (registered_bytes > 0) {
@@ -225,7 +228,9 @@ extern "C" VYX_POINTER_RT_ABI void* vyx_pointer_region_create(
     auto* region = ::new (storage) VyxPointerRegion();
     region->base = base;
     region->bytes = static_cast<std::uint64_t>(bytes);
-    region->owned = owned != 0 ? 1 : 0;
+    // Bit 1 requests an independent descriptor for shape initialization.
+    // This backend already creates a fresh descriptor for every request.
+    region->owned = (flags & 1) != 0 ? 1 : 0;
     region->alive.store(1, std::memory_order_release);
     auto& registry = vyx_pointer_region_registry();
     {
