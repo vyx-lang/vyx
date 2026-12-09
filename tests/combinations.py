@@ -34,8 +34,11 @@ fn static_size<T>(x: T) -> i32 where T: Measured { return x.size(); }
 
 struct Views<'a,'b> { keep: &'a str, change: &'b str }
 impl<'a,'b> Views<'a,'b> {
+    fn kept(&self) -> &'a str { return self.keep; }
     fn set(&mut self, value: &'b str) -> void { self.change = value; }
 }
+struct Envelope<'a,'b> { views: Views<'a,'b>, other: &'b str }
+fn keep_view<'a,'b>(v: &Views<'a,'b>) -> &'a str { return v.keep; }
 fn set_view<'a,'b>(dst: &mut Views<'a,'b>, value: &'b str, depth: i32) -> void {
     if (depth > 0) { set_view(dst, value, depth - 1); } else { dst.set(value); }
 }
@@ -84,7 +87,12 @@ def generate(seed, steps):
         emit(rng.choice(("d.set(y);", "set_view(&mut d, y, 2);",
                          "callback(&mut d, y, 1);", "writer.put(&mut d, y);")))
     mutations.append((len(lines), "return d.change;", "declared lifetime"))
-    emit("return d.keep;")
+    emit("let env = Envelope {views:d, other:y};")
+    emit("let reader = keep_view;")
+    mutations.append((len(lines), "return env.other;", "declared lifetime"))
+    emit(rng.choice(("return env.views.kept();", "return reader(&env.views);",
+                     "return keep_view(&env.views);",
+                     "return Views {keep:env.views.keep, change:y}.kept();")))
     lines.extend(["}", "fn main() -> i32 {", "    let setter = Setter {};"])
     emit("var v = Vec<String>::create();")
     emit("var d = Dict<Id, String>::create();")
