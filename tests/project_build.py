@@ -126,6 +126,19 @@ post-build = ["post.vyx"]
     assert Path((root / "archive.txt").read_text().strip()) == archive
     archive.unlink()
     assert "missing prebuilt artifact" in run("build", code=1)
+    # Only the archive and its interface are present when compiling the consumer.
+    provider = root / "sdk.vyx"
+    provider.write_text("module sdk.math; fn private_add(x:i32)->i32{return x+1;} "
+                        "pub fn increment(x:i32)->i32{return private_add(x);}")
+    run(provider, "--emit=vyi", "-o", "installed.vyi")
+    run(provider, "--emit=obj", "-o", "sdk.o")
+    subprocess.run([ar, "rcs", archive, "sdk.o"], cwd=root, check=True)
+    provider.unlink()
+    (root / "sdk-client.vyx").write_text("module app; use sdk.math; fn main()->i32{return increment(41);}")
+    manifest.write_text('[project]\nname="client"\ndefault="app"\n[targets.app]\n'
+                        'sources=["sdk-client.vyx"]\ndeps=["binary"]\n[targets.binary]\n'
+                        'kind="prebuilt"\nartifact="foreign lib.a"\ninterfaces=["installed.vyi"]\n')
+    run("run", code=42)
     manifest.write_text(config)
     (root / "pre.vyx").write_text("fn main()->i32 {return 5;}")
     assert "Q" not in run("build", code=1).splitlines()
