@@ -56,6 +56,10 @@ reject("fn f(x: i32) -> &i32 { return &x; }" "outlives")
 reject("fn f(x: &i32) -> i32 { *x = 9; return 0; }" "exclusive")
 reject("fn f() -> i32 { var x: i32 = 0; let r: &mut i32 = &mut x; let a: i32 = x; return *r + a; }" "exclusively borrowed")
 reject("fn f(x: &mut str) -> i32 { let r: &mut str = x; return str_len(x); }" "moved")
+reject([[struct V<'a> { text: &'a str, n: i32 }
+fn f() -> i32 { var v = V { text: "ok", n: 42 }; let r = &mut v; let copy = v; r.n = 0; return copy.n; }]] "exclusively borrowed")
+reject([[struct V<'a> { number: &'a mut i32, n: i32 }
+fn f() -> i32 { var n = 1; let v = V { number: &mut n, n: 42 }; let r = &v; let moved = own v; return r.n; }]] "owner is borrowed")
 reject("fn g(a: &mut i32, b: &i32) -> i32 { return *b; } fn f(x: &mut i32) -> i32 { return g(x, x); }" "borrow")
 reject("fn g(a: &str, b: String) -> i32 { return 0; } fn f(x: String) -> i32 { return g(&x, own x); }" "borrow")
 
