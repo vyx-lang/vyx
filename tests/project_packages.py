@@ -141,6 +141,40 @@ args = ["exec"]
     assert "cycle" in run("metadata", status=1)
 
 
+def verify_qualified_targets(compiler, root):
+    """Package names, target names and root targets may all contain dots."""
+    root.mkdir()
+    for package, target, module, value in (("image", "codec.rgb", "palette", 7),
+                                          ("image.codec", "rgb", "codec", 30)):
+        directory = root / package
+        directory.mkdir()
+        (directory / "Vyx.toml").write_text(
+            f'[project]\nname="{package}"\n[targets."{target}"]\nkind="static"\nsources=["lib.vyx"]\n')
+        (directory / "lib.vyx").write_text(f'module {module}; pub fn {module}_value()->i32 {{return {value};}}')
+    (root / "local.vyx").write_text('module localpart; pub fn local_value()->i32 {return 5;}')
+    (root / "main.vyx").write_text(
+        'module app; use palette; use codec; use localpart; '
+        'fn main()->i32 {return palette_value()+codec_value()+local_value();}')
+    manifest = '''[project]
+name="viewer"
+default="viewer"
+[dependencies]
+colors={path="image", target="codec.rgb"}
+engine={path="image.codec", target="rgb"}
+[targets."pkg.image.codec.rgb"]
+kind="static"
+sources=["local.vyx"]
+[targets.viewer]
+sources=["main.vyx"]
+deps=DEPENDENCIES
+'''
+    for deps in (("colors", "engine", "pkg.image.codec.rgb"), ("pkg.image.codec.rgb", "engine", "colors")):
+        (root / "Vyx.toml").write_text(manifest.replace("DEPENDENCIES", json.dumps(deps)))
+        result = subprocess.run([compiler, "run", "-j2"], cwd=root, text=True, capture_output=True)
+        if result.returncode != 42:
+            raise AssertionError(f'{deps}: expected 42, got {result.returncode}\n{result.stdout}\n{result.stderr}')
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("compiler", "cmake", "ninja"):
@@ -149,3 +183,4 @@ if __name__ == "__main__":
     os.environ.update(VYX_CMAKE=args.cmake, VYX_NINJA=args.ninja, VYX_PYTHON=str(Path(tempfile.gettempdir()) / "vyx-unavailable-python"))
     with tempfile.TemporaryDirectory(prefix="vyx packages ") as temp:
         verify(args.compiler, Path(temp))
+        verify_qualified_targets(args.compiler, Path(temp) / "qualified targets")
