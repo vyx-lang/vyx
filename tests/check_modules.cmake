@@ -43,6 +43,7 @@ file(WRITE "${work}/main.c" "int module_abi_check(void); int main(void) { return
 run("${CLANG}" "${work}/main.c" "${work}/provider.o" "${work}/cpp.o" "${RUNTIME}" -o "${work}/cpp${EXE}")
 check_program("${work}/cpp${EXE}")
 
+reject([[fn bad() -> &str { let s = String::new(); let v = Slot {text: &s}; return read_slot(&v); }]] "outlives")
 reject([[fn bad() -> &str { let s = String::new(); return first(&s, ""); }]] "outlives")
 reject([[fn bad() -> i32 { var d = Slot { text: "" }; { let s = String::new(); save(&mut d, &s); } return str_len(d.text); }]] "outlives")
 reject([[fn bad() -> i32 { var d = Slot { text: "" }; { let s = String::new(); d.replace(&s); } return str_len(d.text); }]] "outlives")
