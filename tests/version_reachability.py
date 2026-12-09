@@ -89,6 +89,18 @@ pub fn run() -> i32 { let g = Gauge { value: 42 }; return observe(&g); }
         proc = subprocess.run([exe], capture_output=True)
         assert (proc.returncode, proc.stdout) == (42, b"D"), proc
 
+        current.write_text('''@[version("1.0.0")] module Jobs;
+trait Level { fn level(&self) -> i32; }
+struct Wrapped<T> { value: T }
+impl<T> Level for Wrapped<T> { fn level(&self) -> i32 { return 42; } }
+pub fn drive<T>(x: T) -> i32 {
+    let w = Wrapped { value: x }; let d: &dyn Level = &w; return d.level();
+}
+''', encoding="utf8")
+        client.write_text("use Jobs; fn main() -> i32 { return drive(7); }", encoding="utf8")
+        compile_source(client, "--module-source", current, "--emit=exe", "-o", exe)
+        assert subprocess.run([exe]).returncode == 42
+
 
 if __name__ == "__main__":
     main()
