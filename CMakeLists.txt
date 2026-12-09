@@ -226,6 +226,14 @@ if(BUILD_TESTING)
                 set_tests_properties(language.dci_${suite} PROPERTIES FIXTURES_REQUIRED bootstrapped)
             endforeach()
             find_program(VYX_TEST_RUSTC rustc)
+            set(open_rust_args)
+            if(VYX_TEST_RUSTC)
+                set(open_rust_args --rustc "${VYX_TEST_RUSTC}")
+            endif()
+            add_test(NAME language.dci_open_functions COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_open_functions.py" --compiler "${stage2}"
+                --clang "${VYX_CLANG}" ${open_rust_args})
+            set_tests_properties(language.dci_open_functions PROPERTIES FIXTURES_REQUIRED bootstrapped)
             find_program(VYX_TEST_ZIG zig)
             if(VYX_TEST_RUSTC AND VYX_TEST_ZIG)
                 add_test(NAME language.dci_multilanguage COMMAND "${Python3_EXECUTABLE}"

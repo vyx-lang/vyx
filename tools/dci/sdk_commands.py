@@ -443,3 +443,24 @@ register_command(CommandPlugin(
         sub.add_argument("--output-dir", required=True)),
     handler=command_rust_trait_stub,
 ))
+
+def command_open_functions(args):
+    try:
+        from .open_functions import materialize
+    except ImportError:
+        from open_functions import materialize
+    try:
+        return materialize(args)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        raise DciCliError(f"open DCI function instantiation failed: {error}") from error
+
+
+register_command(CommandPlugin(
+    name="close-functions", help="materialize Vyx call-site requests as a C++ object or Rust static library",
+    add_arguments=lambda sub: (
+        sub.add_argument("--requests", action="append", required=True),
+        sub.add_argument("--provider", required=True), sub.add_argument("--lang", choices=("cpp", "rust"), required=True),
+        sub.add_argument("--target", required=True), sub.add_argument("--compiler", required=True),
+        sub.add_argument("--compiler-arg", action="append", default=[]), sub.add_argument("-o", "--output", required=True)),
+    handler=command_open_functions,
+))
