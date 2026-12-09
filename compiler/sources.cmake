@@ -6,6 +6,7 @@ set(vyx_compiler_sources
     effects/discard.vyx
     effects/facts.vyx
     effects/annotations.vyx
+    effects/platform.vyx
     effects/visibility.vyx
     effects/versions.vyx
     effects/migrations.vyx
