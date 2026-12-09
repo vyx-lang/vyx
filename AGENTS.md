@@ -5,9 +5,15 @@
 
 [设计文档](设计文档.md) 定义语言的长期目标。当前编译器的词法器、语法和类型检查、MLIR 发射器、命令行及工具链驱动均用 Vyx 实现。新特性和修复落在 `compiler/`，所有原生输出都经过 MLIR。
 
-冷启动时，MLIR 工具链将仓库中的 `bootstrap/seed.mlir` 编译成可执行的 Vyx 种子。种子读取 `compiler/` 的整份源码构建第一代编译器，随后第一代编译同一份源码产生第二代。已有兼容的 Vyx 编译器时，可以直接用它启动第一代。C 与 MLIR 运行库提供文件、进程和底层存储操作。
+默认构建读取当前提交的 `bootstrap/lineage.txt`。空清单从冻结的 C++20 种子启动；有过渡提交时，按完整 Git SHA 从旧到新提取源码，逐代构建并检查固定点，最后用最近母本的 Stage 2 编译当前工作树。根提交使用自己的 `bootstrap/cpp/` 和 `bootstrap/handoff/`，每代链接该代源码中的运行库。获取仓库时保留完整历史。
 
-冻结的 C++20 种子保存在 `bootstrap/cpp/`。新平台可用 `-DVYX_BOOTSTRAP_FROM_CPP=ON` 另建构建目录，从源码启动。此路径先编译 `bootstrap/handoff/compiler.vyx`，由过渡编译器编译冻结的 `bootstrap/handoff/seed.vyx`，得到能处理标量和函数泛型的 Vyx 种子。`bootstrap/handoff/legacy_host.c` 只为过渡编译器提供历史整数句柄 ABI。日常开发使用默认的 MLIR 快照。
+### 分支和过渡提交
+
+- `bootstrap/v1` 收录冻结 C++ 路径能够从源码引导的变更，清单为空。`transition/v1` 标记经这条路径验证、可作为下一阶段母本的提交。首个母本为 `4c67393d5f82c825b50b5d872ba2dc2bc7579960`。
+- `main` 独立开发，清单最后一行是当前母本，前面的行是从 C++ 开始的全部过渡提交。日常提交和功能发布均不增加自举阶段号。
+- 当变更开始需要当前母本尚不能解析的语法或语义时，先在仍兼容的线上提交并验证能处理新源码的编译器。将这个最后兼容的提交标记为下一份过渡提交，再在下一代清单末尾追加它的完整 SHA。先提交编译器能力，再提交依赖该能力的编译器源码。
+- 例如，`bootstrap/v2` 使用 `transition/v1` 为母本，保留能由它构建的维护线；`transition/v2` 标记该线验收过的交接点。随后 `main` 的清单依次记录 v1 和 v2。保留旧分支、过渡标签和祖先提交。阶段按母本兼容性递增。
+- GitHub Actions 对推送、拉取请求和手动运行执行默认构建、固定点及语言测试，随后上传带源码 SHA、母本清单和运行库的 Linux x86-64 压缩包。包内入口为 `bin/vyxc`，使用 LLVM/MLIR 18 工具。新阶段可先在开发分支验证，向主线合并同时需要更新对应清单。
 
 按[设计文档](设计文档.md)的表格顺序逐行验收。“值与类型”已验收绑定、编译期标量常量、标量、字面量与转换、原语字符串、拥有型字符串、数组与元组、类型名与函数类型、指针与布局。下一行是“声明与组合”中的数据记录。
 
@@ -52,7 +58,7 @@ Vyx 原生符号在所有平台统一使用 Itanium 编码。自由函数编码�
 | `compiler/text.vyx` | UTF-8 校验、字面量表示、字符串操作和分配代码生成 |
 | `compiler/ownership.vyx` | 所有者初始化状态、借用来源、控制流检查、自动析构 |
 | `compiler/runtime.vyx`、`runtime/host.c`、`runtime/panic.c` | 编译器状态、文件、进程及诊断输出 |
-| `bootstrap/seed.mlir` | Vyx 编译器生成的整机 MLIR 快照，用于日常构建 |
+| `bootstrap/seed.mlir` | Vyx 编译器生成的整机 MLIR 快照，用于可选快速构建 |
 | `tests/native.vyx`、`tests/check.cmake` | 原生执行、C ABI 实参顺序及错误诊断回归 |
 
 自举 Vec 通过 C ABI 直接调用 libc 的 `realloc`、`memmove` 和 `memcmp`。句柄和缓冲区由一次编译进程持有，随进程退出释放。`boot_vec_*` 属于编译器私有接口。使用字符串的普通程序可以直接链接宿主 libc。
@@ -90,7 +96,7 @@ extern "C" {
 
 需要 CMake 3.20+、Ninja、Clang、MLIR 工具、llvm-ar（或 ar）和宿主链接器。回归基线为 MLIR 18。Windows 可在 x64 开发者终端构建；Ubuntu 24.04 可使用 `mlir-18-tools` 与 `clang-18`。安装在 PATH 之外时，为配置命令追加 `-DVYX_LLVM_BIN=/path/to/llvm/bin`，或分别设置 `VYX_MLIR_OPT`、`VYX_MLIR_TRANSLATE` 和 `VYX_CLANG`。
 
-日常构建从仓库 MLIR 快照启动。CMake 将 Vyx 源码按显式清单合并到构建目录的 `compiler.vyx`。已有兼容的 Vyx 编译器时，可在新的构建目录指定 `-DVYX_SEED_COMPILER=/absolute/path/to/vyxc`。
+日常构建按阶段清单从源码启动。单独使用 MLIR 快照时，在新的构建目录传入 `-DVYX_BOOTSTRAP_FROM_SNAPSHOT=ON`。CMake 将 Vyx 源码按显式清单合并到构建目录的 `compiler.vyx`。已有兼容的 Vyx 编译器时，可在新的构建目录指定 `-DVYX_SEED_COMPILER=/absolute/path/to/vyxc`。
 
 ```sh
 cmake -S . -B build -G Ninja
@@ -104,4 +110,4 @@ ctest --test-dir build --output-on-failure
 
 1. `bootstrap` 目标让当前 `vyxc` 编译整份编译器源码得到第二代，两代再分别编译相同输入，逐字节比较 MLIR 和原生对象。
 2. CTest 用两代编译器分别编译并运行原生测试程序，检查输出 `AB` 和退出码 `42`。`bootstrap.vec` 独立检查句柄表增长、自追加、拷贝独立性、裁剪、越界和只读视图。`tests/ownership.vyx` 检查跨函数借用，`tests/generics.vyx` 检查递归实例、推导及拥有型实参。`tests/aggregates.vyx`、`tests/callables.vyx`、`tests/closures.vyx` 检查成员投影、函数间接调用及捕获的生命周期。两代还检查无效程序的诊断及 MLIR 实例数量。
-3. 更新 64 位 `bootstrap/seed.mlir` 或 32 位 `bootstrap/seed32.mlir` 时，从通过固定点测试的构建目录取 `stage2.mlir`。使用新的构建目录从该快照构建，重跑 CTest，再用 `cmake -E compare_files bootstrap/seed.mlir <新构建目录>/stage2.mlir` 确认能重建同一快照，32 位构建比较 seed32.mlir。
+3. 更新 64 位 `bootstrap/seed.mlir` 或 32 位 `bootstrap/seed32.mlir` 时，从通过固定点测试的构建目录取 `stage2.mlir`。使用新的构建目录显式启用 `-DVYX_BOOTSTRAP_FROM_SNAPSHOT=ON` 从该快照构建，重跑 CTest，再用 `cmake -E compare_files bootstrap/seed.mlir <新构建目录>/stage2.mlir` 确认能重建同一快照，32 位构建比较 seed32.mlir。
