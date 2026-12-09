@@ -409,6 +409,8 @@ reject("trait M {} struct R<T> { t: T } impl<T> R<T> where T: M { fn drop(&mut s
 
 reject("trait Validate { fn check(&self) -> i32; } struct Inner<T> { x: T } impl<T> Validate for Inner<T> { fn check(&self) -> i32 { return missing(); } } struct Outer<T> where T: Validate { x: T } fn get(x: Outer<Inner<i32>>) -> i32 { return 0; }" "unknown function")
 run_example(arguments)
+reject([[fn bad(s: &mut str = "shared") -> void {}]] "exclusive borrow")
+reject([[fn bad(s: String = "shared") -> void {}]] "String owner")
 reject("fn f(a: i32) -> i32 { return a; } fn g() -> i32 { return f(a: 1, a: 2); }" "duplicate call argument")
 run_example(const_parameters)
 reject("fn f<const N: i32>(a: [i32; N + 1]) -> i32 { return N; } fn g() -> i32 { return f::<2>([1,2]); }" "length")
