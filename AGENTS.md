@@ -206,6 +206,12 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 ## 构建和验证
 
+### 反射验收
+
+`Type.of(Counter)`、`Type.of::<Counter>()` 与对具名实例调用 `getType(c)` 得到可跨函数传递的 `TypeInfo<Counter>`。查询具名实例的类型保留其所有权。`abiName()` 返回闭合类型的 Itanium 类型编码。`fieldCount()`、`methodCount()`、`findField(name)` 和 `findMethod(name)` 只查询对当前模块可见且具有 `reflect` 后果的成员。查找失败返回 `-1`。字段索引对应实际布局，方法索引在按可见性过滤前按登记身份排序，同版本的生产者与消费者可交换索引。字段迁移的历史名称与当前名称对应同一个索引。
+
+`t.field("current").borrow(&c)` 借用字段。`t.method("add").bind(&c)` 创建持有接收者借用的函数值。动态名称或索引绑定需要调用方提供函数类型，例如 `let f: fn(i32) -> i32 = t.bind(name, &c);`。动态绑定遇到缺失成员或签名不匹配会陷阱退出。绑定支持借用接收者的固有方法，结果依赖接收者寿命或需要跨环境写回时会诊断。源码模块和接口分离链接的原生验收见 `tests/check_reflection.cmake`。
+
 有 Python 3.8+ 时，CTest 的 `language.combinations` 用 Stage 2 编译并运行四组随机生成的 Vyx 客户程序。每组都检查合法程序的容器状态和一处非法变更的编译诊断。用 `python tests/combinations.py --compiler build/vyxc_stage2 --cases 100 --steps 20` 扩大测试，Windows 传入对应的 exe 路径。失败目录保存两份源码、预期结果和子进程日志。使用同一版本的生成器与容器样例，指定 `--seed N --cases 1 --steps S` 可重放失败种子。用 `--generate-only` 替换 `--compiler PATH` 可单独导出测试源码。
 
 需要 CMake 3.20+、Ninja、Clang、MLIR 工具、llvm-ar（或 ar）和宿主链接器。回归基线为 MLIR 18。Windows 可在 x64 开发者终端构建；Ubuntu 24.04 可使用 `mlir-18-tools` 与 `clang-18`。安装在 PATH 之外时，为配置命令追加 `-DVYX_LLVM_BIN=/path/to/llvm/bin`，或分别设置 `VYX_MLIR_OPT`、`VYX_MLIR_TRANSLATE` 和 `VYX_CLANG`。

@@ -9,6 +9,7 @@ set(vyx_compiler_sources
     effects/versions.vyx
     effects/migrations.vyx
     effects/reachability.vyx
+    effects/reflection.vyx
     driver/namespaces.vyx
     driver/modules.vyx
     traits/derive/derive.vyx

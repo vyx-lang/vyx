@@ -198,3 +198,4 @@ reject_version("use a = math.add@1.0.0; fn a() -> i32 { return 1; }" "conflicts 
 
 reject_version("module math.__vyx_v_312E302E30_; fn fake() -> i32 { return 1; }" "reserved version identity")
 include("${SOURCE}/check_visibility.cmake")
+include("${SOURCE}/check_reflection.cmake")
