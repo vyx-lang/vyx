@@ -86,7 +86,7 @@ Vyx 原生符号在所有平台统一使用 Itanium 编码。自由函数编码�
 | `compiler/types/text.vyx` | UTF-8 校验、字面量表示、字符串操作和分配代码生成 |
 | `compiler/ownership/ownership.vyx` | 所有者初始化状态、借用来源、控制流检查、自动析构 |
 | `compiler/support/session.vyx` | 各阶段的具名状态与嵌套检查的 `CompilerSnapshot`；快照保留共享声明表的句柄 |
-| `compiler/support/runtime.vyx`、`runtime/host.c`、`runtime/panic.c` | 文件、进程及诊断输出 |
+| `compiler/support/runtime.vyx`、`runtime/host.c`、`runtime/panic.vyx` | 文件、进程及诊断输出 |
 | `bootstrap/seed.mlir` | Vyx 编译器生成的整机 MLIR 快照，用于可选快速构建 |
 | `tests/native.vyx`、`tests/check.cmake` | 原生执行、C ABI 实参顺序及错误诊断回归 |
 
@@ -110,6 +110,14 @@ extern "C" {
 C 回调类型写作 `cfn(i32) -> i32`，存储大小和对齐与目标平台指针一致。具名函数可按期望签名绑定为回调，C 函数可接受和返回回调。复制该值只复制代码地址。回调参数和结果支持整数、浮点数、原生指针和 C 回调，返回类型也可为 `void`。带捕获的闭包需要环境，使用 Vyx 的 `fn` 类型。
 
 外部函数可使用整型、浮点和原生指针参数或结果，也支持 `void` 结果和调用期间有效的 `&str` 参数。本机目标的指针宽度决定 `usize` 和 `isize` 的 MLIR 位宽。当前 Vyx 字符串引用指向一个包含四字节本机长度和随后 UTF-8 字节的对象。C 函数读取时须遵循此布局和借用期。这是 Vyx 自身的 ABI。
+
+## 程序参数与输出
+
+进入 Vyx 的 `main` 后，任一函数可调用 `getArgs() -> (i32, **u8)`。元组的 `.0` 是含程序名的参数数量，`.1` 指向宿主提供的参数表。每个参数以零字节结尾，最后一个参数之后还有一个空指针。程序可在运行期间读取这块存储，释放由宿主管理。静态初始化器运行时入口尚未接收参数。
+
+`print(text)` 接受 UTF-8 字面量、字符串视图和 `String`，按长度写入标准输出，保留内嵌零字节。需要换行时在文本中写 `\n`。原生测试位于 `tests/console.py` 和 `tests/check_process_args.cmake`。
+
+`runtime/console.vyx` 实现输出，`runtime/panic.vyx` 由自举母本编译，提供诊断和闭包内存管理。`runtime/native_abi.c` 提供标准流、旧的 C 符号和母本所需的析构回调桥。编译器使用 `compiler/support/vec.vyx` 分块读写字节；进程启动、管道、目录枚举和原子文件发布仍由 `runtime/host.c` 适配。
 
 ## 可选值与类型化错误
 

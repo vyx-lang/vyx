@@ -72,7 +72,6 @@ double rt_parse_f64(int digits) {
 }
 char *rt_host_string(int id) { return as_string(id); }
 int rt_host_text(const char *s) { return string(s); }
-int rt_arg(char **argv, int i) { return string(argv[i]); }
 /* A project cross-build probes these ABI values with its target Clang. */
 static int target_layout(int index, int native) {
     static int initialized, layout[9];
@@ -110,10 +109,6 @@ int rt_windows(void) {
 #else
     return target_layout(8, 0);
 #endif
-}
-int rt_fatal(int message) {
-    for (int i = 0; i < boot_vec_len(message); ++i) fputc(boot_vec_get(message, i), stderr);
-    fputc('\n', stderr); exit(1);
 }
 /* Enumerate candidate files only. Module identity is read by the Vyx lexer. */
 static char *child_path(const char *dir, const char *name) {
@@ -176,32 +171,14 @@ int rt_interface_files(int directory) {
     free(dir);
     return files;
 }
-int rt_read(int path) {
-    char *s = as_string(path); FILE *f = fopen(s, "rb"); if (!f) file_error(s);
-    int v = boot_vec_new();
-    unsigned char buf[8192]; size_t count;
-    while ((count = fread(buf, 1, sizeof buf, f)) != 0)
-        for (size_t i = 0; i < count; ++i) boot_vec_push(v, buf[i]);
-    if (ferror(f) || fclose(f)) file_error(s);
-    free(s); return v;
+FILE *rt_host_open(int path, int writing) {
+    char *name = as_string(path);
+    FILE *stream = fopen(name, writing ? "wb" : "rb");
+    if (!stream) file_error(name);
+    free(name);
+    return stream;
 }
-static void write_bytes(FILE *f, int data) {
-    int len = boot_vec_len(data);
-    unsigned char buf[8192];
-    for (int pos = 0; pos < len;) {
-        int count = len - pos;
-        if (count > (int)sizeof buf) count = (int)sizeof buf;
-        for (int i = 0; i < count; ++i) buf[i] = (unsigned char)boot_vec_get(data, pos + i);
-        if (fwrite(buf, 1, (size_t)count, f) != (size_t)count) file_error("write");
-        pos += count;
-    }
-}
-int rt_stderr(int data) { write_bytes(stderr, data); return 0; }
-int rt_stdout(int data) { write_bytes(stdout, data); return 0; }
-int rt_write(int path, int data) {
-    char *s = as_string(path); FILE *f = fopen(s, "wb"); if (!f) file_error(s);
-    write_bytes(f, data); if (fclose(f)) file_error(s); free(s); return 0;
-}
+void rt_host_file_error(int path) { file_error(as_string(path)); }
 /* Publish a finished binary in one rename, on the destination filesystem. */
 int rt_atomic_write(int path, int data) {
     char *dst = as_string(path);

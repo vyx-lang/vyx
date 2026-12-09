@@ -40,7 +40,7 @@ if(NOT VYX_LLI)
 endif()
 configure_file(runtime/config.h.in config.h @ONLY)
 find_program(VYX_AR NAMES llvm-ar llvm-ar-18 ar HINTS "${VYX_LLVM_BIN}" REQUIRED)
-foreach(unit IN ITEMS host panic text_io vec_bridge package_host)
+foreach(unit IN ITEMS host native_abi text_io vec_bridge package_host)
     set(extra_inputs)
     if(unit STREQUAL "package_host")
         set(extra_inputs runtime/vendor/tomlc99/toml.c runtime/vendor/tomlc99/toml.h)
@@ -63,7 +63,7 @@ function(vyx_archive output)
         COMMAND "${VYX_AR}" rcs "${output}" ${ARGN}
         DEPENDS ${ARGN} VERBATIM)
 endfunction()
-set(platform_objects "${bin}/memory${obj}" "${bin}/panic${obj}" "${bin}/host${obj}" "${bin}/vec_bridge${obj}" "${bin}/package_host${obj}")
+set(platform_objects "${bin}/memory${obj}" "${bin}/panic${obj}" "${bin}/native_abi${obj}" "${bin}/host${obj}" "${bin}/vec_bridge${obj}" "${bin}/package_host${obj}")
 vyx_archive("${bootstrap_runtime}" ${platform_objects})
 
 # Both initial seeds use the same lowering passes and platform runtime.
@@ -103,18 +103,24 @@ else()
     vyx_build_lineage()
 endif()
 
+# The bootstrap archive is needed to link the first current compiler.
+# Compile its panic and allocation routines with the pinned mother.
+add_custom_command(OUTPUT "${bin}/panic${obj}"
+    COMMAND "${seed}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/panic.vyx" --emit=obj -o "${bin}/panic${obj}"
+    DEPENDS ${seed_target} "${seed}" runtime/panic.vyx VERBATIM)
+
 set(compiler "${bin}/vyxc${exe}")
 set(stage2 "${bin}/vyxc_stage2${exe}")
 add_custom_command(OUTPUT "${bin}/compiler.mlir"
     COMMAND "${seed}" ${source} --emit=mlir -o "${bin}/compiler.mlir"
     DEPENDS ${seed_target} "${seed}" ${compiler_inputs} VERBATIM)
 vyx_link_mlir("${compiler}" "${bin}/compiler.mlir")
-foreach(unit IN ITEMS text heap)
+foreach(unit IN ITEMS text heap console)
     add_custom_command(OUTPUT "${bin}/${unit}${obj}"
         COMMAND "${compiler}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.vyx" --emit=obj -o "${bin}/${unit}${obj}"
         DEPENDS "${compiler}" "runtime/${unit}.vyx" VERBATIM)
 endforeach()
-vyx_archive("${VYX_RUNTIME}" ${platform_objects} "${bin}/text${obj}" "${bin}/heap${obj}" "${bin}/text_io${obj}")
+vyx_archive("${VYX_RUNTIME}" ${platform_objects} "${bin}/text${obj}" "${bin}/heap${obj}" "${bin}/console${obj}" "${bin}/text_io${obj}")
 add_custom_target(Vyxc ALL DEPENDS "${compiler}" "${VYX_RUNTIME}")
 
 add_custom_command(OUTPUT "${stage2}"
@@ -193,6 +199,10 @@ if(BUILD_TESTING)
             endif()
         endforeach()
     endif()
+    add_test(NAME runtime.process_args COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
+        "-DCLANG=${VYX_CLANG}" "-DEXE=${exe}" "-DWORK=${bin}/test-output/process-args"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_process_args.cmake")
+    set_tests_properties(runtime.process_args PROPERTIES FIXTURES_REQUIRED bootstrapped)
     add_test(NAME driver.pipeline COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
         "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests" "-DTRANSLATE=${VYX_MLIR_TRANSLATE}" "-DCLANG=${VYX_CLANG}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_pipeline.cmake")
@@ -204,6 +214,12 @@ if(BUILD_TESTING)
     set_tests_properties(driver.cuda_bundle PROPERTIES FIXTURES_REQUIRED bootstrapped)
     find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME runtime.panic COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/panic.py" "${VYX_CLANG}" "${VYX_RUNTIME}")
+        set_tests_properties(runtime.panic PROPERTIES FIXTURES_REQUIRED bootstrapped)
+        add_test(NAME runtime.console COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/console.py" "${stage2}")
+        set_tests_properties(runtime.console PROPERTIES FIXTURES_REQUIRED bootstrapped)
         add_test(NAME language.platform COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/platform_selection.py" "${stage2}")
         set_tests_properties(language.platform PROPERTIES FIXTURES_REQUIRED bootstrapped)

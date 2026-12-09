@@ -1,5 +1,6 @@
 #include <stdio.h>
 
-int rt_print_float(char *dst, double value, int single) {
-    return snprintf(dst, 64, single ? "%.9g" : "%.17g", value);
+/* Vyx calls fixed-signature C FFI; libc's snprintf is variadic. */
+int rt_snprintf_general(char *dst, size_t size, int precision, double value) {
+    return snprintf(dst, size, "%.*g", precision, value);
 }
