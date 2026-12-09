@@ -70,6 +70,25 @@ pub struct Point {
         current.write_text(point.replace("1.1.0", "1.0.0"), encoding="utf8")
         compile_source(client, "--module-source", current, error="duplicate field migration from version")
 
+        current.write_text('''@[version("1.0.0")] module Hooks;
+extern "C" { fn putchar(c: i32) -> i32; }
+trait Meter { fn reading(&self) -> i32; }
+struct Gauge { value: i32 }
+impl Meter for Gauge { fn reading(&self) -> i32 { return self.value; } }
+impl Gauge {
+    fn drop(&mut self) -> void { putchar(68); }
+    fn unreachable_method(&self) -> i32 { return 0; }
+}
+fn observe(x: &dyn Meter) -> i32 { return x.reading(); }
+pub fn run() -> i32 { let g = Gauge { value: 42 }; return observe(&g); }
+''', encoding="utf8")
+        client.write_text("use Hooks; fn main() -> i32 { return run(); }", encoding="utf8")
+        code = compile_source(client, "--module-source", current)
+        assert "unreachable_method" not in code, code
+        compile_source(client, "--module-source", current, "--emit=exe", "-o", exe)
+        proc = subprocess.run([exe], capture_output=True)
+        assert (proc.returncode, proc.stdout) == (42, b"D"), proc
+
 
 if __name__ == "__main__":
     main()
