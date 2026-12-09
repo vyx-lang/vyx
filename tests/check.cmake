@@ -223,6 +223,13 @@ endif()
 reject([[static var s: String = String::new(); fn f() -> String { return s; }]] "cannot move out of static storage")
 reject([[static var s: &str = ""; fn f(x: String) -> void { s = &x; }]] "static binding requires a static borrow")
 reject([[static var s: String = String::new(); fn update() -> void { s.push('!'); } fn again() -> void { update(); } fn f() -> i32 { let view = &s; again(); return str_len(view); }]] "call conflicts with borrowed static storage")
+reject([[static var cache: String = String::new();
+struct Reset {}
+impl Reset { fn drop(&mut self) -> void { cache = String::new(); } }
+fn make() -> fn() -> i32 { let r = Reset {}; return fn[own r]() -> i32 { return 0; }; }
+fn run(f: fn() -> i32) -> void {}
+fn main() -> i32 { let f = make(); let view = &cache; run(f); return str_len(view); }
+]] "call conflicts with borrowed static storage")
 reject([[static var a: i32 = read(); static var b: i32 = 0; fn read() -> i32 { return b; }]] "initializer accesses uninitialized static")
 reject([[struct Box { s: String } static var b: Box = Box { s: String::new() }; fn f() -> String { return b.s; }]] "cannot move out of static storage")
 
