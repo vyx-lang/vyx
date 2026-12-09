@@ -234,6 +234,8 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 ## 项目构建与线程后端
 
+用 `vyxc file.vyx --emit=syntax` 检查单个源文件的 token、定界符分组和注释。每行依次列出节点编号、父节点编号、种类、起始字节和结束字节。区间按原始 UTF-8 文件计数，包含起点并排除终点。普通注释和文档注释分别标记为 `comment` 和 `doc`。
+
 用 `vyxc file.vyx --emit=hir` 查看重载或泛型调用最终选择的符号、实参值、借用与所有权操作。用 `--emit=mir` 查看所属基本块、字段与索引投影、解引用、清理和控制流终结指令。两种输出都沿用实际编译入口的名字解析和所有权检查。
 
 每个具体函数在发射时建立自己的 MIR 基本块，验证终结指令及跳转目标后写入 MLIR 并释放块缓冲区。
@@ -383,7 +385,7 @@ ctest --test-dir build --output-on-failure
 
 `vyxc jit SOURCE -- ARG...` 使用 LLVM 的 `lli` 加载当前目标的宿主运行库并执行入口，退出码来自程序。`VYX_LLI` 可指定与工具链配套的 `lli`。`vyxc repl` 可逐行定义函数、常量并求值表达式，`:quit` 退出。`--emit=cpp` 输出可用 Clang++ 编译的目标专用 C++ 翻译单元，其中的文件作用域汇编保留原生 ABI 和符号，编译时须使用相同目标。
 
-项目可用 `kind = "prebuilt"` 配合 `artifact = "lib/name.a"` 将已有的原生库列为具名目标。路径相对所属清单，消费者在 `deps` 列出该目标。`-j` 设置并发上限，宿主可用内存不足时，oneTBB 编译任务会等待后再启动子进程。
+项目可用 `kind = "prebuilt"` 配合 `artifact = "lib/name.a"` 将已有的原生库列为具名目标。若库还提供 Vyx 模块，在同一目标下写 `interfaces = ["api/model.vyi"]`。路径相对所属清单，消费者在 `deps` 列出该目标，然后用接口中声明的模块名导入。`-j` 设置并发上限，宿主可用内存不足时，oneTBB 编译任务会等待后再启动子进程。
 
 1. `bootstrap` 目标让当前 `vyxc` 编译整份编译器源码得到第二代，两代再分别编译相同输入，逐字节比较 MLIR 和原生对象。
 2. CTest 用两代编译器分别编译并运行原生测试程序，检查输出 `AB` 和退出码 `42`。`bootstrap.vec` 独立检查句柄表增长、自追加、拷贝独立性、裁剪、越界和只读视图。`tests/ownership.vyx` 检查跨函数借用，`tests/generics.vyx` 检查递归实例、推导及拥有型实参。`tests/aggregates.vyx`、`tests/callables.vyx`、`tests/closures.vyx` 检查成员投影、函数间接调用及捕获的生命周期。两代还检查无效程序的诊断及 MLIR 实例数量。
