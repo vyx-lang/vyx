@@ -253,6 +253,10 @@ if(BUILD_TESTING)
             --out "${bin}/test-output/combinations")
         find_program(VYX_TEST_NINJA NAMES ninja ninja-build HINTS "${VYX_LLVM_BIN}")
         if(VYX_TEST_NINJA)
+            add_test(NAME build.cpu_targets COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu_targets.py" "${stage2}")
+            set_tests_properties(build.cpu_targets PROPERTIES FIXTURES_REQUIRED bootstrapped
+                ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
             add_test(NAME build.module_graph COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/module_build.py" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}"
                 --helper "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VyxModules.cmake" --compiler "${stage2}"
