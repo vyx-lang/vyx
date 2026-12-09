@@ -196,6 +196,10 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 
 `for value in sequence { ... }` 对序列求值一次。按值迭代数组依次移出元素，中途退出时释放余下元素；对 `&array` 与 `&mut array` 迭代分别取得共享和独占元素引用。自定义序列的无参 `iter()` 返回迭代器，也可直接传入迭代器。循环反复调用 `next()`，用枚举 `Some(item)` 取得元素，`None` 结束。固有方法、带 `where` 的协议实现及动态协议调用沿用普通方法的借用规则。用 `tests/loops.vyx` 和 `tests/check.cmake` 验收。
 
+局部绑定和循环共享元组模式。用 `let (argc, argv) = getArgs();` 从一次调用中取出两个值；`var (x, y): (i32, i32) = point;` 同时声明两个可变局部。支持嵌套、空元组、单元素元组 `(x,)` 和忽略位 `_`。解包拥有型元组时按字段转移所有权，忽略的拥有型字段照常析构。解包借用的元组时按来源产生共享或独占借用，例如 `for (_, value) in &mut pairs { *value = 0; }`。
+
+内建协议 `Iterator` 声明关联类型 `Item` 和方法 `fn next(&mut self) -> Option<Self::Item>`。容器可用 `iter()` 返回游标；游标可直接供 `for in` 消费。实现 `Iterator` 的游标按协议推进，即使它还声明了同名固有方法。泛型算法写作 `where I: Iterator`，元素类型写作 `I::Item`。当 `Item` 是键值元组时，可直接写 `for (key, value) in container`。验收见 `tests/tuple_bindings.vyx` 和 `tests/check_iterator_interface.cmake`。
+
 ## Effect 与字段迁移
 
 `--emit=effects` 的 v2 清单以 `T` 行给出目标三元组、Itanium 编码、指针位宽和异常 ABI。每条声明事实的 `F` 行附带提供模块的逻辑身份。已标注属性的泛型记录、枚举、类、函数或方法实例化后，`I` 行把声明和属性关联到具体的 Itanium 类型编码或函数符号。消费模块可通过生产端的 `.vyi` 实例化并查询这些关系。

@@ -199,6 +199,10 @@ if(BUILD_TESTING)
             endif()
         endforeach()
     endif()
+    add_test(NAME language.iterator_interface COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
+        "-DCLANG=${VYX_CLANG}" "-DEXE=${exe}" "-DWORK=${bin}/test-output/iterator-interface"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_iterator_interface.cmake")
+    set_tests_properties(language.iterator_interface PROPERTIES FIXTURES_REQUIRED bootstrapped)
     add_test(NAME runtime.process_args COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
         "-DCLANG=${VYX_CLANG}" "-DEXE=${exe}" "-DWORK=${bin}/test-output/process-args"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_process_args.cmake")
@@ -214,6 +218,9 @@ if(BUILD_TESTING)
     set_tests_properties(driver.cuda_bundle PROPERTIES FIXTURES_REQUIRED bootstrapped)
     find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME language.tuple_bindings COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/tuple_bindings.py" "${compiler}" "${stage2}")
+        set_tests_properties(language.tuple_bindings PROPERTIES FIXTURES_REQUIRED bootstrapped)
         add_test(NAME runtime.panic COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/panic.py" "${VYX_CLANG}" "${VYX_RUNTIME}")
         set_tests_properties(runtime.panic PROPERTIES FIXTURES_REQUIRED bootstrapped)
