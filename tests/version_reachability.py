@@ -101,6 +101,21 @@ pub fn drive<T>(x: T) -> i32 {
         compile_source(client, "--module-source", current, "--emit=exe", "-o", exe)
         assert subprocess.run([exe]).returncode == 42
 
+        # A dead definition can reference an optional native library. Its
+        # declaration is valid, and a complete executable has no use for it.
+        program = '''module App;
+extern "C" { fn vyx_missing_optional_library() -> i32; }
+fn optional<T>(x: T) -> i32 { return vyx_missing_optional_library(); }
+fn plugin() -> i32 { return optional(1); }
+fn main() -> i32 { return 42; }
+'''
+        client.write_text(program, encoding="utf8")
+        compile_source(client, "--emit=exe", "-o", exe)
+        assert subprocess.run([exe]).returncode == 42
+        for root_attr in ("pub ", "@[retain] ", "@[reflect] "):
+            client.write_text(program.replace("fn plugin", root_attr + "fn plugin"), encoding="utf8")
+            compile_source(client, "--emit=exe", "-o", exe, error="vyx_missing_optional_library")
+
 
 if __name__ == "__main__":
     main()
