@@ -34,6 +34,14 @@ def main():
         write("borrow.rs", """pub fn byte_sum(a: &[u8]) -> i32 { a.iter().map(|v| *v as i32).sum() }
 pub fn fill(a: &mut [u8], x: i32) -> i32 { a.fill(x as u8); a.len() as i32 }
 """)
+        write("actions.rs", """pub trait Transform {
+    fn apply(&self, input: i32) -> i32;
+    fn finish(&mut self, input: i32) -> i32;
+}
+pub fn dispatch(obj: &mut dyn Transform, n: i32) -> i32 {
+    let first = obj.apply(n); obj.finish(first)
+}
+""")
         write("pair.zig", "pub const Pair = extern struct { a: i32, b: i32 };\n"
               "export fn zig_sum(p: Pair) i32 { return p.a +% p.b; }")
         try:
@@ -51,13 +59,23 @@ pub fn fill(a: &mut [u8], x: i32) -> i32 { a.fill(x as u8); a.len() as i32 }
             libs = shlex.split(native)
             if "msvc" in rust_target:
                 libs = [arg for lib in libs for arg in ["-Xlinker", lib]]
-            modules = []
+            run(vyxc, "dci", "adapter", "--language", "rust", "actions.rs", "--compiler", tools.rustc,
+                "--target", rust_target, "-o", "actions.dcib")
+            bridge = run(vyxc, "dci", "rust-trait-stub", "actions.dcib", "--producer", "actions.rs",
+                         "--compiler", tools.rustc, "--function", "dispatch", "--module", "actions", "--output-dir", "api")
+            archive = bridge.stdout.strip().splitlines()[-1]
+            modules = ["--module-source", "api/actions.vyx"]
             for provider in ("cpp", "rust", "zig", "borrow"):
                 run(vyxc, "dci", "validate", "--strict", provider + ".dcib")
                 run(vyxc, "dci", "convert", provider + ".dcib", "--module", provider + "_api", "-o", provider + ".vyx")
                 modules.extend(["--module-source", provider + ".vyx"])
-            write("main.vyx", """module client; use cpp_api; use rust_api; use zig_api; use borrow_api;
+            write("main.vyx", """module client; use cpp_api; use rust_api; use zig_api; use borrow_api; use actions;
+fn scale(context: rawptr, x: i32) -> i32 { return *(context as *i32) * x; }
+fn finish(context: rawptr, x: i32) -> i32 { return *(context as *i32) + x; }
 fn main() -> i32 {
+    let base = 7;
+    let cb = TransformCallbacks { context: ptr_from_ref(&base) as rawptr, on_apply: scale, on_finish: finish };
+    if (dispatch(&cb, 5) != 42) { return 3; }
     var data: [u8; 3] = [0, 255, 1];
     let empty: [u8; 0] = [];
     if (byte_sum(&data) != 256 || byte_sum(&empty) != 0) { return 1; }
@@ -69,7 +87,7 @@ fn main() -> i32 {
             run(tools.clang, "-c", "add.cpp", "-o", "cpp.o")
             run(tools.rustc, "--crate-type=lib", "-Cpanic=abort", "-Copt-level=2", "--emit=obj", "check.rs", "-o", "rust.o")
             run(tools.zig, "build-obj", "-O", "ReleaseFast", "-target", zig_target, "pair.zig", "-femit-bin=zig.o")
-            run(tools.clang, "main.o", "cpp.o", "rust.o", "zig.o", "borrow.a", *libs, "-o", "client.exe")
+            run(tools.clang, "main.o", "cpp.o", "rust.o", "zig.o", "borrow.a", archive, *libs, "-o", "client.exe")
         except subprocess.CalledProcessError as error:
             raise RuntimeError(f"{error.cmd}: {error.stdout}{error.stderr}") from error
         result = subprocess.run([root / "client.exe"], cwd=root)

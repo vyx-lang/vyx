@@ -326,6 +326,8 @@ post-build = ["verify", "build/finish.vyx"]
 
 ### DCI 验收
 
+Rust 的 trait 调用可用 `vyxc dci rust-trait-stub api.dcib --producer lib.rs --function dispatch --module callbacks --output-dir bridge` 生成 Vyx 模块和静态桥接库。对于一个接收 `&dyn Trait` 或 `&mut dyn Trait` 的生产者函数，模块生成带 `context` 和逐方法 `cfn` 字段的回调记录。rustc 为转发到这些回调的具体类型生成真正的 trait 实现，借用在本次生产者调用内有效。方法参数和返回可用 32/64 位整数与浮点数，方法也可返回 `void`。
+
 Rust 生产者可用 `vyxc dci adapter --language rust lib.rs --emit-views --native-lib-out producer.a -o api.dcib` 导出切片桥接库。转换后的 Vyx 函数接收 `&[u8; N]` 或 `&mut [u8; N]`，长度从实参推导。消费端检查生产者量测的指针、长度、偏移和借用方式。用 `rustc --print=native-static-libs --crate-type=staticlib` 查询最终链接所需的宿主库。底层 `ptr_from_ref(ref)` 得到指向有尺寸对象的裸指针，调用者负责裸指针的有效期和别名规则。
 
 `@[dci_export]` 发布已闭合的自由函数。`@[dci_export(symbol="native_sum")]` 额外提供指定名称的原生入口，普通 Vyx 调用仍使用 Itanium 符号。`vyxc provider.vyx --emit=dcib -o api.dcib` 原生生成 DCIB v1，目标信息由负责对象发射的 Clang 提供。对同一源码使用 `--emit=obj` 得到配套对象。导出检查具体调用和析构路径，外部调用、递归或间接派发会使当前无展开证明失败。

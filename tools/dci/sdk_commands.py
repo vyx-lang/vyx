@@ -422,3 +422,24 @@ register_command(CommandPlugin(
         sub.add_argument("--output-dir", required=True)),
     handler=command_class_stub,
 ))
+
+def command_rust_trait_stub(args):
+    from rust_trait_stub import build
+    from vyx_direct import validate
+    try:
+        doc = load_contract(Path(args.contract))
+        validate(doc)
+        return build(args, doc)
+    except (KeyError, OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        raise DciCliError(f"Rust trait bridge generation failed: {error}") from error
+
+
+register_command(CommandPlugin(
+    name="rust-trait-stub", help="compile a Rust trait implementation forwarding to Vyx callbacks",
+    add_arguments=lambda sub: (
+        sub.add_argument("contract"), sub.add_argument("--producer", required=True),
+        sub.add_argument("--function", required=True), sub.add_argument("--compiler", default="rustc"),
+        sub.add_argument("--compiler-arg", action="append", default=[]), sub.add_argument("--module", required=True),
+        sub.add_argument("--output-dir", required=True)),
+    handler=command_rust_trait_stub,
+))
