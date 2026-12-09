@@ -326,6 +326,7 @@ set(view_reader "struct Slot<'a> { text: &'a str } fn get<'a>(v: &Slot<'a>) -> &
 reject("${view_reader} fn escape() -> &str { let s = String::new(); let v = Slot {text:&s}; return get(&v); }" "outlives")
 reject("${view_reader} fn static_only(s: &Slot<'static>) -> &'static str { return s.text; } fn bad(x: &str) -> &'static str { let v = Slot {text:x}; return static_only(&v); }" "static borrow")
 reject([[struct Views<'a,'b> { a: &'a str, b: &'b str } fn bad<'a,'b>(v: &Views<'a,'b>) -> &'a str { return v.b; }]] "declared lifetime")
+reject([[struct Slot<'a> { text: &'a str } impl<'a> Slot<'a> { fn get(&self) -> &'a str { return self.text; } } fn bad() -> &str { let s = String::new(); return Slot {text:&s}.get(); }]] "outlives")
 set(split "struct Split<'a,'b> { first: &'a str, second: &'b str }")
 reject("${split} fn change<'a,'b>(d: &mut Split<'a,'b>, s: &'b str) -> void { d.second = s; } fn bad<'a,'b>(x: &'a str, y: &'b str) -> &'a str { var d = Split {first:x, second:x}; change(&mut d,y); return d.second; }" "declared lifetime")
 reject("${split} fn joined<'x>(d: &'x mut Split<'x,'x>) -> void { d.first = d.second; } fn bad<'a,'b>(d: &mut Split<'a,'b>) -> void { joined(d); }" "writable field lifetimes")
