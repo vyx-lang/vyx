@@ -477,8 +477,13 @@ def compare_plan(actual, expected):
         return False
     for k in relevant:
         if k == "coerce_to":
-            if (actual.get(k) or {}).get("name") != (expected.get(k) or {}).get("name"):
+            def carrier(plan):
+                name = (plan.get(k) or {}).get("name", "")
+                return re.sub(r"^u(8|16|32|64|128)$", r"i\1", name)
+            if carrier(actual) != carrier(expected):
                 return False
+        elif k == "alignment" and k not in actual and actual.get("passing") == "coerce":
+            continue  # Direct register coercion has no indirect argument alignment.
         elif actual.get(k) != expected.get(k):
             return False
     return True

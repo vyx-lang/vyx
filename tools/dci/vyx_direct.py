@@ -136,28 +136,40 @@ def import_contract(target, source, contract, output, destination=None, *, clang
     validate(doc)
     measured = dict(doc["target"])
     def abi_triple(triple):
-        return re.sub(r"msvc[0-9.]+$", "msvc", canonical_target(triple))
+        triple = re.sub(r"msvc[0-9.]+$", "msvc", canonical_target(triple))
+        return re.sub(r"^(\w+)-(?:pc-|unknown-)?(windows|linux)-", r"\1-\2-", triple)
     measured["triple"] = abi_triple(measured["triple"])
     target["triple"] = abi_triple(target["triple"])
     if any(measured.get(k) != target[k] for k in ("triple", "pointer_width", "architecture", "endianness")):
         raise ValueError("DCI contract target mismatch")
     platform = describe_triple(target["triple"])
+    families = {platform.abi_family}
+    if doc["source"]["language"] in {"zig", "rust"}:
+        if platform.architecture == "x86_64":
+            families.add("win64" if platform.platform == "windows" else "sysv64")
+        if platform.architecture == "aarch64":
+            families.add("aapcs64")
     for key, allowed in (("abi", {"system", platform.abi_family}),
-                         ("abi_family", {platform.abi_family}),
+                         ("abi_family", families),
                          ("object_format", {platform.object_format})):
         if key in measured and measured[key] not in allowed:
             raise ValueError(f"DCI contract target mismatch: {key}")
     if ("direct" not in doc["profile"]["consumer_modes"] or doc.get("obligations")
             or doc["profile"].get("obligation_mode") == "required"):
         raise ValueError("DCI contract requires unsupported obligations or calling mode")
-    conventions = {"cdecl"}
+    conventions = {"cdecl", "c"}
     if target["architecture"] == "x86_64":
         conventions.add("win64" if "windows" in target["triple"] else "sysv64")
     elif target["architecture"] == "aarch64":
         conventions.add("aapcs64")
     rows = {}
-    layouts = {layout["type_name"]: layout for layout in doc["exports"]["layouts"]}
-    for symbol in doc["exports"]["symbols"]:
+    if __package__:
+        from .converter import consumer_exports
+    else:
+        from converter import consumer_exports
+    exports = consumer_exports(doc)
+    layouts = {layout["type_name"]: layout for layout in exports["layouts"]}
+    for symbol in exports["symbols"]:
         binding = direct_binding(symbol, conventions, doc["control_flow"], target["pointer_width"] // 8, clang, layouts, unwind_abi)
         if binding:
             key, link = binding

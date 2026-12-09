@@ -106,15 +106,53 @@ def write_definition(path, source, force=False):
         stream.write(data)
 
 
+def consumer_exports(document):
+    """Give producer-qualified Rust and Zig records distinct Vyx identifiers."""
+    exports = document["exports"]
+    if document["source"]["language"] not in {"rust", "zig"}:
+        return exports
+    qualified = {}
+    occupied = {layout["type_name"] for layout in exports["layouts"]}
+    occupied.update(symbol["name"] for symbol in exports["symbols"])
+    for layout in sorted(exports["layouts"], key=lambda item: item["type_name"]):
+        name = layout["type_name"]
+        parts = re.split(r"::|\.", name)
+        if len(parts) < 2 or not all(re.fullmatch(r"[A-Za-z_]\w*", part) for part in parts):
+            continue
+        local = parts[-1]
+        if local in occupied or local in VYX_RESERVED:
+            local = "_dci_" + "_".join(f"{len(part)}_{part}" for part in parts)
+            while local in occupied:
+                local += "_"
+        occupied.add(local)
+        qualified[name] = local
+
+    def rewrite(value):
+        if isinstance(value, list):
+            return [rewrite(item) for item in value]
+        if isinstance(value, dict):
+            result = {key: rewrite(item) for key, item in value.items()}
+            for key in ("type_name", "owner"):
+                if key in result:
+                    result[key] = qualified.get(result[key], result[key])
+            if result.get("kind") in {"class", "record"} and "name" in result:
+                result["name"] = qualified.get(result["name"], result["name"])
+            return result
+        return value
+
+    return rewrite(exports)
+
+
 def emit_import(document, module, contract, headers=(), *, editable=True):
     if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", module) or any(part in VYX_RESERVED for part in module.split(".")):
         raise ConversionError(f"invalid Vyx module: {module!r}")
     contract = path_literal(contract)
     headers = [path_literal(header) for header in headers]
-    layouts = {s["type_name"]: s for s in document["exports"]["layouts"]
+    exports = consumer_exports(document)
+    layouts = {s["type_name"]: s for s in exports["layouts"]
                if re.fullmatch(r"[A-Za-z_]\w*", s["type_name"])}
     rejected = [{"selector": s["type_name"], "reason": "consumer import generator requires a global C++ class name"}
-                for s in document["exports"]["layouts"] if s["type_name"] not in layouts]
+                for s in exports["layouts"] if s["type_name"] not in layouts]
     # A class must not advertise an inheritance edge to an omitted declaration.
     # Close this before admitting signatures containing those class identities.
     while True:
@@ -126,7 +164,7 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
         for name in missing:
             rejected.append({"selector": name, "reason": "class requires unavailable consumer base declarations"})
             del layouts[name]
-    symbols = document["exports"]["symbols"]
+    symbols = exports["symbols"]
     groups = defaultdict(list)
     for s in symbols:
         owner = s.get("owner", "")

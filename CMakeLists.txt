@@ -206,6 +206,14 @@ if(BUILD_TESTING)
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_${suite}.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
                 set_tests_properties(language.dci_${suite} PROPERTIES FIXTURES_REQUIRED bootstrapped)
             endforeach()
+            find_program(VYX_TEST_RUSTC rustc)
+            find_program(VYX_TEST_ZIG zig)
+            if(VYX_TEST_RUSTC AND VYX_TEST_ZIG)
+                add_test(NAME language.dci_multilanguage COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_multilanguage.py" --compiler "${stage2}"
+                    --clang "${VYX_CLANG}" --rustc "${VYX_TEST_RUSTC}" --zig "${VYX_TEST_ZIG}")
+                set_tests_properties(language.dci_multilanguage PROPERTIES FIXTURES_REQUIRED bootstrapped)
+            endif()
             add_test(NAME language.dci_records COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_records.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
             set_tests_properties(language.dci_records PROPERTIES FIXTURES_REQUIRED bootstrapped)
