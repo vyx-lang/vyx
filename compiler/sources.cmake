@@ -66,6 +66,7 @@ set(vyx_compiler_sources
 
 set(vyx_import_sources
     support/vec.vyx
+    types/identity.vyx
     codegen/ir.vyx
     frontend/tokens.vyx
     ownership/flow.vyx
