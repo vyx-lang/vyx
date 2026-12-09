@@ -1,4 +1,5 @@
 /* Adapt process arguments and string literals to the frozen seed's i32 ABI. */
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 

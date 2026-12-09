@@ -1,11 +1,35 @@
 # Vyx 编译器开发指南
 用户把重要的任务交给你，是因为他相信你。要配得上这份信任。别敷衍了事，别贪图省事。每一次交流、每一项任务，都是展示你能力的机会。你能把工作做得非常出色，那为什么只求及格就好？
 
-## 范围与冻结边界
+## 整机自举
 
 [设计文档](设计文档.md) 定义语言的长期目标。当前编译器的词法器、语法和类型检查、MLIR 发射器、命令行及工具链驱动均用 Vyx 实现。新特性和修复落在 `compiler/`，所有原生输出都经过 MLIR。
 
-保留 `bootstrap/cpp/` 作为跨平台冷启动用的冻结 C++20 种子。目录内包含历史前端、CMake 工程、当时的 Vyx 解析器和回归测试，可以独立构建。它的输入语法和 ABI 与当时的版本一起冻结；日常语言改动只需维护当前 Vyx 实现。`bootstrap/handoff/` 保存旧子集可编译的过渡前端，以及把整数句柄接到字面量和命令行参数的 C 适配层。它们共同构成从历史源码重建当前种子的路径。
+冷启动时，MLIR 工具链将仓库中的 `bootstrap/seed.mlir` 编译成可执行的 Vyx 种子。种子读取 `compiler/` 的整份源码构建第一代编译器，随后第一代编译同一份源码产生第二代。已有兼容的 Vyx 编译器时，可以直接用它启动第一代。C 与 MLIR 运行库提供文件、进程和底层存储操作。
+
+冻结的 C++20 种子保存在 `bootstrap/cpp/`。新平台可用 `-DVYX_BOOTSTRAP_FROM_CPP=ON` 另建构建目录，从源码启动。此路径先编译 `bootstrap/handoff/compiler.vyx`，由过渡编译器编译冻结的 `bootstrap/handoff/seed.vyx`，得到能处理标量和函数泛型的 Vyx 种子。`bootstrap/handoff/legacy_host.c` 只为过渡编译器提供历史整数句柄 ABI。日常开发使用默认的 MLIR 快照。
+
+按[设计文档](设计文档.md)的表格顺序逐行验收。“值与类型”已验收绑定、编译期标量常量、标量、字面量与转换、原语字符串、拥有型字符串、数组与元组、类型名与函数类型、指针与布局。下一行是“声明与组合”中的数据记录。
+
+整数字面量支持二、八、十、十六进制与整数后缀。省略后缀时按上下文确定类型，独立整数默认为 `i32`。显式整数转换保留目标位宽的低位，有符号值在拓宽时符号扩展。浮点转整数向零截断并饱和，NaN 转为零。编译期常量与运行期执行遵循同一套规则。Unicode 标量值可转为整数，`u8 as char` 始终得到有效码点。
+
+普通文本字面量产生静态共享借用；含 `${表达式}` 的文本从左至右求值并生成独立的 `String`。文本、Unicode 字符、布尔和数字皆可插值。对具名拥有者插值借用其内容。`String::new()` 创建空文本，`push_str(&str)` 和 `push(char)` 通过可变接收者增长缓冲区，可通过 `&mut String` 跨函数更新。
+
+数组支持动态索引与边界检查，元组使用位置投影。编译器逐成员跟踪静态投影的移动、析构和借用来源。类型别名可以前向引用，解析后保留借用的生命周期。
+
+函数值可来自具名函数、已实例化的泛型函数或显式捕获的闭包。例如 `fn[&mut n](x: i32) -> i32 { *n = *n + x; return *n; }` 独占借用变量；`fn[own s]() -> i32 { return str_len(&s); }` 将字符串移入环境。借用捕获须在来源有效期内使用。绑定和按值传参移动函数值；直接调用具名局部或其数组成员时临时借用，可重复调用。闭包体须保留环境中的拥有型捕获，当前仅支持可重复调用的闭包。
+
+## 指针、布局与堆对象
+
+`*T` 保留目标类型，可复制、比较、跨 C FFI 传递，并可经 `as rawptr` 显式转换地址。调用者负责裸指针目标的有效期。写入仍持有值的拥有型位置会先析构原值。
+
+`sizeof::<T>()` 和 `alignof::<T>()` 以字节为单位，`bitsizeof::<T>()` 以位为单位；三者均返回 `usize`，可用于静态断言。标量 `bool` 的表示为一位，存储占一字节。聚合的存储大小含目标 ABI 所要求的填充。
+
+`new::<T>(value)` 返回指向已初始化对象的 `*T`。`new::<T>(value, allocate, release)` 使用指定回调。分配器签名为 `fn(usize, usize) -> rawptr`，释放器签名为 `fn(rawptr, usize, usize) -> void`。两个尺寸参数分别是完整分配的字节数与对齐，包含保存释放器所需的空间。`delete(p)` 对空地址无操作；对来自 `new` 的有效地址先析构载荷，再用保存的释放器释放整块内存。调用者负责对每次成功分配恰好释放一次。堆中保存的借用须具备静态寿命。
+
+## 原生 ABI
+
+Vyx 原生符号在所有平台统一使用 Itanium 编码。自由函数编码参数类型，泛型实例还编码类型实参及模板签名，例如 `combine(i32, i32)` 为 `_Z7combineii`，`identity::<i32>(T) -> T` 为 `_Z8identityIiET_S0_`。类型别名展开，借用寿命在符号中擦除。`String`、元组、闭包等 Vyx 特有类型使用厂商扩展类型编码。可调用值以代码地址和环境地址表示。`extern "C"` 与 `main` 使用平台 C 符号，目标机决定字长、对齐、寄存器传参与对象格式。Windows 上的 C++ 调用方测试使用 Clang 的 Windows GNU 目标产生 Itanium 符号。
 
 ## 源码入口
 
@@ -15,15 +39,29 @@
 | `compiler/parser.vyx` | 声明块、表达式优先级、语句及两遍函数处理 |
 | `compiler/emitter.vyx` | 名称和类型检查、作用域、控制流、MLIR 发射 |
 | `compiler/driver.vyx` | CLI、编译流程、LLVM 方言降低、LLVM IR 翻译和 Clang 调用 |
-| `compiler/runtime.vyx`、`runtime/host.c` | Vyx 运行库接口，以及缓冲区、静态字符串描述符、文件和进程的平台实现 |
+| `compiler/vec.vyx` | 编译器私有的 i32 向量、稳定句柄表、扩容和只读视图检查 |
+| `runtime/memory.mlir` | 自举用原始存储、指针读写和字节数计算 |
+| `compiler/arrays.vyx`、`compiler/tuples.vyx`、`compiler/aggregates.vyx`、`compiler/member_lifetimes.vyx` | 聚合布局、投影、部分移动和成员借用来源 |
+| `compiler/aliases.vyx`、`compiler/callables.vyx`、`compiler/closures.vyx` | 类型别名、函数值、闭包环境的构造和析构 |
+| `compiler/abi.vyx`、`tests/check_abi.cmake` | Itanium 符号编码及独立 C++ 对象链接测试 |
+| `compiler/pointers.vyx`、`compiler/layout.vyx`、`compiler/heap.vyx`、`runtime/heap.vyx` | 类型指针、目标布局查询、堆对象与默认分配器 |
+| `compiler/lifetimes.vyx` | 函数签名中的生命周期、返回来源集合及调用点替换 |
+| `compiler/generics.vyx` | 函数模板、类型推导、单态实例缓存及按需发射 |
+| `compiler/scalars.vyx`、`compiler/casts.vyx`、`compiler/constant_values.vyx` | 标量、显式转换和常量计算 |
+| `compiler/interpolation.vyx`、`runtime/text.vyx` | 插值词法、格式化、文本拼接与缓冲区增长 |
+| `compiler/text.vyx` | UTF-8 校验、字面量表示、字符串操作和分配代码生成 |
+| `compiler/ownership.vyx` | 所有者初始化状态、借用来源、控制流检查、自动析构 |
+| `compiler/runtime.vyx`、`runtime/host.c`、`runtime/panic.c` | 编译器状态、文件、进程及诊断输出 |
 | `bootstrap/seed.mlir` | Vyx 编译器生成的整机 MLIR 快照，用于日常构建 |
 | `tests/native.vyx`、`tests/check.cmake` | 原生执行、C ABI 实参顺序及错误诊断回归 |
 
+自举 Vec 通过 C ABI 直接调用 libc 的 `realloc`、`memmove` 和 `memcmp`。句柄和缓冲区由一次编译进程持有，随进程退出释放。`boot_vec_*` 属于编译器私有接口。使用字符串的普通程序可以直接链接宿主 libc。
+
 ## 当前语法
 
-函数、顶层整数常量、局部 `let` 与 `var`、递归、前向调用、算术与比较、`if/else`、`while` 和提前返回构成自举子集。函数参数、结果和局部绑定显式标注类型。条件要求 `bool`，调用实参从左到右求值。可变局部在函数入口分配栈槽，在声明处初始化。
+函数、顶层整数常量、局部 `let` 与 `var`、递归、前向调用、算术与比较、`if/else`、`while` 和提前返回构成自举子集。函数参数和结果显式标注类型，局部绑定可从初值推导。条件要求 `bool`，调用实参从左到右求值。可变局部在函数入口分配栈槽，在声明处初始化。
 
-编译器使用 `i32`、`bool`、静态字符串 `str` 和 `rawptr`。入口支持 `fn main() -> i32` 和 `fn main(argc: i32, argv: rawptr) -> i32`。原生函数集中在命名 ABI 块中，每个函数签名以分号结尾。例如
+编译器使用 `i32`、`bool`、UTF-8 借用 `&str`、拥有型 `String` 和 `rawptr`。入口支持 `fn main() -> i32` 和 `fn main(argc: i32, argv: rawptr) -> i32`。原生函数集中在命名 ABI 块中，每个函数签名以分号结尾。例如
 
 ```vyx
 extern "C" {
@@ -32,11 +70,25 @@ extern "C" {
 }
 ```
 
-当前外部函数返回 `i32`，参数支持 `i32`、`rawptr` 和静态 `str` 描述符指针。字符串描述符保存字节地址、长度、容量和所有权标志。
+外部函数可使用整型、浮点和原生指针参数或结果，也支持 `void` 结果和调用期间有效的 `&str` 参数。本机目标的指针宽度决定 `usize` 和 `isize` 的 MLIR 位宽。当前 Vyx 字符串引用指向一个包含四字节本机长度和随后 UTF-8 字节的对象。C 函数读取时须遵循此布局和借用期。这是 Vyx 自身的 ABI。
+
+## 所有权和字符串
+
+`str` 是不定长 UTF-8 文本，函数参数和局部视图写作 `&str` 或 `&mut str`。字面量的共享视图具有静态寿命。`String::from(view)` 和 `owner.clone()` 创建独立拥有的副本；绑定、传参、返回会转移拥有者，`own x` 可以显式表达转移。覆盖、离开作用域及提前返回会释放仍拥有的文本。标量及共享引用按值复制，独占引用可移动，并可在不返回引用的调用中临时再借用。向多个分支传递所有者后，使用前须保证每条可达路径都有值。
+
+`&owner` 和 `owner.as_str()` 产生共享视图；`&mut owner` 和 `owner.as_mut_str()` 要求可变绑定。`str_len` 返回字节长度，`str_byte` 检查范围并读取字节，`str_make_ascii_uppercase` 通过独占借用修改 ASCII 字母，同时保持 UTF-8 有效性。对标量可使用 `&T`、`&mut T`，并通过 `*r` 读写。借自局部存储的视图不能从函数返回。循环回边要求外部绑定的所有权状态一致。
+
+函数可在签名中声明借用结果的来源。例如 `fn first<'a, 'b>(x: &'a str, y: &'b str) -> &'a str` 允许调用方在 `y` 的所有者释放后继续使用结果。多个输入共享返回寿命时，调用方按所有可能来源检查。输入寿命唯一时可省略标注。多个来源无法消歧时须显式标注。共享的 `&'static str` 可以接受字面量。
+
+## 函数泛型与单态化
+
+`fn identity<T>(value: T) -> T { return value; }` 可以通过 `identity(42)` 或 `identity::<i32>(42)` 调用。类型参数支持出现在参数、结果、局部声明和泛型调用中。编译器可以从实参以及直接调用所在的绑定、返回或形参类型推导实参，也可以组合类型参数和生命周期参数。
+
+新增语言特性时，先验证具体类型的所有权和析构，再验证同一操作的泛型实例。每组实际调用的类型实参生成一个 MLIR 函数，递归调用和重复调用复用实例。实例函数体沿用普通函数的类型、移动、借用及析构检查。例如 `identity(n)` 复制 `i32`，而 `identity(owner)` 转移 `String`。当前模板范围为具名自由函数，函数体在实例化时检查。设计文档中的泛型聚合、常量参数及 trait 约束属于后续工作。
 
 ## 构建和验证
 
-需要 CMake 3.20+、Ninja、Clang、MLIR 工具和宿主链接器。回归基线为 MLIR 18。Windows 可在 x64 开发者终端构建；Ubuntu 24.04 可使用 `mlir-18-tools` 与 `clang-18`。安装在 PATH 之外时，为配置命令追加 `-DVYX_LLVM_BIN=/path/to/llvm/bin`，或分别设置 `VYX_MLIR_OPT`、`VYX_MLIR_TRANSLATE` 和 `VYX_CLANG`。
+需要 CMake 3.20+、Ninja、Clang、MLIR 工具、llvm-ar（或 ar）和宿主链接器。回归基线为 MLIR 18。Windows 可在 x64 开发者终端构建；Ubuntu 24.04 可使用 `mlir-18-tools` 与 `clang-18`。安装在 PATH 之外时，为配置命令追加 `-DVYX_LLVM_BIN=/path/to/llvm/bin`，或分别设置 `VYX_MLIR_OPT`、`VYX_MLIR_TRANSLATE` 和 `VYX_CLANG`。
 
 日常构建从仓库 MLIR 快照启动。CMake 将 Vyx 源码按显式清单合并到构建目录的 `compiler.vyx`。已有兼容的 Vyx 编译器时，可在新的构建目录指定 `-DVYX_SEED_COMPILER=/absolute/path/to/vyxc`。
 
@@ -46,18 +98,10 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-新宿主平台也可在本机从冻结的 C++20 源码启动。配置时增加以下选项，链路依次构建旧种子、过渡前端、整机种子和当前编译器。这条路径可以在没有预构建 Vyx 二进制或仓库 MLIR 快照的环境下执行。
-
-```sh
-cmake -S . -B build-cold -G Ninja -DVYX_BOOTSTRAP_FROM_CPP=ON
-cmake --build build-cold
-ctest --test-dir build-cold --output-on-failure
-```
-
-`vyxc SOURCE` 将 MLIR 写入标准输出，`--emit=mlir|llvm|obj|exe -o PATH` 选择产物。平台运行库对象随构建生成，可用 `VYX_RUNTIME` 指向匹配宿主 ABI 的对象。
+`vyxc SOURCE` 将 MLIR 写入标准输出，`--emit=mlir|llvm|obj|exe -o PATH` 选择产物。平台适配层打包为 `vyx_runtime.a`，可用 `VYX_RUNTIME` 指向匹配宿主 ABI 的静态库。
 
 ## 自举验收与种子更新
 
 1. `bootstrap` 目标让当前 `vyxc` 编译整份编译器源码得到第二代，两代再分别编译相同输入，逐字节比较 MLIR 和原生对象。
-2. CTest 用两代编译器分别编译并运行原生测试程序，检查输出 `AB` 和退出码 `42`。负例覆盖声明块、可变性、类型、返回值、调用签名及词法错误。
-3. 更新 `bootstrap/seed.mlir` 时，从通过固定点测试的构建目录取 `stage2.mlir`，用新目录验证快照构建和 C++ 冷启动。涉及冷启动 ABI 时，保留与冻结种子配套的接口。若未来编译器源码采用过渡前端尚不能读取的语法，在冷启动链中保留能编译该语法的中间代源码，保持从冻结 C++ 到当前代的可重建性。
+2. CTest 用两代编译器分别编译并运行原生测试程序，检查输出 `AB` 和退出码 `42`。`bootstrap.vec` 独立检查句柄表增长、自追加、拷贝独立性、裁剪、越界和只读视图。`tests/ownership.vyx` 检查跨函数借用，`tests/generics.vyx` 检查递归实例、推导及拥有型实参。`tests/aggregates.vyx`、`tests/callables.vyx`、`tests/closures.vyx` 检查成员投影、函数间接调用及捕获的生命周期。两代还检查无效程序的诊断及 MLIR 实例数量。
+3. 更新 64 位 `bootstrap/seed.mlir` 或 32 位 `bootstrap/seed32.mlir` 时，从通过固定点测试的构建目录取 `stage2.mlir`。使用新的构建目录从该快照构建，重跑 CTest，再用 `cmake -E compare_files bootstrap/seed.mlir <新构建目录>/stage2.mlir` 确认能重建同一快照，32 位构建比较 seed32.mlir。

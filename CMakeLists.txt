@@ -10,7 +10,7 @@ foreach(pair IN ITEMS "VYX_MLIR_OPT|mlir-opt" "VYX_MLIR_TRANSLATE|mlir-translate
 endforeach()
 
 set(bin "${CMAKE_CURRENT_BINARY_DIR}")
-set(sources runtime lexer parser emitter driver)
+set(sources vec runtime lexer scalars casts constant_values constants arrays tuples aggregates callables closures abi layout pointers heap aliases parser emitter ownership lifetimes member_lifetimes generics interpolation text driver)
 set(program "")
 foreach(part IN LISTS sources)
     set(path "${CMAKE_CURRENT_SOURCE_DIR}/compiler/${part}.vyx")
@@ -32,13 +32,32 @@ if(CMAKE_HOST_WIN32)
     set(repro -mno-incremental-linker-compatible)
 else()
     set(obj .o)
+    set(math_lib -lm)
 endif()
-set(VYX_RUNTIME "${bin}/vyx_runtime${obj}")
+set(VYX_RUNTIME "${bin}/vyx_runtime.a")
 configure_file(runtime/config.h.in config.h @ONLY)
-add_custom_command(OUTPUT "${VYX_RUNTIME}"
-    COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro} "-I${bin}"
-            -c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host.c" -o "${VYX_RUNTIME}"
-    DEPENDS runtime/host.c "${bin}/config.h" VERBATIM)
+find_program(VYX_AR NAMES llvm-ar llvm-ar-18 ar HINTS "${VYX_LLVM_BIN}" REQUIRED)
+foreach(unit IN ITEMS host panic text_io vec_bridge)
+    add_custom_command(OUTPUT "${bin}/${unit}${obj}"
+        COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro} "-I${bin}"
+                -c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.c" -o "${bin}/${unit}${obj}"
+        DEPENDS runtime/${unit}.c "${bin}/config.h" VERBATIM)
+endforeach()
+add_custom_command(OUTPUT "${bin}/memory${obj}"
+    COMMAND "${VYX_MLIR_OPT}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/memory.mlir"
+            --convert-arith-to-llvm --convert-func-to-llvm --reconcile-unrealized-casts -o memory.lowered.mlir
+    COMMAND "${VYX_MLIR_TRANSLATE}" --mlir-to-llvmir memory.lowered.mlir -o memory.ll
+    COMMAND "${VYX_CLANG}" -O2 -Wno-override-module ${repro} -c memory.ll -o "memory${obj}"
+    DEPENDS runtime/memory.mlir VERBATIM)
+set(bootstrap_runtime "${bin}/vyx_boot_runtime.a")
+function(vyx_archive output)
+    add_custom_command(OUTPUT "${output}"
+        COMMAND "${CMAKE_COMMAND}" -E rm -f "${output}"
+        COMMAND "${VYX_AR}" rcs "${output}" ${ARGN}
+        DEPENDS ${ARGN} VERBATIM)
+endfunction()
+set(platform_objects "${bin}/memory${obj}" "${bin}/panic${obj}" "${bin}/host${obj}" "${bin}/vec_bridge${obj}")
+vyx_archive("${bootstrap_runtime}" ${platform_objects})
 
 # Both initial seeds use the same lowering passes and platform runtime.
 function(vyx_link_mlir program input)
@@ -47,8 +66,8 @@ function(vyx_link_mlir program input)
                 --finalize-memref-to-llvm --convert-func-to-llvm --reconcile-unrealized-casts
                 -o "${program}.lowered.mlir"
         COMMAND "${VYX_MLIR_TRANSLATE}" --mlir-to-llvmir "${program}.lowered.mlir" -o "${program}.ll"
-        COMMAND "${VYX_CLANG}" -Wno-override-module "${program}.ll" ${ARGN} "${VYX_RUNTIME}" -o "${program}"
-        DEPENDS "${input}" "${VYX_RUNTIME}" ${ARGN} VERBATIM)
+        COMMAND "${VYX_CLANG}" -Wno-override-module "${program}.ll" ${ARGN} "${bootstrap_runtime}" ${math_lib} -o "${program}"
+        DEPENDS "${input}" "${bootstrap_runtime}" ${ARGN} VERBATIM)
 endfunction()
 
 set(VYX_SEED_COMPILER "" CACHE FILEPATH "Existing Vyx compiler for the first generation")
@@ -72,11 +91,15 @@ if(VYX_BOOTSTRAP_FROM_CPP)
     add_custom_command(OUTPUT "${bin}/handoff_entry${obj}"
         COMMAND "${VYX_CLANG}" -std=c11 -c "${bridge}/entry.c" -o "${bin}/handoff_entry${obj}"
         DEPENDS "${bridge}/entry.c" "${bridge}/literals.inc" VERBATIM)
+    add_custom_command(OUTPUT "${bin}/legacy_host${obj}"
+        COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro} "-I${bin}"
+                -c "${bridge}/legacy_host.c" -o "${bin}/legacy_host${obj}"
+        DEPENDS "${bridge}/legacy_host.c" "${bin}/config.h" VERBATIM)
     set(handoff "${bin}/vyxc_handoff${exe}")
-    vyx_link_mlir("${handoff}" "${bin}/handoff.mlir" "${bin}/handoff_entry${obj}")
+    vyx_link_mlir("${handoff}" "${bin}/handoff.mlir" "${bin}/handoff_entry${obj}" "${bin}/legacy_host${obj}")
     add_custom_command(OUTPUT "${bin}/cold-seed.mlir"
-        COMMAND "${handoff}" "${source}" "${bin}/cold-seed.mlir"
-        DEPENDS "${handoff}" "${source}" VERBATIM)
+        COMMAND "${handoff}" "${bridge}/seed.vyx" "${bin}/cold-seed.mlir"
+        DEPENDS "${handoff}" "${bridge}/seed.vyx" VERBATIM)
     set(seed "${bin}/vyxc_seed${exe}")
     vyx_link_mlir("${seed}" "${bin}/cold-seed.mlir")
 elseif(VYX_SEED_COMPILER)
@@ -86,21 +109,35 @@ elseif(VYX_SEED_COMPILER)
     endif()
 else()
     set(seed "${bin}/vyxc_seed${exe}")
-    vyx_link_mlir("${seed}" "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed.mlir")
+    execute_process(COMMAND "${VYX_CLANG}" -dM -E -x c "${bin}/config.h"
+        OUTPUT_VARIABLE predefined COMMAND_ERROR_IS_FATAL ANY)
+    if(predefined MATCHES "#define __SIZEOF_POINTER__ 4[\r\n]")
+        set(snapshot seed32.mlir)
+    elseif(predefined MATCHES "#define __SIZEOF_POINTER__ 8[\r\n]")
+        set(snapshot seed.mlir)
+    else()
+        message(FATAL_ERROR "No snapshot for the configured Clang pointer width")
+    endif()
+    vyx_link_mlir("${seed}" "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/${snapshot}")
 endif()
 
 set(compiler "${bin}/vyxc${exe}")
 set(stage2 "${bin}/vyxc_stage2${exe}")
-add_custom_command(OUTPUT "${compiler}"
-    COMMAND "${CMAKE_COMMAND}" -E env "VYX_RUNTIME=${VYX_RUNTIME}"
-            "VYX_CLANG=${VYX_CLANG}" "VYX_MLIR_OPT=${VYX_MLIR_OPT}" "VYX_MLIR_TRANSLATE=${VYX_MLIR_TRANSLATE}"
-            "${seed}" "${source}" --emit=exe -o "${compiler}"
-    DEPENDS "${seed}" "${source}" "${VYX_RUNTIME}" VERBATIM)
-add_custom_target(Vyxc ALL DEPENDS "${compiler}")
+add_custom_command(OUTPUT "${bin}/compiler.mlir"
+    COMMAND "${seed}" "${source}" --emit=mlir -o "${bin}/compiler.mlir"
+    DEPENDS "${seed}" "${source}" VERBATIM)
+vyx_link_mlir("${compiler}" "${bin}/compiler.mlir")
+foreach(unit IN ITEMS text heap)
+    add_custom_command(OUTPUT "${bin}/${unit}${obj}"
+        COMMAND "${compiler}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.vyx" --emit=obj -o "${bin}/${unit}${obj}"
+        DEPENDS "${compiler}" "runtime/${unit}.vyx" VERBATIM)
+endforeach()
+vyx_archive("${VYX_RUNTIME}" ${platform_objects} "${bin}/text${obj}" "${bin}/heap${obj}" "${bin}/text_io${obj}")
+add_custom_target(Vyxc ALL DEPENDS "${compiler}" "${VYX_RUNTIME}")
 
 add_custom_command(OUTPUT "${stage2}"
     COMMAND "${compiler}" "${source}" --emit=exe -o "${stage2}"
-    DEPENDS "${compiler}" "${source}" VERBATIM)
+    DEPENDS "${compiler}" "${source}" "${VYX_RUNTIME}" VERBATIM)
 add_custom_target(bootstrap
     COMMAND "${compiler}" "${source}" -o stage1.mlir
     COMMAND "${stage2}" "${source}" -o stage2.mlir
@@ -112,10 +149,15 @@ add_custom_target(bootstrap
 include(CTest)
 if(BUILD_TESTING)
     add_test(NAME bootstrap.fixed_point COMMAND "${CMAKE_COMMAND}" --build "${bin}" --target bootstrap)
+    add_test(NAME bootstrap.vec COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${compiler}"
+        "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}" "-DEXE=${exe}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_vec.cmake")
+    add_test(NAME language.itanium COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
+        "-DCLANG=${VYX_CLANG}" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests" "-DEXE=${exe}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_abi.cmake")
     add_test(NAME language.native COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${compiler}"
         "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check.cmake")
     add_test(NAME language.stage2 COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
         "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check.cmake")
     set_tests_properties(bootstrap.fixed_point PROPERTIES FIXTURES_SETUP bootstrapped)
-    set_tests_properties(language.stage2 PROPERTIES FIXTURES_REQUIRED bootstrapped)
+    set_tests_properties(language.stage2 language.itanium PROPERTIES FIXTURES_REQUIRED bootstrapped)
 endif()
