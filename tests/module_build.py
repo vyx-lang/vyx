@@ -19,7 +19,7 @@ def check_graph(args, root):
     files = {
         "numbers": "module base.num; pub fn num() -> i32 { return hidden(); }",
         "private": "module base.num; fn hidden() -> i32 { return 17; }",
-        "left": "module client.left; use base.num; pub fn left() -> i32 { return num(); }",
+        "left": "module client.left; use base.num as numbers; pub fn left() -> i32 { return numbers::num(); }",
         "right": "module client.right; use base.num; pub fn right() -> i32 { return num(); }",
         "offset": "module independent; pub fn delta() -> i32 { return 8; }",
         "app": "module app; use client.left; use client.right; use independent; "
@@ -77,7 +77,7 @@ def check_graph(args, root):
     # Close a cycle. Each member must publish an independent interface and
     # object, including when neither artifact existed at the start.
     (src / "left.vyx").write_text(files["left"] +
-        "\npub fn even(n: i32) -> bool { if (n == 0) { return true; } return odd(n - 1); }",
+        "\npub fn even(n: i32) -> bool { if (n == 0) { return true; } return numbers::odd(n - 1); }",
         encoding="utf-8")
     (src / "numbers.vyx").write_text(
         "module base.num; use client.left; "

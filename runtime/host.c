@@ -15,6 +15,7 @@
 #include <windows.h>
 #include <process.h>
 #else
+#include <dirent.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -89,6 +90,67 @@ int rt_windows(void) {
 int rt_fatal(int message) {
     for (int i = 0; i < boot_vec_len(message); ++i) fputc(boot_vec_get(message, i), stderr);
     fputc('\n', stderr); exit(1);
+}
+/* Enumerate candidate files only. Module identity is read by the Vyx lexer. */
+static char *child_path(const char *dir, const char *name) {
+    size_t n = strlen(dir), m = strlen(name);
+    if (n > SIZE_MAX - m - 2) fatal("path too long");
+    char *path = resize(NULL, n + m + 2, 1);
+    memcpy(path, dir, n);
+    path[n] = '/';
+    memcpy(path + n + 1, name, m + 1);
+    return path;
+}
+static int is_interface_file(const char *name) {
+    size_t len = strlen(name);
+    return len >= 4 && strcmp(name + len - 4, ".vyi") == 0;
+}
+static void collect_interfaces(const char *dir, int files) {
+#ifdef _WIN32
+    WIN32_FIND_DATAA entry;
+    char *pattern = child_path(dir, "*");
+    HANDLE search = FindFirstFileA(pattern, &entry);
+    free(pattern);
+    if (search == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND) return;
+        fatal(dir);
+    }
+    do {
+        const char *name = entry.cFileName;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        if (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        char *path = child_path(dir, name);
+        if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) collect_interfaces(path, files);
+        else if (is_interface_file(name)) boot_vec_push(files, string(path));
+        free(path);
+    } while (FindNextFileA(search, &entry));
+    if (GetLastError() != ERROR_NO_MORE_FILES) fatal(dir);
+    FindClose(search);
+#else
+    DIR *directory = opendir(dir);
+    if (!directory) file_error(dir);
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(directory);
+        if (!entry) { if (errno) file_error(dir); break; }
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        char *path = child_path(dir, name);
+        struct stat st;
+        if (lstat(path, &st) != 0) file_error(path);
+        if (S_ISDIR(st.st_mode)) collect_interfaces(path, files);
+        else if (S_ISREG(st.st_mode) && is_interface_file(name)) boot_vec_push(files, string(path));
+        free(path);
+    }
+    closedir(directory);
+#endif
+}
+int rt_interface_files(int directory) {
+    char *dir = as_string(directory);
+    int files = boot_vec_new();
+    collect_interfaces(dir, files);
+    free(dir);
+    return files;
 }
 int rt_read(int path) {
     char *s = as_string(path); FILE *f = fopen(s, "rb"); if (!f) file_error(s);

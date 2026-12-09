@@ -71,12 +71,14 @@ function(vyx_add_executable target)
     foreach(mod IN LISTS modules)
         set(interface_inputs)
         set(peer_flags)
+        set(object_flags)
         set(final_interfaces)
         foreach(dep IN LISTS reachable_${mod})
             if(dep STREQUAL mod)
                 continue()
             endif()
             list(APPEND final_interfaces "${iface_${dep}}")
+            list(APPEND object_flags --interface "${iface_${dep}}")
             if(mod IN_LIST reachable_${dep})
                 foreach(peer_file IN LISTS parts_${dep})
                     list(APPEND peer_flags --module-source "${dep}=${peer_file}")
@@ -84,6 +86,7 @@ function(vyx_add_executable target)
                 endforeach()
             else()
                 list(APPEND interface_inputs "${iface_${dep}}")
+                list(APPEND peer_flags --interface "${iface_${dep}}")
             endif()
         endforeach()
         set(iface "${iface_${mod}}")
@@ -91,14 +94,14 @@ function(vyx_add_executable target)
         set(obj "${root}/objects/${mod}.o")
         add_custom_command(OUTPUT "${iface}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${dir}"
-            COMMAND "${arg_COMPILER}" ${parts_${mod}} ${peer_flags} --interface-root "${api}" --emit=vyi -o "${iface}.tmp"
+            COMMAND "${arg_COMPILER}" ${parts_${mod}} ${peer_flags} --emit=vyi -o "${iface}.tmp"
             COMMAND "${CMAKE_COMMAND}" "-DINPUT=${iface}.tmp" "-DOUTPUT=${iface}"
                 -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake"
             DEPENDS "${arg_COMPILER}" ${parts_${mod}} ${interface_inputs} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake"
             COMMENT "Publishing Vyx interface ${mod}" VERBATIM)
         add_custom_command(OUTPUT "${obj}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${root}/objects"
-            COMMAND "${arg_COMPILER}" ${parts_${mod}} --interface-root "${api}" --emit=obj -o "${obj}.tmp"
+            COMMAND "${arg_COMPILER}" ${parts_${mod}} ${object_flags} --emit=obj -o "${obj}.tmp"
             COMMAND "${CMAKE_COMMAND}" -E rename "${obj}.tmp" "${obj}"
             DEPENDS "${arg_COMPILER}" "${iface}" ${parts_${mod}} ${final_interfaces}
             COMMENT "Compiling Vyx module ${mod}" VERBATIM)

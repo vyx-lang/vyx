@@ -156,15 +156,19 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 
 用 `module app.views;` 命名生产模块，`pub` 可标注自由函数、结构体、枚举、类型别名和标量常量。消费端用 `use app.views;` 导入。接口保留生命周期、参数名、默认值、可变形参写回所需的字段类型和固有方法。普通函数与析构器由生产端生成目标代码，泛型函数体随接口发布，消费端按定义模块解析其辅助函数、常量和记录。
 
-分别构建时，先创建 `api/app` 目录，再运行以下命令。链接使用相同目标平台和 ABI 的生产端目标文件、消费端目标文件以及所需运行库。
+模块身份取自 `module` 声明。同一模块的源文件可以分布在多个目录。普通导入开放公开名称；`use app.views as views;` 引入模块别名，使用方通过 `views::Slot` 和 `views::save(...)` 访问公开成员。别名随定义模块的泛型上下文写入接口，ABI 和构建依赖沿用声明的模块名。
+
+分别构建时，先创建 `api` 目录，再运行以下命令。链接使用相同目标平台和 ABI 的生产端目标文件、消费端目标文件以及所需运行库。
 
 ```sh
-vyxc views.vyx --emit=vyi -o api/app/views.vyi
+vyxc views.vyx --emit=vyi -o api/model-api.vyi
 vyxc views.vyx --emit=obj -o views.o
 vyxc client.vyx --interface-root api --emit=obj -o client.o
 ```
 
-已有依赖源码时也可运行 `vyxc client.vyx --module-source app.views=views.vyx --emit=exe -o client`。两代编译器都要运行 `language.modules` 测试，覆盖分离链接、返回借用、方法写回、私有依赖身份和析构。当前跨模块静态存储访问采用保守检查。类、trait／interface 及其实现的公开接口、同模块多文件和重导出仍待实现。
+接口可以移动或改文件名。`--interface-root DIR` 递归索引目录内的 `.vyi` 声明；`--interface FILE` 可重复指定确切的接口文件，两个不同文件声明同一模块会得到歧义诊断。CMake 的 `vyx_add_executable` 使用扫描出的逻辑模块依赖生成接口和对象任务，支持并行、循环依赖组和按接口内容增量重建。
+
+已有依赖源码时也可运行 `vyxc client.vyx --module-source app.views=views.vyx --emit=exe -o client`。两代编译器都要运行 `language.modules` 测试，覆盖分离链接、返回借用、方法写回、私有依赖身份和析构。当前跨模块静态存储访问采用保守检查。类、trait／interface 及其实现的公开接口和重导出仍待实现。
 
 ## 构建和验证
 

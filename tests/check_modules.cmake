@@ -1,10 +1,10 @@
 get_filename_component(stage "${COMPILER}" NAME_WE)
 set(work "${CMAKE_CURRENT_BINARY_DIR}/test-output/modules/${stage}")
-file(MAKE_DIRECTORY "${work}/app")
+file(MAKE_DIRECTORY "${work}/distribution/artifacts")
 set(provider "${SOURCE}/modules/views.vyx")
 set(part "${SOURCE}/modules/weights.vyx")
 set(client "${SOURCE}/modules/client.vyx")
-set(interface "${work}/app/views.vyi")
+set(interface "${work}/distribution/artifacts/unrelated-name.vyi")
 function(run)
     execute_process(COMMAND ${ARGV} COMMAND_ERROR_IS_FATAL ANY)
 endfunction()
@@ -16,7 +16,7 @@ function(check_program path)
 endfunction()
 function(reject source diagnostic)
     file(WRITE "${work}/invalid.vyx" "use app.views;\n${source}\n")
-    execute_process(COMMAND "${COMPILER}" "${work}/invalid.vyx" --interface-root "${work}"
+    execute_process(COMMAND "${COMPILER}" "${work}/invalid.vyx" --interface-root "${work}/distribution"
         RESULT_VARIABLE code ERROR_VARIABLE error OUTPUT_QUIET)
     if(code STREQUAL "0" OR NOT error MATCHES "${diagnostic}")
         message(FATAL_ERROR "Expected ${diagnostic}, got ${code}: ${error}")
@@ -24,10 +24,10 @@ function(reject source diagnostic)
 endfunction()
 run("${COMPILER}" "${provider}" "${part}" --emit=vyi -o "${interface}")
 run("${COMPILER}" "${provider}" "${part}" --emit=obj -o "${work}/provider.o")
-run("${COMPILER}" "${client}" --interface-root "${work}" --emit=obj -o "${work}/client.o")
+run("${COMPILER}" "${client}" --interface-root "${work}/distribution" --emit=obj -o "${work}/client.o")
 run("${CLANG}" "${work}/provider.o" "${work}/client.o" "${RUNTIME}" -o "${work}/linked${EXE}")
 check_program("${work}/linked${EXE}")
-run("${COMPILER}" "${client}" --module-source "app.views=${part}" --module-source "app.views=${provider}" --emit=exe -o "${work}/whole${EXE}")
+run("${COMPILER}" "${client}" --module-source "${part}" --module-source "app.views=${provider}" --emit=exe -o "${work}/whole${EXE}")
 check_program("${work}/whole${EXE}")
 
 # Use a separate C++ translation unit to check the module and record namespace
@@ -56,7 +56,7 @@ fn test(p: *i32) -> i32 {
 }]] "call conflicts with borrowed static storage")
 file(READ "${interface}" good)
 file(WRITE "${interface}" "module app.other;")
-reject([[fn f() -> void {}]] "module name mismatch")
+reject([[fn f() -> void {}]] "no interface declares module")
 file(WRITE "${interface}" "module app.views; use app.views;")
 reject([[fn f() -> void {}]] "cyclic module import")
 file(WRITE "${interface}" "${good}")
@@ -72,3 +72,54 @@ execute_process(COMMAND "${COMPILER}" "${provider}" "${work}/scan.vyx" RESULT_VA
 if(code STREQUAL "0" OR NOT error MATCHES "module name mismatch")
     message(FATAL_ERROR "Expected mixed module diagnostic, got: ${error}")
 endif()
+
+# Two public APIs with the same spellings, installed under unrelated paths.
+set(dist "${work}/alias packages")
+file(MAKE_DIRECTORY "${dist}/one" "${dist}/elsewhere/deep")
+foreach(pkg IN ITEMS north south)
+    if(pkg STREQUAL "north")
+        set(number 17)
+        set(artifact "${dist}/one/opaque.vyi")
+    else()
+        set(number 25)
+        set(artifact "${dist}/elsewhere/deep/moved.vyi")
+    endif()
+    file(WRITE "${work}/${pkg}.vyx" "module logical.${pkg};
+pub const N: i32 = ${number};
+pub struct Box { n: i32 }
+fn secret() -> i32 { return 1; }
+pub fn read(v: Box) -> i32 { return v.n; }")
+    run("${COMPILER}" "${work}/${pkg}.vyx" --emit=vyi -o "${artifact}")
+    run("${COMPILER}" "${work}/${pkg}.vyx" --emit=obj -o "${work}/${pkg}.o")
+endforeach()
+file(WRITE "${work}/alias.vyx" [[module bridge;
+use logical.north as a;
+use logical.south as b;
+pub fn total<T>(unused: T) -> i32 {
+    let x: a::Box = a::Box { n: a::N };
+    let y: b::Box = b::Box { n: b::N };
+    return a::read(x) + b::read(y);
+}
+]])
+run("${COMPILER}" "${work}/alias.vyx" --interface-root "${dist}" --emit=vyi -o "${dist}/one/facade.vyi")
+file(WRITE "${work}/consumer.vyx" [[use bridge as api;
+fn main() -> i32 { return api::total(true); }]])
+run("${COMPILER}" "${work}/consumer.vyx" --interface "${dist}/one/facade.vyi"
+    --interface "${dist}/one/opaque.vyi" --interface "${dist}/elsewhere/deep/moved.vyi"
+    --emit=obj -o "${work}/alias.o")
+run("${CLANG}" "${work}/alias.o" "${work}/north.o" "${work}/south.o" "${RUNTIME}" -o "${work}/alias${EXE}")
+check_program("${work}/alias${EXE}")
+function(reject_alias source pattern)
+    file(WRITE "${work}/bad-alias.vyx" "${source}")
+    execute_process(COMMAND "${COMPILER}" "${work}/bad-alias.vyx" --interface-root "${dist}"
+        OUTPUT_QUIET ERROR_VARIABLE error RESULT_VARIABLE code)
+    if(code STREQUAL "0" OR NOT error MATCHES "${pattern}")
+        message(FATAL_ERROR "Expected ${pattern}, got ${code}: ${error}")
+    endif()
+endfunction()
+reject_alias("use logical.north as a; fn f() -> i32 { return a::secret(); }" "no public declaration")
+reject_alias("use logical.north as a; fn f() -> i32 { return N; }" "unknown")
+reject_alias("use logical.north as a; use logical.south as a;" "conflicting module alias")
+configure_file("${dist}/one/opaque.vyi" "${dist}/duplicate.vyi" COPYONLY)
+reject_alias("use logical.north;" "duplicate interface for logical.north")
+file(REMOVE "${dist}/duplicate.vyi")
