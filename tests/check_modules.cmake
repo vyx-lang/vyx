@@ -239,3 +239,5 @@ include("${SOURCE}/check_visibility.cmake")
 include("${SOURCE}/check_method_variants.cmake")
 include("${SOURCE}/check_reflection.cmake")
 include("${SOURCE}/check_field_conversions.cmake")
+
+include("${CMAKE_CURRENT_LIST_DIR}/check_public_contracts.cmake")

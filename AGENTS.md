@@ -228,7 +228,7 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 接口可以移动或改文件名。`--interface-root DIR` 递归索引目录内的 `.vyi` 声明；`--interface FILE` 可重复指定确切的接口文件，两个不同文件声明同一模块会得到歧义诊断。CMake 的 `vyx_add_executable` 使用扫描出的逻辑模块依赖生成接口和对象任务，支持并行、循环依赖组和按接口内容增量重建。
 
-已有依赖源码时也可运行 `vyxc client.vyx --module-source app.views=views.vyx --emit=exe -o client`。两代编译器都要运行 `language.modules` 测试，覆盖分离链接、返回借用、方法写回、私有依赖身份和析构。当前跨模块静态存储访问采用保守检查。类、trait／interface 及其实现的公开接口和重导出仍待实现。
+已有依赖源码时也可运行 `vyxc client.vyx --module-source app.views=views.vyx --emit=exe -o client`。两代编译器都要运行 `language.modules` 测试，覆盖分离链接、返回借用、方法写回、私有依赖身份和析构。当前跨模块静态存储访问采用保守检查。类、trait、interface 和协议实现可通过接口分离编译。具体方法由实现模块提供，泛型方法和协议默认方法的函数体随接口发布。模块头中的 `pub use shapes;`、`pub use Number = shapes.Counter;` 和 `pub use shapes as original;` 分别重导出公开声明、指定声明别名和模块别名。消费端仍须满足原声明的可见性。跨模块构造、动态派发、泛型约束和多层重导出由 `tests/check_public_contracts.cmake` 验收。
 
 ## 项目构建与线程后端
 
