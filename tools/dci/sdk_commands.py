@@ -12,6 +12,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
+import subprocess
 from typing import Any
 
 try:
@@ -396,4 +397,28 @@ register_command(CommandPlugin(
         sub.add_argument("--build-context", help="effective target inputs emitted by vyxc build"),
         sub.add_argument("--force", action="store_true")),
     handler=command_cpp_import,
+))
+
+
+def command_class_stub(args):
+    try:
+        from . import class_stub
+    except ImportError:
+        import class_stub
+    try:
+        return class_stub.build(args)
+    except (OSError, KeyError, ValueError, subprocess.CalledProcessError, dci_validate.DciValidationError) as exc:
+        raise DciCliError(f"class bridge generation failed: {exc}") from exc
+
+
+register_command(CommandPlugin(
+    name="class-stub", help="compile a producer-side C++ class bridge and generate its owning Vyx module",
+    add_arguments=lambda sub: (
+        sub.add_argument("contract"), sub.add_argument("--header", required=True),
+        sub.add_argument("--class", dest="classes", action="append", required=True),
+        sub.add_argument("--override", action="append", default=[], metavar="CLASS.METHOD=CALLBACK"),
+        sub.add_argument("--resource", action="append", default=[], metavar="CLASS=RELEASE"),
+        sub.add_argument("--compiler", required=True), sub.add_argument("--module", required=True),
+        sub.add_argument("--output-dir", required=True)),
+    handler=command_class_stub,
 ))
