@@ -152,6 +152,12 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 
 实现位于 `compiler/derive.vyx`、`compiler/derive_values.vyx` 和 `compiler/derive_operators.vyx`。按声明顺序处理记录字段及组合基类，枚举先比较变体，再处理活动载荷。字段上的显式 trait 实现参与外层派生；自定义析构的类型可自行实现 `Clone`。六种比较运算可共享借用两个操作数，`Ord::cmp` 的负值、零与正值分别表示小于、等于和大于。插值可通过 `Display` 格式化具名记录。原生验收使用 `tests/derive.vyx`。
 
+## 循环与迭代
+
+`for (var i = 0; i < n; i = i + 1) { ... }` 在正常完成循环体和 `continue` 后执行更新表达式。三个子句均可省略。循环标签支持 `outer: while (...)`、`break outer;` 和 `continue outer;`，也可把标签写成 `'outer`。跳转按逆序清理途中退出的作用域，包含 `defer` 及已经初始化的拥有者。
+
+`for value in sequence { ... }` 对序列求值一次。按值迭代数组依次移出元素，中途退出时释放余下元素；对 `&array` 与 `&mut array` 迭代分别取得共享和独占元素引用。自定义序列的无参 `iter()` 返回迭代器，也可直接传入迭代器。循环反复调用 `next()`，用枚举 `Some(item)` 取得元素，`None` 结束。固有方法、带 `where` 的协议实现及动态协议调用沿用普通方法的借用规则。用 `tests/loops.vyx` 和 `tests/check.cmake` 验收。
+
 ## 跨模块借用契约
 
 用 `module app.views;` 命名生产模块，`pub` 可标注自由函数、结构体、枚举、类型别名和标量常量。消费端用 `use app.views;` 导入。接口保留生命周期、参数名、默认值、可变形参写回所需的字段类型和固有方法。普通函数与析构器由生产端生成目标代码，泛型函数体随接口发布，消费端按定义模块解析其辅助函数、常量和记录。
