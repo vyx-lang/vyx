@@ -169,6 +169,11 @@ if(BUILD_TESTING)
         add_test(NAME language.version_reachability COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/version_reachability.py" --compiler "${stage2}")
         set_tests_properties(language.version_reachability PROPERTIES FIXTURES_REQUIRED bootstrapped)
+        if(Python3_VERSION VERSION_GREATER_EQUAL 3.10)
+            add_test(NAME language.dci_direct COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_direct.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+            set_tests_properties(language.dci_direct PROPERTIES FIXTURES_REQUIRED bootstrapped)
+        endif()
         add_test(NAME language.effects COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/effect_schemas.py" --compiler "${stage2}")
         set_tests_properties(language.effects PROPERTIES FIXTURES_REQUIRED bootstrapped)

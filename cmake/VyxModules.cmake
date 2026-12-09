@@ -3,7 +3,7 @@ include_guard(GLOBAL)
 # Use the selected compiler as the dependency scanner. Group source parts in
 # caller order; that order also determines static initialization within a module.
 function(vyx_add_executable target)
-    cmake_parse_arguments(PARSE_ARGV 1 arg "" "COMPILER;CLANG;RUNTIME" "SOURCES;ATTRIBUTE_SCHEMAS")
+    cmake_parse_arguments(PARSE_ARGV 1 arg "" "COMPILER;CLANG;RUNTIME" "SOURCES;ATTRIBUTE_SCHEMAS;LINK_LIBRARIES")
     if(arg_UNPARSED_ARGUMENTS OR arg_KEYWORDS_MISSING_VALUES OR NOT arg_SOURCES)
         message(FATAL_ERROR "vyx_add_executable expects COMPILER, CLANG, RUNTIME and SOURCES")
     endif()
@@ -46,12 +46,20 @@ function(vyx_add_executable target)
         if(NOT mod IN_LIST modules)
             list(APPEND modules "${mod}")
             set(parts_${mod})
+            set(contracts_${mod})
             set(imports_${mod})
             string(REPLACE "." "/" relative "${mod}")
             set(iface_${mod} "${api}/${relative}.vyi")
         endif()
         list(APPEND parts_${mod} "${src}")
         foreach(line IN LISTS lines)
+            if(line MATCHES "^dci (.+)$")
+                set(contract "${CMAKE_MATCH_1}")
+                get_filename_component(directory "${src}" DIRECTORY)
+                get_filename_component(contract "${contract}" ABSOLUTE BASE_DIR "${directory}")
+                list(APPEND contracts_${mod} "${contract}")
+                continue()
+            endif()
             if(NOT line MATCHES "^use ([a-zA-Z_][a-zA-Z_0-9.]*)$")
                 message(FATAL_ERROR "Invalid dependency from ${src}: ${line}")
             endif()
@@ -102,6 +110,7 @@ function(vyx_add_executable target)
 
     set(objects)
     foreach(mod IN LISTS modules)
+        set(contract_inputs ${contracts_${mod}})
         set(interface_inputs)
         set(peer_flags)
         set(object_flags)
@@ -110,6 +119,7 @@ function(vyx_add_executable target)
             if(dep STREQUAL mod)
                 continue()
             endif()
+            list(APPEND contract_inputs ${contracts_${dep}})
             list(APPEND final_interfaces "${iface_${dep}}")
             list(APPEND object_flags --interface "${iface_${dep}}")
             if(mod IN_LIST reachable_${dep})
@@ -130,24 +140,24 @@ function(vyx_add_executable target)
             COMMAND "${arg_COMPILER}" ${parts_${mod}} ${peer_flags} ${schema_flags} --emit=vyi -o "${iface}.tmp"
             COMMAND "${CMAKE_COMMAND}" "-DINPUT=${iface}.tmp" "-DOUTPUT=${iface}"
                 -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake"
-            DEPENDS "${arg_COMPILER}" ${schema_inputs} ${parts_${mod}} ${interface_inputs} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake"
+            DEPENDS "${arg_COMPILER}" ${schema_inputs} ${contract_inputs} ${parts_${mod}} ${interface_inputs} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake"
             COMMENT "Publishing Vyx interface ${mod}" VERBATIM)
         add_custom_command(OUTPUT "${obj}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${root}/objects"
             COMMAND "${arg_COMPILER}" ${parts_${mod}} ${object_flags} ${schema_flags} --emit=obj -o "${obj}.tmp"
             COMMAND "${CMAKE_COMMAND}" -E rename "${obj}.tmp" "${obj}"
-            DEPENDS "${arg_COMPILER}" ${schema_inputs} "${iface}" ${parts_${mod}} ${final_interfaces}
+            DEPENDS "${arg_COMPILER}" ${schema_inputs} ${contract_inputs} "${iface}" ${parts_${mod}} ${final_interfaces}
             COMMENT "Compiling Vyx module ${mod}" VERBATIM)
         list(APPEND objects "${obj}")
     endforeach()
     set(executable "${root}/${target}${CMAKE_EXECUTABLE_SUFFIX}")
-    set(libraries "${arg_RUNTIME}")
+    set(libraries "${arg_RUNTIME}" ${arg_LINK_LIBRARIES})
     if(UNIX)
         list(APPEND libraries -lm)
     endif()
     add_custom_command(OUTPUT "${executable}"
         COMMAND "${arg_CLANG}" ${objects} ${libraries} -o "${executable}"
-        DEPENDS "${arg_CLANG}" "${arg_RUNTIME}" ${objects}
+        DEPENDS "${arg_CLANG}" "${arg_RUNTIME}" ${arg_LINK_LIBRARIES} ${objects}
         COMMENT "Linking Vyx executable ${target}" VERBATIM)
     add_custom_target("${target}" ALL DEPENDS "${executable}")
     set_property(TARGET "${target}" PROPERTY VYX_EXECUTABLE "${executable}")

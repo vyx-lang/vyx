@@ -167,6 +167,43 @@ int rt_write(int path, int data) {
     char *s = as_string(path); FILE *f = fopen(s, "wb"); if (!f) file_error(s);
     write_bytes(f, data); if (fclose(f)) file_error(s); free(s); return 0;
 }
+/* Publish a finished binary in one rename, on the destination filesystem. */
+int rt_atomic_write(int path, int data) {
+    char *dst = as_string(path);
+#ifdef _WIN32
+    char *dir = _strdup(dst);
+    if (!dir) fatal("out of memory");
+    char *slash = strrchr(dir, '/'), *back = strrchr(dir, '\\');
+    if (back && (!slash || back > slash)) slash = back;
+    if (slash) slash[1] = 0;
+    char temp[MAX_PATH];
+    if (!GetTempFileNameA(slash ? dir : ".", "vyx", 0, temp)) file_error(dst);
+    free(dir);
+    FILE *out = fopen(temp, "wb");
+#else
+    size_t size = strlen(dst) + sizeof ".XXXXXX";
+    char *temp = resize(NULL, size, 1);
+    snprintf(temp, size, "%s.XXXXXX", dst);
+    int fd = mkstemp(temp);
+    if (fd < 0) file_error(dst);
+    FILE *out = fdopen(fd, "wb");
+#endif
+    int ok = out != NULL;
+    int count = boot_vec_len(data);
+    for (int i = 0; ok && i < count; ++i)
+        ok = fputc(boot_vec_get(data, i), out) != EOF;
+    if (out && fclose(out)) ok = 0;
+#ifdef _WIN32
+    if (ok) ok = MoveFileExA(temp, dst, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    if (ok) ok = rename(temp, dst) == 0;
+#endif
+    if (!ok) { remove(temp); file_error(dst); }
+#ifndef _WIN32
+    free(temp);
+#endif
+    free(dst); return 0;
+}
 int rt_same_path(int a, int b) {
     char *x = as_string(a), *y = as_string(b); int same = 0;
 #ifdef _WIN32
@@ -211,9 +248,15 @@ int rt_temp(void) {
     int id = string(path); temps[ntemps++] = as_string(id); return id;
 }
 int rt_tool(int which) {
-    static const char *defaults[] = {MLIR_OPT, MLIR_TRANSLATE, CLANG, VYX_RUNTIME};
-    static const char *keys[] = {"VYX_MLIR_OPT","VYX_MLIR_TRANSLATE","VYX_CLANG","VYX_RUNTIME"};
-    if (which < 0 || which > 3) fatal("unknown tool");
+    static const char *defaults[] = {MLIR_OPT, MLIR_TRANSLATE, CLANG, VYX_RUNTIME,
+#ifdef _WIN32
+        "python",
+#else
+        "python3",
+#endif
+        VYX_DCI_DIRECT};
+    static const char *keys[] = {"VYX_MLIR_OPT","VYX_MLIR_TRANSLATE","VYX_CLANG","VYX_RUNTIME","VYX_PYTHON","VYX_DCI_DIRECT"};
+    if (which < 0 || which > 5) fatal("unknown tool");
     const char *s = getenv(keys[which]); return string(s && *s ? s : defaults[which]);
 }
 #ifdef _WIN32
