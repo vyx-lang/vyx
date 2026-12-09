@@ -6,6 +6,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/dci"))
+import dcib
+
 
 def verify(compiler, clang, root):
     def run(*command, expected=0):
@@ -59,6 +62,23 @@ fn main()->i32 {
     source = (root / "client.vyx").read_text().replace("if (counts()", "read_token(&t); if (counts()")
     (root / "bad.vyx").write_text(source, encoding="utf8")
     assert "moved" in run(compiler, "bad.vyx", "--interface", "binding.vyi", expected=1).stderr
+
+    contract = root / "native.dcib"
+    measured = contract.read_bytes()
+    for field, diagnostic in (("receiver", "unsupported destroy signature"),
+                              ("return", "unsupported native scalar result ABI")):
+        changed = dcib.decode(measured)
+        symbols = changed["exports"]["symbols"]
+        if field == "receiver":
+            destroy = next(s for s in symbols if s["kind"] == "destructor")
+            destroy["abi"]["receiver"]["this_adjust"] = 4
+        else:
+            reader = next(s for s in symbols if s["name"] == "read_token")
+            reader["abi"]["return"].update(passing="indirect", size=4, alignment=4)
+        contract.write_bytes(dcib.encode(changed))
+        result = run(compiler, "binding.vyx", "--emit=obj", "-o", "invalid.o", expected=1)
+        assert diagnostic in result.stderr, result.stderr
+    contract.write_bytes(measured)
 
     header = root / "native.hpp"
     header.write_text(header.read_text()
