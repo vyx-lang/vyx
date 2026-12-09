@@ -59,6 +59,22 @@ attribute test.base {
         run('@[test.note(mode="fast")] struct Data { value: i32 }', "attribute target mismatch")
         run('@[retain] @[retain] fn f() -> i32 { return 1; }', "duplicate attribute on declaration")
         (root / "dependency.vyi").write_text("module lib.dep; fn two() -> i32;", encoding="utf8")
+        implementations = [
+            "impl Value for Left { @[record] fn get(&self) -> i32 { return 1; } }",
+            "impl Value for Right { @[record] fn get(&self) -> i32 { return 2; } }",
+            "impl<T> Box<T> { @[record] fn get(&self) -> i32 { return 3; } }",
+            "impl<T> Cell<T> { @[record] fn get(&self) -> i32 { return 4; } }",
+        ]
+        declarations = ("module impls; struct Left {} struct Right {} "
+                        "struct Box<T> { x: T } struct Cell<T> { x: T } "
+                        "trait Value { fn get(&self) -> i32; } ")
+        facts = run(declarations + " ".join(implementations))
+        subjects = [row.split("\t")[1] for row in facts.splitlines() if row.startswith("F\t")]
+        assert len(set(subjects)) == len(implementations), subjects
+        assert facts == run(declarations + " ".join(reversed(implementations)))
+        arrays = run("@[record] fn count(xs: [i32; 2]) -> i32 { return 2; } "
+                     "@[record] fn count(xs: [i32; 3]) -> i32 { return 3; }")
+        assert len({r.split("\t")[1] for r in arrays.splitlines() if r.startswith("F\t")}) == 2, arrays
         producer = """@[record] module lib.api;
 @[record] use lib.dep as dep;
 @[record] pub struct First { @[reflect] value: i32 }
