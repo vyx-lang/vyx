@@ -1,4 +1,5 @@
 #include "parallel.h"
+#include "memory_gate.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -7,8 +8,15 @@
 #include <map>
 #include <cstdlib>
 #ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
 #include <process.h>
 #else
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
 #include <spawn.h>
 #include <sys/wait.h>
 #include <cerrno>
@@ -17,14 +25,41 @@ extern char **environ;
 
 namespace fs = std::filesystem;
 struct Job { std::string output, script; std::vector<std::string> inputs; };
-struct Batch { std::vector<Job> jobs; std::string cmake; };
-static int perform(int index, void *context) {
-    const auto& batch = *static_cast<Batch*>(context);
-    const auto& job = batch.jobs.at(index);
-    bool dirty = !fs::exists(job.output);
-    for (const auto& input : job.inputs)
-        if (!fs::exists(input) || (!dirty && fs::last_write_time(input) > fs::last_write_time(job.output))) dirty = true;
-    if (!dirty) return 0;
+static HostMemory host_memory() {
+#ifdef _WIN32
+    MEMORYSTATUSEX info{};
+    info.dwLength = sizeof(info);
+    if (GlobalMemoryStatusEx(&info))
+        return {std::min(info.ullAvailPhys, info.ullAvailPageFile), info.ullTotalPhys};
+#elif defined(__APPLE__)
+    std::uint64_t total = 0;
+    size_t size = sizeof(total);
+    vm_statistics64_data_t info{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    const auto host = mach_host_self();
+    const auto result = host_statistics64(host, HOST_VM_INFO64,
+        reinterpret_cast<host_info64_t>(&info), &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (result == KERN_SUCCESS && sysctlbyname("hw.memsize", &total, &size, nullptr, 0) == 0)
+        return {(std::uint64_t(info.free_count) + info.inactive_count) * vm_kernel_page_size, total};
+#elif defined(__linux__)
+    std::ifstream info("/proc/meminfo");
+    HostMemory memory{};
+    std::string key, units;
+    std::uint64_t kib;
+    while (info >> key >> kib >> units) {
+        if (key == "MemTotal:") memory.total = kib * 1024;
+        if (key == "MemAvailable:") return {kib * 1024, memory.total};
+    }
+#endif
+    return {};
+}
+struct Batch {
+    std::vector<Job> jobs;
+    std::string cmake;
+    MemoryGate gate{host_memory};
+};
+static int launch(const Batch& batch, const Job& job) {
 #ifdef _WIN32
     // _spawnv concatenates the argument vector verbatim on Windows.
     const std::wstring cmake = fs::u8path(batch.cmake).wstring();
@@ -40,6 +75,23 @@ static int perform(int index, void *context) {
     while (waitpid(child, &status, 0) < 0) if (errno != EINTR) return 1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 #endif
+}
+static int perform(int index, void *context) {
+    auto& batch = *static_cast<Batch*>(context);
+    const auto& job = batch.jobs.at(index);
+    bool dirty = !fs::exists(job.output);
+    for (const auto& input : job.inputs)
+        if (!fs::exists(input) || (!dirty && fs::last_write_time(input) > fs::last_write_time(job.output))) dirty = true;
+    if (!dirty) return 0;
+    if (!batch.gate.enter()) return 1;
+    try {
+        int status = launch(batch, job);
+        batch.gate.finish(status == 0);
+        return status;
+    } catch (...) {
+        batch.gate.finish(false);
+        throw;
+    }
 }
 int main(int argc, char** argv) try {
     if (argc != 4) return 2;
