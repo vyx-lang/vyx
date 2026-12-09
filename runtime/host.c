@@ -234,11 +234,18 @@ int rt_copy(int src, int dst) {
 #endif
     fclose(in); free(s); free(d); return 0;
 }
-static char *temps[8]; static int ntemps;
-static void cleanup(void) { while (ntemps) { char *p = temps[--ntemps]; remove(p); free(p); } }
+static char **temps;
+static size_t ntemps, temp_capacity;
+static void cleanup(void) {
+    while (ntemps) { char *p = temps[--ntemps]; remove(p); free(p); }
+    free(temps);
+}
 int rt_temp(void) {
     if (!ntemps) atexit(cleanup);
-    if (ntemps == 8) fatal("too many temporary files");
+    if (ntemps == temp_capacity) {
+        temp_capacity = temp_capacity ? temp_capacity * 2 : 8;
+        temps = resize(temps, temp_capacity, sizeof *temps);
+    }
 #ifdef _WIN32
     char base[MAX_PATH], path[MAX_PATH];
     if (!GetTempPathA(MAX_PATH,base) || !GetTempFileNameA(base,"vyx",0,path)) fatal("cannot create temporary file");

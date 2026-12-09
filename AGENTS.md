@@ -226,6 +226,10 @@ Direct 的按值记录使用全部字段公开、无析构钩子的具体记录�
 
 导入和 SDK 命令使用 Python 3.10+ 和 `jsonschema>=4.18`。用 `VYX_PYTHON` 选择解释器，用 `VYX_DCI_DIRECT` 指定 SDK 中的 `vyx_direct.py`。CTest 的 `language.dci_direct` 验证 Vyx 原生写入、SDK 严格校验、C++ Adapter 量测、跨语言链接和错误契约诊断。
 
+`vyxc dci class-stub api.dcib --header api.hpp --class Counter --compiler clang++ --module native.model --output-dir build/bridge` 生成拥有型 Vyx 记录、构造入口和生产端桥接对象。最终链接使用配套的 C++ 工具链、桥接对象和生产端实现。虚方法调用及基类接收者调整由生产端 C++ ABI 执行；`--override Counter.read=my_read` 绑定签名匹配的原生回调符号。对于标明所有权移交的指针，`--resource Chunk=recycle` 指定契约中的消费函数。返回空指针得到 `MaybeChunk::None`，返回对象可移动、可传回原生消费者，仍然拥有它的作用域负责释放。验收见 `tests/dci_classes.py`。
+
+跨 Vyx 帧传播原生 C++ 异常时，Windows x86-64 选用 `--dci-unwind dci.eh.msvc-cxx.v1`，Linux x86-64 选用 `--dci-unwind dci.eh.itanium-cxx.v1`。参与模块在生成对象、契约与接口时使用相同的选项。Vyx 在展开边上清理已构造的局部值和临时值，再继续传播原异常。通过 `tests/dci_unwind.py` 验证原生捕获、逆序析构、间接调用与接口参与检查。
+
 ### 反射验收
 
 `Type.of(Counter)`、`Type.of::<Counter>()` 与对具名实例调用 `getType(c)` 得到可跨函数传递的 `TypeInfo<Counter>`。查询具名实例的类型保留其所有权。`abiName()` 返回闭合类型的 Itanium 类型编码。`fieldCount()`、`methodCount()`、`findField(name)` 和 `findMethod(name)` 只查询对当前模块可见且具有 `reflect` 后果的成员。查找失败返回 `-1`。字段索引对应实际布局，方法索引在按可见性过滤前按登记身份排序，同版本的生产者与消费者可交换索引。字段迁移的历史名称与当前名称对应同一个索引。

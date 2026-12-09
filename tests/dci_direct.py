@@ -16,6 +16,7 @@ def main():
     parser.add_argument("--compiler", required=True, type=Path)
     parser.add_argument("--clang", required=True)
     args = parser.parse_args()
+    triple = subprocess.check_output([args.clang, "-dumpmachine"], text=True).strip()
     compiler = args.compiler.resolve()
     env = dict(os.environ, VYX_PYTHON=sys.executable)
     with tempfile.TemporaryDirectory() as tmp:
@@ -61,7 +62,7 @@ def main():
         assert contract.read_bytes() == blob
         write("provider.hpp", 'extern "C" int ticks(int value) noexcept;')
         run(sys.executable, SDK / "dci.py", "adapter", "--language", "cpp", "provider.hpp",
-            "--toolchain", "clang", "--compiler", args.clang, "--extractor", args.clang, "-o", "ticks.dcib")
+            "--toolchain", "clang", "--compiler", args.clang, "--target", triple, "--extractor", args.clang, "-o", "ticks.dcib")
         run(sys.executable, SDK / "dci.py", "convert", "ticks.dcib", "--module", "measured", "-o", "ticks.vyx")
         write("ticks.cpp", '#include "provider.hpp"\nextern "C" int ticks(int value) noexcept {return value+1;}')
         write("ticks_client.vyx", "module TicksClient; use measured; fn main() -> i32 {return ticks(41);}")
@@ -94,7 +95,7 @@ extern "C" void* address(void* value) noexcept;
  "address(void*)":{"parameters":{"0":"borrow"},"return":"borrow"}}
 dci-ownership-end */''')
         run(compiler, "dci", "adapter", "--language", "cpp", "ptr.hpp", "--toolchain", "clang",
-            "--compiler", args.clang, "--extractor", args.clang, "-o", "measured.dcib")
+            "--compiler", args.clang, "--target", triple, "--extractor", args.clang, "-o", "measured.dcib")
         run(compiler, "dci", "convert", "measured.dcib", "--module", "ptrapi", "-o", "measured.vyx")
         write("ptr_client.vyx", '''module PtrClient; use ptrapi;
 extern "C" { fn word() -> *i32; }

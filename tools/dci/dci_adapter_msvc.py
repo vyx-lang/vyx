@@ -5721,7 +5721,8 @@ def write_abi(
     source["boundary"] = boundary
     if boundary == "shared_abi":
         family = normalized_target["abi_family"]
-        if normalized_target["architecture"] != "x86_64" or family not in {"msvc", "sysv"}:
+        if (normalized_target["architecture"] != "x86_64" or
+                (family, normalized_target["platform"]) not in {("msvc", "windows"), ("itanium", "linux")}):
             raise AdapterContractError("shared C++ unwind requires the implemented x86_64 MSVC/System V ABI")
         identity = "dci.eh.msvc-cxx.v1" if family == "msvc" else "dci.eh.itanium-cxx.v1"
         flow = {"default_boundary": boundary, "propagation": {"mode": boundary, "abi": identity}}
