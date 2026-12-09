@@ -71,6 +71,9 @@ post-build = ["post.vyx"]
     log = run("build")
     assert "Compiling Vyx module util" in log and "Compiling Vyx module app" not in log, log
     assert subprocess.run([exe, "argument"]).returncode == 43
+    manifest.write_text(config.replace('kind = "static"', 'kind = "shared"'))
+    run("run", "--", "argument", code=43)
+    manifest.write_text(config)
     run("build", "--target", "plugin", "--artifact-file", "plugin.txt")
     import ctypes
     library = ctypes.CDLL((root / "plugin.txt").read_text().strip())

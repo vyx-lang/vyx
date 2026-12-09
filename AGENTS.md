@@ -253,7 +253,48 @@ pre-build = ["scripts/generate.vyx"]
 post-build = ["scripts/check.vyx"]
 ```
 
-`sources` 可以列出 Vyx、C、C++ 文件或通配符。清单中的顺序决定同名模块各部分的顺序，每个通配符内部按路径排序。Vyx 源文件声明逻辑模块名，`use` 解析导入，跨目标导入通过 `deps` 声明。目标类型为 `exe`、`static`、`shared` 和 `object`。项目也可通过 `project.schemas` 注册属性 schema，通过目标的 `libraries` 和 `link_args` 提供原生库路径与链接器参数。
+`sources` 可以列出 Vyx、C、C++ 文件或通配符。清单中的顺序决定同名模块各部分的顺序，每个通配符内部按路径排序。Vyx 源文件声明逻辑模块名，`use` 解析导入，跨目标导入通过 `deps` 声明。项目也可通过 `project.schemas` 注册属性 schema，通过目标的 `libraries` 和 `link_args` 提供原生库路径与链接器参数。
+
+| 目标 kind | 构建产物 |
+| --- | --- |
+| `exe`、`static`、`shared`、`object` | 本机或指定三元组的可执行文件、静态库、共享库、单个对象文件 |
+| `wasm` | 默认以 `wasm32-unknown-unknown` 生成独立的 `.wasm` 模块。使用 wasm-ld 链接，`exports` 可列出允许导出的函数 ABI 符号 |
+| `nvptx` | 默认以 `nvptx64-nvidia-cuda` 生成 `.ptx`。用 `--target-cpu sm_75` 选择 GPU 架构，`kernels` 可列出返回 void 的函数 ABI 符号作为内核入口 |
+
+`[project]` 接受 `name`、`version`、`description`、`authors`、`license`、`repository`、`homepage`、`keywords`、`default`、`schemas`。版本采用 SemVer。运行 `vyxc metadata` 可取得解析后的项目及传递依赖的 JSON。
+
+```toml
+[dependencies]
+math = { path = "../math", target = "math", version = "1.2.0" }
+
+[build-dependencies]
+schema = { path = "../schema", target = "schema_lib" }
+
+[targets.app]
+sources = ["src/**/*.vyx"]
+deps = ["math"]
+
+[scripts.generate]
+sources = ["build/generate.vyx", "build/emit.c"]
+deps = ["schema"]
+args = ["src/generated.vyx"]
+
+[scripts.verify]
+target = "check"
+
+[targets.check]
+sources = ["build/check.vyx"]
+
+[hooks]
+pre-configure = ["generate"]
+post-build = ["verify", "build/finish.vyx"]
+```
+
+包别名用在目标或脚本的 `deps` 中；Vyx 源码仍通过 `use` 导入库声明的模块名。依赖来源可填相对 `path`，或填写 `git` 和完整提交 SHA `rev`。省略 `target` 时取依赖清单的默认目标或其中唯一目标。可用 `version` 校验精确版本。依赖图按清单去重，报告环、同名包来源冲突和版本不匹配。构建器把解析结果写入 `Vyx.lock`，适合随项目提交。CI 可执行 `vyxc build --locked` 验证锁文件。Git 源码按提交缓存在项目的 `.vyx/packages/`，路径依赖直接使用工作树。
+
+脚本按 `pre-build → pre-configure → post-configure → pre-compile → post-compile → pre-link → post-link → post-build` 执行。同一阶段可列多个脚本，按数组顺序串行执行；失败会结束当前构建。增量构建也运行已声明的阶段。为多个架构一起构建时，每个架构分别经历各阶段。在 `pre-configure` 或更早阶段生成参与模块扫描的源码。`post-link` 和 `post-build` 可读取 JSON 对象 `VYX_ARTIFACTS`。所有脚本均在所属包目录运行，可读取 `VYX_BUILD_PHASE`、`VYX_PROJECT_NAME`、`VYX_PROJECT_VERSION` 和 `VYX_PROJECT_METADATA`。
+
+简单的单文件钩子可以直接写文件路径。需要模块导入、静态库、动态库或原生链接参数时，用 `[scripts.名称]` 声明普通宿主程序的源文件、`deps`、`libraries` 和 `link_args`，也可用 `target` 复用已有可执行目标。多文件 Vyx 脚本使用普通项目模块声明。脚本可使用普通包和构建依赖，交叉编译时其可执行文件和库仍按宿主 ABI 构建。
 
 `vyxc build --target app -j8 --artifact-file product.txt` 选择目标、限制并行编译数并写出产物绝对路径。`vyxc run --target app -- arg1 arg2` 运行宿主可执行目标，保留程序退出状态。`--manifest` 可指定其他清单路径。每次构建按声明顺序在项目目录编译并运行 Vyx hook，前置 hook 可生成源文件，后置 hook 在所选产物构建成功后运行。hook 可读取 `VYX_PROJECT_ROOT`、`VYX_BUILD_DIR`、`VYX_BUILD_TRIPLET`、`VYX_BUILD_TARGETS`；单目标后置 hook 还可读取 `VYX_ARTIFACT`。
 

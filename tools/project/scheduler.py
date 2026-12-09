@@ -46,7 +46,9 @@ def add_native_jobs(build_dir, inputs, targets, clang, flags, system):
                 if not driver:
                     raise ValueError(f"cannot find C++ driver: {os.environ['VYX_CLANGXX']}")
             args = [str(driver), *flags, "-x", language]
-            if system != "Windows":
+            if system == "NVPTX":
+                args.append("-emit-llvm")
+            elif system not in ("Windows", "WebAssembly"):
                 args.append("-fPIC")
             if targets[key].kind == "shared":
                 args.append("-Dvyx_" + re.sub(r"\W", "_", key) + "_EXPORTS")

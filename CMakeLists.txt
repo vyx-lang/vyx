@@ -187,6 +187,14 @@ if(BUILD_TESTING)
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_build.py" --compiler "${stage2}"
                     --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}")
                 set_tests_properties(build.project PROPERTIES FIXTURES_REQUIRED bootstrapped)
+                add_test(NAME build.packages COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_packages.py" --compiler "${stage2}"
+                    --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}")
+                set_tests_properties(build.packages PROPERTIES FIXTURES_REQUIRED bootstrapped)
+                add_test(NAME build.device_targets COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_targets.py" --compiler "${stage2}"
+                    --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}")
+                set_tests_properties(build.device_targets PROPERTIES FIXTURES_REQUIRED bootstrapped)
                 add_test(NAME bootstrap.project_fixed_point COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_bootstrap.py" --compiler "${stage2}"
                     --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}")
