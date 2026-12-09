@@ -23,7 +23,11 @@ set(vyx_compiler_sources
     types/scalars.vyx
     types/casts.vyx
     evaluation/constant_values.vyx
+    evaluation/comptime_loans.vyx
     evaluation/comptime.vyx
+    evaluation/comptime_text.vyx
+    evaluation/comptime_resources.vyx
+    evaluation/comptime_places.vyx
     evaluation/comptime_iteration.vyx
     evaluation/constants.vyx
     generics/dimensions.vyx

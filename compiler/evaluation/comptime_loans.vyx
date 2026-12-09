@@ -1,0 +1,193 @@
+module vyxc.core;
+use vyxc.types;
+use vyxc.buffers;
+
+// A reference's place identifies storage by its binding row and projections.
+// Reborrows may carry an authorizing parent place in their third slot.
+fn ct_loan_overlap(a: i32, b: i32) -> bool {
+    if (a == 0 || b == 0) { return true; }
+    var i = 0; while (i < boot_vec_len(a) && i < boot_vec_len(b)) {
+        if (boot_vec_get(a, i) != boot_vec_get(b, i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+fn ct_loan_authorized(place: i32, through: i32) -> bool {
+    var via = through;
+    while (via != 0) {
+        if (place == via) { return true; }
+        if (boot_vec_len(via) < 3) { return false; }
+        via = boot_vec_get(via, 2);
+    }
+    return false;
+}
+fn ct_conflicting_value(value: i32, row: i32, path: i32, writing: bool, via: i32) -> bool {
+    if (value <= 0) { return false; }
+    let ty = boot_vec_get(value, 0); let data = boot_vec_get(value, 1);
+    if (data <= 0) { return false; }
+    if (ct_ref_type(ty) || ct_text_loan(value)) {
+        return (writing || type_id(ty).is_exclusive()) && boot_vec_get(data, 0) == row
+            && ct_loan_overlap(path, boot_vec_get(data, 1)) && !ct_loan_authorized(data, via);
+    }
+    if (type_id(ty).is_product() || type_id(ty).is_array()) {
+        var i = 0; while (i < boot_vec_len(data)) {
+            if (ct_conflicting_value(boot_vec_get(data, i), row, path, writing, via)) { return true; }
+            i = i + 1;
+        }
+    }
+    return false;
+}
+fn ct_loan_mark() -> i32 { return evaluation_state.pending_loans; }
+fn ct_loan_release(mark: i32) -> i32 { evaluation_state.pending_loans = mark; return 0; }
+fn ct_check_pending(row: i32, path: i32, writing: bool, via: i32) -> i32 {
+    var link = ct_loan_mark();
+    while (link != 0) {
+        if (ct_conflicting_value(boot_vec_get(link, 0), row, path, writing, via)) {
+            return fail("conflicting temporary comptime borrow");
+        }
+        link = boot_vec_get(link, 1);
+    }
+    return 0;
+}
+// Keep earlier operands alive while evaluating the remaining operands. This
+// also catches repeated uses of a named exclusive reference as two arguments.
+fn ct_loan_use(value: i32, hold: bool) -> i32 {
+    if (value <= 0 || evaluation_state.skip != 0) { return 0; }
+    let ty = boot_vec_get(value, 0); let data = boot_vec_get(value, 1);
+    if (data <= 0) { return 0; }
+    if (ct_ref_type(ty) || ct_text_loan(value)) {
+        let exclusive = type_id(ty).is_exclusive();
+        ct_loan_access(boot_vec_get(data, 0), boot_vec_get(data, 1), exclusive, data);
+        if (hold) {
+            ct_check_pending(boot_vec_get(data, 0), boot_vec_get(data, 1), exclusive, 0);
+            evaluation_state.pending_loans = pair(value, ct_loan_mark());
+        }
+    } elif (type_id(ty).is_product() || type_id(ty).is_array()) {
+        var i = 0; while (i < boot_vec_len(data)) {
+            ct_loan_use(boot_vec_get(data, i), hold); i = i + 1;
+        }
+    }
+    return 0;
+}
+fn ct_loan_hold(value: i32) -> i32 { return ct_loan_use(value, true); }
+// Scan to the holder's lexical end. As in ordinary Vyx, loans retained by a
+// destructor and loans on loop backedges stay live even after the last spelling.
+fn ct_loan_used(row: i32, index: i32) -> bool {
+    let value = boot_vec_get(row, 1); let ty = boot_vec_get(value, 0);
+    if (ct_resource_type(ty)) { return true; }
+    let name = boot_vec_get(row, 0); if (name == 0) { return true; }
+    var scope = evaluation_state.loan_scope; var depth = 1;
+    while (scope != 0) {
+        if (boot_vec_get(scope, 2) != 0) { return true; }
+        if (index >= boot_vec_get(scope, 0)) { break; }
+        scope = boot_vec_get(scope, 1);
+        if (scope != 0) { depth = depth + 1; }
+    }
+    var pos = parser_state.cursor; let tokens = parser_state.tokens;
+    while (pos < boot_vec_len(tokens)) {
+        let kind = boot_vec_get(tokens, pos);
+        if (kind == NAME && boot_vec_equal(boot_vec_get(tokens, pos + 1), name) != 0) { return true; }
+        if (kind == LBRACE) { depth = depth + 1; }
+        if (kind == RBRACE) { depth = depth - 1; if (depth == 0) { return false; } }
+        pos = pos + 4;
+    }
+    return false;
+}
+fn ct_loan_access(row: i32, path: i32, writing: bool, via: i32) -> i32 {
+    if (evaluation_state.skip != 0 || evaluation_state.loan_checks == 0) { return 0; }
+    ct_check_pending(row, path, writing, via);
+    var iter = evaluation_state.iteration_loans;
+    while (iter != 0) {
+        if (ct_conflicting_value(boot_vec_get(iter, 0), row, path, writing, via)) {
+            return fail("comptime iteration borrows this storage");
+        }
+        iter = boot_vec_get(iter, 1);
+    }
+    let env = evaluation_state.locals; if (env == 0) { return 0; }
+    var i = 0; while (i < boot_vec_len(env)) {
+        let holder = boot_vec_get(env, i); let value = boot_vec_get(holder, 1);
+        if (ct_conflicting_value(value, row, path, writing, via) && ct_loan_used(holder, i)) {
+            return fail("comptime storage is borrowed");
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn ct_loan_borrow(row: i32, path: i32, exclusive: bool, via: i32) -> i32 {
+    evaluation_state.loan_checks = 1;
+    return ct_loan_access(row, path, exclusive, via);
+}
+fn ct_loan_mark_scope(env: i32, mark: i32, loop: i32) -> i32 {
+    let prev = evaluation_state.loan_scope;
+    let scope = pair(mark, prev); boot_vec_push(scope, loop);
+    evaluation_state.loan_scope = scope; return prev;
+}
+fn ct_loan_escaping(value: i32, env: i32, mark: i32) -> bool {
+    if (value <= 0) { return false; }
+    let ty = boot_vec_get(value, 0); let data = boot_vec_get(value, 1);
+    if (data <= 0) { return false; }
+    if (ct_ref_type(ty) || ct_text_loan(value)) {
+        let root = boot_vec_get(data, 0); var i = mark;
+        while (i < boot_vec_len(env)) {
+            if (root == boot_vec_get(env, i)) { return true; }
+            i = i + 1;
+        }
+    } elif (type_id(ty).is_product() || type_id(ty).is_array()) {
+        var i = 0; while (i < boot_vec_len(data)) {
+            if (ct_loan_escaping(boot_vec_get(data, i), env, mark)) { return true; }
+            i = i + 1;
+        }
+    }
+    return false;
+}
+fn ct_loan_leave(env: i32, mark: i32, result: i32) -> i32 {
+    if (evaluation_state.loan_checks == 0 || mark >= boot_vec_len(env)) { return 0; }
+    if (ct_loan_escaping(result, env, mark)) { return fail("comptime result outlives borrowed storage"); }
+    var i = 0; while (i < mark) {
+        if (ct_loan_escaping(boot_vec_get(boot_vec_get(env, i), 1), env, mark)) {
+            return fail("comptime binding outlives borrowed storage");
+        }
+        i = i + 1;
+    }
+    // Later bindings are destroyed first. A destructor on an earlier binding
+    // can still inspect the references stored in that binding during cleanup.
+    i = mark;
+    while (i + 1 < boot_vec_len(env)) {
+        let value = boot_vec_get(boot_vec_get(env, i), 1);
+        if (value > 0 && ct_resource_type(boot_vec_get(value, 0)) && ct_loan_escaping(value, env, i + 1)) {
+            return fail("comptime destructor outlives borrowed storage");
+        }
+        i = i + 1;
+    }
+    var link = evaluation_state.loan_callers;
+    while (link != 0) {
+        let caller = boot_vec_get(link, 0); i = 0;
+        if (caller != 0) { while (i < boot_vec_len(caller)) {
+            if (ct_loan_escaping(boot_vec_get(boot_vec_get(caller, i), 1), env, mark)) {
+                return fail("comptime writeback outlives borrowed storage");
+            }
+            i = i + 1;
+        } }
+        link = boot_vec_get(link, 1);
+    }
+    return 0;
+}
+
+fn ct_call_loan_escapes(entry: i32, args: i32, result_ty: i32, index: i32) -> bool {
+    let params = boot_vec_get(entry, 2);
+    if (writeback_argument_escapes(params, index)) { return true; }
+    if (!has_loan(result_ty)) { return false; }
+    let life = substituted_lifetime(boot_vec_get(entry, 6), boot_vec_get(entry, 5), args);
+    let results = boot_vec_new(); alternatives(life, result_ty, results);
+    let input = boot_vec_get(boot_vec_get(params, index), 2);
+    return input < -1 || (input != -1 && (has_atom(results, 0) || has_atom(results, input)));
+}
+
+fn ct_parameter_reborrow(value: i32, wanted: i32) -> i32 {
+    let actual = boot_vec_get(value, 0);
+    if (actual == MUT_STR && wanted == STR) { return ct_text_view(boot_vec_get(value, 1), 0); }
+    if (ct_ref_type(actual) && type_id(actual).is_exclusive() && wanted == actual - 1) {
+        return pair(wanted, boot_vec_get(value, 1));
+    }
+    return value;
+}

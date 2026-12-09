@@ -188,7 +188,11 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 
 语句支持 `if (cond) { ... } elif (cond) { ... } else { ... }`。条件表达式的每个分支产生同一类型的值，必须提供最终的 `else`。`&&` 和 `||` 按需从左向右求值，`&&` 优先级较高。匹配支持 `case let x` 整值绑定、`case _` 通配、枚举载荷解构和 `if` 守卫。守卫成功后才转移载荷。
 
-`comptime { ... }` 支持标量、静态 UTF-8 文本借用以及嵌套的数组和元组，可作为局部绑定、函数实参和返回值。`str_len` 和 `str_byte` 可在编译期读取文本字节。数组支持索引与按值 `for in`，元组支持投影与解包。可变绑定按值更新聚合成员。条件、`while`、计数式 `for`、带标签的 `break` 和 `continue` 沿用运行期控制流语义。具有 Vyx 函数体的自由函数支持重载、显式或推导的泛型、约束、参数包以及命名和默认实参。支持递归，求值有步数和调用深度上限。顶层常量和 `static_assert` 使用同一求值器，包括 `sizeof::<T>()` 等布局查询。编译期可以构造具有平凡析构的记录和枚举，在泛型接收者上调用带独立类型参数和 `where` 约束的方法，并将修改写回可变局部或其投影。自定义序列可通过 `iter()` 和 `next()` 迭代，显式 `Iterator` 实现按协议选择 `next()`。专项用例见 `tests/comptime_calls.vyx` 和 `tests/comptime_iterator.vyx`。外部 C 函数需要在运行期调用。用 `tests/comptime_values.vyx`、`tests/comptime_loops.vyx` 和 `tests/control_composition.vyx` 对照编译期结果与原生执行。
+`comptime { ... }` 支持标量、静态 UTF-8 文本借用以及嵌套的数组和元组，可作为局部绑定、函数实参和返回值。`str_len` 和 `str_byte` 可在编译期读取文本字节。数组支持索引与按值 `for in`，元组支持投影与解包。可变绑定按值更新聚合成员。条件、`while`、计数式 `for`、带标签的 `break` 和 `continue` 沿用运行期控制流语义。具有 Vyx 函数体的自由函数支持重载、显式或推导的泛型、约束、参数包以及命名和默认实参。支持递归，求值有步数和调用深度上限。顶层常量和 `static_assert` 使用同一求值器，包括 `sizeof::<T>()` 等布局查询。编译期可以构造记录和枚举，在泛型接收者上调用带独立类型参数和 `where` 约束的方法，并将修改写回可变局部或其投影。自定义序列可通过 `iter()` 和 `next()` 迭代，显式 `Iterator` 实现按协议选择 `next()`。专项用例见 `tests/comptime_calls.vyx` 和 `tests/comptime_iterator.vyx`。外部 C 函数需要在运行期调用。用 `tests/comptime_values.vyx`、`tests/comptime_loops.vyx` 和 `tests/control_composition.vyx` 对照编译期结果与原生执行。
+
+编译期的局部和聚合投影可通过 `&T`、`&mut T` 跨函数借用，独占引用支持移动及调用期间的再借用。`for (_, item) in &mut pairs` 将每次写入落到原数组。解释器检查重叠借用、已移动值、返回和写回的借用来源，以及析构时仍会读取的来源。解释器内部的存储地址不可写入原生产物。
+
+编译期的 `&dyn Trait` 和 `&mut dyn Trait` 依据实际输入选择相应实现，支持默认方法、泛型实现、返回借用和迭代。`String` 和带 `drop` 的记录可作为局部值使用。覆盖、提前返回、部分移动、迭代提前退出与临时接收者清理均依照剩余所有权执行。专项验收见 `tests/comptime_loans.vyx`、`tests/comptime_dynamic.vyx`、`tests/comptime_resources.vyx`、`tests/comptime_text.vyx` 及三者组合的 `tests/comptime_ownership.vyx`。
 
 ## 循环与迭代
 

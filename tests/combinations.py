@@ -51,7 +51,7 @@ impl Writer for Setter {
 
 
 def comptime_method_case(seed):
-    # Cycle through all five independent choices in 32 consecutive seeds.
+    # Cycle through the receiver, argument and dispatch combinations in 64 consecutive seeds.
     receiver_type = "u8" if seed & 1 else "i32"
     argument_type = "u8" if seed & 2 else "i32"
     member = f"read::<{argument_type}>" if seed & 4 else "read"
@@ -60,11 +60,24 @@ def comptime_method_case(seed):
         argument = "delta: " + argument
     initial = f"Probe {{ value: 0{receiver_type} }}"
     place, initializer = ("cells[0]", f"var cells = [{initial}];") if seed & 16 else ("cell", f"var cell = {initial};")
+    guarded = bool(seed & 32)
+    if guarded:
+        operation = f"let view: &mut dyn ProbeWrite = &mut {place}; view.install(40);"
+    else:
+        operation = f"{place}.set(40{receiver_type});"
     return f"""
 trait ProbeNumber {{}}
 impl ProbeNumber for u8 {{}}
 impl ProbeNumber for i32 {{}}
 struct Probe<T> {{ value: T }}
+trait ProbeWrite {{ fn install(&mut self, x:i32) -> void; }}
+impl<T> ProbeWrite for Probe<T> where T:ProbeNumber {{
+    fn install(&mut self, x:i32) -> void {{ self.value = x as T; }}
+}}
+struct ProbeGuard<'a> {{ value: &'a i32 }}
+impl ProbeGuard {{
+    fn drop(&mut self) -> void {{ let checked = 1 / (*self.value - 39); }}
+}}
 const PROBE_SHIFT = 1;
 impl<T> Probe<T> {{
     fn set(&mut self, x:T) -> void {{ self.value = x; }}
@@ -75,7 +88,9 @@ impl<T> Probe<T> {{
 fn method_probe() -> i32 {{
     let PROBE_SHIFT = 25;
     {initializer}
-    {place}.set(40{receiver_type});
+    {operation}
+    let observed = {place}.value as i32;
+    let guard = ProbeGuard {{ value: &observed }};
     return {place}.{member}({argument});
 }}
 static_assert(method_probe() == 42);

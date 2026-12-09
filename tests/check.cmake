@@ -308,6 +308,9 @@ run_example(conditionals)
 run_example(comptime)
 run_example(comptime_values)
 run_example(comptime_calls)
+run_example(comptime_ownership)
+run_example(comptime_loans)
+include("${SOURCE}/check_comptime_loans.cmake")
 reject([[fn idle()->void {} const BAD=idle();]] "unsupported comptime value type")
 reject([[fn f(x:i32=f())->i32 {return x;} const BAD=f();]] "comptime call depth exceeded")
 reject([[fn choice(x:i8)->i32{return 1;} fn choice(x:u8)->i32{return 2;} const BAD=choice(1);]] "ambiguous overload")
@@ -329,6 +332,17 @@ reject([[const BAD = comptime { let a = [0]; a[0] = 1; a };]] "assignment requir
 reject([[const BAD = comptime { let (x, y) = (1,); x };]] "tuple binding arity mismatch")
 run_example(comptime_loops)
 run_example(comptime_iterator)
+run_example(comptime_dynamic)
+reject([[trait ReadWrite { fn read(&self)->i32; fn write(&mut self,n:i32)->void; }
+struct Cell { n:i32 } impl ReadWrite for Cell {
+fn read(&self)->i32 {return self.n;} fn write(&mut self,n:i32)->void {self.n=n;} }
+const BAD=comptime { var c=Cell{n:1}; let view:&mut dyn ReadWrite=&mut c; view.write(view.read()); 0 };]]
+    "conflicting temporary comptime borrow")
+set(comptime_gauge [[trait Gauge { fn add(&mut self)->void; }
+struct Meter { n:i32 } impl Gauge for Meter { fn add(&mut self)->void { self.n=self.n+1; } }]])
+reject("${comptime_gauge} const BAD=comptime { let m=Meter{n:1}; let g:&dyn Gauge=&m; g.add(); 0 };" "dynamic receiver requires exclusive borrow")
+reject("${comptime_gauge} const BAD=comptime { let m=Meter{n:1}; let g:&dyn Gauge=&m; g.missing() };" "unknown dynamic method")
+reject("${comptime_gauge} struct Other {} const BAD=comptime { let o=Other{}; let g:&dyn Gauge=&o; 0 };" "type does not implement dynamic trait")
 reject([[trait Mark {} struct Box<T>{ x:T } impl<T> Box<T> {
 fn select<U>(&self, u:U)->T where U:Mark {return self.x;} }
 const BAD=comptime { let box=Box { x:1 }; box.select(false) };]] "does not implement required trait")
@@ -339,7 +353,21 @@ const N = comptime { let c=Cell { n:0 }; c.set(1); c.n };]] "mutable receiver re
 reject([[struct Broken {} impl Broken { fn next(&mut self)->i32 { return 0; } }
 const N = comptime { for item in Broken {} { return item; } 0 };]] "iterator next must return Some")
 reject([[struct Empty {} const N = comptime { for item in Empty {} { return 0; } 0 };]] "iteration requires a next method")
-reject([[struct Resource {} impl Resource { fn drop(&mut self)->void {} } const BAD = Resource {};]] "comptime record requires trivial destruction")
+run_example(comptime_resources)
+run_example(comptime_text)
+reject([[const X=comptime { let a=String::new(); let b=own a; a.clone() };]] "moved")
+reject([[const X=comptime { var a=String::from("s"); let b=a.as_str(); a.push('x'); str_len(b) };]] "borrow")
+reject([[const X=comptime { let a=String::from("s"); &a };]] "outlives")
+reject([[const X=comptime { var a=String::from("s"); a.push_str(&a); 1 };]] "borrow")
+set(checked_drop [[struct R { n:i32 } impl R { fn drop(&mut self)->void { let must_run = 1/self.n; } }]])
+reject("${checked_drop} const X=comptime { let r=R{n:0}; 1 };" "division by zero")
+reject("${checked_drop} const X=comptime { var r=R{n:0}; r=R{n:1}; 1 };" "division by zero")
+reject("${checked_drop} const X=comptime { for r in [R{n:1},R{n:0}] { break; } 1 };" "division by zero")
+reject("${checked_drop} const X=comptime { let r=R{n:1}; let moved=own r; r.n };" "moved")
+reject("${checked_drop} fn sink<Ts...>(xs:Ts...)->void {} fn twice<Ts...>(xs:Ts...)->i32 { sink(xs...); sink(xs...); return 1; } const X=twice(R{n:1});" "moved")
+reject("${checked_drop} impl R { fn see(&self)->&i32 { return &self.n; } } const X=comptime { let s=R{n:1}.see(); *s };" "outlives")
+reject("${checked_drop} impl R { fn consume(own self)->i32 { return self.n; } } const X=comptime { let r=R{n:1}; let p=&r; p.consume() };" "cannot consume a borrowed")
+reject("${checked_drop} struct P { r:R } impl P { fn drop(&mut self)->void {} } const X=comptime { let p=P{r:R{n:1}}; let x=own p.r; 1 };" "cannot move a field")
 reject([[static_assert(comptime { let a: [(i32, i32); 0] = []; for (x, x) in a {} true });]] "duplicate comptime binding")
 reject([[static_assert(comptime { break; true });]] "loop control requires an enclosing loop")
 reject([[static_assert(comptime { a: while (true) { a: for (;;) { break; } } true });]] "duplicate active loop label")

@@ -48,7 +48,7 @@ fn evaluate_decl(decl: i32) -> i32 {
         parser_state.cursor = boot_vec_get(decl, 2);
     }
     let value: i32 = typed_const_expr(1, ty);
-    ct_value_type(boot_vec_get(value, 0));
+    ct_materializable(value); ct_value_type(boot_vec_get(value, 0));
     if (ty != 0) { check_type(boot_vec_get(value, 0), ty); }
     vx_need(SEMI); boot_vec_set(decl, 4, parser_state.cursor);
     boot_vec_set(decl, 3, value); parser_state.cursor = saved;
@@ -68,6 +68,9 @@ fn signed_decimal(dst: i32, n: i32) -> i32 {
 }
 fn const_bool(value: bool) -> i32 { if (value) { return pair(BOOL, 1); } return pair(BOOL, 0); }
 fn constant_atom(wanted: i32) -> i32 {
+    if (vx_accept(OWNER) != 0) { return ct_text_construct(); }
+    if (vx_accept(AMP) != 0) { return ct_borrow_place(vx_accept(MUT), wanted); }
+    if (vx_accept(STAR) != 0) { return ct_deref(ct_operand(0, true), false); }
     if (vx_accept(LPAREN) != 0) { return ct_parenthesized(wanted); }
     if (vx_accept(LBRACKET) != 0) { return ct_array_literal(wanted); }
     if (match_word("comptime")) { vx_take(); if (vx_peek() == LBRACE) { return ct_block_result(wanted); } return constant_atom(wanted); }
@@ -108,8 +111,9 @@ fn constant_atom(wanted: i32) -> i32 {
             return ct_record_literal(record_definition(declarations_state.method_owner), declarations_state.method_owner);
         }
     }
+    if (vx_peek() == LPAREN && equals(name, "str_make_ascii_uppercase")) { return ct_upper_text(); }
     if (vx_peek() == LPAREN && (equals(name, "str_len") || equals(name, "str_byte"))) {
-        vx_take(); let bytes = const_as(typed_const_expr(1, STR), STR);
+        vx_take(); let bytes = ct_text_bytes(ct_text_argument(STR));
         if (equals(name, "str_len")) {
             vx_need(RPAREN); if (evaluation_state.skip != 0) { return ct_zero(I32); }
             return checked_integer(I32, rt_u64_parts(boot_vec_len(bytes), 0), 0);
@@ -148,7 +152,7 @@ fn constant_atom(wanted: i32) -> i32 {
 fn constant_binary(op: i32, left: i32, right: i32) -> i32 {
     let ty: i32 = boot_vec_get(left, 0); check_type(boot_vec_get(right, 0), ty);
     if (type_id(ty).is_float()) { return float_binary(op, left, right); }
-    if (ty == STR) { return fail("unsupported string operator"); }
+    if (ty == STR || ty == OWNER || ty == MUT_STR) { return fail("unsupported string operator"); }
     if (type_id(ty).is_integer()) { return integer_binary(op, left, right); }
     if (type_id(ty).is_array() || type_id(ty).is_product()) { return fail("invalid constant operator"); }
     let a: i32 = boot_vec_get(left, 1); let b: i32 = boot_vec_get(right, 1);
@@ -161,13 +165,21 @@ fn constant_binary(op: i32, left: i32, right: i32) -> i32 {
 }
 fn const_expr(minimum: i32) -> i32 { return typed_const_expr(minimum, 0); }
 fn typed_const_expr(minimum: i32, wanted: i32) -> i32 {
+    if (evaluation_state.temporary_rows != 0) { return ct_subexpression(minimum, wanted); }
+    evaluation_state.temporary_rows = -1;
+    let result = ct_subexpression(minimum, wanted);
+    let rows = evaluation_state.temporary_rows; evaluation_state.temporary_rows = 0;
+    if (rows > 0) { ct_end_temporaries(rows, result); }
+    return result;
+}
+fn ct_subexpression(minimum: i32, wanted: i32) -> i32 {
     if (minimum > 1) { return const_infix(minimum, wanted); }
     var left = const_conjunction(wanted);
     while (vx_accept(LOGICAL_OR) != 0) {
         let truth = const_as(left, BOOL); let prior = evaluation_state.skip; if (truth != 0) { evaluation_state.skip = 1; }
         let rhs = const_as(const_conjunction(BOOL), BOOL); evaluation_state.skip = prior; left = const_bool(truth + rhs != 0);
     }
-    return left;
+    return ct_dyn_coerce(left, wanted);
 }
 fn const_conjunction(wanted: i32) -> i32 {
     var left = const_infix(1, wanted);
@@ -222,14 +234,14 @@ fn local_constant() -> i32 {
 fn ct_array_literal(wanted: i32) -> i32 {
     var element = 0;
     if (type_id(wanted).is_array()) { element = member_kind(wanted, 0); }
-    let items = boot_vec_new();
+    let held = ct_loan_mark(); let items = boot_vec_new();
     while (vx_peek() != RBRACKET) {
         let value = typed_const_expr(1, element);
         if (element == 0) { element = boot_vec_get(value, 0); }
-        check_type(boot_vec_get(value, 0), element); boot_vec_push(items, value);
+        check_type(boot_vec_get(value, 0), element); ct_loan_hold(value); boot_vec_push(items, value);
         if (vx_accept(COMMA) == 0) { break; }
     }
-    vx_need(RBRACKET);
+    ct_loan_release(held); vx_need(RBRACKET);
     if (element == 0) { return fail("empty array needs an element type"); }
     return pair(array_type(element, boot_vec_len(items)), items);
 }
@@ -261,20 +273,20 @@ fn ct_parenthesized(wanted: i32) -> i32 {
             vx_need(RPAREN); return ct_fold(elements, op, seed, true);
         }
     }
-    var tuple = value_spread();
+    let held = ct_loan_mark(); var tuple = value_spread();
     while (vx_peek() != RPAREN) {
         if (value_spread()) {
             let elements = ct_spread_values(); var j = 0;
             while (j < boot_vec_len(elements)) {
-                let v = boot_vec_get(elements, j); boot_vec_push(items, v); boot_vec_push(members, boot_vec_get(v, 0)); j = j + 1;
+                let v = boot_vec_get(elements, j); ct_loan_hold(v); boot_vec_push(items, v); boot_vec_push(members, boot_vec_get(v, 0)); j = j + 1;
             }
         } else {
-            let v = typed_const_expr(1, context); boot_vec_push(items, v); boot_vec_push(members, boot_vec_get(v, 0));
+            let v = typed_const_expr(1, context); ct_loan_hold(v); boot_vec_push(items, v); boot_vec_push(members, boot_vec_get(v, 0));
         }
         if (vx_accept(COMMA) == 0) { break; }
         tuple = true; context = tuple_context(wanted, boot_vec_len(items));
     }
-    if (!tuple) { vx_need(RPAREN); return boot_vec_get(items, 0); }
+    ct_loan_release(held); if (!tuple) { vx_need(RPAREN); return boot_vec_get(items, 0); }
     vx_need(RPAREN); return pair(tuple_type(members), items);
 }
 fn ct_project_index(ty: i32) -> i32 {
@@ -297,34 +309,72 @@ fn ct_project_index(ty: i32) -> i32 {
     if (index >= boot_vec_get(array_info(ty), 1)) { return fail("constant array index out of range"); }
     return index;
 }
-fn ct_operand(wanted: i32) -> i32 {
+fn ct_operand(wanted: i32, borrow_operand: bool = false) -> i32 {
     var row = 0; var path = 0;
-    if (evaluation_state.locals != 0 && vx_peek() == NAME && (field(4) == 46 || field(4) == TUPLE_INDEX || field(4) == LBRACKET)) {
+    if (evaluation_state.locals != 0 && vx_peek() == NAME && field(4) != LPAREN && field(4) != COLON) {
         row = find(evaluation_state.locals, field(1));
     }
-    var value = constant_atom(wanted);
+    if (vx_accept(OWN) != 0) { return ct_operand(wanted); }
+    var value = constant_atom(wanted); var via = 0; var via_mutable = false;
     while (vx_peek() == LBRACKET || vx_peek() == TUPLE_INDEX || vx_peek() == 46) {
-        let ty = boot_vec_get(value, 0);
+        var ty = boot_vec_get(value, 0);
+        if (ct_move_type(ty) && boot_vec_get(value, 1) < 0) { return fail("use of moved comptime value"); }
+        if (ct_ref_type(ty) && !(type_id(ty).is_dynamic()) && !method_dot()) {
+            let reference = value; via_mutable = type_id(ty).is_exclusive(); ty = referent_type(ty); via = boot_vec_get(reference, 1);
+            if (evaluation_state.skip == 0) {
+                value = ct_place_read(via); row = boot_vec_get(via, 0); path = boot_vec_new();
+                let prefix = boot_vec_get(via, 1); if (prefix != 0) { boot_vec_append(path, prefix); }
+            } else { value = ct_zero(ty); row = 0; path = 0; }
+        }
+        if (row == 0 && evaluation_state.skip == 0 && (ty == OWNER || type_id(ty).is_product() || type_id(ty).is_array())) {
+            row = pair(0, value); boot_vec_push(row, VAR); ct_register_temporary(row);
+        }
+        if (type_id(ty).is_dynamic() && method_dot()) {
+            vx_take(); let name = read_method_name(); value = ct_dynamic_call(value, name, wanted);
+            row = 0; path = 0; via = 0; continue;
+        }
         if (method_dot() && field(8) != VERSION_SELECTOR) {
             vx_take(); let name = vx_read_name();
-            if (!(type_id(ty).is_record())) { return fail("comptime method requires a record"); }
-            ct_enter(); let entries = boot_vec_new();
-            if (ct_iteration_method(ty, name, entries) == 0) { return fail("unknown comptime method"); }
-            let receiver = pair(0, value); var mode = VAR;
-            if (row != 0) { mode = boot_vec_get(row, 2); }
-            boot_vec_push(receiver, mode);
-            let initial = value; value = ct_invoke(entries, wanted, receiver);
-            if (row != 0 && boot_vec_get(receiver, 1) != initial) {
-                let updated = ct_write_projection(boot_vec_get(row, 1), path, 0, boot_vec_get(receiver, 1));
-                boot_vec_set(row, 1, updated);
+            var concrete = ty; var mode = VAR; var place = 0;
+            if (ct_ref_type(ty)) {
+                concrete = referent_type(ty); place = boot_vec_get(value, 1);
+                if (!(type_id(ty).is_exclusive())) { mode = LET; }
+                if (evaluation_state.skip == 0) { value = ct_place_read(place); }
+            } elif (row != 0) {
+                mode = boot_vec_get(row, 2); place = pair(row, path);
+                if (via != 0) {
+                    boot_vec_push(place, via); mode = LET; if (via_mutable) { mode = VAR; }
+                }
             }
-            row = 0;
+            if (concrete == OWNER) {
+                if (ct_ref_type(ty)) { via = place; }
+                value = ct_text_method(name, place, mode == VAR, via); row = 0; path = 0; via = 0; continue;
+            }
+            if (!(type_id(concrete).is_record())) { return fail("comptime method requires a record"); }
+            ct_enter(); let entries = boot_vec_new(); var plan = 0;
+            if (row != 0 && boot_vec_get(row, 0) != 0 && boot_vec_equal(boot_vec_get(row, 0), text_bytes("self")) != 0 && path == 0 && protocols_state.active_trait_impl != 0) {
+                plan = ct_protocol_plan(concrete, protocols_state.active_trait_impl, name, entries);
+            }
+            if (plan == 0 && ct_iteration_method(concrete, name, entries) == 0) { return fail("unknown comptime method"); }
+            let receiver = pair(0, value); boot_vec_push(receiver, mode);
+            if (place != 0) {
+                boot_vec_push(receiver, place);
+                if (ct_ref_type(ty) || via != 0) { boot_vec_push(receiver, 1); }
+            }
+            value = ct_invoke(entries, wanted, receiver);
+            row = 0; path = 0; via = 0;
         } else {
             let index = ct_project_index(ty);
             if (row != 0) { if (path == 0) { path = boot_vec_new(); } boot_vec_push(path, index); }
             if (evaluation_state.skip != 0) { value = ct_zero(member_kind(ty, index)); }
             else { value = boot_vec_get(boot_vec_get(value, 1), index); }
         }
+    }
+    if (row != 0) {
+        let moving = !borrow_operand && ct_move_type(boot_vec_get(value, 0));
+        ct_live_value(value);
+        if (moving && via != 0) { return fail("cannot move out of a comptime borrow"); }
+        ct_loan_access(row, path, moving, via); if (moving) { ct_take_resource(row, path, value); }
     }
     return value;
 }
