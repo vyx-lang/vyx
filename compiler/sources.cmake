@@ -1,5 +1,6 @@
 # Physical parts of the compiler core. Imported modules are listed separately.
 set(vyx_compiler_sources
+    support/session.vyx
     support/runtime.vyx
     effects/schemas.vyx
     effects/discard.vyx

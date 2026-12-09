@@ -78,7 +78,8 @@ Vyx 原生符号在所有平台统一使用 Itanium 编码。自由函数编码�
 | `compiler/frontend/interpolation.vyx`、`runtime/text.vyx` | 插值词法、格式化、文本拼接与缓冲区增长 |
 | `compiler/types/text.vyx` | UTF-8 校验、字面量表示、字符串操作和分配代码生成 |
 | `compiler/ownership/ownership.vyx` | 所有者初始化状态、借用来源、控制流检查、自动析构 |
-| `compiler/support/runtime.vyx`、`runtime/host.c`、`runtime/panic.c` | 编译器状态、文件、进程及诊断输出 |
+| `compiler/support/session.vyx` | 各阶段的具名状态与嵌套检查的 `CompilerSnapshot`；快照保留共享声明表的句柄 |
+| `compiler/support/runtime.vyx`、`runtime/host.c`、`runtime/panic.c` | 文件、进程及诊断输出 |
 | `bootstrap/seed.mlir` | Vyx 编译器生成的整机 MLIR 快照，用于可选快速构建 |
 | `tests/native.vyx`、`tests/check.cmake` | 原生执行、C ABI 实参顺序及错误诊断回归 |
 
