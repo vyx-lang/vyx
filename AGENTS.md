@@ -348,6 +348,8 @@ Direct 的按值记录使用全部字段公开、无析构钩子的具体记录�
 
 开放泛型自由函数可以声明为 `@[dci_open("math.twice")] pub fn twice<T>(x: T) -> T;`。用 `vyxc client.vyx --interface math.vyi --emit=dci-requests -o calls.tsv` 从消费端导出实际单态实例，再用 `vyxc dci close-functions --requests calls.tsv --lang cpp --provider math.hpp --compiler clang++ --target TRIPLE -o math.o` 生成可链接对象。`--requests` 可重复，符号相同的实例合并。Rust 使用 `--lang rust --compiler rustc`，输出静态库，链接时加入 rustc 报告的 native-static-libs。当前这条路径支持 i32、u32、i64、u64、f32、f64 以及 void 返回值；生产编译器检查实例的完整函数签名和约束。验收见 `tests/dci_open_functions.py`。
 
+同一属性也可写在泛型记录上。例如 `@[dci_open("math.Pair")] pub struct Pair<T> { pub first:T, pub second:T }`。调用 `@[dci_open("math.Pair.sum")] pub fn total<T>(p:&Pair<T>)->T;` 时，生产端按接收者实例定位 `sum` 方法。独占借用匹配可变方法。每个闭合记录的请求携带类型实参、大小、对齐、字段名、类型及偏移。生产编译器验证这些事实、字段集合和可复制性后生成方法入口。借用记录按地址传递，字段和类型实参支持上文的标量。
+
 ### 反射验收
 
 `Type.of(Counter)`、`Type.of::<Counter>()` 与对具名实例调用 `getType(c)` 得到可跨函数传递的 `TypeInfo<Counter>`。查询具名实例的类型保留其所有权。`abiName()` 返回闭合类型的 Itanium 类型编码。`fieldCount()`、`methodCount()`、`findField(name)` 和 `findMethod(name)` 只查询对当前模块可见且具有 `reflect` 后果的成员。查找失败返回 `-1`。字段索引对应实际布局，方法索引在按可见性过滤前按登记身份排序，同版本的生产者与消费者可交换索引。字段迁移的历史名称与当前名称对应同一个索引。
