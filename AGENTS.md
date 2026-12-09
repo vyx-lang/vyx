@@ -130,6 +130,11 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 `derive(Clone, Eq, Hashable)` 写在类型声明前。可派生的协议还包括 `Copy`、`Ord`、`Debug` 和 `Display`。派生方法使用同一套 trait 调用和 `where` 检查，按具体泛型实例判定字段资格，枚举操作只访问活动载荷。重载解析结合接收者、实参类型及约束；记录可用 `add`、`eq`、`index` 等方法定义运算符。`tests/derive.vyx` 和 `tests/overloads.vyx` 覆盖这些组合。
 
 顶层及类内的 `static let`、`static var` 具有静态存储期；泛型类的每个具体实例持有独立的静态成员。静态拥有者在替换时清理旧值，程序退出时按初始化逆序清理剩余值。`tests/statics.vyx` 通过析构输出检查顺序。`tests/temporary_drops.vyx` 检查方法临时接收者在完整表达式结束时的清理，`tests/branch_views.vyx` 检查控制流汇合时各字段的借用来源。
+## 自动派生
+
+在顶层的记录、类或枚举前写 `derive(Clone, Copy, Eq, Ord, Hashable, Debug, Display)`，可按需选择其中几项。方法分别为 `clone() -> Self`、`eq(other: &Self) -> bool`、`cmp(other: &Self) -> i32`、`hash() -> u64`、`debug() -> String` 和 `display() -> String`，均共享借用接收者。标记协议 `Copy` 按具体字段、独占借用与析构责任判定，泛型实例逐个检查。浮点字段支持克隆与格式化，含浮点的类型需要显式定义相等、全序及哈希策略。
+
+实现位于 `compiler/derive.vyx`、`compiler/derive_values.vyx` 和 `compiler/derive_operators.vyx`。按声明顺序处理记录字段及组合基类，枚举先比较变体，再处理活动载荷。字段上的显式 trait 实现参与外层派生；自定义析构的类型可自行实现 `Clone`。六种比较运算可共享借用两个操作数，`Ord::cmp` 的负值、零与正值分别表示小于、等于和大于。插值可通过 `Display` 格式化具名记录。原生验收使用 `tests/derive.vyx`。
 
 ## 构建和验证
 
