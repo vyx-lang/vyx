@@ -65,26 +65,42 @@ double rt_parse_f64(int digits) {
     return value;
 }
 int rt_arg(char **argv, int i) { return string(argv[i]); }
-int rt_pointer_bits(void) { return (int)(sizeof(void *) * 8); }
-int rt_pointer_align(void) { return _Alignof(void *); }
+/* A project cross-build probes these ABI values with its target Clang. */
+static int target_layout(int index, int native) {
+    static int initialized, layout[9];
+    if (!initialized) {
+        const char *spec = getenv("VYX_TARGET_LAYOUT");
+        if (spec && *spec) {
+            char extra;
+            if (sscanf(spec, "%d,%d,%d,%d,%d,%d,%d,%d,%d%c",
+                       &layout[0], &layout[1], &layout[2], &layout[3], &layout[4],
+                       &layout[5], &layout[6], &layout[7], &layout[8], &extra) != 9)
+                fatal("invalid target data layout");
+            initialized = 2;
+        } else initialized = 1;
+    }
+    return initialized == 2 ? layout[index] : native;
+}
+int rt_pointer_bits(void) { return target_layout(0, (int)(sizeof(void *) * 8)); }
+int rt_pointer_align(void) { return target_layout(1, _Alignof(void *)); }
 int rt_integer_align(int bytes) {
     switch (bytes) {
-    case 1: return _Alignof(uint8_t);
-    case 2: return _Alignof(uint16_t);
-    case 4: return _Alignof(uint32_t);
-    case 8: return _Alignof(uint64_t);
+    case 1: return target_layout(2, _Alignof(uint8_t));
+    case 2: return target_layout(3, _Alignof(uint16_t));
+    case 4: return target_layout(4, _Alignof(uint32_t));
+    case 8: return target_layout(5, _Alignof(uint64_t));
     default: fatal("unsupported integer width"); return 0;
     }
 }
 int rt_float_align(int bytes) {
-    return bytes == 4 ? _Alignof(float) : _Alignof(double);
+    return bytes == 4 ? target_layout(6, _Alignof(float)) : target_layout(7, _Alignof(double));
 }
 
 int rt_windows(void) {
 #ifdef _WIN32
-    return 1;
+    return target_layout(8, 1);
 #else
-    return 0;
+    return target_layout(8, 0);
 #endif
 }
 int rt_fatal(int message) {
@@ -262,9 +278,9 @@ int rt_tool(int which) {
 #else
         "python3",
 #endif
-        VYX_DCI_DIRECT};
-    static const char *keys[] = {"VYX_MLIR_OPT","VYX_MLIR_TRANSLATE","VYX_CLANG","VYX_RUNTIME","VYX_PYTHON","VYX_DCI_DIRECT"};
-    if (which < 0 || which > 5) fatal("unknown tool");
+        VYX_DCI_DIRECT, VYX_PROJECT, VYX_CMAKE};
+    static const char *keys[] = {"VYX_MLIR_OPT","VYX_MLIR_TRANSLATE","VYX_CLANG","VYX_RUNTIME","VYX_PYTHON","VYX_DCI_DIRECT","VYX_PROJECT","VYX_CMAKE"};
+    if (which < 0 || which > 7) fatal("unknown tool");
     const char *s = getenv(keys[which]); return string(s && *s ? s : defaults[which]);
 }
 #ifdef _WIN32
@@ -282,7 +298,7 @@ static char *quote(const char *s) {
     *p++ = '"'; *p = 0; return out;
 }
 #endif
-int rt_run(int args) {
+static int run_tool(int args, int checked) {
     int n = boot_vec_len(args); if (!n) fatal("empty tool command");
     char **argv = resize(NULL, (size_t)n+1, sizeof *argv);
     for (int i = 0; i < n; ++i) argv[i] = as_string(boot_vec_get(args,i));
@@ -294,15 +310,20 @@ int rt_run(int args) {
     }
     intptr_t status = _spawnvp(_P_WAIT,program,(const char *const *)argv);
     if (status == -1) file_error(program);
-    if (status) fatal(program);
+    if (checked && status) fatal(program);
+    int result = (int)status;
     free(program);
 #else
     pid_t pid; int rc = posix_spawnp(&pid,program,NULL,NULL,argv,environ);
     if (rc) { errno = rc; file_error(program); }
     int status;
     while (waitpid(pid,&status,0) < 0) if (errno != EINTR) file_error(program);
-    if (!WIFEXITED(status) || WEXITSTATUS(status)) fatal(program);
+    int result = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    if (checked && result) fatal(program);
 #endif
     for (int i = 0; i < n; ++i) free(argv[i]);
-    free(argv); return 0;
+    free(argv); return result;
 }
+
+int rt_run(int args) { return run_tool(args, 1); }
+int rt_run_status(int args) { return run_tool(args, 0); }

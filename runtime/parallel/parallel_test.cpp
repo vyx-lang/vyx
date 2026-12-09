@@ -1,0 +1,78 @@
+#include "parallel.h"
+#include <oneapi/tbb/info.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <thread>
+
+namespace {
+struct trace {
+    std::atomic<int> calls[4]{};
+    std::atomic<int> completed{0};
+    std::atomic<int> active{0};
+    std::atomic<int> peak{0};
+    int failing = -1;
+};
+
+// Two forked jobs, a join, and one dependent. The bounded wait gives another
+// worker time to enter without requiring two available hardware threads.
+int visit(int id, void* user) {
+    auto& seen = *static_cast<trace*>(user);
+    ++seen.calls[id];
+    int active = ++seen.active;
+    int old = seen.peak.load();
+    while (old < active && !seen.peak.compare_exchange_weak(old, active)) {}
+    int rc = 0;
+    if (id < 2) {
+        auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        while (seen.peak < 2 && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } else if ((seen.completed & (id == 2 ? 3 : 4)) != (id == 2 ? 3 : 4)) {
+        rc = 9;
+    }
+    if (id == seen.failing) rc = 42;
+    if (rc == 0) seen.completed.fetch_or(1 << id);
+    --seen.active;
+    return rc;
+}
+
+bool check(bool value, const char* label) {
+    if (!value) std::fprintf(stderr, "oneTBB DAG check failed: %s\n", label);
+    return value;
+}
+}
+
+int main() {
+    const int from[] = {0, 1, 2};
+    const int to[] = {2, 2, 3};
+    for (int workers : {1, 2}) {
+        trace seen;
+        if (!check(vyx_parallel_run(workers, 4, 3, from, to, visit, &seen) == 0, "result")) return 1;
+        for (const auto& n : seen.calls)
+            if (!check(n == 1, "exactly once")) return 1;
+        if (!check(seen.active == 0 && seen.peak == std::min(workers, oneapi::tbb::info::default_concurrency()),
+                   "parallelism")) return 1;
+    }
+    trace failed;
+    failed.failing = 1;
+    if (!check(vyx_parallel_run(2, 4, 3, from, to, visit, &failed) == 42, "failure propagation") ||
+        !check(failed.active == 0 && failed.calls[2] == 0 && failed.calls[3] == 0, "cancel dependents")) return 1;
+
+    trace invalid;
+    const int cycle[] = {1, 0, 3};
+    const int duplicate[] = {0, 0};
+    const int outside[] = {4};
+    if (!check(vyx_parallel_run(2, 4, 3, from, cycle, visit, &invalid) == -1, "cycle") ||
+        !check(vyx_parallel_run(2, 4, 2, duplicate, to, visit, &invalid) == -1, "duplicate") ||
+        !check(vyx_parallel_run(2, 4, 1, outside, to, visit, &invalid) == -1, "bounds") ||
+        !check(vyx_parallel_run(0, 4, 0, nullptr, nullptr, visit, &invalid) == -1, "workers") ||
+        !check(vyx_parallel_run(2, 4, 1, nullptr, to, visit, &invalid) == -1, "missing edge array") ||
+        !check(vyx_parallel_run(2, 4, 0, nullptr, nullptr, nullptr, &invalid) == -1, "missing callback") ||
+        !check(invalid.peak == 0, "validate before callbacks") ||
+        !check(vyx_parallel_run(1, 1, 0, nullptr, nullptr,
+              [](int, void*) -> int { throw 1; }, nullptr) == -2, "exception boundary") ||
+        !check(vyx_parallel_run(1, 0, 0, nullptr, nullptr, nullptr, nullptr) == 0, "empty")) return 1;
+    return 0;
+}

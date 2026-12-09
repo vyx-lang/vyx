@@ -20,11 +20,11 @@ IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 
 
 def target_info(clang):
-    ir = subprocess.check_output([clang, "-x", "c", "-S", "-emit-llvm", "-", "-o", "-"],
+    ir = subprocess.check_output([clang, *json.loads(os.environ.get("VYX_TARGET_FLAGS", "[]")), "-x", "c", "-S", "-emit-llvm", "-", "-o", "-"],
                                  input="", text=True)
     triple = re.search(r'^target triple = "([^"]+)"', ir, re.M)[1]
     macros = dict(re.findall(r"^#define (\S+) (\S+)$", subprocess.check_output(
-        [clang, "-dM", "-E", "-x", "c", "-"], input="", text=True), re.M))
+        [clang, *json.loads(os.environ.get("VYX_TARGET_FLAGS", "[]")), "-dM", "-E", "-x", "c", "-"], input="", text=True), re.M))
     return {"triple": triple, "architecture": triple.split("-")[0],
             "pointer_width": 8 * int(macros["__SIZEOF_POINTER__"]),
             "endianness": {"__ORDER_BIG_ENDIAN__": "big", "__ORDER_LITTLE_ENDIAN__": "little"}[

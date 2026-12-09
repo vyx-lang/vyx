@@ -224,6 +224,39 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 已有依赖源码时也可运行 `vyxc client.vyx --module-source app.views=views.vyx --emit=exe -o client`。两代编译器都要运行 `language.modules` 测试，覆盖分离链接、返回借用、方法写回、私有依赖身份和析构。当前跨模块静态存储访问采用保守检查。类、trait／interface 及其实现的公开接口和重导出仍待实现。
 
+## 项目构建与线程后端
+
+仓库根目录的 `Vyx.toml` 也可用于构建编译器本身。完成整机自举后，在仓库根目录执行 `build/vyxc_stage2 build -j4 --artifact-file build/modular-compiler.txt`，即可按逻辑模块分别编译源码并取得新编译器的路径。
+
+在空目录的父目录执行 `vyxc new hello`，进入 `hello` 后执行 `vyxc build -j4`。项目清单名为 `Vyx.toml`。项目工具使用 Python 3.11+、CMake、Ninja、Clang，以及宿主 SDK 的 oneTBB 调度库。
+
+```toml
+[project]
+name = "demo"
+default = "app"
+
+[targets.math]
+kind = "static"
+sources = ["lib/*.vyx"]
+
+[targets.app]
+kind = "exe"
+sources = ["src/main.vyx"]
+deps = ["math"]
+
+[hooks]
+pre-build = ["scripts/generate.vyx"]
+post-build = ["scripts/check.vyx"]
+```
+
+`sources` 可以列出 Vyx、C、C++ 文件或通配符。清单中的顺序决定同名模块各部分的顺序，每个通配符内部按路径排序。Vyx 源文件声明逻辑模块名，`use` 解析导入，跨目标导入通过 `deps` 声明。目标类型为 `exe`、`static`、`shared` 和 `object`。项目也可通过 `project.schemas` 注册属性 schema，通过目标的 `libraries` 和 `link_args` 提供原生库路径与链接器参数。
+
+`vyxc build --target app -j8 --artifact-file product.txt` 选择目标、限制并行编译数并写出产物绝对路径。`vyxc run --target app -- arg1 arg2` 运行宿主可执行目标，保留程序退出状态。`--manifest` 可指定其他清单路径。每次构建按声明顺序在项目目录编译并运行 Vyx hook，前置 hook 可生成源文件，后置 hook 在所选产物构建成功后运行。hook 可读取 `VYX_PROJECT_ROOT`、`VYX_BUILD_DIR`、`VYX_BUILD_TRIPLET`、`VYX_BUILD_TARGETS`；单目标后置 hook 还可读取 `VYX_ARTIFACT`。
+
+使用 `--triplet aarch64-unknown-linux-gnu` 选择目标 ABI，`--target-cpu` 和 `--sysroot` 指定 CPU 和目标 SDK。也可在 `[platforms."aarch64-unknown-linux-gnu"]` 中填写 `cpu`、`sysroot`、`runtime`、`libraries` 和 `link_args`。Clang 探测目标指针宽度、标量对齐和实际三元组。需要 Vyx 运行库的交叉链接须提供目标 ABI 对应的运行库。目标架构与工具链设置隔离在 `.vyx/build/` 下。
+
+项目模块接口、Vyx 对象、C 和 C++ 翻译单元均通过 `runtime/parallel/` 的 oneTBB 任务图调度。`-j` 限制单次构建的并发回调数。每个 Vyx 编译任务使用独立编译器进程；接口内容不变时保留时间戳，依赖它的消费者可复用已有对象。CMake 和 Ninja 负责最终的归档和链接。开发 Vyx 线程库时继续采用 oneTBB 后端；宿主构建器与目标程序分别使用适合各自 ABI 的库。
+
 ## 构建和验证
 
 ### DCI 验收
@@ -248,7 +281,7 @@ Direct 的按值记录使用全部字段公开、无析构钩子的具体记录�
 
 有 Python 3.8+ 时，CTest 的 `language.combinations` 用 Stage 2 编译并运行四组随机生成的 Vyx 客户程序。每组都检查合法程序的容器状态和一处非法变更的编译诊断。用 `python tests/combinations.py --compiler build/vyxc_stage2 --cases 100 --steps 20` 扩大测试，Windows 传入对应的 exe 路径。失败目录保存两份源码、预期结果和子进程日志。使用同一版本的生成器与容器样例，指定 `--seed N --cases 1 --steps S` 可重放失败种子。用 `--generate-only` 替换 `--compiler PATH` 可单独导出测试源码。
 
-需要 CMake 3.20+、Ninja、Clang、MLIR 工具、llvm-ar（或 ar）和宿主链接器。回归基线为 MLIR 18。Windows 可在 x64 开发者终端构建；Ubuntu 24.04 可使用 `mlir-18-tools` 与 `clang-18`。安装在 PATH 之外时，为配置命令追加 `-DVYX_LLVM_BIN=/path/to/llvm/bin`，或分别设置 `VYX_MLIR_OPT`、`VYX_MLIR_TRANSLATE` 和 `VYX_CLANG`。
+需要 oneTBB 开发包（Ubuntu 为 `libtbb-dev`，其他安装可用 `TBB_DIR` 指定 CMake 包目录）、宿主 C++17 编译器、CMake 3.20+、Ninja、Clang、MLIR 工具、llvm-ar（或 ar）和宿主链接器。回归基线为 MLIR 18。Windows 可在 x64 开发者终端构建；Ubuntu 24.04 可使用 `mlir-18-tools` 与 `clang-18`。安装在 PATH 之外时，为配置命令追加 `-DVYX_LLVM_BIN=/path/to/llvm/bin`，或分别设置 `VYX_MLIR_OPT`、`VYX_MLIR_TRANSLATE` 和 `VYX_CLANG`。
 
 日常构建按阶段清单从源码启动。从最早过渡提交自带的 MLIR 快照启动并继续构建后续母本时，在新的构建目录传入 `-DVYX_BOOTSTRAP_FROM_SNAPSHOT=ON`。CMake 将各源文件直接交给母本与后续两代编译器。已有兼容的 Vyx 编译器时，可在新的构建目录指定 `-DVYX_SEED_COMPILER=/absolute/path/to/vyxc`。
 

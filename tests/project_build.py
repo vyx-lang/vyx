@@ -1,0 +1,103 @@
+"""End-to-end tests through the installed-style vyxc project commands."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def verify(compiler, root):
+    def run(*args, code=0):
+        result = subprocess.run([compiler, *args], cwd=root, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if result.returncode != code:
+            raise AssertionError(f"{args}: expected {code}, got {result.returncode}\n{result.stdout}")
+        return result.stdout
+
+    run("new", "demo")
+    root = root / "demo"
+    run("run", "-j2")
+    assert "empty" in run("new", ".", code=1)
+    config = """[project]
+name = "demo"
+default = "client"
+
+[targets.client]
+sources = ["src/main.vyx"]
+deps = ["utils"]
+[targets.utils]
+kind = "static"
+sources = ["parts/*.vyx", "extra.c", "answer.cpp"]
+[targets.plugin]
+kind = "shared"
+sources = ["plugin.vyx", "export.c"]
+[targets.one]
+kind = "object"
+sources = ["foreign.vyx"]
+[hooks]
+pre-build = ["pre.vyx"]
+post-build = ["post.vyx"]
+"""
+    manifest = root / "Vyx.toml"
+    manifest.write_text(config)
+    (root / "parts").mkdir()
+    for filename, text in {
+        "src/main.vyx": ("module app; use util; struct Status { code: i32 } "
+                         "static var status: Status = Status { code: 0 }; "
+                         "fn main(argc:i32, argv:rawptr)->i32 {status.code = answer(); return status.code+argc;}"),
+        "parts/a.vyx": 'module util; extern "C" { fn extra()->i32; } pub fn answer()->i32 {return part()+extra();}',
+        "parts/b.vyx": "module util; fn part()->i32 {return 38;}",
+        "extra.c": "int extra_cpp(void); int extra(void) { return extra_cpp(); }",
+        "answer.cpp": '#include <string>\nextern "C" int extra_cpp() { return int(std::string("ok").size()); }',
+        "plugin.vyx": "module plugin; pub fn id(a:i32)->i32 {return a;}",
+        "export.c": "#ifdef _WIN32\n__declspec(dllexport)\n#endif\nint exported(void) { return 1; }",
+        "foreign.vyx": "module foreign; pub fn width()->usize {return sizeof::<usize>();}",
+        "pre.vyx": 'extern "C" {fn putchar(c:i32)->i32;} fn main()->i32 {putchar(80);putchar(10);return 0;}',
+        "post.vyx": 'extern "C" {fn putchar(c:i32)->i32;} fn main()->i32 {putchar(81);putchar(10);return 0;}',
+    }.items():
+        (root / filename).write_text(text)
+    log = run("build", "-j4", "--artifact-file", "product.txt")
+    assert "P" in log.splitlines() and "Q" in log.splitlines(), log
+    exe = Path((root / "product.txt").read_text().strip())
+    assert exe.is_file()
+    assert subprocess.run([exe, "argument"]).returncode == 42
+    run("run", "--", "argument", code=42)
+    timestamp = exe.stat().st_mtime_ns
+    assert "no work to do" in run("build", "-j2")
+    assert exe.stat().st_mtime_ns == timestamp
+    edited = root / "parts/b.vyx"
+    edited.write_text(edited.read_text().replace("38", "39"))
+    log = run("build")
+    assert "Compiling Vyx module util" in log and "Compiling Vyx module app" not in log, log
+    assert subprocess.run([exe, "argument"]).returncode == 43
+    run("build", "--target", "plugin", "--artifact-file", "plugin.txt")
+    import ctypes
+    library = ctypes.CDLL((root / "plugin.txt").read_text().strip())
+    assert library.exported() == 1
+    # Free the Windows loader reference before the temporary project is removed.
+    if os.name == "nt":
+        import _ctypes
+        _ctypes.FreeLibrary(library._handle)
+    run("build", "--target", "one", "--triplet", "aarch64-unknown-linux-gnu", "--artifact-file", "obj.txt")
+    obj = Path((root / "obj.txt").read_text().strip()).read_bytes()
+    assert obj[:5] == b"\x7fELF\x02" and int.from_bytes(obj[18:20], "little") == 183
+    manifest.write_text(config.replace('deps = ["utils"]', 'deps = ["absent"]'))
+    assert "unknown target: absent" in run("build", code=1)
+    manifest.write_text(config.replace('kind = "static"', 'kind = "static"\ndeps = ["client"]'))
+    assert "cycle" in run("build", code=1)
+    manifest.write_text(config.replace('deps = ["utils"]', 'deps = []'))
+    assert "undeclared target dependency" in run("build", "--target", "client", "--target", "utils", code=1)
+    manifest.write_text(config)
+    (root / "pre.vyx").write_text("fn main()->i32 {return 5;}")
+    assert "Q" not in run("build", code=1).splitlines()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    for key in ("compiler", "cmake", "ninja"):
+        parser.add_argument("--" + key, required=True)
+    args = parser.parse_args()
+    os.environ.update(VYX_CMAKE=args.cmake, VYX_NINJA=args.ninja, VYX_PYTHON=sys.executable)
+    with tempfile.TemporaryDirectory(prefix="vyx project with spaces ") as folder:
+        verify(args.compiler, Path(folder))

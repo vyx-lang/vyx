@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
+import json
+import os
 import re
 import subprocess
 from types import SimpleNamespace
@@ -179,7 +181,7 @@ def measure(clang, types, width):
         + "); }",
     ]
     ir = subprocess.check_output(
-        [clang, "-x", "c", "-S", "-emit-llvm", "-o", "-", "-"],
+        [clang, *json.loads(os.environ.get("VYX_TARGET_FLAGS", "[]")), "-x", "c", "-S", "-emit-llvm", "-o", "-", "-"],
         input="\n".join(source),
         text=True,
     )

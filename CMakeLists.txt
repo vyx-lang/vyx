@@ -134,7 +134,19 @@ add_custom_target(bootstrap
     COMMAND "${CMAKE_COMMAND}" -E compare_files stage1.mlir stage2.mlir
     COMMAND "${CMAKE_COMMAND}" -E compare_files stage1${obj} stage2${obj}
     DEPENDS "${bin}/stage1.mlir" "${bin}/stage2.mlir" "${bin}/stage1${obj}" "${bin}/stage2${obj}" VERBATIM)
+# The SDK ships the host task arena beside both compiler stages. User
+# programs link their target runtime independently of this host library.
+enable_language(CXX)
 include(CTest)
+add_subdirectory(runtime/parallel)
+set_target_properties(vyx_parallel PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${bin}" RUNTIME_OUTPUT_DIRECTORY "${bin}")
+add_dependencies(Vyxc vyx_parallel)
+add_dependencies(bootstrap vyx_parallel)
+if(TARGET vyx_parallel_test)
+    set_target_properties(vyx_parallel_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${bin}")
+    add_dependencies(bootstrap vyx_parallel_test)
+endif()
 if(BUILD_TESTING)
     find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
@@ -170,6 +182,12 @@ if(BUILD_TESTING)
                 --helper "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VyxModules.cmake" --compiler "${stage2}"
                 --clang "${VYX_CLANG}" --runtime "${VYX_RUNTIME}")
             set_tests_properties(build.module_graph PROPERTIES FIXTURES_REQUIRED bootstrapped)
+            if(Python3_VERSION VERSION_GREATER_EQUAL 3.11)
+                add_test(NAME build.project COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_build.py" --compiler "${stage2}"
+                    --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}")
+                set_tests_properties(build.project PROPERTIES FIXTURES_REQUIRED bootstrapped)
+            endif()
         endif()
         set_tests_properties(language.combinations PROPERTIES FIXTURES_REQUIRED bootstrapped)
     endif()
