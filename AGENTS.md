@@ -234,6 +234,11 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 ## 项目构建与线程后端
 
+用 `vyxc file.vyx --emit=hir` 查看重载或泛型调用最终选择的符号、实参值、借用与所有权操作。用 `--emit=mir` 查看所属基本块、字段与索引投影、解引用、清理和控制流终结指令。两种输出都沿用实际编译入口的名字解析和所有权检查。
+
+每个具体函数在发射时建立自己的 MIR 基本块，验证终结指令及跳转目标后写入 MLIR 并释放块缓冲区。
+`--mir-opt=0` 保留初始控制流；正级别折叠已知条件、剔除不可达块，并在原生降低前通过 MLIR 提升局部存储、传播常量与简化控制流。`--llvm-opt=0..3` 独立设置 Clang 后端优化级别。用 `driver.pipeline` 对照关闭和开启优化时的分支、对象行为与代码生成结果。
+
 `compiler/Vyx.toml` 将编译器源码树声明为可执行目标 `vyxc`。在 `compiler/` 下运行 `vyxc build -j4` 即可构建。仓库根目录的 `Vyx.toml` 也提供原有的根目录入口。
 
 宿主 SDK 构建到 `build/` 后，可在仓库根目录运行 `ctest --test-dir build -R bootstrap.project_fixed_point --output-on-failure` 验收项目模式自举。测试以宿主编译器读取 `compiler/Vyx.toml` 生成第一代，再由第一代读取同一清单生成第二代。每代使用独立的空构建目录，共用宿主运行库和工具链。测试逐字节比较各模块接口、对象文件和最终的 Release 可执行文件，并用第二代编译运行 `tests/native.vyx`，检查输出 `AB` 和退出码 `42`。
