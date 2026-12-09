@@ -155,7 +155,25 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
         by_owner[identity[0]].append(overloads[0])
     comment = ("// Converted from a measured DCI contract; editable, checked by the Consumer."
                if editable else "// Generated DCI cache definition; regenerate through the Adapter/Converter pipeline.")
-    out = [comment, f"module {module};", "", f'@[dci_import("{contract}")]']
+    out = [comment, f"module {module};", ""]
+    if __package__:
+        from .vyx_records import source_shape
+    else:
+        from vyx_records import source_shape
+    records = set()
+    for name, layout in layouts.items():
+        if by_owner[name] or name in VYX_RESERVED:
+            continue
+        try:
+            shape = source_shape({"kind": "class", "name": name}, layouts)
+        except ValueError:
+            continue
+        if any(field in VYX_RESERVED for field, _ in shape.fields):
+            continue
+        fields = ", ".join("pub " + f["name"] + ": " + type_shape(f["type"]) for f in layout["fields"])
+        out.append(f"pub struct {name} {{ {fields} }}")
+        records.add(name)
+    out.append(f'@[dci_import("{contract}")]')
     out += [f'@[cpp_include("{header}")]' for header in headers]
     out.append('extern "dci" {')
     def declaration(s):
@@ -190,7 +208,7 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
         result = type_shape(s["return"])
         return ("public " if s.get("owner") else "") + ("static " if s.get("is_static") else "") + ("virtual " if s.get("is_virtual") else "") + f'fn {s.get("member_name") or s["name"]}({params})' + (" const" if s.get("is_const") else "") + (f" -> {result}" if result != "void" else "") + ";"
     # Stable topological order also detects malformed or cyclic hierarchy facts.
-    pending, done = dict(layouts), set()
+    pending, done = {n: l for n, l in layouts.items() if n not in records}, set(records)
     while pending:
         ready = [name for name, l in pending.items() if all(b["type_name"] in done for b in l.get("bases", []) if b["type_name"] in layouts)]
         if not ready:

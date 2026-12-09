@@ -58,6 +58,7 @@ set(vyx_compiler_sources
     frontend/interpolation.vyx
     types/text.vyx
     dci/writer.vyx
+    dci/records.vyx
     dci/contracts.vyx
     driver/driver.vyx
 )

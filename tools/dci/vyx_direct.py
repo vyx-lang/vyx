@@ -6,9 +6,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-import dcib
-import dci_validate
-from cpp_toolchains import canonical_target, target_info as describe_triple
+if __package__:
+    from . import dcib, dci_validate
+    from .cpp_toolchains import canonical_target, target_info as describe_triple
+else:
+    import dcib
+    import dci_validate
+    from cpp_toolchains import canonical_target, target_info as describe_triple
 
 
 SCALARS = {"i32", "u32", "i64", "u64", "f32", "f64"}
@@ -78,7 +82,7 @@ def direct_lowering(lowering, value, pointer_bytes, index=None):
             and lowering.get("size", size) == size)
 
 
-def direct_binding(symbol, conventions, root_flow, pointer_bytes):
+def direct_binding(symbol, conventions, root_flow, pointer_bytes, clang=None, layouts=None):
     abi = symbol["abi"]
     flow = symbol.get("control_flow", {})
     if (symbol["kind"] != "function" or symbol.get("visibility") != "public"
@@ -90,9 +94,17 @@ def direct_binding(symbol, conventions, root_flow, pointer_bytes):
             or flow.get("unwind", "no_unwind") != "no_unwind"):
         return None
     name, link = symbol["name"], symbol["link_name"]
-    if not IDENTIFIER.fullmatch(name) or not IDENTIFIER.fullmatch(link):
+    if not IDENTIFIER.fullmatch(name):
         return None
     params = symbol["params"]
+    if clang and any(v and v["type"].get("kind") in {"class", "record"} for v in [*params, symbol["return"]]):
+        if __package__:
+            from .vyx_records import import_binding
+        else:
+            from vyx_records import import_binding
+        return import_binding(clang, symbol, layouts or {}, pointer_bytes * 8, direct_lowering)
+    if not IDENTIFIER.fullmatch(link):
+        return None
     lowered = abi.get("parameters", [])
     if len(lowered) != len(params) or any(not direct_lowering(a, v, pointer_bytes, i) for i, (a, v) in enumerate(zip(lowered, params))):
         return None
@@ -106,7 +118,7 @@ def direct_binding(symbol, conventions, root_flow, pointer_bytes):
         return None
 
 
-def import_contract(target, source, contract, output, destination=None):
+def import_contract(target, source, contract, output, destination=None, *, clang=None):
     path = Path(source).parent / contract
     if destination and Path(destination).exists() and path.samefile(destination):
         raise ValueError("output would overwrite DCI contract")
@@ -134,8 +146,9 @@ def import_contract(target, source, contract, output, destination=None):
     elif target["architecture"] == "aarch64":
         conventions.add("aapcs64")
     rows = {}
+    layouts = {layout["type_name"]: layout for layout in doc["exports"]["layouts"]}
     for symbol in doc["exports"]["symbols"]:
-        binding = direct_binding(symbol, conventions, doc["control_flow"], target["pointer_width"] // 8)
+        binding = direct_binding(symbol, conventions, doc["control_flow"], target["pointer_width"] // 8, clang, layouts)
         if binding:
             key, link = binding
             if key in rows:
@@ -155,8 +168,12 @@ def import_contract(target, source, contract, output, destination=None):
 if __name__ == "__main__":
     try:
         mode, compiler, *paths = sys.argv[1:]
-        if mode != "import":
+        if mode in {"record-wrapper", "record-document"}:
+            from vyx_records import export
+            export(compiler, *paths, mode == "record-document", target_info(compiler)["pointer_width"])
+        elif mode == "import":
+            import_contract(target_info(compiler), *paths, clang=compiler)
+        else:
             raise ValueError("unsupported DCI action")
-        import_contract(target_info(compiler), *paths)
     except (ValueError, KeyError, OSError, dci_validate.DciValidationError, subprocess.SubprocessError) as error:
         sys.exit(f"vyxc: DCI: {error}")

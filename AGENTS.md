@@ -222,6 +222,8 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 `vyxc dci validate --strict api.dcib` 验证契约，`vyxc dci convert api.dcib --module foreign -o foreign.vyx` 生成带 `@[dci_import]` 的声明块。消费者按目标、签名、调用约定、参数传递和控制流事实检查声明。Direct 支持 `i32/u32/i64/u64/f32/f64`、指向这些标量的单层裸指针、`rawptr` 和 `void` 返回值。Vyx 导出的裸指针按值复制地址。导入的可空指针形参可声明 `copy`、`borrow` 或 `borrow_mut`，指针返回值可声明 `copy` 或 `borrow`。调用者负责裸地址有效期。消费端拒绝转移所有权、只读指针结果和未支持的指针形状。单独编译的 `.vyi` 保留契约路径。CMake 的 `LINK_LIBRARIES` 接收用于最终链接的原生库或对象。
 
+Direct 的按值记录使用全部字段公开、无析构钩子的具体记录，可包含嵌套记录。生成契约和消费契约时，SDK 调用当前 Clang 量测字段偏移、尺寸、对齐和整次调用的原生传递方式。MLIR 适配入口负责寄存器拆分、间接参数和隐藏返回缓冲区。可用 `language.dci_records` 检查 C 与 Vyx 双向调用及接口分离编译。
+
 导入和 SDK 命令使用 Python 3.10+ 和 `jsonschema>=4.18`。用 `VYX_PYTHON` 选择解释器，用 `VYX_DCI_DIRECT` 指定 SDK 中的 `vyx_direct.py`。CTest 的 `language.dci_direct` 验证 Vyx 原生写入、SDK 严格校验、C++ Adapter 量测、跨语言链接和错误契约诊断。
 
 ### 反射验收

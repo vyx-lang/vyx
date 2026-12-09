@@ -208,7 +208,7 @@ def type_ref_byte_size(
     return None
 
 
-_LLVM_ABI_TOKEN = re.compile(r"^(ptr|half|float|double|fp128|i\d+)$")
+_LLVM_ABI_TOKEN = re.compile(r"^(ptr|half|float|double|fp128|i\d+|<\d+ x (?:float|double|i\d+)>)$")
 
 
 def append_abi_register_errors(errors: list[str], path: str, lowering: dict) -> None:

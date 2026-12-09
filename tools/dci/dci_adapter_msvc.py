@@ -3065,7 +3065,7 @@ def _split_ir_params(params_text: str) -> list[str]:
     return parts
 
 
-_LLVM_SIMPLE_TYPE = re.compile(r"(ptr|void|half|float|double|fp128|x86_fp80|i\d+)")
+_LLVM_SIMPLE_TYPE = re.compile(r"(<\d+ x (?:float|double|i\d+)>|ptr|void|half|float|double|fp128|x86_fp80|i\d+)")
 
 
 def _ir_leading_type(text: str) -> str | None:
@@ -3792,6 +3792,10 @@ def collect_by_value_aggregate_names(
 
 
 def _llvm_token_byte_size(token: str, pointer_width: int) -> int | None:
+    vector = re.fullmatch(r"<(\d+) x (float|double|i\d+)>", token)
+    if vector:
+        element = _llvm_token_byte_size(vector[2], pointer_width)
+        return int(vector[1]) * element if element else None
     if token == "ptr":
         return max(1, pointer_width // 8)
     match = re.fullmatch(r"i(\d+)", token)
@@ -3801,6 +3805,9 @@ def _llvm_token_byte_size(token: str, pointer_width: int) -> int | None:
 
 
 def _coerce_to_from_llvm_token(token: str) -> dict[str, Any]:
+    if token.startswith("<") and _llvm_token_byte_size(token, 64):
+        return {"name": token, "kind": "vector", "reference": "value",
+                "size": _llvm_token_byte_size(token, 64)}
     if token == "ptr":
         return {"name": "ptr", "kind": "primitive", "reference": "value"}
     if token == "double":
@@ -3828,6 +3835,9 @@ def _register_offsets_from_tokens(tokens: list[str], pointer_width: int) -> list
             raise AdapterContractError(
                 f"unsupported compiler LLVM type token {token!r}"
             )
+        # Members in the physical LLVM result struct carry ABI padding.
+        align = min(size, max(1, pointer_width // 8))
+        cursor = (cursor + align - 1) // align * align
         offsets.append(cursor)
         cursor += size
     return offsets
