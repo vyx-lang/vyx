@@ -148,6 +148,11 @@ fn method_dot() -> bool {
     if (field(8) == LPAREN) { return true; } return field(8) == COLON;
 }
 fn select_method(owner: i32, name: i32) -> i32 {
+    let selected = lookup_method(owner, name);
+    if (selected == 0) { return fail("unknown method"); }
+    return selected;
+}
+fn lookup_method(owner: i32, name: i32) -> i32 {
     specialize_protocol_member(owner, name, FN);
     let methods = state(METHODS); var i = 0; var selected = 0; var count = 0; var inherent = 0; var current = 0;
     while (i < boot_vec_len(methods)) {
@@ -169,7 +174,7 @@ fn select_method(owner: i32, name: i32) -> i32 {
     if (current != 0) { return current; } if (inherent != 0) { return inherent; }
     if (count > 1) { return fail("ambiguous trait method"); }
     if (selected == 0) { selected = inherited_method(owner, name); }
-    if (selected == 0) { return fail("unknown method"); } return selected;
+    return selected;
 }
 fn qualified_type(name: i32) -> i32 {
     if (equals(name, "Self")) { if (state(METHOD_OWNER) != 0) { return state(METHOD_OWNER); } }
@@ -205,7 +210,11 @@ fn parameter_associated_call(owner: i32, wanted: i32, index: i32) -> i32 {
     vx_need(RPAREN); return vx_call_end();
 }
 fn bound_method(owner: i32, name: i32, index: i32) -> i32 {
-    if (equals(name, "drop")) { if (destructor(owner) != 0) { return fail("destructor is invoked automatically"); } }
+    if (equals(name, "drop")) {
+        if (destructor(owner) != 0) { return fail("destructor is invoked automatically"); }
+        let inherited = inherited_method(owner, name);
+        if (inherited != 0) { if (boot_vec_get(inherited, 2) == 0) { return fail("destructor is invoked automatically"); } }
+    }
     let protocol = bound_protocol(index, name, FN);
     if (protocol == 0) { return select_method(owner, name); }
     specialize_protocol(owner, protocol);
@@ -249,12 +258,15 @@ fn local_method(name: i32, wanted: i32) -> i32 {
         var write = 0; if (exclusive_view(recv)) { write = 1; }
         let ref = projection_access(row, write);
         if (is_view(recv)) { arg = method_address(ref, recv, origin(ref)); }
-        else { arg = read_referent(ref); }
+        else { arg = consumed_borrow(ref, recv); }
     } else {
         if (is_view(recv)) {
             var mutable = 0; if (exclusive_view(recv)) { mutable = 1; }
             arg = class_base_borrow(borrow_place(name, mutable, recv), recv);
-        } else { arg = take_local(row); }
+        } else {
+            if (ty == recv) { arg = take_local(row); }
+            else { arg = consume_method_field(row, boot_vec_get(row, 1), boot_vec_new(), recv); }
+        }
     }
     return finish_method(arg);
 }
@@ -266,9 +278,20 @@ fn value_method(value: i32, wanted: i32) -> i32 {
             if (exclusive_view(recv)) { if (!exclusive_view(ty)) { return fail("mutable receiver requires exclusive borrow"); } }
             return finish_method(method_address(value, recv, origin(value)));
         }
-        return finish_method(read_referent(value));
+        return finish_method(consumed_borrow(value, recv));
     }
-    if (!is_view(recv)) { return finish_method(value); }
+    if (!is_view(recv)) {
+        if (ty == recv) { return finish_method(value); }
+        let path = class_base_path(ty, recv); if (path == 0) { return fail("incompatible receiver subobject"); }
+        let storage = allocate_slot(ty); store_slot(storage, value); begin_drop_tracking(storage);
+        let field_slot = class_path_address(storage, path); let part = load_place(field_slot);
+        assign_node(part, project_node(value_node(value), path));
+        if (has_exclusive(recv)) { check_destructor_path(ty, path); }
+        if (has_drop(recv)) {
+            check_destructor_path(ty, path); mark_drop_flags(field_slot, 0); store_slot(field_slot, zero_value(recv));
+        }
+        let result = finish_method(part); if (has_drop(ty)) { destroy_place(storage); } return result;
+    }
     let slot = allocate_slot(ty); store_slot(slot, value);
     let temporary = boot_vec_new(); let sources = union_origins(single_origin(temporary), origin(value));
     let result = finish_method(method_address(slot, recv, sources));
@@ -302,7 +325,7 @@ fn place_method(row: i32, cell: i32, path: i32, wanted: i32) -> i32 {
             if (exclusive_view(recv)) { if (!exclusive_view(value_type(view))) { return fail("mutable receiver requires exclusive borrow"); } }
             return finish_method(method_address(view, recv, origin(view)));
         }
-        return finish_method(read_referent(view));
+        return finish_method(consumed_borrow(view, recv));
     }
     let recv = start_method(ty, wanted, pattern_parameter(pattern)); let kind = boot_vec_get(row, 2);
     let base = value_type(boot_vec_get(row, 1)); var arg = 0;
@@ -317,18 +340,38 @@ fn place_method(row: i32, cell: i32, path: i32, wanted: i32) -> i32 {
         if (!is_view(base)) { sources = union_origins(sources, single_origin(row)); }
         arg = method_address(cell, recv, sources);
     } else {
-        arg = load_place(cell); assign_node(arg, project_node(value_node(boot_vec_get(row, 1)), path));
-        var move = has_drop(recv); if (has_exclusive(recv)) { move = true; }
-        if (move) {
-            if (is_view(base)) { return fail("cannot move out of borrowed receiver"); }
-            if (kind == CAPTURE) { return fail("cannot move out of a closure capture"); }
-            check_conflict(row, 1);
-            boot_vec_set(row, PARTIAL_MOVES, union_origins(boot_vec_get(row, PARTIAL_MOVES), single_origin(path)));
-            check_destructor_path(base, path);
-            if (has_drop(recv)) { mark_drop_flags(cell, 0); store_slot(cell, zero_value(recv)); }
-        }
+        arg = consume_method_field(row, cell, path, recv);
     }
     return finish_method(arg);
+}
+// Consuming an inherited receiver moves the selected field, just as an
+// explicit call through the composed field would.
+fn consume_method_field(row: i32, initial: i32, path: i32, recv: i32) -> i32 {
+    let base = value_type(boot_vec_get(row, 1)); var cell = initial;
+    if (value_type(cell) != recv) {
+        let suffix = class_base_path(value_type(cell), recv);
+        if (suffix == 0) { return fail("incompatible receiver subobject"); }
+        cell = class_path_address(cell, suffix); boot_vec_append(path, suffix);
+    }
+    if (boot_vec_get(row, INITIALIZED) != 1) { return fail("use of moved aggregate"); }
+    check_path(row, path, 0);
+    check_field_receiver(row, false);
+    let arg = load_place(cell);
+    assign_node(arg, project_node(pair(boot_vec_get(row, ORIGIN), boot_vec_get(state(MEMBER_ORIGINS), boot_vec_get(row, 1))), path));
+    var move = has_drop(recv); if (has_exclusive(recv)) { move = true; }
+    if (move) {
+        if (is_view(base)) { return fail("cannot move out of borrowed receiver"); }
+        if (boot_vec_get(row, 2) == CAPTURE) { return fail("cannot move out of a closure capture"); }
+        check_conflict(row, 1); check_destructor_path(base, path);
+        boot_vec_set(row, PARTIAL_MOVES, union_origins(boot_vec_get(row, PARTIAL_MOVES), single_origin(path)));
+        if (has_drop(recv)) { mark_drop_flags(cell, 0); store_slot(cell, zero_value(recv)); }
+    }
+    return arg;
+}
+fn consumed_borrow(ref: i32, recv: i32) -> i32 {
+    let actual = referent_type(value_type(ref));
+    if (actual == recv) { return read_referent(ref); }
+    return read_referent(class_base_borrow(ref, scalar_ref(recv, 0)));
 }
 fn method_type_use(owner: i32, form: i32) -> i32 {
     let lifetime = state(PARSED_LIFETIME);
@@ -402,7 +445,10 @@ fn impl_arguments(m: i32, owner: i32) -> i32 {
 }
 fn method_arguments(m: i32, owner: i32, explicit: i32) -> i32 {
     if (boot_vec_get(m, 4) == 0) { return explicit; }
-    let args = impl_arguments(m, owner);
+    var target = owner;
+    let declared = boot_vec_get(m, 1);
+    if (is_record(declared)) { target = composed_specialization(owner, record_definition(declared)); }
+    let args = impl_arguments(m, target);
     let t = find(state(TEMPLATES), boot_vec_get(m, 0));
     let names = boot_vec_get(t, 4); let pack = pack_index(names); let outer = boot_vec_get(m, 4);
     if (explicit != 0) {
