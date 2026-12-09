@@ -60,6 +60,6 @@ if __name__ == "__main__":
     # Debug PE images embed the absolute path to their PDB. Compare release
     # compiler binaries so the generation directory is not part of the image.
     env = dict(os.environ, CMAKE_BUILD_TYPE="Release", VYX_CMAKE=args.cmake,
-               VYX_NINJA=args.ninja, VYX_PYTHON=sys.executable)
+               VYX_NINJA=args.ninja, VYX_PYTHON=str(Path(tempfile.gettempdir()) / "vyx-unavailable-python"))
     with tempfile.TemporaryDirectory(prefix="vyx-bootstrap-") as workspace:
         verify(Path(args.compiler).resolve(strict=True), Path(workspace), env)

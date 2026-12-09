@@ -34,11 +34,15 @@ endif()
 set(VYX_RUNTIME "${bin}/vyx_runtime.a")
 configure_file(runtime/config.h.in config.h @ONLY)
 find_program(VYX_AR NAMES llvm-ar llvm-ar-18 ar HINTS "${VYX_LLVM_BIN}" REQUIRED)
-foreach(unit IN ITEMS host panic text_io vec_bridge)
+foreach(unit IN ITEMS host panic text_io vec_bridge package_host)
+    set(extra_inputs)
+    if(unit STREQUAL "package_host")
+        set(extra_inputs runtime/vendor/tomlc99/toml.c runtime/vendor/tomlc99/toml.h)
+    endif()
     add_custom_command(OUTPUT "${bin}/${unit}${obj}"
         COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro} "-I${bin}"
                 -c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.c" -o "${bin}/${unit}${obj}"
-        DEPENDS runtime/${unit}.c "${bin}/config.h" VERBATIM)
+        DEPENDS runtime/${unit}.c "${bin}/config.h" ${extra_inputs} VERBATIM)
 endforeach()
 add_custom_command(OUTPUT "${bin}/memory${obj}"
     COMMAND "${VYX_MLIR_OPT}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/memory.mlir"
@@ -53,7 +57,7 @@ function(vyx_archive output)
         COMMAND "${VYX_AR}" rcs "${output}" ${ARGN}
         DEPENDS ${ARGN} VERBATIM)
 endfunction()
-set(platform_objects "${bin}/memory${obj}" "${bin}/panic${obj}" "${bin}/host${obj}" "${bin}/vec_bridge${obj}")
+set(platform_objects "${bin}/memory${obj}" "${bin}/panic${obj}" "${bin}/host${obj}" "${bin}/vec_bridge${obj}" "${bin}/package_host${obj}")
 vyx_archive("${bootstrap_runtime}" ${platform_objects})
 
 # Both initial seeds use the same lowering passes and platform runtime.
@@ -139,6 +143,13 @@ add_custom_target(bootstrap
 enable_language(CXX)
 include(CTest)
 add_subdirectory(runtime/parallel)
+add_executable(vyx-jobs cmake/project/jobs.cpp)
+target_link_libraries(vyx-jobs PRIVATE vyx_parallel)
+target_compile_features(vyx-jobs PRIVATE cxx_std_17)
+set_target_properties(vyx-jobs PROPERTIES BUILD_RPATH_USE_ORIGIN TRUE BUILD_RPATH "$ORIGIN/../lib" INSTALL_RPATH "$ORIGIN/../lib")
+install(TARGETS vyx-jobs)
+add_dependencies(bootstrap vyx-jobs)
+add_dependencies(Vyxc vyx-jobs)
 set_target_properties(vyx_parallel PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${bin}" RUNTIME_OUTPUT_DIRECTORY "${bin}")
 add_dependencies(Vyxc vyx_parallel)
@@ -148,8 +159,38 @@ if(TARGET vyx_parallel_test)
     add_dependencies(bootstrap vyx_parallel_test)
 endif()
 if(BUILD_TESTING)
+    find_program(VYX_TEST_NODE NAMES node nodejs)
+    find_program(VYX_TEST_WASM_LD NAMES wasm-ld wasm-ld-18 HINTS "${VYX_LLVM_BIN}")
+    set(VYX_TEST_BROWSER "" CACHE FILEPATH "Chromium executable for testing WebGPU rendering")
+    set(VYX_TEST_WASI_SYSROOT "$ENV{WASI_SDK_PATH}/share/wasi-sysroot" CACHE PATH "WASI sysroot for the Web SDK test")
+    set(VYX_TEST_EMSCRIPTEN_SYSROOT "$ENV{EMSDK}/upstream/emscripten/cache/sysroot" CACHE PATH "Emscripten sysroot for the Web SDK test")
+    if(VYX_TEST_NODE AND VYX_TEST_WASM_LD)
+        foreach(mode IN ITEMS webgpu wasi emscripten)
+            string(TOUPPER "${mode}" sdk)
+            if(mode STREQUAL "webgpu" OR IS_DIRECTORY "${VYX_TEST_${sdk}_SYSROOT}/lib")
+                add_test(NAME build.web.${mode} COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
+                    "-DNODE=${VYX_TEST_NODE}" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/web"
+                    "-DWORK=${bin}/test-output/web/${mode}" "-DMODE=${mode}"
+                    "-DSYSROOT=${VYX_TEST_${sdk}_SYSROOT}" "-DBROWSER=${VYX_TEST_BROWSER}"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_web.cmake")
+                set_tests_properties(build.web.${mode} PROPERTIES FIXTURES_REQUIRED bootstrapped)
+            endif()
+        endforeach()
+    endif()
+    add_test(NAME driver.pipeline COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
+        "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests" "-DTRANSLATE=${VYX_MLIR_TRANSLATE}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_pipeline.cmake")
+    set_tests_properties(driver.pipeline PROPERTIES FIXTURES_REQUIRED bootstrapped)
+    add_test(NAME driver.cuda_bundle COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
+        "-DCLANG=${VYX_CLANG}" "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}" "-DEXE=${exe}"
+        "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/test-output/cuda-bundle"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_cuda_bundle.cmake")
+    set_tests_properties(driver.cuda_bundle PROPERTIES FIXTURES_REQUIRED bootstrapped)
     find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME build.registry COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/package_registry.py" --compiler "${stage2}")
+        set_tests_properties(build.registry PROPERTIES FIXTURES_REQUIRED bootstrapped)
         add_test(NAME language.discard COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/discard.py" "${stage2}")
         set_tests_properties(language.discard PROPERTIES FIXTURES_REQUIRED bootstrapped)

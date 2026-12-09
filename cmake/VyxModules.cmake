@@ -288,7 +288,7 @@ function(vyx_add_executable target)
 endfunction()
 
 function(vyx_device_target name output_name kind)
-    cmake_parse_arguments(PARSE_ARGV 3 arg "" "" "COMMAND_PREFIX;SOURCES;OBJECTS;ARCHIVES;LIBRARIES;TOOLS")
+    cmake_parse_arguments(PARSE_ARGV 3 arg "" "BUNDLE_COMPILER" "COMMAND_PREFIX;SOURCES;OBJECTS;ARCHIVES;LIBRARIES;TOOLS")
     set(objects ${arg_OBJECTS})
     foreach(src IN LISTS arg_SOURCES)
         get_property(obj SOURCE "${src}" PROPERTY VYX_OBJECT)
@@ -314,7 +314,27 @@ function(vyx_device_target name output_name kind)
         COMMAND ${arg_COMMAND_PREFIX} "${output}.tmp" ${objects} ${archives} ${arg_LIBRARIES}
         COMMAND "${CMAKE_COMMAND}" -E rename "${output}.tmp" "${output}"
         DEPENDS ${objects} ${archives} ${arg_LIBRARIES} ${arg_TOOLS} VERBATIM)
-    add_custom_target("${name}" DEPENDS "${output}")
+    set(products "${output}")
+    if(kind STREQUAL "nvptx" AND arg_BUNDLE_COMPILER)
+        set(runtime_header "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/cuda/vyx_cuda.h")
+        set(deployed_header "${CMAKE_BINARY_DIR}/out/vyx_cuda.h")
+        if(NOT TARGET vyx_deploy_cuda_header)
+            add_custom_command(OUTPUT "${deployed_header}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/out"
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${runtime_header}" "${deployed_header}"
+                DEPENDS "${runtime_header}" VERBATIM)
+            add_custom_target(vyx_deploy_cuda_header DEPENDS "${deployed_header}")
+        endif()
+        string(MAKE_C_IDENTIFIER "vyx_${output_name}" identifier)
+        add_custom_command(OUTPUT "${output}.h"
+            COMMAND "${arg_BUNDLE_COMPILER}" cuda-bundle "${output}" -o "${output}.h" --name "${identifier}"
+            DEPENDS "${output}" "${arg_BUNDLE_COMPILER}" VERBATIM)
+        list(APPEND products "${output}.h")
+    endif()
+    add_custom_target("${name}" DEPENDS ${products})
+    if(kind STREQUAL "nvptx" AND arg_BUNDLE_COMPILER)
+        add_dependencies("${name}" vyx_deploy_cuda_header)
+    endif()
     set_property(TARGET "${name}" PROPERTY VYX_DEVICE_ARTIFACT "${output}")
     file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/products/${name}.txt" CONTENT "${output}")
 endfunction()

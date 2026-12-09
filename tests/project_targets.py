@@ -57,6 +57,37 @@ if (new Int32Array(api.memory.buffer)[0] !== 45) process.exit(1);
 """, web], check=True)
     gpu = product("gpu", "--target-cpu", "sm_75")
     ptx = gpu.read_text()
+    bundle = gpu.with_suffix(".ptx.h")
+    assert (gpu.parent / "vyx_cuda.h").is_file()
+    assert "vyx_gpu_k0_launch" in bundle.read_text()
+    bundle.unlink()
+    assert product("gpu", "--target-cpu", "sm_75") == gpu and bundle.is_file()
+    client = root / "gpu-client.c"
+    client.write_text('''#include "gpu.ptx.h"
+int main(void) {
+    vyx_cuda_module m;
+    int status = vyx_gpu_open(&m, 0);
+    if (status == -1 || status == 100) return 77;
+    if (status) return 1;
+    uint64_t device;
+    uint32_t result = 0;
+    vyx_cuda_dim3 one = {1, 1, 1};
+    status = vyx_cuda_alloc(&m, &device, sizeof(result));
+    if (!status) {
+        status = vyx_gpu_launch__ZN6device6kernelEPi(&m, one, one, 0, device);
+        if (!status) status = vyx_cuda_download(&m, &result, device, sizeof(result));
+        if (vyx_cuda_free(&m, device)) return 2;
+    }
+    if (vyx_cuda_close(&m)) return 3;
+    return status || result != 49;
+}
+''')
+    host_exe = root / ("gpu-client.exe" if os.name == "nt" else "gpu-client")
+    subprocess.run([env.get("VYX_CLANG", "clang"), "-std=c11", "-I", gpu.parent, client,
+                    *(["-ldl"] if sys.platform.startswith("linux") else []), "-o", host_exe],
+                   env=env, check=True)
+    status = subprocess.run([host_exe], env=env).returncode
+    assert status in (0, 77), f"PTX host launcher returned {status}"
     assert gpu.suffix == ".ptx" and ".target sm_75" in ptx and ".address_size 64" in ptx
     assert re.search(r"\.visible\s+\.entry\s+_ZN6device6kernelEPi\(", ptx)
     assert not re.search(r"\.extern\s+\.func[^;]*\badjust\b", ptx)
@@ -84,6 +115,6 @@ if __name__ == "__main__":
     for name in ("compiler", "cmake", "ninja"):
         parser.add_argument("--" + name, required=True)
     args = parser.parse_args()
-    env = dict(os.environ, VYX_PYTHON=sys.executable, VYX_CMAKE=args.cmake, VYX_NINJA=args.ninja)
+    env = dict(os.environ, VYX_PYTHON=str(Path(tempfile.gettempdir()) / "vyx-unavailable-python"), VYX_CMAKE=args.cmake, VYX_NINJA=args.ninja)
     with tempfile.TemporaryDirectory(prefix="vyx devices ") as tmp:
         verify(Path(tmp), Path(args.compiler).resolve(strict=True), env)

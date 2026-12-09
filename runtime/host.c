@@ -64,6 +64,8 @@ double rt_parse_f64(int digits) {
     free(s);
     return value;
 }
+char *rt_host_string(int id) { return as_string(id); }
+int rt_host_text(const char *s) { return string(s); }
 int rt_arg(char **argv, int i) { return string(argv[i]); }
 /* A project cross-build probes these ABI values with its target Clang. */
 static int target_layout(int index, int native) {
@@ -278,9 +280,9 @@ int rt_tool(int which) {
 #else
         "python3",
 #endif
-        VYX_DCI_DIRECT, VYX_PROJECT, VYX_CMAKE};
-    static const char *keys[] = {"VYX_MLIR_OPT","VYX_MLIR_TRANSLATE","VYX_CLANG","VYX_RUNTIME","VYX_PYTHON","VYX_DCI_DIRECT","VYX_PROJECT","VYX_CMAKE"};
-    if (which < 0 || which > 7) fatal("unknown tool");
+        VYX_DCI_DIRECT, VYX_PROJECT, VYX_CMAKE, VYX_WEB};
+    static const char *keys[] = {"VYX_MLIR_OPT","VYX_MLIR_TRANSLATE","VYX_CLANG","VYX_RUNTIME","VYX_PYTHON","VYX_DCI_DIRECT","VYX_PROJECT","VYX_CMAKE","VYX_WEB"};
+    if (which < 0 || (size_t)which >= sizeof(defaults)/sizeof(*defaults)) fatal("unknown tool");
     const char *s = getenv(keys[which]); return string(s && *s ? s : defaults[which]);
 }
 #ifdef _WIN32

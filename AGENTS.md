@@ -232,7 +232,7 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 手工构建时可用 `--build-dir PATH` 选择各代的构建根目录，用 `--artifact-file FILE` 取得下一步要执行的编译器路径。两个参数的相对路径均相对于调用命令时的工作目录。
 
-在空目录的父目录执行 `vyxc new hello`，进入 `hello` 后执行 `vyxc build -j4`。项目清单名为 `Vyx.toml`。项目工具使用 Python 3.11+、CMake、Ninja、Clang，以及宿主 SDK 的 oneTBB 调度库。
+在空目录的父目录执行 `vyxc new hello`，进入 `hello` 后执行 `vyxc build -j4`。项目清单名为 `Vyx.toml`。项目工具使用 CMake、Ninja、Clang，以及宿主 SDK 的 oneTBB 调度库。
 
 ```toml
 [project]
@@ -260,6 +260,20 @@ post-build = ["scripts/check.vyx"]
 | `exe`、`static`、`shared`、`object` | 本机或指定三元组的可执行文件、静态库、共享库、单个对象文件 |
 | `wasm` | 默认以 `wasm32-unknown-unknown` 生成独立的 `.wasm` 模块。使用 wasm-ld 链接，`exports` 可列出允许导出的函数 ABI 符号 |
 | `nvptx` | 默认以 `nvptx64-nvidia-cuda` 生成 `.ptx`。用 `--target-cpu sm_75` 选择 GPU 架构，`kernels` 可列出返回 void 的函数 ABI 符号作为内核入口 |
+
+`nvptx` 项目在 PTX 同目录生成 `目标.ptx.h` 和 `vyx_cuda.h`。宿主 C/C++ 包含前者即可将设备镜像嵌入程序。例如目标名为 `gpu`、内核 ABI 符号为 `update` 时，先调用 `vyx_gpu_open(&module, 0)`，再以 `vyx_gpu_launch_update(&module, grid, block, shared_bytes, ...)` 传参启动。用 `vyx_cuda_synchronize` 等待异步执行，用 `vyx_cuda_close` 释放模块。头文件列出每个参数的偏移、字节数和对齐；按值聚合参数传入指向相应字节数的宿主存储。程序在 Windows 和 Linux 运行时加载 NVIDIA 驱动，Linux 宿主可用 `-ldl` 链接。宿主程序可分发到具有兼容驱动和设备的机器。
+
+已有 PTX 文件时，`vyxc cuda-bundle input.ptx -o gpu.ptx.h --name vyx_gpu` 生成同一套启动器，可与 SDK 的 `runtime/cuda/vyx_cuda.h` 一同使用。单独检查设备链接可运行 `vyxc ptx-link --flag --target=nvptx64-nvidia-cuda --flag -march=sm_75 --kernel update --save-llvm linked.ll -o gpu.ptx kernel.bc support.a`，得到带 `ptx_kernel` 调用约定的链接后 LLVM IR 和对应 PTX。主机 ABI 符号沿用 Vyx 的 Itanium 编码。
+
+Web SDK 的三个入口均通过 `vyxc web` 调用。WASI 和 Emscripten 支持无参数或带 argc/argv 的 `main`，可以用 `--library` 链接目标 ABI 的额外库。WASI 可设置 `WASI_SDK_PATH`；Emscripten 可设置指向已初始化 SDK 的 `EMSDK`。
+
+```sh
+vyxc web wasi command.vyx --sysroot /sdk/wasi-sysroot -o command.wasm
+vyxc web emscripten command.vyx --sysroot /emsdk/upstream/emscripten/cache/sysroot -o command.wasm
+vyxc web webgpu tests/web/triangle.vyx --shader tests/web/triangle.wgsl -O2 -o site
+```
+
+用 HTTPS 或本机 HTTP 提供 `site/` 即可运行浏览器示例。当前浏览器宿主创建单个 WebGPU 渲染管线，将 WGSL 的 `vertex_main` 和 `fragment_main` 设为入口，由网页宿主执行 Wasm 入口并绘制 WGSL 预览。CMake 配置项 `VYX_TEST_WASI_SYSROOT` 和 `VYX_TEST_EMSCRIPTEN_SYSROOT` 指向各自 sysroot 时，`build.web.*` 会通过 Node 的 WASI Preview 1 运行命令。配置 `VYX_TEST_BROWSER` 为支持 WebGPU 的 Chromium 路径可同时检查实际渲染提交。
 
 `[project]` 接受 `name`、`version`、`description`、`authors`、`license`、`repository`、`homepage`、`keywords`、`default`、`schemas`。版本采用 SemVer。运行 `vyxc metadata` 可取得解析后的项目及传递依赖的 JSON。
 
@@ -290,7 +304,11 @@ pre-configure = ["generate"]
 post-build = ["verify", "build/finish.vyx"]
 ```
 
-包别名用在目标或脚本的 `deps` 中；Vyx 源码仍通过 `use` 导入库声明的模块名。依赖来源可填相对 `path`，或填写 `git` 和完整提交 SHA `rev`。省略 `target` 时取依赖清单的默认目标或其中唯一目标。可用 `version` 校验精确版本。依赖图按清单去重，报告环、同名包来源冲突和版本不匹配。构建器把解析结果写入 `Vyx.lock`，适合随项目提交。CI 可执行 `vyxc build --locked` 验证锁文件。Git 源码按提交缓存在项目的 `.vyx/packages/`，路径依赖直接使用工作树。
+包别名用在目标或脚本的 `deps` 中。Vyx 代码按库声明的模块名导入。依赖可引用相对 `path`、带完整提交 SHA 的 `git` 和 `rev`，或注册表中的包。例如 `[dependencies]` 下的 `math = {package="algebra", version="^2.0.0", target="lib"}` 将发布包绑定为本地别名。省略目标时使用依赖的默认目标或唯一目标。`[build-dependencies]` 使用相同语法，供宿主构建脚本使用。
+
+在已提交 `Vyx.toml` 的 Git 包根目录运行 `vyxc publish --registry DIR`，会将当前提交发布到 `DIR/<包名>.git` 的 `v<版本>` 标签。首次发布会创建本地裸仓。指定 HTTPS 或 SSH 基址时，需要服务端预先提供相应 Git 仓库及推送权限。相同版本的标签不能由发布命令改指另一个提交。`--registry` 或 `VYX_REGISTRY` 设置默认来源，依赖也可写 `registry="..."`。
+
+`vyxc resolve` 和 `vyxc metadata` 通过编译器内的解析器选择每个传递包的版本、写入 `Vyx.lock` 并输出包与依赖边的 JSON。支持完整 SemVer、`*`、`^`、`~`、比较及区间交集。约束需要显式选中相同主、次、补丁版本的预发布系列，才会选择预发布版。默认优先保留兼容的锁定版本；`resolve --update` 重新选取，`--locked` 验证已有锁且不改写。提交缓存在 `.vyx/packages/`，完整缓存可用于离线锁定构建。回归测试 `build.registry` 覆盖发布、重名版本保护、约束回溯、并发和离线解析。
 
 脚本按 `pre-build → pre-configure → post-configure → pre-compile → post-compile → pre-link → post-link → post-build` 执行。同一阶段可列多个脚本，按数组顺序串行执行；失败会结束当前构建。增量构建也运行已声明的阶段。为多个架构一起构建时，每个架构分别经历各阶段。在 `pre-configure` 或更早阶段生成参与模块扫描的源码。`post-link` 和 `post-build` 可读取 JSON 对象 `VYX_ARTIFACTS`。所有脚本均在所属包目录运行，可读取 `VYX_BUILD_PHASE`、`VYX_PROJECT_NAME`、`VYX_PROJECT_VERSION` 和 `VYX_PROJECT_METADATA`。
 
@@ -336,7 +354,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-`vyxc SOURCE` 将 MLIR 写入标准输出，`--emit=mlir|llvm|obj|exe -o PATH` 选择产物。平台适配层打包为 `vyx_runtime.a`，可用 `VYX_RUNTIME` 指向匹配宿主 ABI 的静态库。
+`vyxc SOURCE` 将 MLIR 写入标准输出，`--emit=mlir|opt-mlir|lowered-mlir|llvm|bc|asm|obj|exe -o PATH` 选择产物。`opt-mlir` 包含 canonicalize、CSE 两个优化 pass，`lowered-mlir` 输出翻译到 LLVM IR 之前的 LLVM 方言。使用 `-O0` 至 `-O3` 控制 LLVM 优化级别。Vyx 驱动通过 MLIR SDK 工具和 Clang 完成这些步骤。平台适配层打包为 `vyx_runtime.a`，可用 `VYX_RUNTIME` 指向匹配宿主 ABI 的静态库。
 
 ## 自举验收与种子更新
 

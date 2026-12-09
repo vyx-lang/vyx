@@ -101,6 +101,6 @@ if __name__ == "__main__":
     for key in ("compiler", "cmake", "ninja"):
         parser.add_argument("--" + key, required=True)
     args = parser.parse_args()
-    os.environ.update(VYX_CMAKE=args.cmake, VYX_NINJA=args.ninja, VYX_PYTHON=sys.executable)
+    os.environ.update(VYX_CMAKE=args.cmake, VYX_NINJA=args.ninja, VYX_PYTHON=str(Path(tempfile.gettempdir()) / "vyx-unavailable-python"))
     with tempfile.TemporaryDirectory(prefix="vyx project with spaces ") as folder:
         verify(args.compiler, Path(folder))

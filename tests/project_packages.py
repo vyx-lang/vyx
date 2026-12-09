@@ -137,7 +137,7 @@ args = ["exec"]
     write("Vyx.toml", config)
     (root / "Vyx.lock").write_text("format = 999\n")
     assert "out of date" in run("metadata", "--locked", status=1)
-    write("local/Vyx.toml", '[project]\nname="util"\n[dependencies]\nback={path=".."}\n[targets.util]\nsources=["util.vyx"]')
+    write("local/Vyx.toml", '[project]\nname="util"\nversion="2.0.0"\n[dependencies]\nback={path=".."}\n[targets.util]\nsources=["util.vyx"]')
     assert "cycle" in run("metadata", status=1)
 
 
@@ -146,6 +146,6 @@ if __name__ == "__main__":
     for option in ("compiler", "cmake", "ninja"):
         parser.add_argument("--" + option, required=True)
     args = parser.parse_args()
-    os.environ.update(VYX_CMAKE=args.cmake, VYX_NINJA=args.ninja, VYX_PYTHON=sys.executable)
+    os.environ.update(VYX_CMAKE=args.cmake, VYX_NINJA=args.ninja, VYX_PYTHON=str(Path(tempfile.gettempdir()) / "vyx-unavailable-python"))
     with tempfile.TemporaryDirectory(prefix="vyx packages ") as temp:
         verify(args.compiler, Path(temp))
