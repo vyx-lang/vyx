@@ -40,6 +40,17 @@ file(WRITE "${dir}/join.vyx" [[fn choose(x:i32)->i32 {
     if(flag==2){return 42;} return 37491;
 }]])
 foreach(level IN ITEMS 0 2)
+    execute_process(COMMAND "${COMPILER}" "${SOURCE}/mir_flow.vyx" "--mir-opt=${level}" --emit=mir
+        OUTPUT_VARIABLE flow COMMAND_ERROR_IS_FATAL ANY)
+    if((level EQUAL 0 AND NOT flow MATCHES "literal 37491") OR (level EQUAL 2 AND flow MATCHES "literal 37491"))
+        message(FATAL_ERROR "Incorrect conditional constant propagation in MIR at level ${level}: ${flow}")
+    endif()
+    execute_process(COMMAND "${COMPILER}" "${SOURCE}/mir_flow.vyx" "--mir-opt=${level}" --llvm-opt=0
+        --emit=exe -o "${dir}/flow.exe" COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${dir}/flow.exe" RESULT_VARIABLE flow_status OUTPUT_VARIABLE flow_text TIMEOUT 10)
+    if(NOT flow_status STREQUAL "42" OR NOT flow_text STREQUAL "BA")
+        message(FATAL_ERROR "MIR level ${level} changed observable behavior: ${flow_status}, ${flow_text}")
+    endif()
     execute_process(COMMAND "${COMPILER}" "${dir}/join.vyx" "--mir-opt=${level}" --llvm-opt=0
         --emit=lowered-mlir -o "${dir}/join-${level}.mlir" COMMAND_ERROR_IS_FATAL ANY)
     file(READ "${dir}/join-${level}.mlir" ir)

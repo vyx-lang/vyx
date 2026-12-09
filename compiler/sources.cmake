@@ -54,6 +54,7 @@ set(vyx_compiler_sources
     evaluation/loops.vyx
     frontend/parser.vyx
     codegen/intermediate.vyx
+    codegen/constant_propagation.vyx
     codegen/emitter.vyx
     ownership/ownership.vyx
     ownership/lifetimes.vyx
