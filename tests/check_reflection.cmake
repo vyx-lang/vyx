@@ -11,6 +11,9 @@ pub struct Counter {
 }
 impl Counter {
     @[reflect] pub fn add(&self, n: i32) -> i32 { return self.current + n; }
+    pub fn add(&self, yes: bool) -> i32 { return 0; }
+    @[reflect] pub fn read(&self, yes: bool) -> i32 { return self.current; }
+    @[reflect] pub fn read(&self, delta: i32) -> i32 { return self.current + delta; }
     @[api.inspect] pub fn sub(&self, n: i32) -> i32 { return self.current - n; }
     @[reflect] pub fn update(&mut self, n: i32) -> void { self.current = n; }
     @[reflect] private fn hidden(&self) -> i32 { return self.secret; }
@@ -26,13 +29,16 @@ fn choose(t: TypeInfo<Counter>, name: &str, c: &Counter) -> i32 {
 }
 fn main() -> i32 {
     var c = make(); let t = getType(c);
-    if (t.fieldCount() != 1 || t.methodCount() != 3) { return 1; }
+    if (t.fieldCount() != 1 || t.methodCount() != 5) { return 1; }
     if (t.findField("old") != t.findField("current") || t.findField("old") < 0) { return 2; }
     if (t.findField("secret") != -1 || t.findField("unregistered") != -1) { return 3; }
     if (t.findMethod("hidden") != -1) { return 4; }
     { let set = Type.of(Counter).method("update").bind(&mut c); set(21); }
     let r = t.field("old").borrow(&c); if (*r != 21) { return 5; }
     let direct = t.method("add").bind(&c); if (direct(0) != 21) { return 6; }
+    let by_flag: fn(bool) -> i32 = t.method("read").bind(&c);
+    let by_delta: fn(i32) -> i32 = t.method("read").bind(&c);
+    if (by_flag(true) != 21 || by_delta(2) != 23) { return 8; }
     if (subtraction() != t.findMethod("sub")) { return 7; }
     let sub: fn(i32) -> i32 = t.bind(subtraction(), &c);
     return choose(t, "add", &c) + sub(1);
@@ -70,3 +76,6 @@ fn main() -> i32 {
 ]])
 run("${COMPILER}" "${dir}/generic.vyx" --emit=exe -o "${dir}/generic${EXE}")
 check_program("${dir}/generic${EXE}")
+
+reject_reflection([[fn f(c: Counter) -> i32 { let g = getType(c).method("read").bind(&c); return g(0); }]] "ambiguous reflected method")
+reject_reflection([[fn f(c: Counter) -> i32 { let g: fn(u64) -> i32 = getType(c).method("read").bind(&c); return 0; }]] "no registered method matches")
