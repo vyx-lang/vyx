@@ -62,6 +62,12 @@ Vyx 原生符号在所有平台统一使用 Itanium 编码。自由函数编码�
 | `compiler/codegen/emitter.vyx` | 名称和类型检查、作用域、控制流、MLIR 发射 |
 | `compiler/driver/driver.vyx` | CLI、编译流程、LLVM 方言降低、LLVM IR 翻译和 Clang 调用 |
 | `compiler/driver/modules.vyx` | 模块声明索引、导入解析与接口读写 |
+| `compiler/frontend/tokens.vyx` | `vyxc.tokens` 按源字节识别词法入口，解析上下文位于 `frontend/parser.vyx` |
+| `compiler/types/identity.vyx` | `vyxc.types` 定义类型标识的取值范围、标量分类和引用判定 |
+| `compiler/driver/index.vyx` | `vyxc.modules` 按模块名和 token 区间查找编译单元，并将位置映射到源文件字节偏移 |
+| `compiler/ownership/flow.vyx` | `vyxc.flow` 保存分支、循环和异常清理边的局部所有权事实 |
+| `compiler/codegen/ir.vyx` | `vyxc.ir` 写入 MLIR 值、基本块及分支指令 |
+| `compiler/dci/binary.vyx` | `vyxc.dcib` 编码二进制契约标签和值 |
 | `compiler/support/vec.vyx` | 编译器私有的 i32 向量、稳定句柄表、扩容和只读视图检查 |
 | `runtime/memory.mlir` | 自举用原始存储、指针读写和字节数计算 |
 | `compiler/declarations/records.vyx`、`compiler/declarations/methods.vyx`、`compiler/traits/traits.vyx`、`compiler/generics/bounds.vyx` | 命名记录、方法解析、协议实现与泛型约束检查 |
