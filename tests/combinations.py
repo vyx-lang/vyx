@@ -24,7 +24,10 @@ fn unwrap_layer<T>(layer: Layer<T>) -> T {
 fn identity<T>(x: T) -> T { return x; }
 fn bundle<Ts...>(xs: Ts...) -> (Ts...) { return (xs...); }
 trait Measured { fn size(&self) -> i32; }
+derive(Clone, Eq, Hashable, Display)
 struct Label { text: String }
+derive(Clone, Eq, Hashable, Display)
+enum Stored<T> { Plain(T), Tagged(i32, T) }
 impl Measured for Label { fn size(&self) -> i32 { return str_len(&self.text); } }
 fn dynamic_size(x: &dyn Measured) -> i32 { return x.size(); }
 fn static_size<T>(x: T) -> i32 where T: Measured { return x.size(); }
@@ -124,6 +127,15 @@ def generate(seed, steps):
         value += tail
         observe("text", value)
         emit("let label = Label { text: text.clone() };")
+        variant = rng.choice(["Plain(label.clone())", f"Tagged({n}, label.clone())"])
+        emit(f"let stored = Stored::{variant};")
+        emit("let replica = stored.clone();")
+        check("!replica.eq(&stored)")
+        check("replica.hash() != stored.hash()")
+        expected = (f"Stored::Plain(Label {{text: {value}}})" if variant.startswith("Plain")
+                    else f"Stored::Tagged({n}, Label {{text: {value}}})")
+        emit("let rendered = replica.display();")
+        observe("rendered", expected)
         mutations.append((len(lines), "static_size(Wrap { item: label });", "does not implement"))
         dispatch = rng.choice(["dynamic_size(&label)", "static_size(label)"])
         check(f"{dispatch} != {len(value.encode())}")

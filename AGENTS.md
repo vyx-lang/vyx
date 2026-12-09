@@ -95,6 +95,8 @@ extern "C" {
 
 新增语言特性时，先验证具体类型的所有权和析构，再验证同一操作的泛型实例。每组实际调用的类型实参生成一个 MLIR 函数，递归调用和重复调用复用实例。实例函数体沿用普通函数的类型、移动、借用及析构检查。例如 `identity(n)` 复制 `i32`，而 `identity(owner)` 转移 `String`。自由函数、记录和方法支持类型参数。泛型函数体在实例化时检查。
 
+常量参数可用于记录、枚举、函数和方法。例如 `Block<T, const N: usize>` 的字段可写成 `[T; N + 1]`。函数调用可从数组实参推导单个未知长度；多个未知数需要其他形参、返回上下文或显式实参确定。`tests/const_parameters.vyx` 和 `tests/abi.cpp` 分别验收实例化与跨语言链接。
+
 ## 记录、方法与协议
 
 `struct Pair<T> { left: T, right: T }` 声明带命名字段的独立类型。构造表达式必须给出全部字段，字段按书写顺序求值，布局按声明顺序排列。空记录占一个字节。含拥有型字段的记录支持部分移动，作用域结束时释放剩余字段。
@@ -124,6 +126,10 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 底层改动须用普通 Vyx 客户代码验证。`tests/container_foundation.vyx` 用 `Vec<T>` 搬迁已初始化元素，用 `Dict<K, V>` 处理哈希碰撞、重建桶以及替换拥有型值。`tests/destructors.vyx` 按运行时计数检查提前返回、部分移动、覆盖、数组与堆对象的析构。原生执行应返回 42。
 
 `impl T` 中的 `fn drop(&mut self) -> void` 使记录按所有权移动。编译器先调用钩子，再按声明逆序清理字段；钩子负责释放字段以外由该类型管理的资源。使用裸存储的容器须维护容量和已初始化区间。`ptr_offset` 以元素为单位寻址，`ptr_read` 从已初始化位置移出，`ptr_write` 初始化空位。这三项操作的边界、对齐和槽位状态由容器实现保证。
+
+`derive(Clone, Eq, Hashable)` 写在类型声明前。可派生的协议还包括 `Copy`、`Ord`、`Debug` 和 `Display`。派生方法使用同一套 trait 调用和 `where` 检查，按具体泛型实例判定字段资格，枚举操作只访问活动载荷。重载解析结合接收者、实参类型及约束；记录可用 `add`、`eq`、`index` 等方法定义运算符。`tests/derive.vyx` 和 `tests/overloads.vyx` 覆盖这些组合。
+
+顶层及类内的 `static let`、`static var` 具有静态存储期；泛型类的每个具体实例持有独立的静态成员。静态拥有者在替换时清理旧值，程序退出时按初始化逆序清理剩余值。`tests/statics.vyx` 通过析构输出检查顺序。`tests/temporary_drops.vyx` 检查方法临时接收者在完整表达式结束时的清理，`tests/branch_views.vyx` 检查控制流汇合时各字段的借用来源。
 
 ## 构建和验证
 
