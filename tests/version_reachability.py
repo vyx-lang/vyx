@@ -1,8 +1,33 @@
 """Exercise field projections and demand-driven lowering of versioned source modules."""
 import argparse
+from itertools import product
 import subprocess
 import tempfile
 from pathlib import Path
+
+
+def check_version_combinations(client, provider, executable, compile_source):
+    provider.write_text('''@[version("2.0.0")] module Samples;
+pub struct Sample { @[reflect] @[migrate("1.0.0","2.0.0","old")] pub value: i32 }
+pub fn adjust(n: i32) -> i32 { return n + 1; }
+@[variant("fast")] pub fn adjust(n: i32) -> i32 { return n + 10; }
+''', encoding="utf8")
+    checks = []
+    for case, (field, reflected, selector, aliased) in enumerate(
+            product(("old", "value"), (False, True), ("default", "fast"), (False, True)), 1):
+        suffix = '@2.0.0["fast"]' if selector == "fast" else "@2.0.0"
+        callee = selector + "_adjust" if aliased else "Samples.adjust" + suffix
+        lookup = f'getType(item).field("{field}").borrow(&item)' if reflected else f"&item.{field}"
+        expected = case + (10 if selector == "fast" else 1)
+        checks.append(f'{{ let item = Sample {{ {field}: {case} }}; let r = {lookup}; '
+                      f'if ({callee}(*r) != {expected}) {{ return {case}; }} }}')
+    imports = ('use Samples; use default_adjust = Samples.adjust@2.0.0; '
+               'use fast_adjust = Samples.adjust@2.0.0["fast"];')
+    client.write_text(imports + "\nfn main() -> i32 {\n" + "\n".join(checks)
+                      + "\nreturn 42; }", encoding="utf8")
+    compile_source(client, "--module-source", provider, "--emit=exe", "-o", executable)
+    observed = subprocess.run([executable]).returncode
+    assert observed == 42, f"version/field/reflection combination {observed} failed"
 
 
 def main():
@@ -115,6 +140,7 @@ fn main() -> i32 { return 42; }
         for root_attr in ("pub ", "@[retain] ", "@[reflect] "):
             client.write_text(program.replace("fn plugin", root_attr + "fn plugin"), encoding="utf8")
             compile_source(client, "--emit=exe", "-o", exe, error="vyx_missing_optional_library")
+        check_version_combinations(client, current, exe, compile_source)
 
 
 if __name__ == "__main__":
