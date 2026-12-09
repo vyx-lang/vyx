@@ -5004,7 +5004,7 @@ def symbol_json(
         return_type = sym.ret.get("type")
         if not isinstance(return_type, dict):
             raise AdapterContractError(f"{sym.name}: return has no normalized type")
-        if return_type.get("name") != "void":
+        if return_type.get("name") != "void" or return_type.get("reference", "value") != "value":
             normalized_return = dict(sym.ret)
             normalized_return["ownership"] = return_ownership(
                 return_type, known_records, sym.name, sym.return_ownership

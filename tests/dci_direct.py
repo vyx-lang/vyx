@@ -1,4 +1,4 @@
-"""Cross-language linkage and independent verification of Vyx scalar DCIB bindings."""
+"""Cross-language linkage and independent verification of Vyx Direct DCIB bindings."""
 import argparse
 import os
 from pathlib import Path
@@ -68,6 +68,68 @@ def main():
         run(compiler, "ticks_client.vyx", "--module-source", "ticks.vyx", "--emit=obj", "-o", "ticks_client.o")
         run(args.clang, "ticks.cpp", "ticks_client.o", "-o", "ticks.exe")
         run(root / "ticks.exe", expected=42)
+        write("ptr.vyx", '''module Pointer;
+@[dci_export(symbol="update_word")] pub fn increment(p: *i32) -> *i32 {
+    *p = *p + 1; return p;
+}
+@[dci_export(symbol="echo_address")] pub fn address(p: rawptr) -> rawptr { return p; }
+''')
+        run(compiler, "ptr.vyx", "--emit=dcib", "-o", "ptr.dcib")
+        run(compiler, "dci", "validate", "--strict", "ptr.dcib")
+        run(compiler, "ptr.vyx", "--emit=obj", "-o", "ptr.o")
+        write("ptr_client.c", '''extern int *update_word(int *);
+extern void *echo_address(void *);
+int main(void) {
+    int n = 41;
+    return echo_address(0) == 0 && echo_address(&n) == &n && update_word(&n) == &n ? n : 1;
+}''')
+        run(args.clang, "ptr_client.c", "ptr.o", "-o", "ptr_client.exe")
+        run(root / "ptr_client.exe", expected=42)
+        run(compiler, "dci", "convert", "ptr.dcib", "--module", "ptrapi", "-o", "ptr_api.vyx")
+        run(compiler, "ptr_api.vyx", "--emit=vyi", "-o", "interfaces/ptr_api.vyi")
+        write("ptr.hpp", '''extern "C" int* increment(int* value) noexcept;
+extern "C" void* address(void* value) noexcept;
+/* dci-ownership
+{"increment(int*)":{"parameters":{"0":"borrow_mut"},"return":"borrow"},
+ "address(void*)":{"parameters":{"0":"borrow"},"return":"borrow"}}
+dci-ownership-end */''')
+        run(compiler, "dci", "adapter", "--language", "cpp", "ptr.hpp", "--toolchain", "clang",
+            "--compiler", args.clang, "--extractor", args.clang, "-o", "measured.dcib")
+        run(compiler, "dci", "convert", "measured.dcib", "--module", "ptrapi", "-o", "measured.vyx")
+        write("ptr_client.vyx", '''module PtrClient; use ptrapi;
+extern "C" { fn word() -> *i32; }
+fn main() -> i32 {
+    let p = word(); let q = increment(p);
+    if (q != p) { return 1; }
+    if (address(q as rawptr) != p as rawptr) { return 2; }
+    return *p;
+}''')
+        write("word.c", "static int value = 41; int *word(void) { return &value; }")
+        run(compiler, "ptr_client.vyx", "--interface", "interfaces/ptr_api.vyi", "--emit=obj", "-o", "peer.o")
+        run(args.clang, "word.c", "peer.o", "ptr.o", "-o", "peer.exe")
+        run(root / "peer.exe", expected=42)
+        write("ptr_impl.c", "int *increment(int *p) { ++*p; return p; } void *address(void *p) { return p; }")
+        run(compiler, "ptr_client.vyx", "--module-source", "measured.vyx", "--emit=obj", "-o", "peer.o")
+        run(args.clang, "word.c", "ptr_impl.c", "peer.o", "-o", "peer.exe")
+        run(root / "peer.exe", expected=42)
+        ptr_blob = (root / "ptr.dcib").read_bytes()
+        for key, bad_value in (("ownership", "move"), ("lowered_size", 1), ("pointee", "u32"),
+                               ("nullable", False), ("const_result", True)):
+            changed = dcib.decode(ptr_blob)
+            sym = next(s for s in changed["exports"]["symbols"] if s["name"] == "increment")
+            param = sym["params"][0]
+            if key == "lowered_size":
+                sym["abi"]["parameters"][0]["size"] = bad_value
+            elif key == "pointee":
+                param["type"]["pointee"]["name"] = bad_value
+            elif key == "const_result":
+                sym["return"]["type"]["pointee_const"] = bad_value
+            elif key == "nullable":
+                param["type"]["nullable"] = bad_value
+            else:
+                param[key] = bad_value
+            (root / "ptr.dcib").write_bytes(dcib.encode(changed))
+            run(compiler, "ptr_api.vyx", expected=1, diagnostic="DCI signature missing")
         original = (root / "api.vyx").read_text(encoding="utf8")
         write("api.vyx", original.replace("y: i32", "y: u32"))
         run(compiler, "api.vyx", expected=1, diagnostic="DCI signature missing")

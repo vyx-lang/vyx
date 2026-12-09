@@ -1,4 +1,4 @@
-"""Verified scalar Direct bindings for the self-hosted Vyx frontend."""
+"""Verified scalar and primitive-pointer Direct bindings for the Vyx frontend."""
 import json
 import os
 import re
@@ -36,16 +36,28 @@ def validate(doc):
         raise ValueError("\n".join(errors))
 
 
-def scalar(value):
+def direct_type(value, *, result=False):
     ty = value["type"]
-    if (ty.get("kind") != "primitive" or ty.get("reference", "value") != "value"
-            or ty["name"] not in SCALARS or value["ownership"] != "copy"
-            or ty.get("unsupported_reason")):
-        raise ValueError("unsupported DCI parameter or result")
-    return ty["name"]
+    if ty.get("kind") != "primitive" or ty.get("unsupported_reason"):
+        raise ValueError("unsupported DCI type")
+    name = ty["name"]
+    reference = ty.get("reference", "value")
+    ownership = value["ownership"]
+    if reference == "value" and name in SCALARS and ownership == "copy" and "pointee" not in ty:
+        return name
+    if reference != "pointer" or name not in SCALARS | {"void"} or ty.get("nullable") is not True:
+        raise ValueError("unsupported DCI pointer type")
+    target = ty.get("pointee")
+    if (not isinstance(target, dict) or target.get("kind") != "primitive" or target.get("name") != name
+            or target.get("reference", "value") != "value" or target.get("unsupported_reason") or "pointee" in target):
+        raise ValueError("unsupported DCI pointee")
+    allowed = {"copy", "borrow"} if result else {"copy", "borrow", "borrow_mut"}
+    if ownership not in allowed or (ty.get("pointee_const") and (result or ownership == "borrow_mut")):
+        raise ValueError("unsupported DCI pointer ownership or mutability")
+    return "rawptr" if name == "void" else "*" + name
 
 
-def direct_lowering(lowering, value, index=None):
+def direct_lowering(lowering, value, pointer_bytes, index=None):
     if not isinstance(lowering, dict):
         return False
     allowed = {"passing", "type", "size"}
@@ -58,12 +70,15 @@ def direct_lowering(lowering, value, index=None):
     if value is None:
         return lowering.get("passing") == "ignore"
     ty = value["type"]
-    size = 4 if ty["name"] in {"i32", "u32", "f32"} else 8
+    if ty.get("reference") == "pointer":
+        size = pointer_bytes
+    else:
+        size = 4 if ty["name"] in {"i32", "u32", "f32"} else 8
     return (lowering.get("passing") == "direct" and lowering.get("type", ty) == ty
             and lowering.get("size", size) == size)
 
 
-def direct_binding(symbol, conventions, root_flow):
+def direct_binding(symbol, conventions, root_flow, pointer_bytes):
     abi = symbol["abi"]
     flow = symbol.get("control_flow", {})
     if (symbol["kind"] != "function" or symbol.get("visibility") != "public"
@@ -79,14 +94,14 @@ def direct_binding(symbol, conventions, root_flow):
         return None
     params = symbol["params"]
     lowered = abi.get("parameters", [])
-    if len(lowered) != len(params) or any(not direct_lowering(a, v, i) for i, (a, v) in enumerate(zip(lowered, params))):
+    if len(lowered) != len(params) or any(not direct_lowering(a, v, pointer_bytes, i) for i, (a, v) in enumerate(zip(lowered, params))):
         return None
     result = symbol["return"]
-    if not direct_lowering(abi.get("return"), result):
+    if not direct_lowering(abi.get("return"), result, pointer_bytes):
         return None
     try:
-        key = ":".join([name] + [scalar(p) for p in params])
-        return key + "->" + (scalar(result) if result else "void"), link
+        key = ":".join([name] + [direct_type(p) for p in params])
+        return key + "->" + (direct_type(result, result=True) if result else "void"), link
     except ValueError:
         return None
 
@@ -120,7 +135,7 @@ def import_contract(target, source, contract, output, destination=None):
         conventions.add("aapcs64")
     rows = {}
     for symbol in doc["exports"]["symbols"]:
-        binding = direct_binding(symbol, conventions, doc["control_flow"])
+        binding = direct_binding(symbol, conventions, doc["control_flow"], target["pointer_width"] // 8)
         if binding:
             key, link = binding
             if key in rows:
