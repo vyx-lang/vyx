@@ -42,6 +42,13 @@ def main():
         contract = root / "math.dcib"
         blob = contract.read_bytes()
         doc = dcib.decode(blob)
+        # Contract export must measure the selected target even on a different host.
+        cross = dict(env, VYX_TARGET_TRIPLE="aarch64-unknown-linux-gnu",
+                     VYX_TARGET_LAYOUT="64,8,1,2,4,8,4,8,0")
+        subprocess.run([compiler, "provider.vyx", "--emit=dcib", "-o", "cross.dcib"],
+                       cwd=root, env=cross, check=True)
+        target = dcib.decode((root / "cross.dcib").read_bytes())["target"]
+        assert (target["triple"], target["pointer_width"]) == ("aarch64-unknown-linux-gnu", 64), target
         assert [s["link_name"] for s in doc["exports"]["symbols"]] == ["native_sum"]
         run(compiler, "dci", "validate", "--strict", "math.dcib")
         run(sys.executable, SDK / "dci.py", "convert", "math.dcib", "--module", "foreign",
