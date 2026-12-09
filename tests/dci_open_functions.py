@@ -23,6 +23,7 @@ def verify(args, root):
     write("provider.vyx", """module interface_api;
 @[dci_open("math.twice")] pub fn twice<T>(x:T)->T;
 @[dci_open("math.Pair")] pub struct Pair<T> { pub first:T, pub second:T, pub extra:i64, pub last:i64 }
+@[dci_open("math.Boxed")] pub struct Boxed<T> { pub value:T }
 @[dci_open("math.Pair.sum")] pub fn total<T>(pair:&Pair<T>)->T;
 @[dci_open("math.Pair.set")] pub fn update<T>(pair:&mut Pair<T>, next:T)->void;
 @[dci_open("math.same")] pub fn identity<T>(value:T)->T;
@@ -33,6 +34,8 @@ fn relay<T>(x:T)->T { return twice(x); }
 fn main()->i32 {
     if (twice::<i64>(3) != 6) { return 1; }
     var pair: Pair<i32> = identity(make(relay::<i32>(10), 0));
+    let boxed = identity(Boxed<Pair<i32>> { value: pair });
+    if (boxed.value.first != 20) { return 2; }
     update::<i32>(&mut pair, twice::<i32>(11));
     return total::<i32>(&pair);
 }""")
@@ -41,12 +44,13 @@ fn main()->i32 {
     run(*client, "--emit=dci-requests", "-o", "requests")
     rows = (root / "requests").read_text().splitlines()
     calls = [row.split("\t") for row in rows if row.startswith("math.twice\t")]
-    assert len(rows) == 7 and {cols[2] for cols in calls} == {"i32", "i64"}, rows
-    assert sum(row.startswith("@layout\t") for row in rows) == 1, rows
+    assert len(rows) == 9 and {cols[2] for cols in calls} == {"i32", "i64"}, rows
+    assert sum(row.startswith("@layout\t") for row in rows) == 2, rows
     run(*client, "--emit=obj", "-o", "client.o")
     command = [compiler, "dci", "close-functions", "--requests", "requests", "--requests", "requests"]
     triple = run(args.clang, "-dumpmachine").stdout.strip()
     header = """namespace math {
+template<class T> struct Boxed { T value; };
 template<class T> T twice(T x) { return x+x; }
 template<class T> struct Pair { T first, second; __INT64_TYPE__ extra, last;
     T sum() const { return first + second; }
@@ -67,6 +71,7 @@ template<class T> T same(T value) { return value; }
     run(*cpp, expected=1)
     if args.rustc:
         write("provider.rs", """pub mod math {
+#[repr(C)] #[derive(Copy,Clone)] pub struct Boxed<T> { pub value:T }
 pub fn twice<T: Copy+std::ops::Add<Output=T>>(x:T)->T { x+x }
 #[repr(C)] #[derive(Copy, Clone)] pub struct Pair<T> { pub first:T, pub second:T, pub extra:i64, pub last:i64 }
 impl<T: Copy+std::ops::Add<Output=T>> Pair<T> {

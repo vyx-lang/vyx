@@ -1,4 +1,5 @@
 """Close the concrete functions and record layouts requested by Vyx."""
+from graphlib import TopologicalSorter
 import re
 import subprocess
 import tempfile
@@ -39,11 +40,16 @@ class Layout:
     def parse(cls, columns):
         _, key, path, args, size, align, fields = columns
         args = tuple(args.split(","))
-        fields = tuple(tuple(f.split(":")) for f in fields.split(",") if f)
+        parsed = []
+        for entry in fields.split(",") if fields else ():
+            name, _, remainder = entry.partition(":")
+            spelling, _, offset = remainder.rpartition(":")
+            parsed.append((name, spelling, offset))
+        fields = tuple(parsed)
         if (not re.fullmatch(r"[A-Za-z0-9_]+", key) or not valid_path(path)
-                or not all(map(scalar, args)) or not size.isdecimal() or not align.isdecimal()
-                or any(len(f) != 3 or not IDENT.fullmatch(f[0]) or not scalar(f[1]) or not f[2].isascii()
-                       or not f[2].isdecimal() for f in fields)):
+                or not all(scalar(t) or record_value(t) for t in args) or not size.isdecimal() or not align.isdecimal()
+                or any(not IDENT.fullmatch(name) or not (scalar(ty) or record_value(ty))
+                       or not offset.isascii() or not offset.isdecimal() for name, ty, offset in fields)):
             raise ValueError("invalid open DCI record request")
         return cls(key, path, args, int(size), int(align), fields)
 
@@ -51,15 +57,15 @@ class Layout:
     def alias(self):
         return "VyxRecord_" + self.key
 
-    def cpp(self):
+    def cpp(self, layouts):
         record = self.alias
-        instance = self.path.replace(".", "::") + "<" + ", ".join(CPP_TYPES[t] for t in self.args) + ">"
+        instance = self.path.replace(".", "::") + "<" + ", ".join(value_type(t, layouts, cpp=True) for t in self.args) + ">"
         lines = [f"using {record} = ::{instance};",
                  f"static_assert(__is_standard_layout({record}) && __is_trivially_copyable({record}));",
                  f"static_assert(sizeof({record}) == {self.size} && alignof({record}) == {self.alignment});"]
         for name, ty, offset in self.fields:
             lines += [f"static_assert(__builtin_offsetof({record}, {name}) == {offset});",
-                      f"static_assert(__is_same(decltype({record}::{name}), {CPP_TYPES[ty]}));"]
+                      f"static_assert(__is_same(decltype({record}::{name}), {value_type(ty, layouts, cpp=True)}));"]
         if self.fields:
             names = ", ".join("v" + str(i) for i in range(len(self.fields)))
             lines.append(f"static void check_{record}({record}& x) {{ auto& [{names}] = x; }}")
@@ -67,10 +73,10 @@ class Layout:
             lines.append(f"static_assert(__is_empty({record}));")
         return "\n".join(lines) + "\n"
 
-    def rust(self):
+    def rust(self, layouts):
         record = self.alias
         path = "producer::" + self.path.replace(".", "::")
-        lines = [f"type {record} = {path}<{', '.join(self.args)}>;",
+        lines = [f"type {record} = {path}<{', '.join(value_type(t, layouts, cpp=False) for t in self.args)}>;",
                  f"const _: () = assert!(core::mem::size_of::<{record}>() == {self.size});",
                  f"const _: () = assert!(core::mem::align_of::<{record}>() == {self.alignment});"]
         for name, _, offset in self.fields:
@@ -80,7 +86,7 @@ class Layout:
                   f"    let {path} {{ {pattern} }} = *x;", "    fn copyable<T: Copy>() {}",
                   f"    copyable::<{record}>();"]
         for name, ty, _ in self.fields:
-            lines.append(f"    let _: *const {ty} = &raw const x.{name};")
+            lines.append(f"    let _: *const {value_type(ty, layouts, cpp=False)} = &raw const x.{name};")
         return "\n".join([*lines, "}"]) + "\n"
 
 
@@ -120,7 +126,15 @@ def read_requests(files):
                 raise ValueError(f"{path}:{number}: malformed DCI request")
             if table.setdefault(key, item) != item:
                 raise ValueError(f"conflicting open DCI bindings for {key}")
-    return [requests[key] for key in sorted(requests)], dict(sorted(layouts.items()))
+    graph = TopologicalSorter()
+    for key, layout in sorted(layouts.items()):
+        types = (*layout.args, *(field[1] for field in layout.fields))
+        dependencies = [t[4:] for t in types if record_value(t)]
+        for dependency in dependencies:
+            if dependency not in layouts:
+                raise ValueError(f"missing layout for {dependency} required by {key}")
+        graph.add(key, *dependencies)
+    return [requests[key] for key in sorted(requests)], {key: layouts[key] for key in graph.static_order()}
 
 
 def value_type(ty, layouts, *, cpp):
@@ -221,7 +235,7 @@ def materialize(args):
         artifact = work / "artifact"
         if args.lang == "cpp":
             source = work / "bridge.cpp"
-            source.write_text("".join(l.cpp() for l in layouts.values()) + "".join(cpp_wrapper(r, layouts) for r in requests), encoding="utf8")
+            source.write_text("".join(l.cpp(layouts) for l in layouts.values()) + "".join(cpp_wrapper(r, layouts) for r in requests), encoding="utf8")
             command = [args.compiler, "-std=c++20", "--target=" + args.target,
                        *args.compiler_arg, "-include", str(provider), "-c", str(source), "-o", str(artifact)]
         else:
@@ -230,7 +244,7 @@ def materialize(args):
             subprocess.run([*compiler, "--crate-name", "vyx_dci_producer", "--crate-type=rlib",
                             str(provider), "-o", str(lib)], check=True)
             source = work / "bridge.rs"
-            source.write_text("".join(l.rust() for l in layouts.values()) + "".join(rust_wrapper(r, layouts) for r in requests), encoding="utf8")
+            source.write_text("".join(l.rust(layouts) for l in layouts.values()) + "".join(rust_wrapper(r, layouts) for r in requests), encoding="utf8")
             command = [*compiler, "--crate-name", "vyx_dci_bridge", "--crate-type=staticlib",
                        "--print=native-static-libs", "--extern", "producer=" + str(lib), str(source), "-o", str(artifact)]
         subprocess.run(command, check=True)

@@ -371,7 +371,7 @@ Direct 的按值记录使用全部字段公开、无析构钩子的具体记录�
 
 开放泛型自由函数可以声明为 `@[dci_open("math.twice")] pub fn twice<T>(x: T) -> T;`。用 `vyxc client.vyx --interface math.vyi --emit=dci-requests -o calls.tsv` 从消费端导出实际单态实例，再用 `vyxc dci close-functions --requests calls.tsv --lang cpp --provider math.hpp --compiler clang++ --target TRIPLE -o math.o` 生成可链接对象。`--requests` 可重复，符号相同的实例合并。Rust 使用 `--lang rust --compiler rustc`，输出静态库，链接时加入 rustc 报告的 native-static-libs。当前这条路径支持 i32、u32、i64、u64、f32、f64 以及 void 返回值；生产编译器检查实例的完整函数签名和约束。验收见 `tests/dci_open_functions.py`。
 
-同一属性也可写在泛型记录上。例如 `@[dci_open("math.Pair")] pub struct Pair<T> { pub first:T, pub second:T }`。调用 `@[dci_open("math.Pair.sum")] pub fn total<T>(p:&Pair<T>)->T;` 时，生产端按接收者实例定位 `sum` 方法。独占借用匹配可变方法。每个闭合记录的请求携带类型实参、大小、对齐、字段名、类型及偏移。生产编译器验证这些事实、字段集合和可复制性后生成方法入口。借用记录按地址传递。按值传参与返回时，Vyx 为闭合函数生成保持 Vyx 调用约定的入口，生产端桥接函数通过独立的记录存储读入或写回。已验证的记录也可作为开放函数的类型实参。记录的字段与其自身类型参数目前支持上文标量。
+同一属性也可写在泛型记录上。例如 `@[dci_open("math.Pair")] pub struct Pair<T> { pub first:T, pub second:T }`。调用 `@[dci_open("math.Pair.sum")] pub fn total<T>(p:&Pair<T>)->T;` 时，生产端按接收者实例定位 `sum` 方法。独占借用匹配可变方法。每个闭合记录的请求携带类型实参、大小、对齐、字段名、类型及偏移。生产编译器验证这些事实、字段集合和可复制性后生成方法入口。借用记录按地址传递。按值传参与返回时，Vyx 为闭合函数生成保持 Vyx 调用约定的入口，生产端桥接函数通过独立的记录存储读入或写回。已验证的记录也可作为开放函数的类型实参。记录的字段和类型实参均可嵌套其他已登记的开放记录。闭合工具按依赖顺序验证各层布局，再生成 C++ 或 Rust 入口。
 
 Zig 生产端可在生成契约时使用 `--resource acquire=recycle` 声明分配函数与消费指针的释放函数。转换后的 Vyx 工厂返回可移动的拥有者；生产端允许空指针时返回 `Option<Owned_recycle>`。析构运行契约指定的释放入口。`ptr_is_null(p)` 可检查类型指针或 `rawptr`。用 `tests/dci_multilanguage.py` 验收 Zig 页面分配器的成功、空返回与释放次数。
 
