@@ -267,6 +267,12 @@ if(BUILD_TESTING)
             add_test(NAME language.dci_records COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_records.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
             set_tests_properties(language.dci_records PROPERTIES FIXTURES_REQUIRED bootstrapped)
+            add_test(NAME language.dci_packed_records COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_packed_records.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+            set_tests_properties(language.dci_packed_records PROPERTIES FIXTURES_REQUIRED bootstrapped)
+            add_test(NAME language.dci_native_values COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_native_values.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+            set_tests_properties(language.dci_native_values PROPERTIES FIXTURES_REQUIRED bootstrapped)
         endif()
         add_test(NAME language.effects COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/effect_schemas.py" --compiler "${stage2}")

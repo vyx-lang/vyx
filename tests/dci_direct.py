@@ -159,14 +159,21 @@ fn main() -> i32 { if (small_sum(-111, 254, -32000, 65000) == 33143) { return 42
     *p = *p + 1; return p;
 }
 @[dci_export(symbol="echo_address")] pub fn address(p: rawptr) -> rawptr { return p; }
+@[dci_export(symbol="deep_word")] pub fn deep(p: ***i32) -> **i32 { return *p; }
+@[dci_export(symbol="opaque_slot")] pub fn slot(p: *rawptr) -> *rawptr { return p; }
 ''')
         run(compiler, "ptr.vyx", "--emit=dcib", "-o", "ptr.dcib")
         run(compiler, "dci", "validate", "--strict", "ptr.dcib")
         run(compiler, "ptr.vyx", "--emit=obj", "-o", "ptr.o")
         write("ptr_client.c", '''extern int *update_word(int *);
 extern void *echo_address(void *);
+extern int **deep_word(int ***);
+extern void **opaque_slot(void **);
 int main(void) {
     int n = 41;
+    int *p = &n, **pp = &p;
+    void *v = p;
+    if (deep_word(&pp) != pp || *opaque_slot(&v) != p) return 3;
     return echo_address(0) == 0 && echo_address(&n) == &n && update_word(&n) == &n ? n : 1;
 }''')
         run(args.clang, "ptr_client.c", "ptr.o", "-o", "ptr_client.exe")
@@ -175,9 +182,13 @@ int main(void) {
         run(compiler, "ptr_api.vyx", "--emit=vyi", "-o", "interfaces/ptr_api.vyi")
         write("ptr.hpp", '''extern "C" int* increment(int* value) noexcept;
 extern "C" void* address(void* value) noexcept;
+extern "C" int** deep(int*** value) noexcept;
+extern "C" void** slot(void** value) noexcept;
 /* dci-ownership
 {"increment(int*)":{"parameters":{"0":"borrow_mut"},"return":"borrow"},
- "address(void*)":{"parameters":{"0":"borrow"},"return":"borrow"}}
+ "address(void*)":{"parameters":{"0":"borrow"},"return":"borrow"},
+ "deep(int***)":{"parameters":{"0":"borrow"},"return":"borrow"},
+ "slot(void**)":{"parameters":{"0":"borrow"},"return":"borrow"}}
 dci-ownership-end */''')
         run(compiler, "dci", "adapter", "--language", "cpp", "ptr.hpp", "--toolchain", "clang",
             "--compiler", args.clang, "--target", triple, "--extractor", args.clang, "-o", "measured.dcib")
@@ -186,6 +197,10 @@ dci-ownership-end */''')
 extern "C" { fn word() -> *i32; }
 fn main() -> i32 {
     let p = word(); let q = increment(p);
+    let pp = ptr_from_ref(&p);
+    if (deep(ptr_from_ref(&pp)) != pp) { return 3; }
+    let opaque = p as rawptr; let vp = ptr_from_ref(&opaque);
+    if (slot(vp) != vp) { return 4; }
     if (q != p) { return 1; }
     if (address(q as rawptr) != p as rawptr) { return 2; }
     return *p;
@@ -194,7 +209,8 @@ fn main() -> i32 {
         run(compiler, "ptr_client.vyx", "--interface", "interfaces/ptr_api.vyi", "--emit=obj", "-o", "peer.o")
         run(args.clang, "word.c", "peer.o", "ptr.o", "-o", "peer.exe")
         run(root / "peer.exe", expected=42)
-        write("ptr_impl.c", "int *increment(int *p) { ++*p; return p; } void *address(void *p) { return p; }")
+        write("ptr_impl.c", "int *increment(int *p) { ++*p; return p; } void *address(void *p) { return p; }"
+              "int **deep(int ***p) { return *p; } void **slot(void **p) { return p; }")
         run(compiler, "ptr_client.vyx", "--module-source", "measured.vyx", "--emit=obj", "-o", "peer.o")
         run(args.clang, "word.c", "ptr_impl.c", "peer.o", "-o", "peer.exe")
         run(root / "peer.exe", expected=42)

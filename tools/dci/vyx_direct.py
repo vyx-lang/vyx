@@ -58,16 +58,23 @@ def direct_type(value, *, result=False):
     ownership = value["ownership"]
     if reference == "value" and name in SCALARS and ownership == "copy" and "pointee" not in ty:
         return name
-    if reference != "pointer" or name not in SCALARS | {"void"} or ty.get("nullable") is not True:
+    if reference != "pointer" or name not in SCALARS | {"void"}:
         raise ValueError("unsupported DCI pointer type")
-    target = ty.get("pointee")
-    if (not isinstance(target, dict) or target.get("kind") != "primitive" or target.get("name") != name
-            or target.get("reference", "value") != "value" or target.get("unsupported_reason") or "pointee" in target):
-        raise ValueError("unsupported DCI pointee")
     allowed = {"copy", "borrow"} if result else {"copy", "borrow", "borrow_mut"}
     if ownership not in allowed or (ty.get("pointee_const") and (result or ownership == "borrow_mut")):
         raise ValueError("unsupported DCI pointer ownership or mutability")
-    return "rawptr" if name == "void" else "*" + name
+    depth = 0
+    while ty.get("reference", "value") == "pointer":
+        if ty.get("nullable") is not True or (depth and (ty.get("pointer_const") or ty.get("pointee_const"))):
+            raise ValueError("unsupported DCI pointer qualifications")
+        ty = ty.get("pointee")
+        if (not isinstance(ty, dict) or ty.get("kind") != "primitive" or ty.get("name") != name
+                or ty.get("unsupported_reason")):
+            raise ValueError("unsupported DCI pointee")
+        depth += 1
+    if ty.get("reference", "value") != "value" or "pointee" in ty:
+        raise ValueError("unsupported DCI pointee")
+    return "*" * (depth - 1) + "rawptr" if name == "void" else "*" * depth + name
 
 
 def direct_lowering(lowering, value, pointer_bytes, index=None):
@@ -183,8 +190,14 @@ def import_contract(target, source, contract, output, destination=None, *, clang
     else:
         from converter import consumer_exports
     exports = consumer_exports(doc)
+    if exports.get("native_value_bindings") and doc["control_flow"].get("default_boundary") == "shared_abi":
+        if unwind_abi != doc["control_flow"]["propagation"]["abi"]:
+            raise ValueError("native value contract requires matching shared unwind ABI")
+    rows.update(exports.get("native_value_bindings", {}))
     layouts = {layout["type_name"]: layout for layout in exports["layouts"]}
     for symbol in exports["symbols"]:
+        if "abi" not in symbol and "native_value_bindings" in exports:
+            continue
         binding = direct_binding(symbol, conventions, doc["control_flow"], target["pointer_width"] // 8, clang, layouts, unwind_abi)
         if binding:
             key, link = binding

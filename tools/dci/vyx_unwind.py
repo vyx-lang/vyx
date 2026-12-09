@@ -29,11 +29,17 @@ def named_slots(line):
 
 
 def lower_function(lines, windows, personality):
+    header = lines[0].removesuffix("{").rstrip()
+    comdat = re.search(r"\scomdat(?:\([^)]*\))?", header)
+    if comdat:
+        header = header[:comdat.start()] + " uwtable" + header[comdat.start():]
+    else:
+        header += " uwtable"
     if not any(CHECK in line for line in lines):
         # Windows frames without handlers can still need unwind tables.
-        lines[0] = lines[0].removesuffix("{") + "uwtable {"
+        lines[0] = header + " {"
         return lines
-    head = named_slots(lines[0]).removesuffix("{") + f"uwtable personality ptr @{personality} {{"
+    head = named_slots(header) + f" personality ptr @{personality} {{"
     blocks = {}
     args = [int(n) for n in re.findall(r'%(\d+)\b', lines[0])]
     label = "vyx.slot." + str(max(args, default=-1) + 1)

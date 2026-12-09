@@ -3928,6 +3928,11 @@ def itanium_aggregate_lowering(
     if signature is None:
         raise AdapterContractError(reason)
     if not signature.get("trivially_copyable"):
+        if position == "return" and signature.get("ret_sret"):
+            return {"type": None, "size": record.size, "alignment": record.alignment, "passing": "sret"}
+        if (position == "parameter" and _aggregate_lowered_to_bare_pointer(signature)
+                and not signature.get("byval") and not signature.get("inalloca")):
+            return {"type": None, "size": record.size, "alignment": record.alignment, "passing": "indirect"}
         raise AdapterContractError(reason)
     size = record.size
     base: dict[str, Any] = {

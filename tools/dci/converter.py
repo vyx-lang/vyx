@@ -109,6 +109,12 @@ def write_definition(path, source, force=False):
 def consumer_exports(document):
     """Give producer-qualified Rust and Zig records distinct Vyx identifiers."""
     exports = document["exports"]
+    if document["source"]["language"] == "cpp":
+        if __package__:
+            from .vyx_native_values import bind
+        else:
+            from vyx_native_values import bind
+        return bind(document)
     if document["source"]["language"] not in {"rust", "zig"}:
         return exports
     qualified = {}
@@ -222,12 +228,16 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
         if by_owner[name] or name in VYX_RESERVED:
             continue
         try:
-            shape = source_shape({"kind": "class", "name": name}, layouts)
+            shape = source_shape({"kind": "class", "name": name}, layouts, width=document["target"]["pointer_width"])
         except ValueError:
             continue
         if any(field in VYX_RESERVED for field, _ in shape.fields):
             continue
         fields = ", ".join("pub " + f["name"] + ": " + type_shape(f["type"]) for f in layout["fields"])
+        if shape.pack:
+            out.append(f"@[packed({shape.pack})]")
+        if shape.minimum_alignment > 1:
+            out.append(f"@[align({shape.minimum_alignment})]")
         out.append(f"pub struct {name} {{ {fields} }}")
         records.add(name)
     out.append(f'@[dci_import("{contract}")]')
