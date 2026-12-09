@@ -24,6 +24,7 @@ set(vyx_compiler_sources
     types/casts.vyx
     evaluation/constant_values.vyx
     evaluation/comptime.vyx
+    evaluation/comptime_iteration.vyx
     evaluation/constants.vyx
     generics/dimensions.vyx
     types/arrays.vyx
