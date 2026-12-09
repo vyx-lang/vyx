@@ -218,7 +218,7 @@ def generate(seed, steps):
     return positive, "\n".join(lines), diagnostic
 
 
-def run_case(folder, compiler, positive, negative, diagnostic, timeout):
+def run_case(folder, compiler, positive, negative, diagnostic, timeout, compiler_args):
     exe = folder / ("client.exe" if os.name == "nt" else "client")
     source = folder / "client.vyx"
     invalid = folder / "invalid.vyx"
@@ -227,9 +227,9 @@ def run_case(folder, compiler, positive, negative, diagnostic, timeout):
     if compiler is None:
         return
     commands = [
-        ([compiler, source, "--emit=exe", "-o", exe], "compile"),
+        ([compiler, source, *compiler_args, "--emit=exe", "-o", exe], "compile"),
         ([exe], "run"),
-        ([compiler, invalid, "--emit=mlir", "-o", folder / "invalid.mlir"], "reject"),
+        ([compiler, invalid, *compiler_args, "--emit=mlir", "-o", folder / "invalid.mlir"], "reject"),
     ]
     for cmd, phase in commands:
         result = subprocess.run(cmd, cwd=folder, capture_output=True, timeout=timeout)
@@ -253,12 +253,16 @@ def main():
     parser.add_argument("--cases", type=int, default=8, help="number of consecutive seeds")
     parser.add_argument("--steps", type=int, default=12, help="container operations per seed")
     parser.add_argument("--timeout", type=int, default=60, help="seconds per subprocess")
+    parser.add_argument("--mir-opt", type=int, choices=range(4))
+    parser.add_argument("--llvm-opt", type=int, choices=range(4))
     parser.add_argument("--out", type=Path, default=Path("combination-results"),
                         help="parent for failure artifacts and generate-only output")
     args = parser.parse_args()
     if min(args.cases, args.steps, args.timeout) < 1:
         parser.error("cases, steps and timeout must be positive")
     compiler = args.compiler.resolve() if args.compiler else None
+    compiler_args = [f"--{name}={value}" for name, value in
+                     (("mir-opt", args.mir_opt), ("llvm-opt", args.llvm_opt)) if value is not None]
     if compiler and not compiler.is_file():
         parser.error(f"compiler missing: {compiler}")
     first = args.seed if args.seed is not None else secrets.randbits(63)
@@ -270,18 +274,19 @@ def main():
             positive, negative, diagnostic = generate(seed, args.steps)
             error = None
             try:
-                run_case(folder, compiler, positive, negative, diagnostic, args.timeout)
+                run_case(folder, compiler, positive, negative, diagnostic, args.timeout, compiler_args)
             except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
                 error = str(exc)
             if args.generate_only or error is not None:
                 dest = Path(tempfile.mkdtemp(prefix=f"seed-{seed}-", dir=args.out))
                 shutil.copytree(folder, dest, dirs_exist_ok=True)
                 meta = dict(seed=seed, steps=args.steps, compiler=str(compiler) if compiler else None, error=error,
-                            expected_stdout="K", expected_exit=0, expected_diagnostic=diagnostic)
+                            compiler_args=compiler_args, expected_stdout="K", expected_exit=0, expected_diagnostic=diagnostic)
                 (dest / "case.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
                 print(dest.resolve(), flush=True)
             if error is not None:
-                parser.exit(1, f"{error}\nReplay with --seed {seed} --cases 1 --steps {args.steps}\n")
+                replay = [f"--seed {seed}", "--cases 1", f"--steps {args.steps}", f"--timeout {args.timeout}", *compiler_args]
+                parser.exit(1, f"{error}\nReplay with {' '.join(replay)}\n")
     print(f"{'Generated' if args.generate_only else 'Passed'} {args.cases} program pairs.")
 
 

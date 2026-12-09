@@ -50,7 +50,32 @@ file(WRITE "${dir}/join.vyx" [[fn choose(x:i32)->i32 {
     var flag=1; if(x>0){flag=2;}else{flag=2;}
     if(flag==2){return 42;} return 37491;
 }]])
+file(WRITE "${dir}/empty-arms.vyx" [[extern "C" { fn putchar(c:i32)->i32; }
+fn spin()->void { for (;;) {} }
+fn main()->i32 { if(putchar(65)==0){}else{} return 42; }
+]])
 foreach(level IN ITEMS 0 2)
+    execute_process(COMMAND "${COMPILER}" "${dir}/empty-arms.vyx" "--mir-opt=${level}" --emit=mir
+        OUTPUT_VARIABLE arms COMMAND_ERROR_IS_FATAL ANY)
+    if(NOT arms MATCHES "call putchar" OR (level EQUAL 0 AND NOT arms MATCHES "branch %v")
+       OR (level EQUAL 2 AND arms MATCHES "branch %v"))
+        message(FATAL_ERROR "Incorrect MIR for empty branches at level ${level}: ${arms}")
+    endif()
+    if(level EQUAL 2)
+        if(NOT arms MATCHES "mir fn _Z4spinv \\{\nentry:\n  goto (bb[0-9]+)\n")
+            message(FATAL_ERROR "Missing optimized loop entry: ${arms}")
+        endif()
+        set(loop_label "${CMAKE_MATCH_1}")
+        if(NOT arms MATCHES "\n${loop_label}:\n  goto ${loop_label}\n")
+            message(FATAL_ERROR "Empty infinite loop lost its backedge: ${arms}")
+        endif()
+    endif()
+    execute_process(COMMAND "${COMPILER}" "${dir}/empty-arms.vyx" "--mir-opt=${level}" --llvm-opt=0
+        --emit=exe -o "${dir}/arms.exe" COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${dir}/arms.exe" RESULT_VARIABLE arms_status OUTPUT_VARIABLE arms_text TIMEOUT 10)
+    if(NOT arms_status STREQUAL "42" OR NOT arms_text STREQUAL "A")
+        message(FATAL_ERROR "Empty branch condition evaluated incorrectly: ${arms_status}, ${arms_text}")
+    endif()
     execute_process(COMMAND "${COMPILER}" "${SOURCE}/mir_flow.vyx" "--mir-opt=${level}" --emit=mir
         OUTPUT_VARIABLE flow COMMAND_ERROR_IS_FATAL ANY)
     if((level EQUAL 0 AND NOT flow MATCHES "literal 37491") OR (level EQUAL 2 AND flow MATCHES "literal 37491"))
