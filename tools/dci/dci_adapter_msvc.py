@@ -275,6 +275,8 @@ class Symbol:
     native_template: bool = False
     list_arguments: list[str] | None = None
     member_qualifiers: str = ""
+    frame_type: str = ""
+    frame_parameters: list[str] | None = None
 
 
 @dataclass
@@ -2552,6 +2554,7 @@ def ast_symbols(nodes: list[dict[str, Any]], record_names: set[str], free_names:
                     visibility="public",
                     native_calling_convention=declared_calling_convention(qual_type),
                     unwind=function_unwind_contract(qual_type),
+                    frame_type=qual_type,
                 )
                 qualify_symbol_record_types(sym, record_names)
                 key = symbol_identity(sym)[:-1]
@@ -4949,6 +4952,58 @@ def abi_value_lowering(
     )
 
 
+def probe_aggregate_call_frames(toolchain, std, target, headers, symbols, compiler_args):
+    """Capture whole declarations where SysV register exhaustion can change a record to byval."""
+    abi = target_contract(target)
+    if toolchain.family != "clang" or abi["architecture"] != "x86_64" or abi["platform"] == "windows":
+        return
+    candidates = [sym for sym in symbols if sym.frame_type and len(sym.params) > 1 and any(
+        p["type"].get("kind") == "class" and p["type"].get("reference", "value") == "value"
+        for p in sym.params)]
+    if not candidates:
+        return
+    with tempfile.TemporaryDirectory(prefix="vyx_dci_frames_") as tmp:
+        probe = Path(tmp) / "frames.cpp"
+        def measure(batch):
+            lines = [f'#include "{header}"' for header in headers]
+            for i, sym in enumerate(batch):
+                lines += [f"using vyx_frame_type{i} = {sym.frame_type};",
+                          f'extern "C" vyx_frame_type{i} vyx_frame{i};',
+                          f'auto vyx_frame_address{i}() {{ return &vyx_frame{i}; }}']
+            probe.write_text("\n".join(lines) + "\n", encoding="utf8")
+            ir = _run_codegen_probe(toolchain, std, probe, compiler_args, target)
+            if ir is None and len(batch) > 1:
+                middle = len(batch) // 2
+                measure(batch[:middle])
+                measure(batch[middle:])
+                return
+            for i, sym in enumerate(batch):
+                decl = re.search(rf"^declare [^\n]*?@vyx_frame{i}\((.*)\)[^\n]*$", ir or "", re.M)
+                sym.frame_parameters = _split_ir_params(decl[1]) if decl else []
+        measure(candidates)
+
+
+def apply_aggregate_call_frame(sym, lowered):
+    if sym.frame_parameters is None:
+        return
+    actual = list(sym.frame_parameters)
+    if actual and "sret(" in actual[0]:
+        actual.pop(0)
+    pos = 0
+    for arg in lowered:
+        if pos >= len(actual):
+            raise AdapterContractError(f"{sym.name}: incomplete whole-call ABI probe")
+        aggregate = arg["type"].get("kind") == "class" and arg["type"].get("reference", "value") == "value"
+        if aggregate and "byval(" in actual[pos]:
+            arg["passing"] = "byval"
+            arg["attributes"] = ["byval"]
+            for key in ("coerce_to", "registers", "register_offsets"):
+                arg.pop(key, None)
+        pos += len(arg["registers"]) if arg["passing"] == "split" else 1
+    if pos != len(actual):
+        raise AdapterContractError(f"{sym.name}: unsupported whole-call argument shape")
+
+
 def symbol_native_calling_convention(sym: Symbol, target: str) -> str:
     declared = sym.native_calling_convention
     if declared == "vectorcall":
@@ -5009,6 +5064,7 @@ def symbol_json(
         lowering["index"] = index
         lowering["name"] = param.get("name") or f"p{index}"
         abi_params.append(lowering)
+    apply_aggregate_call_frame(sym, abi_params)
     normalized_return = None
     if sym.ret is not None:
         return_type = sym.ret.get("type")
@@ -6943,6 +6999,8 @@ def main(argv: list[str]) -> int:
                 aggregate_names,
                 native_compiler_args,
             )
+            probe_aggregate_call_frames(selected_toolchain, args.std, target, args.include,
+                                        symbols, native_compiler_args)
         write_abi(
             Path(args.out),
             target,

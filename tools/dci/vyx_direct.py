@@ -72,7 +72,10 @@ def direct_lowering(lowering, value, pointer_bytes, index=None):
     if set(lowering) - allowed:
         return False
     if value is None:
-        return lowering.get("passing") == "ignore"
+        return lowering.get("passing") == "ignore" or (
+            lowering.get("passing") == "direct" and lowering.get("type", {}).get("name") == "void"
+            and lowering["type"].get("kind") == "primitive"
+            and lowering["type"].get("reference", "value") == "value" and lowering.get("size", 0) == 0)
     ty = value["type"]
     if ty.get("reference") == "pointer":
         size = pointer_bytes
