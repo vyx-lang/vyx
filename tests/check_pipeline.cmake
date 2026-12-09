@@ -120,3 +120,24 @@ execute_process(COMMAND "${dir}/native.exe" RESULT_VARIABLE status OUTPUT_VARIAB
 if(NOT status STREQUAL "42" OR NOT result STREQUAL "AB")
     message(FATAL_ERROR "Optimized executable returned ${status}, output '${result}'")
 endif()
+# A native dependency can define the same symbol as an executable-local
+# function, and can call a public Vyx definition from its own object.
+file(WRITE "${dir}/linkage.c" [[extern int _Z7visiblei(int);
+int _Z6hiddeni(int n) { return n + 1; }
+int rt_linkage(int n) { return _Z7visiblei(_Z6hiddeni(n)); }
+]])
+file(WRITE "${dir}/linkage.vyx" [[extern "C" { fn rt_linkage(n:i32)->i32; }
+fn hidden(n:i32)->i32 { return n + 10; }
+pub fn visible(n:i32)->i32 { return n + 20; }
+fn main()->i32 { return rt_linkage(hidden(11)); }
+]])
+execute_process(COMMAND "${CLANG}" -c "${dir}/linkage.c" -o "${dir}/linkage.o" COMMAND_ERROR_IS_FATAL ANY)
+foreach(level IN ITEMS 0 2)
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env "VYX_RUNTIME=${dir}/linkage.o"
+        "${COMPILER}" "${dir}/linkage.vyx" "-O${level}" --emit=exe -o "${dir}/linkage.exe"
+        COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${dir}/linkage.exe" RESULT_VARIABLE status)
+    if(NOT status STREQUAL "42")
+        message(FATAL_ERROR "Executable linkage at O${level} returned ${status}")
+    endif()
+endforeach()
