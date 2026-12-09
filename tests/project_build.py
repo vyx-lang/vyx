@@ -85,6 +85,22 @@ post-build = ["post.vyx"]
     run("build", "--target", "one", "--triplet", "aarch64-unknown-linux-gnu", "--artifact-file", "obj.txt")
     obj = Path((root / "obj.txt").read_text().strip()).read_bytes()
     assert obj[:5] == b"\x7fELF\x02" and int.from_bytes(obj[18:20], "little") == 183
+    # These freestanding objects require no foreign SDK. Check both the file
+    # format and the machine field so a silent host fallback cannot pass.
+    for triple, offset, expected in (
+        ("x86_64-unknown-linux-gnu", 18, b"\x3e\x00"),
+        ("aarch64-linux-android24", 18, b"\xb7\x00"),
+        ("x86_64-apple-darwin", 4, b"\x07\x00\x00\x01"),
+        ("arm64-apple-darwin", 4, b"\x0c\x00\x00\x01"),
+        ("x86_64-pc-windows-msvc", 0, b"\x64\x86"),
+    ):
+        run("build", "--target", "one", "--triplet", triple, "--artifact-file", "obj.txt")
+        header = Path((root / "obj.txt").read_text().strip()).read_bytes()[:32]
+        assert header[offset:offset + len(expected)] == expected, (triple, header)
+        if "apple" in triple:
+            assert header[:4] == b"\xcf\xfa\xed\xfe", (triple, header)
+        elif "linux" in triple:
+            assert header[:5] == b"\x7fELF\x02", (triple, header)
     manifest.write_text(config.replace('deps = ["utils"]', 'deps = ["absent"]'))
     assert "unknown target: absent" in run("build", code=1)
     manifest.write_text(config.replace('kind = "static"', 'kind = "static"\ndeps = ["client"]'))

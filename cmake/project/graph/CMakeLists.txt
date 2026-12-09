@@ -148,7 +148,7 @@ if(all)
         set(schema_args ATTRIBUTE_SCHEMAS ${schemas})
     endif()
     vyx_compile_modules(modules PLAN "${CMAKE_BINARY_DIR}/module-jobs.json" COMPILER "${compiler}" CLANG "${clang}" TARGET_FLAGS ${object_flags}
-        TARGET_ENV "VYX_TARGET_LAYOUT=${layout}" "VYX_TARGET_FLAGS=${flags_json}" "VYX_CLANG=${clang}" "VYX_MLIR_OPT=${opt}" "VYX_MLIR_TRANSLATE=${translate}"
+        TARGET_ENV "VYX_TARGET_LAYOUT=${layout}" "VYX_TARGET_TRIPLE=${t}" "VYX_TARGET_FLAGS=${flags_json}" "VYX_CLANG=${clang}" "VYX_MLIR_OPT=${opt}" "VYX_MLIR_TRANSLATE=${translate}"
         TOOL_INPUTS "${opt}" "${translate}" ${schema_args} SOURCES ${all})
     file(READ "${CMAKE_BINARY_DIR}/module-jobs.json" jobs)
 

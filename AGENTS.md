@@ -364,6 +364,10 @@ ctest --test-dir build --output-on-failure
 
 ## 自举验收与种子更新
 
+`vyxc jit SOURCE -- ARG...` 使用 LLVM 的 `lli` 加载当前目标的宿主运行库并执行入口，退出码来自程序。`VYX_LLI` 可指定与工具链配套的 `lli`。`vyxc repl` 可逐行定义函数、常量并求值表达式，`:quit` 退出。`--emit=cpp` 输出可用 Clang++ 编译的目标专用 C++ 翻译单元，其中的文件作用域汇编保留原生 ABI 和符号，编译时须使用相同目标。
+
+项目可用 `kind = "prebuilt"` 配合 `artifact = "lib/name.a"` 将已有的原生库列为具名目标。路径相对所属清单，消费者在 `deps` 列出该目标。`-j` 设置并发上限，宿主可用内存不足时，oneTBB 编译任务会等待后再启动子进程。
+
 1. `bootstrap` 目标让当前 `vyxc` 编译整份编译器源码得到第二代，两代再分别编译相同输入，逐字节比较 MLIR 和原生对象。
 2. CTest 用两代编译器分别编译并运行原生测试程序，检查输出 `AB` 和退出码 `42`。`bootstrap.vec` 独立检查句柄表增长、自追加、拷贝独立性、裁剪、越界和只读视图。`tests/ownership.vyx` 检查跨函数借用，`tests/generics.vyx` 检查递归实例、推导及拥有型实参。`tests/aggregates.vyx`、`tests/callables.vyx`、`tests/closures.vyx` 检查成员投影、函数间接调用及捕获的生命周期。两代还检查无效程序的诊断及 MLIR 实例数量。
 3. 已固定 SHA 的母本使用该提交自己的快照和运行库。验收当前源码时，可以用两个独立构建目录分别从 C++ 和最早母本的快照启动；在相同平台和工具链下比较两个目录中的 `stage2.mlir` 和原生对象。新增过渡提交时，按照上文的分支规则固定已验收的源码。

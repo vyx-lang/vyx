@@ -32,6 +32,12 @@ else()
     set(math_lib -lm)
 endif()
 set(VYX_RUNTIME "${bin}/vyx_runtime.a")
+execute_process(COMMAND "${VYX_CLANG}" -print-target-triple OUTPUT_VARIABLE VYX_HOST_TRIPLE
+    OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+find_program(VYX_LLI NAMES lli lli-18 HINTS "${VYX_LLVM_BIN}")
+if(NOT VYX_LLI)
+    set(VYX_LLI lli)
+endif()
 configure_file(runtime/config.h.in config.h @ONLY)
 find_program(VYX_AR NAMES llvm-ar llvm-ar-18 ar HINTS "${VYX_LLVM_BIN}" REQUIRED)
 foreach(unit IN ITEMS host panic text_io vec_bridge package_host)
@@ -164,6 +170,11 @@ if(BUILD_TESTING)
     add_test(NAME build.memory_gate COMMAND vyx_memory_gate_test)
     set_tests_properties(build.memory_gate PROPERTIES TIMEOUT 10)
     add_dependencies(bootstrap vyx_memory_gate_test)
+    if(IS_ABSOLUTE "${VYX_LLI}")
+        add_test(NAME driver.interactive COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
+            "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_interactive.cmake")
+        set_tests_properties(driver.interactive PROPERTIES FIXTURES_REQUIRED bootstrapped)
+    endif()
     find_program(VYX_TEST_NODE NAMES node nodejs)
     find_program(VYX_TEST_WASM_LD NAMES wasm-ld wasm-ld-18 HINTS "${VYX_LLVM_BIN}")
     set(VYX_TEST_BROWSER "" CACHE FILEPATH "Chromium executable for testing WebGPU rendering")
@@ -183,7 +194,7 @@ if(BUILD_TESTING)
         endforeach()
     endif()
     add_test(NAME driver.pipeline COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
-        "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests" "-DTRANSLATE=${VYX_MLIR_TRANSLATE}"
+        "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests" "-DTRANSLATE=${VYX_MLIR_TRANSLATE}" "-DCLANG=${VYX_CLANG}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_pipeline.cmake")
     set_tests_properties(driver.pipeline PROPERTIES FIXTURES_REQUIRED bootstrapped)
     add_test(NAME driver.cuda_bundle COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"

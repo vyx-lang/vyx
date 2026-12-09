@@ -41,6 +41,10 @@ static int bytes(const char *s, size_t n) {
     return id;
 }
 static int string(const char *s) { return bytes(s, strlen(s)); }
+int rt_target_triple(void) {
+    const char *target = getenv("VYX_TARGET_TRIPLE");
+    return string(target && *target ? target : VYX_HOST_TRIPLE);
+}
 static char *as_string(int id) {
     int len = boot_vec_len(id); char *s = resize(NULL, (size_t)len + 1, 1);
     for (int i = 0; i < len; ++i) {
@@ -280,8 +284,8 @@ int rt_tool(int which) {
 #else
         "python3",
 #endif
-        VYX_DCI_DIRECT, VYX_PROJECT, VYX_CMAKE, VYX_WEB};
-    static const char *keys[] = {"VYX_MLIR_OPT","VYX_MLIR_TRANSLATE","VYX_CLANG","VYX_RUNTIME","VYX_PYTHON","VYX_DCI_DIRECT","VYX_PROJECT","VYX_CMAKE","VYX_WEB"};
+        VYX_DCI_DIRECT, VYX_PROJECT, VYX_CMAKE, VYX_WEB, VYX_LLI};
+    static const char *keys[] = {"VYX_MLIR_OPT","VYX_MLIR_TRANSLATE","VYX_CLANG","VYX_RUNTIME","VYX_PYTHON","VYX_DCI_DIRECT","VYX_PROJECT","VYX_CMAKE","VYX_WEB","VYX_LLI"};
     if (which < 0 || (size_t)which >= sizeof(defaults)/sizeof(*defaults)) fatal("unknown tool");
     const char *s = getenv(keys[which]); return string(s && *s ? s : defaults[which]);
 }

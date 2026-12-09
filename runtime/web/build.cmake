@@ -120,7 +120,7 @@ function(run)
         message(FATAL_ERROR "web ${mode} build failed (status ${status})")
     endif()
 endfunction()
-run("${CMAKE_COMMAND}" -E env "VYX_TARGET_LAYOUT=32,4,1,2,4,8,4,8,0" "VYX_TARGET_FLAGS=[\"--target=${target}\"]"
+run("${CMAKE_COMMAND}" -E env "VYX_TARGET_TRIPLE=${target}" "VYX_TARGET_LAYOUT=32,4,1,2,4,8,4,8,0" "VYX_TARGET_FLAGS=[\"--target=${target}\"]"
     "${compiler}" ${sources} ${frontend} --emit=llvm -o "${stage}/module.ll")
 run("${clang}" "--target=${target}" "${opt}" -Wno-override-module -x ir -c "${stage}/module.ll" -o "${stage}/module.o")
 

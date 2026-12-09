@@ -64,6 +64,8 @@ set(vyx_compiler_sources
     driver/driver.vyx
     driver/cuda_bundle.vyx
     driver/ptx_link.vyx
+    driver/cpp.vyx
+    driver/interactive.vyx
     driver/web.vyx
     project/manifest.vyx
     project/semver.vyx
