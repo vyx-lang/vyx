@@ -376,6 +376,9 @@ reject("fn bundle<Ts...>(xs: Ts...) -> (Ts...) { return (xs...); } fn bad<'a,'b>
 reject("fn first<T,U>(a: T, b: U) -> T { return b; } fn bad<'a,'b>(a: &'a i32, b: &'b i32) -> &'a i32 { return first(a,b); }" "violates declared lifetime")
 
 run_example(destructors)
+set(watcher "struct Watched<'a> { s: &'a str } impl Watched { fn drop(&mut self) -> void { str_len(self.s); } }")
+reject("${watcher} fn bad() -> void { var w = Watched { s: \"\" }; let text = String::new(); w.s = &text; }" "outlives its owner during cleanup")
+reject("${watcher} fn bad(stop: bool) -> void { var w = Watched { s: \"\" }; let text = String::new(); w = Watched { s: &text }; if (stop) { return; } w.s = \"\"; }" "outlives its owner during cleanup")
 run_example(temporary_drops)
 run_example(branch_views)
 reject([[fn bad<'a,'b>(a: &'a str, b: &'b str, c: bool) -> &'a str {
