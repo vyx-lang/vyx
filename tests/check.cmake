@@ -269,6 +269,7 @@ reject("class C { static fn bad(&self) -> i32 { return 1; } }" "static method ca
 reject("class C { fn new() -> i32 { return 0; } }" "class constructor must return Self")
 reject("class C { fn new(own self) -> Self { return self; } }" "class constructor cannot have a receiver")
 run_example(enums)
+run_example(pattern_bindings)
 run_example(conditionals)
 reject([[fn consume(s: String) -> bool { return true; } fn f(cond: bool, s: String) -> String { let b = cond && consume(s); return s; }]] "moved|uninitialized")
 reject([[fn f(c: bool) -> &str { let s = String::new(); return if (c) { &s } else { "" }; }]] "outlives")
