@@ -188,7 +188,7 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 
 语句支持 `if (cond) { ... } elif (cond) { ... } else { ... }`。条件表达式的每个分支产生同一类型的值，必须提供最终的 `else`。`&&` 和 `||` 按需从左向右求值，`&&` 优先级较高。匹配支持 `case let x` 整值绑定、`case _` 通配、枚举载荷解构和 `if` 守卫。守卫成功后才转移载荷。
 
-`comptime { ... }` 支持标量、静态 UTF-8 文本借用以及嵌套的数组和元组，可作为局部绑定、函数实参和返回值。`str_len` 和 `str_byte` 可在编译期读取文本字节。数组支持索引与按值 `for in`，元组支持投影与解包。可变绑定按值更新聚合成员。条件、`while`、计数式 `for`、带标签的 `break` 和 `continue` 沿用运行期控制流语义。有可用函数体的具体自由函数支持命名和默认实参。支持递归，求值有步数和调用深度上限。顶层常量和 `static_assert` 使用同一求值器，包括 `sizeof::<T>()` 等布局查询。编译期解释器当前需要无重载歧义的具体函数，不执行 C FFI。用 `tests/comptime_values.vyx`、`tests/comptime_loops.vyx` 和 `tests/control_composition.vyx` 对照编译期结果与原生执行。
+`comptime { ... }` 支持标量、静态 UTF-8 文本借用以及嵌套的数组和元组，可作为局部绑定、函数实参和返回值。`str_len` 和 `str_byte` 可在编译期读取文本字节。数组支持索引与按值 `for in`，元组支持投影与解包。可变绑定按值更新聚合成员。条件、`while`、计数式 `for`、带标签的 `break` 和 `continue` 沿用运行期控制流语义。具有 Vyx 函数体的自由函数支持重载、显式或推导的泛型、约束、参数包以及命名和默认实参。支持递归，求值有步数和调用深度上限。顶层常量和 `static_assert` 使用同一求值器，包括 `sizeof::<T>()` 等布局查询。编译期可以构造具有平凡析构的记录和枚举，在泛型接收者上调用带独立类型参数和 `where` 约束的方法，并将修改写回可变局部或其投影。自定义序列可通过 `iter()` 和 `next()` 迭代，显式 `Iterator` 实现按协议选择 `next()`。专项用例见 `tests/comptime_calls.vyx` 和 `tests/comptime_iterator.vyx`。外部 C 函数需要在运行期调用。用 `tests/comptime_values.vyx`、`tests/comptime_loops.vyx` 和 `tests/control_composition.vyx` 对照编译期结果与原生执行。
 
 ## 循环与迭代
 
@@ -359,9 +359,11 @@ Rust 生产者可用 `vyxc dci adapter --language rust lib.rs --emit-views --nat
 
 `@[dci_export]` 发布已闭合的自由函数。`@[dci_export(symbol="native_sum")]` 额外提供指定名称的原生入口，普通 Vyx 调用仍使用 Itanium 符号。`vyxc provider.vyx --emit=dcib -o api.dcib` 原生生成 DCIB v1，目标信息由负责对象发射的 Clang 提供。对同一源码使用 `--emit=obj` 得到配套对象。导出检查具体调用和析构路径，外部调用、递归或间接派发会使当前无展开证明失败。
 
-`vyxc dci validate --strict api.dcib` 验证契约，`vyxc dci convert api.dcib --module foreign -o foreign.vyx` 生成带 `@[dci_import]` 的声明块。消费者按目标、签名、调用约定、参数传递和控制流事实检查声明。Direct 支持 `i32/u32/i64/u64/f32/f64`、指向这些标量的单层裸指针、`rawptr` 和 `void` 返回值。Vyx 导出的裸指针按值复制地址。导入的可空指针形参可声明 `copy`、`borrow` 或 `borrow_mut`，指针返回值可声明 `copy` 或 `borrow`。调用者负责裸地址有效期。消费端拒绝转移所有权、只读指针结果和未支持的指针形状。单独编译的 `.vyi` 保留契约路径。CMake 的 `LINK_LIBRARIES` 接收用于最终链接的原生库或对象。
+`vyxc dci validate --strict api.dcib` 验证契约，`vyxc dci convert api.dcib --module foreign -o foreign.vyx` 生成带 `@[dci_import]` 的声明块。消费者按目标、签名、调用约定、参数传递和控制流事实检查声明。Direct 支持 `i32/u32/i64/u64/f32/f64`、指向这些标量或原生地址的多层裸指针、`rawptr` 和 `void` 返回值。Vyx 导出的裸指针按值复制地址。导入的可空指针形参可声明 `copy`、`borrow` 或 `borrow_mut`，指针返回值可声明 `copy` 或 `borrow`。调用者负责裸地址有效期。消费端拒绝转移所有权、只读指针结果和未支持的指针形状。单独编译的 `.vyi` 保留契约路径。CMake 的 `LINK_LIBRARIES` 接收用于最终链接的原生库或对象。
 
-Direct 的按值记录使用全部字段公开、无析构钩子的具体记录，可包含嵌套记录。生成契约和消费契约时，SDK 调用当前 Clang 量测字段偏移、尺寸、对齐和整次调用的原生传递方式。MLIR 适配入口负责寄存器拆分、间接参数和隐藏返回缓冲区。可用 `language.dci_records` 检查 C 与 Vyx 双向调用及接口分离编译。
+Direct 的按值记录使用全部字段公开、无析构钩子的具体记录，可包含嵌套记录，并保留 packing 与显式对齐。生成契约和消费契约时，SDK 调用当前 Clang 量测字段偏移、尺寸、对齐和整次调用的原生传递方式。MLIR 适配入口负责寄存器拆分、间接参数和隐藏返回缓冲区。可用 `language.dci_records` 检查 C 与 Vyx 双向调用及接口分离编译。
+
+Windows x64 与 Linux x86-64 上，DCI Direct 可从 C++ 自由函数契约绑定带非平凡析构、无基类和虚表的值类。复制形参借用 Vyx 拥有者，移动形参消费拥有者。构造和析构直接使用生产者符号。共享异常 ABI 时，只有完成构造的对象承担析构责任。用 `tests/dci_native_values.py` 验收分离编译、原生构造失败和被调函数抛出时的清理，用 `tests/dci_packed_records.py` 验收嵌套压紧记录。
 
 导入和 SDK 命令使用 Python 3.10+ 和 `jsonschema>=4.18`。用 `VYX_PYTHON` 选择解释器，用 `VYX_DCI_DIRECT` 指定 SDK 中的 `vyx_direct.py`。CTest 的 `language.dci_direct` 验证 Vyx 原生写入、SDK 严格校验、C++ Adapter 量测、跨语言链接和错误契约诊断。
 

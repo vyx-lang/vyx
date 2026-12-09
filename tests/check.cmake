@@ -308,6 +308,8 @@ run_example(conditionals)
 run_example(comptime)
 run_example(comptime_values)
 run_example(comptime_calls)
+reject([[fn idle()->void {} const BAD=idle();]] "unsupported comptime value type")
+reject([[fn f(x:i32=f())->i32 {return x;} const BAD=f();]] "comptime call depth exceeded")
 reject([[fn choice(x:i8)->i32{return 1;} fn choice(x:u8)->i32{return 2;} const BAD=choice(1);]] "ambiguous overload")
 reject([[fn choice(x:i32)->i32{return x;} fn choice(x:bool)->i32{return 2;} const BAD=choice(3u64);]] "no matching overload")
 reject([[trait Mark{} impl Mark for bool {} fn f<T>(x:T)->i32 where T:Mark{return 1;} const BAD=f(3);]] "does not implement required trait")
@@ -327,6 +329,13 @@ reject([[const BAD = comptime { let a = [0]; a[0] = 1; a };]] "assignment requir
 reject([[const BAD = comptime { let (x, y) = (1,); x };]] "tuple binding arity mismatch")
 run_example(comptime_loops)
 run_example(comptime_iterator)
+reject([[trait Mark {} struct Box<T>{ x:T } impl<T> Box<T> {
+fn select<U>(&self, u:U)->T where U:Mark {return self.x;} }
+const BAD=comptime { let box=Box { x:1 }; box.select(false) };]] "does not implement required trait")
+reject([[struct Factory {} impl Factory { fn iter(&self)->i32 { return 1; } }
+const N = comptime { for x in Factory {} { return x; } 0 };]] "iter must return a record")
+reject([[struct Cell { n:i32 } impl Cell { fn set(&mut self,n:i32)->void { self.n=n; } }
+const N = comptime { let c=Cell { n:0 }; c.set(1); c.n };]] "mutable receiver requires var")
 reject([[struct Broken {} impl Broken { fn next(&mut self)->i32 { return 0; } }
 const N = comptime { for item in Broken {} { return item; } 0 };]] "iterator next must return Some")
 reject([[struct Empty {} const N = comptime { for item in Empty {} { return 0; } 0 };]] "iteration requires a next method")
