@@ -283,6 +283,8 @@ reject("fn first<T,U>(a: T, b: U) -> T { return b; } fn bad<'a,'b>(a: &'a i32, b
 
 run_example(destructors)
 run_example(clone)
+run_example(defer)
+reject("fn f() -> void { var n = 0; defer fn[&mut n]() -> void { *n = 1; }; n = 2; }" "borrowed")
 reject("struct R {} impl R { fn drop(&mut self) -> void {} } fn f(x: R) -> void { let y = x; let z = x; }" "moved")
 reject("struct R { s: String } impl R { fn drop(&mut self) -> void {} } fn f(x: R) -> String { return x.s; }" "record with drop")
 reject("struct R {} impl R { fn drop(&mut self) -> void {} } fn f() -> void { var r = R {}; r.drop(); }" "automatically")
