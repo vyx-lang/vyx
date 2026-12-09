@@ -27,7 +27,20 @@ int callbacks(CCallback, CCallback);
 static int twice(int x) { return x * 2; }
 extern "C" int c_apply(CCallback cb, int value) { return cb(value); }
 extern "C" CCallback c_callback() { return twice; }
+#pragma pack(push, 2)
+struct WireHeader { unsigned char tag; int value; };
+#pragma pack(pop)
+struct alignas(32) AlignedWire { WireHeader first; int tail; };
+static_assert(sizeof(WireHeader) == 6 && sizeof(AlignedWire) == 32);
+extern "C" int check_wire_layout(AlignedWire *p) {
+    if ((reinterpret_cast<__UINTPTR_TYPE__>(p) % alignof(AlignedWire)) != 0) return 1;
+    if (p->first.tag != 7 || p->first.value != 41 || p->tail != 33) return 2;
+    p->first.value += 1;
+    return 0;
+}
+int test_wire_layout();
 extern "C" int abi_check() {
+    if (test_wire_layout() != 42) return 9;
     if (callbacks(twice, twice) != 13) return 8;
     if (nested_sum({19}, {23}) != 42) return 6;
     if (NativeMeter{40}.read() + NativeMeter::bias() != 42) return 5;

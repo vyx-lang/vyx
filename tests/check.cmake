@@ -214,6 +214,8 @@ reject("fn wrong<'a,'b>(a: &'a str, b: &'b str) -> (&'a str, &'b str) { return (
 reject([=[fn g<'a>(p: (&'a str, &'static str)) -> i32 { return 1; } fn f(s: String) -> i32 { return g(("ok", &s)); }]=] "static borrow")
 run_example(callables)
 reject("type A = B; type B = A;" "cyclic type alias")
+reject("@[align(3)] struct Bad { x: u8 }" "alignment must be a power of two")
+reject("@[packed] struct P { x: u8, y: i32 } fn bad(p: &P) -> &i32 { return &p.y; }" "cannot borrow an unaligned packed field")
 reject("type Invalid = cfn(String) -> i32; fn f(x: Invalid) -> void {}" "unsupported C callback parameter")
 reject("fn f(x: i32) -> i32 { return x; } fn g() -> cfn(i64) -> i32 { return f; }" "function signature mismatch")
 reject("fn g(n: i32) -> cfn(i32) -> i32 { return fn[own n](x: i32) -> i32 { return n + x; }; }" "function signature mismatch")
