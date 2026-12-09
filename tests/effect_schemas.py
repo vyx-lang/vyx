@@ -82,6 +82,11 @@ attribute test.base {
 @[test.note(mode="fast")] pub fn f(x: i32) -> i32 { return x; }
 """
         facts = run(producer)
+        header, target, *entries = facts.splitlines()
+        assert header == "VYX-EFFECT-FACTS\t2", header
+        tag, triple, mangling, width, unwind = target.split("\t")
+        assert tag == "T" and triple and mangling == "itanium" and width in ("32", "64") and not unwind
+        assert entries and all(row.split("\t")[7] == "lib.api" for row in entries), entries
         assert "lib.api::use::dep\tuse" in facts, facts
         deps = subprocess.run([compiler, source, "--attr", schema, "--attr", base, "--emit=deps"],
                               cwd=root, capture_output=True, text=True, check=True).stdout
