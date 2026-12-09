@@ -3,8 +3,7 @@
 from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
-import json
-import os
+from pathlib import Path
 import re
 import subprocess
 from types import SimpleNamespace
@@ -16,6 +15,10 @@ else:
 
 IDENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 CTYPES = {
+    "i8": "signed char",
+    "u8": "unsigned char",
+    "i16": "short",
+    "u16": "unsigned short",
     "i32": "int",
     "u32": "unsigned",
     "i64": "long long",
@@ -147,8 +150,16 @@ def records(types):
     return list(found.values())
 
 
-@lru_cache(maxsize=128)
 def measure(clang, types, width):
+    if __package__:
+        from .vyx_direct import target_flags
+    else:
+        from vyx_direct import target_flags
+    return _measure(clang, types, width, target_flags())
+
+
+@lru_cache(maxsize=128)
+def _measure(clang, types, width, flags):
     shapes = records(types)
     source = []
     for idx, s in enumerate(shapes):
@@ -181,7 +192,7 @@ def measure(clang, types, width):
         + "); }",
     ]
     ir = subprocess.check_output(
-        [clang, *json.loads(os.environ.get("VYX_TARGET_FLAGS", "[]")), "-x", "c", "-S", "-emit-llvm", "-o", "-", "-"],
+        [clang, *flags, "-x", "c", "-S", "-emit-llvm", "-o", "-", "-"],
         input="\n".join(source),
         text=True,
     )
@@ -233,10 +244,15 @@ def measure(clang, types, width):
             plans[s, role] = plan
     # Register exhaustion (e.g. SysV AMD64) can change an individual
     # argument from two register pieces to a byval stack slot.
-    decl = re.search(r"^declare [^\n]*?@vyx_frame\((.*)\)[^\n]*$", ir, re.M)
+    decl = re.search(r"^declare ([^\n]*?)@vyx_frame\((.*)\)[^\n]*$", ir, re.M)
     if not decl:
         raise ValueError("missing whole-call ABI probe")
-    physical = adapter._split_ir_params(decl[1])
+    def narrow_plan(t, spelling):
+        return {"passing": "direct", "size": int(t.name[1:]) // 8,
+                "attributes": re.findall(r"\b(?:signext|zeroext)\b", spelling)}
+    if result.name in {"i8", "u8", "i16", "u16"}:
+        plans[result, "return"] = narrow_plan(result, decl[1])
+    physical = adapter._split_ir_params(decl[2])
     has_sret = bool(physical and "sret(" in physical[0])
     if has_sret != (plans.get((result, "return"), {}).get("passing") == "sret"):
         raise ValueError("unsupported whole-call return carrier")
@@ -264,6 +280,8 @@ def measure(clang, types, width):
             )
             if not token or carrier(token) != expected:
                 raise ValueError("unsupported whole-call argument carrier")
+            if t.name in {"i8", "u8", "i16", "u16"}:
+                plans[i, "parameter"] = narrow_plan(t, physical[index])
             index += 1
     if index != len(physical):
         raise ValueError("unsupported whole-call record ABI")
@@ -368,9 +386,10 @@ def render(link, logical, params, result, plans, importing):
             if importing:
                 store(ptr, logical_args[i], s.mlir())
         for ty, off in parts:
-            p = physical_param(
-                ty, attrs("byval", s) if plan.get("passing") == "byval" else ""
-            )
+            abi_attrs = attrs("byval", s) if plan.get("passing") == "byval" else ""
+            if not s.fields and plan.get("attributes"):
+                abi_attrs = " {llvm." + plan["attributes"][0] + "}"
+            p = physical_param(ty, abi_attrs)
             if importing:
                 native_args.append(
                     (ptr if indirect else load(addr(ptr, off), ty))
@@ -442,10 +461,14 @@ def render(link, logical, params, result, plans, importing):
             name + "(" + ", ".join(args) + ")" + (" -> " + ret if ret != "()" else "")
         )
 
+    result_decl = native_result
+    if not result.fields and rplan.get("attributes"):
+        result_decl = "(" + native_result + " {llvm." + rplan["attributes"][0] + "})"
+
     if importing:
         header = (
             "  func.func private "
-            + signature(link, [ty for _, ty in physical_decl], native_result)
+            + signature(link, [ty for _, ty in physical_decl], result_decl)
             + "\n"
         )
         # Linkonce allows identical imports in separate compilation units.
@@ -458,9 +481,44 @@ def render(link, logical, params, result, plans, importing):
         )
     else:
         header = "  func.func " + signature(
-            link, [n + ": " + ty for n, ty in physical_decl], native_result
+            link, [n + ": " + ty for n, ty in physical_decl], result_decl
         )
     return header + " {\n" + "\n".join(body) + "\n  }\n"
+
+
+# MLIR 18 exports argument and result attributes on llvm.func, but drops them
+# from calls. Restore the measured integer extensions on direct call sites in
+# the unoptimized IR, before LLVM code generation and shared-ABI EH lowering.
+def apply_call_attributes(source, destination):
+    symbol = r'@(?:"[^"]+"|[-\w.$]+)'
+    declaration = re.compile(r"^declare (.+?) (" + symbol + r")\((.*)\)")
+    call = re.compile(r"^(\s*(?:%[-\w.$]+ = )?call )(.+?) (" + symbol + r")\((.*)\)")
+    extension = re.compile(r"\b(signext|zeroext)\b")
+    lines = Path(source).read_text(encoding="utf8").splitlines()
+    signatures = {}
+    for line in lines:
+        match = declaration.match(line)
+        if match and extension.search(line):
+            ret, name, args = match.groups()
+            signatures[name] = (extension.findall(ret),
+                                [extension.findall(a) for a in adapter._split_ir_params(args)])
+    for i, line in enumerate(lines):
+        match = call.match(line)
+        if not match or match[3] not in signatures:
+            continue
+        prefix, ret, name, args = match.groups()
+        result_attrs, arg_attrs = signatures[name]
+        arguments = adapter._split_ir_params(args)
+        if len(arguments) != len(arg_attrs):
+            raise ValueError("DCI call argument count differs from its ABI declaration")
+        for j, (arg, attrs) in enumerate(zip(arguments, arg_attrs)):
+            if attrs and not extension.search(arg):
+                ty, value = arg.split(" ", 1)
+                arguments[j] = " ".join([ty, *attrs, value])
+        if result_attrs and not extension.search(ret):
+            ret = " ".join([*result_attrs, ret])
+        lines[i] = f"{prefix}{ret} {name}({', '.join(arguments)})" + line[match.end():]
+    Path(destination).write_text("\n".join(lines) + "\n", encoding="utf8")
 
 
 def compare_plan(actual, expected):
@@ -491,8 +549,6 @@ def compare_plan(actual, expected):
 
 def import_binding(clang, symbol, layouts, width, scalar_check):
     vals = [*symbol["params"], symbol.get("return")]
-    if not any(v and v["type"].get("kind") in {"class", "record"} for v in vals):
-        return None
     if any(
         v
         and v["type"].get("kind") in {"class", "record"}
@@ -549,8 +605,14 @@ def import_binding(clang, symbol, layouts, width, scalar_check):
                 )
             ):
                 raise ValueError("DCI aggregate ABI lowering mismatch")
-        elif not scalar_check(actual, v, width // 8, None if res else i):
-            return None
+        else:
+            plan = plans.get((ty, "return") if res else (i, "parameter"), {})
+            if "attributes" in plan and "attributes" in actual:
+                if actual["attributes"] != plan["attributes"]:
+                    raise ValueError("DCI scalar ABI extension mismatch")
+                actual = {k: a for k, a in actual.items() if k != "attributes"}
+            if not scalar_check(actual, v, width // 8, None if res else i):
+                return None
     key = (
         ":".join([symbol["name"], *(t.key() for t in types[:-1])])
         + "->"
@@ -560,9 +622,10 @@ def import_binding(clang, symbol, layouts, width, scalar_check):
         "__vyx_dci_record_"
         + hashlib.sha256((key + " " + symbol["link_name"]).encode()).hexdigest()[:24]
     )
-    return key, logical + "\t" + render(
-        symbol["link_name"], logical, types[:-1], types[-1], plans, True
-    ).replace("\n", "\x1e")
+    wrapper = render(symbol["link_name"], logical, types[:-1], types[-1], plans, True)
+    if any(set(p.get("attributes", ())) & {"signext", "zeroext"} for p in plans.values()):
+        wrapper = "// vyx-dci-call-extensions\n" + wrapper
+    return key, logical + "\t" + wrapper.replace("\n", "\x1e")
 
 
 def export(clang, request, path, document, width):
@@ -591,15 +654,16 @@ def export(clang, request, path, document, width):
                 sym for sym in doc["exports"]["symbols"] if sym["link_name"] == link
             )
             for i, t in enumerate(types[:-1]):
-                if t.fields:
+                if (i, "parameter") in plans:
                     s["abi"]["parameters"][i].update(plans[i, "parameter"])
-            if types[-1].fields:
+            if (types[-1], "return") in plans:
                 s["abi"]["return"].update(plans[types[-1], "return"])
         else:
             out.append(render(link, logical, types[:-1], types[-1], plans, False))
     if document:
         doc["exports"]["layouts"] = [all_layouts[n] for n in sorted(all_layouts)]
-        doc["profile"].update(id="dci.vyx.records", level="L2")
+        if all_layouts:
+            doc["profile"].update(id="dci.vyx.records", level="L2")
         validate(doc)
         Path(path).write_bytes(dcib.encode(doc))
     else:

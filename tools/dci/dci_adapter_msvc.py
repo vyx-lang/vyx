@@ -1475,6 +1475,7 @@ def discover_free_function_names(headers: list[str]) -> list[str]:
         depth = 0
         namespaces: list[tuple[str, int]] = []
         class_scopes: list[int] = []
+        pending = ""
         for raw_line in iter_discovery_code_lines(p):
             while namespaces and depth < namespaces[-1][1]:
                 namespaces.pop()
@@ -1490,6 +1491,13 @@ def discover_free_function_names(headers: list[str]) -> list[str]:
                 class_depth = depth + raw_line.count("{") - raw_line.count("}")
                 if class_depth > depth:
                     class_scopes.append(class_depth)
+            # The AST filter only needs a candidate name. Preserve a declaration
+            # split across parameter lines until its terminating semicolon.
+            if not class_scopes and pending:
+                line = pending + " " + line
+            pending = ""
+            if not class_scopes and "(" in line and not any(c in line for c in ";{}"):
+                pending = line
             if not class_scopes and line.endswith(";") and "(" in line and ")" in line:
                 if not line.startswith(("class ", "struct ", "enum ", "using ", "typedef ")):
                     before = line.split("(", 1)[0].strip()

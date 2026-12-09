@@ -15,16 +15,25 @@ else:
     from cpp_toolchains import canonical_target, target_info as describe_triple
 
 
-SCALARS = {"i32", "u32", "i64", "u64", "f32", "f64"}
+NARROW = {"i8", "u8", "i16", "u16"}
+SCALARS = NARROW | {"i32", "u32", "i64", "u64", "f32", "f64"}
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 
 
+def target_flags():
+    flags = json.loads(os.environ.get("VYX_TARGET_FLAGS", "[]"))
+    triple = os.environ.get("VYX_TARGET_TRIPLE")
+    if triple:
+        flags.append("--target=" + triple)
+    return tuple(flags)
+
+
 def target_info(clang):
-    ir = subprocess.check_output([clang, *json.loads(os.environ.get("VYX_TARGET_FLAGS", "[]")), "-x", "c", "-S", "-emit-llvm", "-", "-o", "-"],
+    ir = subprocess.check_output([clang, *target_flags(), "-x", "c", "-S", "-emit-llvm", "-", "-o", "-"],
                                  input="", text=True)
     triple = re.search(r'^target triple = "([^"]+)"', ir, re.M)[1]
     macros = dict(re.findall(r"^#define (\S+) (\S+)$", subprocess.check_output(
-        [clang, *json.loads(os.environ.get("VYX_TARGET_FLAGS", "[]")), "-dM", "-E", "-x", "c", "-"], input="", text=True), re.M))
+        [clang, *target_flags(), "-dM", "-E", "-x", "c", "-"], input="", text=True), re.M))
     return {"triple": triple, "architecture": triple.split("-")[0],
             "pointer_width": 8 * int(macros["__SIZEOF_POINTER__"]),
             "endianness": {"__ORDER_BIG_ENDIAN__": "big", "__ORDER_LITTLE_ENDIAN__": "little"}[
@@ -79,8 +88,10 @@ def direct_lowering(lowering, value, pointer_bytes, index=None):
     ty = value["type"]
     if ty.get("reference") == "pointer":
         size = pointer_bytes
+    elif ty["name"] in SCALARS:
+        size = int(ty["name"][1:]) // 8
     else:
-        size = 4 if ty["name"] in {"i32", "u32", "f32"} else 8
+        return False
     return (lowering.get("passing") == "direct" and lowering.get("type", ty) == ty
             and lowering.get("size", size) == size)
 
@@ -107,7 +118,11 @@ def direct_binding(symbol, conventions, root_flow, pointer_bytes, clang=None, la
     if not IDENTIFIER.fullmatch(name):
         return None
     params = symbol["params"]
-    if clang and any(v and v["type"].get("kind") in {"class", "record"} for v in [*params, symbol["return"]]):
+    if any(v and (v["type"].get("kind") in {"class", "record"}
+                  or (v["type"]["name"] in NARROW and v["type"].get("reference", "value") == "value"))
+           for v in [*params, symbol["return"]]):
+        if not clang:
+            return None
         if __package__:
             from .vyx_records import import_binding
         else:
@@ -193,6 +208,9 @@ if __name__ == "__main__":
         if mode in {"record-wrapper", "record-document"}:
             from vyx_records import export
             export(compiler, *paths, mode == "record-document", target_info(compiler)["pointer_width"])
+        elif mode == "call-attributes":
+            from vyx_records import apply_call_attributes
+            apply_call_attributes(*paths)
         elif mode == "unwind-target":
             from vyx_unwind import check_target
             check_target(target_info(compiler), *paths)

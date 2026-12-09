@@ -1,6 +1,7 @@
 """Cross-language linkage and independent verification of Vyx Direct DCIB bindings."""
 import argparse
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -76,6 +77,83 @@ def main():
         run(compiler, "ticks_client.vyx", "--module-source", "ticks.vyx", "--emit=obj", "-o", "ticks_client.o")
         run(args.clang, "ticks.cpp", "ticks_client.o", "-o", "ticks.exe")
         run(root / "ticks.exe", expected=42)
+        # High bits distinguish signed and unsigned extension on the native boundary.
+        write("narrow.vyx", '''module narrow;
+@[dci_export(symbol="small_sum")] pub fn small_sum(a: i8, b: u8, c: i16, d: u16) -> i32 {
+    return (a as i32) + (b as i32) + (c as i32) + (d as i32);
+}
+@[dci_export(symbol="small_neg")] pub fn small_neg(n: *i8) -> i8 { return *n; }
+@[dci_export(symbol="small_bits")] pub fn small_bits(n: *u16) -> u16 { return *n; }
+''')
+        run(compiler, "narrow.vyx", "--emit=dcib", "-o", "narrow.dcib")
+        # Both targets use 64-bit pointers, but only the Darwin ABI extends
+        # narrow arguments. Probe them without a sysroot or target runtime.
+        for arch, exts in (("aarch64-unknown-linux-gnu", [[], [], [], []]),
+                           ("arm64-apple-darwin", [["signext"], ["zeroext"], ["signext"], ["zeroext"]])):
+            subprocess.run([compiler, "narrow.vyx", "--emit=dcib", "-o", "cross_small.dcib"],
+                           cwd=root, env=dict(cross, VYX_TARGET_TRIPLE=arch), check=True)
+            syms = dcib.decode((root / "cross_small.dcib").read_bytes())["exports"]["symbols"]
+            pars = next(sym for sym in syms if sym["name"] == "small_sum")["abi"]["parameters"]
+            assert [param["attributes"] for param in pars] == exts, (arch, pars)
+        run(compiler, "narrow.vyx", "--emit=obj", "-o", "narrow.o")
+        write("small.c", '''extern int small_sum(signed char,unsigned char,short,unsigned short);
+extern signed char small_neg(signed char *);
+extern unsigned short small_bits(unsigned short *);
+int main(void) {
+    signed char a = -111;
+    unsigned short b = 65000;
+    return small_sum(a,254,-32000,b) == 33143 && small_neg(&a) == a && small_bits(&b) == b ? 42 : 1;
+}''')
+        run(args.clang, "-O2", "small.c", "narrow.o", "-o", "small.exe")
+        run(root / "small.exe", expected=42)
+        run(compiler, "dci", "convert", "narrow.dcib", "--module", "smallapi", "-o", "smallapi.vyx")
+        write("small_client.vyx", '''module smallclient; use smallapi;
+fn main() -> i32 {
+    let a: i8 = -111; let b: u16 = 65000;
+    if (small_sum(a, 254, -32000, b) == 33143 &&
+        small_neg(ptr_from_ref(&a)) == a && small_bits(ptr_from_ref(&b)) == b) { return 42; }
+    return 1;
+}''')
+        write("small_impl.c", '''int small_sum(signed char a,unsigned char b,short c,unsigned short d) {
+  return a + b + c + d;
+}
+signed char small_neg(signed char *p) { return *p; }
+unsigned short small_bits(unsigned short *p) { return *p; }
+''')
+        run(compiler, "smallapi.vyx", "--emit=vyi", "-o", "interfaces/smallapi.vyi")
+        run(compiler, "small_client.vyx", "--interface", "interfaces/smallapi.vyi", "-O2",
+            "--emit=obj", "-o", "small_client.o")
+        run(args.clang, "-O2", "small_impl.c", "small_client.o", "-o", "small.exe")
+        run(root / "small.exe", expected=42)
+        write("small.hpp", """extern "C" int small_sum(signed char a, unsigned char b,
+    short c, unsigned short d) noexcept;""")
+        run(compiler, "dci", "adapter", "--language", "cpp", "small.hpp", "--toolchain", "clang",
+            "--compiler", args.clang, "--extractor", args.clang, "--target", triple, "-o", "c_small.dcib")
+        run(compiler, "dci", "convert", "c_small.dcib", "--module", "csmall", "-o", "csmall.vyx")
+        write("csmall_client.vyx", """module csmallclient; use csmall;
+fn main() -> i32 { if (small_sum(-111, 254, -32000, 65000) == 33143) { return 42; } return 1; }
+""")
+        run(compiler, "csmall_client.vyx", "--module-source", "csmall.vyx", "--emit=obj", "-o", "csmall.o")
+        run(args.clang, "-O2", "small_impl.c", "csmall.o", "-o", "csmall.exe")
+        run(root / "csmall.exe", expected=42)
+        run(compiler, "small_client.vyx", "--interface", "interfaces/smallapi.vyi",
+            "--emit=llvm", "-o", "small.ll")
+        llvm = (root / "small.ll").read_text()
+        narrow_blob = dcib.decode((root / "narrow.dcib").read_bytes())
+        sum_abi = next(s for s in narrow_blob["exports"]["symbols"] if s["name"] == "small_sum")["abi"]
+        assert [p["size"] for p in sum_abi["parameters"]] == [1, 1, 2, 2]
+        call = re.search(r"call i32 @small_sum\(([^)]+)\)", llvm)
+        assert call, llvm
+        for arg, param in zip(call[1].split(","), sum_abi["parameters"], strict=True):
+            assert re.findall(r"\b(?:signext|zeroext)\b", arg) == param["attributes"]
+        for symbol in narrow_blob["exports"]["symbols"]:
+            for ext in symbol["abi"]["return"].get("attributes", []):
+                assert re.search(rf"call {ext} i(?:8|16) @{symbol['link_name']}\(", llvm), symbol
+        for param, signed in zip(sum_abi["parameters"], (True, False, True, False)):
+            assert param["attributes"] in ([], ["signext" if signed else "zeroext"])
+        sum_abi["parameters"][0]["attributes"] = ["zeroext"]
+        (root / "narrow.dcib").write_bytes(dcib.encode(narrow_blob))
+        run(compiler, "smallapi.vyx", expected=1, diagnostic="scalar ABI extension mismatch")
         write("ptr.vyx", '''module Pointer;
 @[dci_export(symbol="update_word")] pub fn increment(p: *i32) -> *i32 {
     *p = *p + 1; return p;
