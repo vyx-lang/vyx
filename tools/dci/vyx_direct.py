@@ -8,7 +8,7 @@ from pathlib import Path
 
 import dcib
 import dci_validate
-from cpp_toolchains import canonical_target
+from cpp_toolchains import canonical_target, target_info as describe_triple
 
 
 SCALARS = {"i32", "u32", "i64", "u64", "f32", "f64"}
@@ -104,6 +104,12 @@ def import_contract(target, source, contract, output, destination=None):
     target["triple"] = abi_triple(target["triple"])
     if any(measured.get(k) != target[k] for k in ("triple", "pointer_width", "architecture", "endianness")):
         raise ValueError("DCI contract target mismatch")
+    platform = describe_triple(target["triple"])
+    for key, allowed in (("abi", {"system", platform.abi_family}),
+                         ("abi_family", {platform.abi_family}),
+                         ("object_format", {platform.object_format})):
+        if key in measured and measured[key] not in allowed:
+            raise ValueError(f"DCI contract target mismatch: {key}")
     if ("direct" not in doc["profile"]["consumer_modes"] or doc.get("obligations")
             or doc["profile"].get("obligation_mode") == "required"):
         raise ValueError("DCI contract requires unsupported obligations or calling mode")

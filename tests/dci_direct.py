@@ -74,6 +74,11 @@ def main():
         write("api.vyx", original)
         contract.write_bytes(blob[:-1])
         run(compiler, "api.vyx", expected=1, diagnostic="payload length")
+        for key in ("abi", "abi_family", "object_format"):
+            changed = dcib.decode(blob)
+            changed["target"][key] = "incompatible"
+            contract.write_bytes(dcib.encode(changed))
+            run(compiler, "api.vyx", expected=1, diagnostic="target mismatch")
         doc["target"]["pointer_width"] = 32 if doc["target"]["pointer_width"] == 64 else 64
         contract.write_bytes(dcib.encode(doc))
         run(compiler, "api.vyx", expected=1, diagnostic="target mismatch")
