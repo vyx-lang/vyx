@@ -52,6 +52,7 @@ reject("fn f(x: String) -> i32 { if (true) { let y: String = x; } return str_len
 reject("fn f(x: String) -> i32 { while (true) { let y: String = x; } return 0; }" "backedge")
 reject("fn f() -> i32 { var v: &str = \"a\"; { let x: String = String::from(\"x\"); v = &x; } return str_len(v); }" "outlives")
 reject("fn id(x: &str) -> &str { return x; } fn f(x: String) -> &str { return id(&x); }" "outlives")
+reject([[fn bad() -> i32 { var text = String::new(); let view = &text; { text.push('!'); } return str_len(view); }]] "borrow")
 reject("fn f(x: i32) -> &i32 { return &x; }" "outlives")
 reject("fn f(x: &i32) -> i32 { *x = 9; return 0; }" "exclusive")
 reject("fn f() -> i32 { var x: i32 = 0; let r: &mut i32 = &mut x; let a: i32 = x; return *r + a; }" "exclusively borrowed")
@@ -293,6 +294,13 @@ reject("enum E<'a> { Text(&'a str) } fn f() -> E<'static> { let s = String::new(
 run_example(record_fields)
 run_example(methods)
 run_example(writebacks)
+set(split "struct Split<'a,'b> { first: &'a str, second: &'b str }")
+reject("${split} fn change<'a,'b>(d: &mut Split<'a,'b>, s: &'b str) -> void { d.second = s; } fn bad<'a,'b>(x: &'a str, y: &'b str) -> &'a str { var d = Split {first:x, second:x}; change(&mut d,y); return d.second; }" "declared lifetime")
+reject("${split} fn joined<'x>(d: &'x mut Split<'x,'x>) -> void { d.first = d.second; } fn bad<'a,'b>(d: &mut Split<'a,'b>) -> void { joined(d); }" "writable field lifetimes")
+reject("${split} fn set_second<'a,'b>(d: &mut Split<'a,'b>, s: &'b str) -> void { d.second = s; } fn shuffle<'x>(d: &'x mut Split<'x,'x>) -> void { d.first = d.second; } fn bad(y: &str) -> &'static str { var d = Split {first:\"\", second:\"\"}; let r = &mut d; set_second(r,y); shuffle(r); return d.first; }" "declared lifetime")
+reject([[struct Slot<'a> { s: &'a str } struct Outer<'a> { slot: Slot<'a> }
+fn expect_static(d: &mut Slot<'static>) -> void {}
+fn bad(x: &str) -> void { var outer = Outer { slot: Slot { s:x } }; expect_static(&mut outer.slot); }]] "static borrow")
 set(wb_method "struct Slot<'a> { value: &'a str } impl<'a> Slot<'a> { fn set(&mut self, s: &'a str) -> void { self.value = s; } }")
 reject("${wb_method} fn misuse() -> i32 { var dst = Slot { value: \"\" }; { let s = String::new(); dst.set(&s); } return str_len(dst.value); }" "outlives")
 reject("${wb_method} fn misuse<'a,'b>(d: &mut Slot<'a>, s: &'b str) -> void { d.set(s); }" "write-back")

@@ -31,6 +31,19 @@ enum Stored<T> { Plain(T), Tagged(i32, T) }
 impl Measured for Label { fn size(&self) -> i32 { return str_len(&self.text); } }
 fn dynamic_size(x: &dyn Measured) -> i32 { return x.size(); }
 fn static_size<T>(x: T) -> i32 where T: Measured { return x.size(); }
+
+struct Views<'a,'b> { keep: &'a str, change: &'b str }
+impl<'a,'b> Views<'a,'b> {
+    fn set(&mut self, value: &'b str) -> void { self.change = value; }
+}
+fn set_view<'a,'b>(dst: &mut Views<'a,'b>, value: &'b str, depth: i32) -> void {
+    if (depth > 0) { set_view(dst, value, depth - 1); } else { dst.set(value); }
+}
+trait Writer { fn put<'a,'b>(&self, dst: &mut Views<'a,'b>, value: &'b str) -> void; }
+struct Setter {}
+impl Writer for Setter {
+    fn put<'a,'b>(&self, dst: &mut Views<'a,'b>, value: &'b str) -> void { dst.set(value); }
+}
 """
 
 
@@ -40,7 +53,10 @@ def generate(seed, steps):
     library, marker, _ = fixture.partition("fn main()")
     if not marker:
         raise ValueError("container fixture has no main entry point")
-    lines = [library, SUPPORT, "fn main() -> i32 {"]
+    lines = [library, SUPPORT,
+             "fn retained<'a,'b>(x: &'a str, y: &'b str, writer: &dyn Writer) -> &'a str {",
+             '    var d = Views { keep: x, change: y };',
+             '    let callback = set_view;']
     vector = []
     entries = {}
     cache = {"i32": "", "bool": ""}
@@ -64,6 +80,12 @@ def generate(seed, steps):
         for pos, byte in enumerate(data):
             check(f"str_byte(&{name}, {pos}) != {byte}")
 
+    for _ in range(rng.randint(1, 5)):
+        emit(rng.choice(("d.set(y);", "set_view(&mut d, y, 2);",
+                         "callback(&mut d, y, 1);", "writer.put(&mut d, y);")))
+    mutations.append((len(lines), "return d.change;", "declared lifetime"))
+    emit("return d.keep;")
+    lines.extend(["}", "fn main() -> i32 {", "    let setter = Setter {};"])
     emit("var v = Vec<String>::create();")
     emit("var d = Dict<Id, String>::create();")
     for n in range(steps):
@@ -126,6 +148,8 @@ def generate(seed, steps):
         emit(f'text.push_str("{tail}");')
         value += tail
         observe("text", value)
+        emit(f'let kept = retained(&text, "{tail}", &setter);')
+        check(f"str_len(kept) != {len(value.encode())}")
         emit("let label = Label { text: text.clone() };")
         variant = rng.choice(["Plain(label.clone())", f"Tagged({n}, label.clone())"])
         emit(f"let stored = Stored::{variant};")

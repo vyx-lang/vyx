@@ -52,14 +52,19 @@ fn check_writeback_input(atom: i32, base: i32, path: i32, incoming: i32) -> i32 
         i = i + 1;
     } return 0;
 }
-fn add_writeback_origins(row: i32, source: i32) -> i32 {
-    let previous = boot_vec_get(row, ORIGIN); let all = union_origins(previous, source);
-    if (all == previous) { return 0; }
-    boot_vec_set(row, ORIGIN, all);
-    // The possible target may be a projected field. A later projection must
-    // consider the new sources even along a path where the callee wrote nothing.
-    let slot = boot_vec_get(row, 1);
-    boot_vec_set(state(MEMBER_ORIGINS), slot, 0);
+// A possible write keeps the old value on paths where the callee did
+// nothing. For a whole local, its argument path identifies the affected field.
+// An alias can refer to a subobject at an unknown offset.
+fn add_writeback_origins(row: i32, source: i32, base: i32, path: i32, exact: bool) -> i32 {
+    let slot = boot_vec_get(row, 1); let previous = boot_vec_get(row, ORIGIN);
+    var node = pair(union_origins(previous, source), 0);
+    if (exact) { if (base == value_type(slot)) {
+        let prior = pair(previous, boot_vec_get(state(MEMBER_ORIGINS), slot));
+        let field = project_node(prior, path);
+        let changed = pair(union_origins(boot_vec_get(field, 0), source), 0);
+        node = write_loan_node(base, prior, path, 0, changed);
+    } }
+    assign_node(slot, node); boot_vec_set(row, ORIGIN, boot_vec_get(node, 0));
     return boot_vec_set(state(CAPTURE_WRITES), slot, -1);
 }
 fn writeback_storage(ty: i32, base: i32) -> bool {
@@ -133,7 +138,7 @@ fn writeback_sources(origins: i32, base: i32, path: i32, incoming: i32) -> i32 {
             var j = 0; if (origins != 0) { while (j < boot_vec_len(origins)) {
                 if (has_atom(places, boot_vec_get(origins, j))) { touches = true; } j = j + 1;
             } }
-            if (touches) { add_writeback_origins(row, incoming); }
+            if (touches) { add_writeback_origins(row, incoming, base, path, has_atom(places, row)); }
         }
         i = i + 1;
     }
@@ -146,7 +151,8 @@ fn writeback_value(places: i32, base: i32, path: i32, ty: i32, node: i32) -> i32
     if (aggregate_type(ty)) {
         var i = 0; var n = child_count(ty, node);
         while (i < n) {
-            boot_vec_push(path, i); writeback_value(places, base, path, member_kind(ty, i), node_child(node, i)); pop(path); i = i + 1;
+            var index = i; if (is_array(ty)) { if (n == 1) { index = -1; } }
+            boot_vec_push(path, index); writeback_value(places, base, path, member_kind(ty, i), node_child(node, i)); pop(path); i = i + 1;
         } return 0;
     }
     return writeback_sources(places, base, path, source);
@@ -156,7 +162,8 @@ fn writeback_contract(places: i32, base: i32, path: i32, ty: i32, desc: i32, ind
     if (desc < -1) {
         var n = 1; if (product_type(ty)) { n = boot_vec_len(tuple_info(ty)); }
         var i = 0; var sources = 0; while (i < n) {
-            boot_vec_push(path, i);
+            var index_path = i; if (is_array(ty)) { index_path = -1; }
+            boot_vec_push(path, index_path);
             let s = writeback_contract(places, base, path, member_kind(ty, i), member_lifetime(ty, desc, i), index, params, args);
             sources = union_origins(sources, s); pop(path); i = i + 1;
         } return sources;
@@ -170,7 +177,100 @@ fn writeback_contract(places: i32, base: i32, path: i32, ty: i32, desc: i32, ind
     }
     writeback_sources(places, base, path, sources); return sources;
 }
+fn match_writeback_lives(ty: i32, actual: i32, formal: i32, bindings: i32) -> i32 {
+    if (!has_loan(ty)) { return 0; }
+    if (aggregate_type(ty)) {
+        var count = 1; if (product_type(ty)) { count = boot_vec_len(tuple_info(ty)); }
+        var i = 0; while (i < count) {
+            match_writeback_lives(member_kind(ty, i), member_lifetime(ty, actual, i), member_lifetime(ty, formal, i), bindings);
+            i = i + 1;
+        } return 0;
+    }
+    if (formal == 0) { return 0; }
+    if (formal == -1) { if (actual != -1) { return fail("write-back requires a static field"); } return 0; }
+    var i = 0; while (i < boot_vec_len(bindings)) {
+        let binding = boot_vec_get(bindings, i);
+        if (boot_vec_get(binding, 0) == formal) {
+            if (boot_vec_get(binding, 1) != actual) { return fail("incompatible writable field lifetimes on write-back"); }
+            return 0;
+        } i = i + 1;
+    }
+    return boot_vec_push(bindings, pair(formal, actual));
+}
+fn match_writeback_target(ty: i32, actual: i32, base: i32, formal: i32, bindings: i32) -> i32 {
+    if (ty == base) { return match_writeback_lives(base, actual, formal, bindings); }
+    if (is_array(ty)) { return match_writeback_target(member_kind(ty, 0), actual, base, formal, bindings); }
+    if (product_type(ty)) {
+        let members = tuple_info(ty); var i = 0; while (i < boot_vec_len(members)) {
+            match_writeback_target(boot_vec_get(members, i), member_lifetime(ty, actual, i), base, formal, bindings); i = i + 1;
+        }
+    } return 0;
+}
+// A callee may rearrange the old views of one lifetime among its fields.
+// The outer reference can read all of them for the duration of its own loan.
+fn writable_field_node(ty: i32, life: i32, base: i32, desc: i32, prior: i32, outer: i32) -> i32 {
+    if (!has_loan(ty)) { return pair(0, 0); }
+    if (life < -1) {
+        let children = boot_vec_new(); var sources = 0; var i = 0; var count = 1;
+        if (product_type(ty)) { count = boot_vec_len(tuple_info(ty)); }
+        while (i < count) {
+            let child = writable_field_node(member_kind(ty, i), member_lifetime(ty, life, i), base, desc, prior, outer);
+            sources = union_origins(sources, boot_vec_get(child, 0)); boot_vec_push(children, child); i = i + 1;
+        }
+        return pair(sources, children);
+    }
+    if (life == -1) { return pair(0, 0); }
+    if (life == 0) { return pair(boot_vec_get(prior, 0), 0); }
+    if (life == outer) { return pair(boot_vec_get(prior, 0), 0); }
+    return pair(sources_for(base, desc, life, prior), 0);
+}
+fn validate_writeback_subobject(ty: i32, node: i32, base: i32, desc: i32) -> i32 {
+    if (ty == base) { return validate_node(ty, desc, node, 0); }
+    if (!aggregate_type(ty)) { return 0; }
+    var i = 0; while (i < child_count(ty, node)) {
+        validate_writeback_subobject(member_kind(ty, i), node_child(node, i), base, desc); i = i + 1;
+    }
+    return 0;
+}
+fn prepare_writeback_place(row: i32, base: i32, desc: i32, outer: i32) -> i32 {
+    if (boot_vec_get(row, DEPTH) == TEMPORARY_DEPTH) { return 0; }
+    let slot = boot_vec_get(row, 1); let ty = value_type(slot);
+    if (!aggregate_type(ty)) { return 0; } if (!has_loan(ty)) { return 0; }
+    if (desc != 0) {
+        let prior = pair(boot_vec_get(row, ORIGIN), boot_vec_get(state(MEMBER_ORIGINS), slot));
+        validate_writeback_subobject(ty, prior, base, desc);
+        if (base == ty) {
+            let pooled = writable_field_node(ty, desc, ty, desc, prior, outer);
+            return boot_vec_set(state(MEMBER_ORIGINS), slot, boot_vec_get(pooled, 1));
+        }
+    }
+    return boot_vec_set(state(MEMBER_ORIGINS), slot, 0);
+}
+fn prepare_call_writebacks(params: i32, args: i32) -> i32 {
+    var bindings = 0; var i = 0; while (i < boot_vec_len(params)) {
+        let p = boot_vec_get(params, i); let desc = writeback_desc(p);
+        let ty = boot_vec_get(p, 1);
+        if (exclusive_view(ty)) {
+            let base = referent_type(ty); let origins = origin(boot_vec_get(args, i));
+            var j = 0; if (origins != 0) { while (j < boot_vec_len(origins)) {
+                let atom = boot_vec_get(origins, j);
+                if (atom > 0) { prepare_writeback_place(atom, base, desc, boot_vec_get(p, 2)); }
+                if (atom < 0) {
+                    let input = boot_vec_get(state(INPUT_ATOMS), -1 - atom);
+                    let source = boot_vec_get(state(PARAMS), boot_vec_get(input, 0));
+                    let src_ty = boot_vec_get(source, 1);
+                    if (borrowed_aggregate(src_ty)) { if (exclusive_view(src_ty)) {
+                        if (bindings == 0) { bindings = boot_vec_new(); }
+                        match_writeback_target(referent_type(src_ty), writeback_desc(source), base, desc, bindings);
+                    } }
+                }
+                j = j + 1;
+            } }
+        } i = i + 1;
+    } return 0;
+}
 fn apply_call_writebacks(params: i32, args: i32) -> i32 {
+    prepare_call_writebacks(params, args);
     var i = 0; while (i < boot_vec_len(params)) {
         let p = boot_vec_get(params, i); let desc = writeback_desc(p);
         if (desc != 0) {
