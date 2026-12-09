@@ -245,6 +245,8 @@ execute_process(COMMAND "${exe}" RESULT_VARIABLE status OUTPUT_VARIABLE stdout)
 if(NOT status STREQUAL "42" OR NOT stdout STREQUAL "SRF")
     message(FATAL_ERROR "statics returned ${status}, printed '${stdout}', expected 42 and SRF")
 endif()
+reject([[struct Count { n: i32 } static var value: Count = Count { n: 0 };
+fn f() -> i32 { let view = &value.n; value.n = 1; return *view; }]] "borrowed")
 reject([[static var s: String = String::new(); fn f() -> String { return s; }]] "cannot move out of static storage")
 reject([[static var s: &str = ""; fn f(x: String) -> void { s = &x; }]] "static binding requires a static borrow")
 reject([[static var s: String = String::new(); fn update() -> void { s.push('!'); } fn again() -> void { update(); } fn f() -> i32 { let view = &s; again(); return str_len(view); }]] "call conflicts with borrowed static storage")
