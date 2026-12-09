@@ -19,6 +19,7 @@ set(vyx_compiler_sources
     traits/derive/derive_operators.vyx
     declarations/statics.vyx
     frontend/lexer.vyx
+    frontend/syntax.vyx
     types/scalars.vyx
     types/casts.vyx
     evaluation/constant_values.vyx

@@ -1,5 +1,14 @@
 set(dir "${CMAKE_CURRENT_BINARY_DIR}/test-output/pipeline")
 file(MAKE_DIRECTORY "${dir}")
+file(CONFIGURE OUTPUT "${dir}/syntax.vyx" CONTENT "/// 文\nfn f(){/** doc */ /* /* nested */ */}" NEWLINE_STYLE LF)
+execute_process(COMMAND "${COMPILER}" "${dir}/syntax.vyx" --emit=syntax
+    OUTPUT_VARIABLE tree COMMAND_ERROR_IS_FATAL ANY)
+foreach(fragment IN ITEMS "doc\t0\t7" "group\t12\t14" "doc\t15\t25" "comment\t26\t44")
+    string(FIND "${tree}" "${fragment}" offset)
+    if(offset LESS 0)
+        message(FATAL_ERROR "Missing syntax span '${fragment}' in ${tree}")
+    endif()
+endforeach()
 file(WRITE "${dir}/places.vyx" [[fn bump(p:&mut i32)->i32 { *p = *p + 1; return *p; }
 fn choose(flag:bool)->i32 {
     var value = 41;
