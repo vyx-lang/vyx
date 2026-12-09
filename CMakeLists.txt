@@ -10,7 +10,7 @@ foreach(pair IN ITEMS "VYX_MLIR_OPT|mlir-opt" "VYX_MLIR_TRANSLATE|mlir-translate
 endforeach()
 
 set(bin "${CMAKE_CURRENT_BINARY_DIR}")
-set(sources vec runtime modules derive derive_values derive_operators statics lexer scalars casts constant_values constants dimensions arrays tuples aggregates destructors callables closures records enums match class_nested classes class_bases class_traits methods overloads traits dynamic bounds packs abi layout pointers heap aliases parser emitter ownership lifetimes member_lifetimes writebacks generics interpolation text driver)
+set(sources vec runtime modules derive derive_values derive_operators statics lexer scalars casts constant_values comptime constants dimensions arrays tuples aggregates destructors callables closures records enums match class_nested classes class_bases class_traits methods overloads traits dynamic bounds packs abi layout pointers heap aliases parser emitter ownership lifetimes member_lifetimes writebacks generics interpolation text driver)
 set(program "")
 foreach(part IN LISTS sources)
     set(path "${CMAKE_CURRENT_SOURCE_DIR}/compiler/${part}.vyx")
