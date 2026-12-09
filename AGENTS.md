@@ -15,7 +15,7 @@
 - 例如，`bootstrap/v2` 使用 `transition/v1` 为母本，保留能由它构建的维护线；`transition/v2` 标记该线验收过的交接点。随后 `main` 的清单依次记录 v1 和 v2。保留旧分支、过渡标签和祖先提交。阶段按母本兼容性递增。
 - GitHub Actions 对推送、拉取请求和手动运行执行默认构建、固定点及语言测试，随后上传带源码 SHA、母本清单和运行库的 Linux x86-64 压缩包。包内入口为 `bin/vyxc`，使用 LLVM/MLIR 18 工具。新阶段可先在开发分支验证，向主线合并同时需要更新对应清单。
 
-按[设计文档](设计文档.md)的表格顺序逐行验收。“值与类型”已验收绑定、编译期标量常量、标量、字面量与转换、原语字符串、拥有型字符串、数组与元组、类型名与函数类型、指针与布局。下一行是“声明与组合”中的数据记录。
+按[设计文档](设计文档.md)的表格顺序逐行验收。“值与类型”已验收绑定、编译期标量常量、标量、字面量与转换、原语字符串、拥有型字符串、数组与元组、类型名与函数类型、指针与布局。“声明与组合”已实现 struct 数据记录、impl 方法和 trait 协议的静态、动态派发。按表格顺序，下一个待实现项为类。
 
 整数字面量支持二、八、十、十六进制与整数后缀。省略后缀时按上下文确定类型，独立整数默认为 `i32`。显式整数转换保留目标位宽的低位，有符号值在拓宽时符号扩展。浮点转整数向零截断并饱和，NaN 转为零。编译期常量与运行期执行遵循同一套规则。Unicode 标量值可转为整数，`u8 as char` 始终得到有效码点。
 
@@ -47,6 +47,7 @@ Vyx 原生符号在所有平台统一使用 Itanium 编码。自由函数编码�
 | `compiler/driver.vyx` | CLI、编译流程、LLVM 方言降低、LLVM IR 翻译和 Clang 调用 |
 | `compiler/vec.vyx` | 编译器私有的 i32 向量、稳定句柄表、扩容和只读视图检查 |
 | `runtime/memory.mlir` | 自举用原始存储、指针读写和字节数计算 |
+| `compiler/records.vyx`、`compiler/methods.vyx`、`compiler/traits.vyx`、`compiler/bounds.vyx` | 命名记录、方法解析、协议实现与泛型约束检查 |
 | `compiler/arrays.vyx`、`compiler/tuples.vyx`、`compiler/aggregates.vyx`、`compiler/member_lifetimes.vyx` | 聚合布局、投影、部分移动和成员借用来源 |
 | `compiler/aliases.vyx`、`compiler/callables.vyx`、`compiler/closures.vyx` | 类型别名、函数值、闭包环境的构造和析构 |
 | `compiler/abi.vyx`、`tests/check_abi.cmake` | Itanium 符号编码及独立 C++ 对象链接测试 |
@@ -90,9 +91,41 @@ extern "C" {
 
 `fn identity<T>(value: T) -> T { return value; }` 可以通过 `identity(42)` 或 `identity::<i32>(42)` 调用。类型参数支持出现在参数、结果、局部声明和泛型调用中。编译器可以从实参以及直接调用所在的绑定、返回或形参类型推导实参，也可以组合类型参数和生命周期参数。
 
-新增语言特性时，先验证具体类型的所有权和析构，再验证同一操作的泛型实例。每组实际调用的类型实参生成一个 MLIR 函数，递归调用和重复调用复用实例。实例函数体沿用普通函数的类型、移动、借用及析构检查。例如 `identity(n)` 复制 `i32`，而 `identity(owner)` 转移 `String`。当前模板范围为具名自由函数，函数体在实例化时检查。设计文档中的泛型聚合、常量参数及 trait 约束属于后续工作。
+新增语言特性时，先验证具体类型的所有权和析构，再验证同一操作的泛型实例。每组实际调用的类型实参生成一个 MLIR 函数，递归调用和重复调用复用实例。实例函数体沿用普通函数的类型、移动、借用及析构检查。例如 `identity(n)` 复制 `i32`，而 `identity(owner)` 转移 `String`。自由函数、记录和方法支持类型参数。泛型函数体在实例化时检查。
+
+## 记录、方法与协议
+
+`struct Pair<T> { left: T, right: T }` 声明带命名字段的独立类型。构造表达式必须给出全部字段，字段按书写顺序求值，布局按声明顺序排列。空记录占一个字节。含拥有型字段的记录支持部分移动，作用域结束时释放剩余字段。
+
+`impl` 块可定义关联函数和方法。裸 `self` 和 `&self` 共享借用实例，`&mut self` 独占借用，`own self` 转移实例的所有权。方法调用按签名自动借用接收者。
+
+```vyx
+struct Counter { value: i32 }
+trait Measure { fn measure(&self) -> i32; }
+impl Measure for Counter {
+    fn measure(&self) -> i32 { return self.value; }
+}
+fn read<T>(x: T) -> i32 where T: Measure { return x.measure(); }
+```
+
+`interface` 也声明静态协议。协议支持默认方法、关联类型和关联常量。泛型约束统一写在 `where` 子句中，如 `where K: Key + Hash, V: Encode`。修改这些规则时，用两代编译器运行 records、record_fields、methods、traits 和 bounds 用例，并运行 Itanium ABI 跨语言链接测试。
+
+`struct Vec<T>` 和 `struct Dict<K, V> where K: Key` 分别声明一个和两个独立类型参数。方法、函数和记录可在参数列表末尾声明一个类型包，如 `Ts...`。调用点可显式指定元素类型，也可从实参推导。包保留类型和顺序，允许零个元素。`where Ts: Key` 逐个检查包中的类型。
+
+```vyx
+fn sum<Ts...>(xs: Ts...) -> i32 { return (0 + ... + xs); }
+fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
+```
+
+`&dyn Measure` 和 `&mut dyn Measure` 是借用的协议对象，分别持有数据地址和实现表地址。对同一个形参调用方法时，运行期根据传入的实现表选择目标。接收者的可变性和返回借用的寿命仍由编译器检查。用于动态派发的方法须有借用接收者，并且擦除实现类型后仍有确定的签名。实现位于 `compiler/dynamic.vyx`，参数包处理位于 `compiler/packs.vyx`。使用 `tests/dynamic.vyx`、`tests/packs.vyx` 和 `tests/type_generics.vyx` 验收。
+
+底层改动须用普通 Vyx 客户代码验证。`tests/container_foundation.vyx` 用 `Vec<T>` 搬迁已初始化元素，用 `Dict<K, V>` 处理哈希碰撞、重建桶以及替换拥有型值。`tests/destructors.vyx` 按运行时计数检查提前返回、部分移动、覆盖、数组与堆对象的析构。原生执行应返回 42。
+
+`impl T` 中的 `fn drop(&mut self) -> void` 使记录按所有权移动。编译器先调用钩子，再按声明逆序清理字段；钩子负责释放字段以外由该类型管理的资源。使用裸存储的容器须维护容量和已初始化区间。`ptr_offset` 以元素为单位寻址，`ptr_read` 从已初始化位置移出，`ptr_write` 初始化空位。这三项操作的边界、对齐和槽位状态由容器实现保证。
 
 ## 构建和验证
+
+有 Python 3.8+ 时，CTest 的 `language.combinations` 用 Stage 2 编译并运行四组随机生成的 Vyx 客户程序。每组都检查合法程序的容器状态和一处非法变更的编译诊断。用 `python tests/combinations.py --compiler build/vyxc_stage2 --cases 100 --steps 20` 扩大测试，Windows 传入对应的 exe 路径。失败目录保存两份源码、预期结果和子进程日志。使用同一版本的生成器与容器样例，指定 `--seed N --cases 1 --steps S` 可重放失败种子。用 `--generate-only` 替换 `--compiler PATH` 可单独导出测试源码。
 
 需要 CMake 3.20+、Ninja、Clang、MLIR 工具、llvm-ar（或 ar）和宿主链接器。回归基线为 MLIR 18。Windows 可在 x64 开发者终端构建；Ubuntu 24.04 可使用 `mlir-18-tools` 与 `clang-18`。安装在 PATH 之外时，为配置命令追加 `-DVYX_LLVM_BIN=/path/to/llvm/bin`，或分别设置 `VYX_MLIR_OPT`、`VYX_MLIR_TRANSLATE` 和 `VYX_CLANG`。
 

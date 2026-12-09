@@ -1,6 +1,6 @@
 fn aggregate_type(ty: i32) -> bool { if (ty < ARRAY_BASE) { return false; } return ty < POINTER_BASE; }
-fn is_tuple(ty: i32) -> bool { if (!aggregate_type(ty)) { return false; } return ty % 2 == 1; }
-fn tuple_info(ty: i32) -> i32 { return boot_vec_get(state(TUPLE_TYPES), (ty - ARRAY_BASE) / 2); }
+fn is_tuple(ty: i32) -> bool { if (is_record(ty)) { return false; } if (!aggregate_type(ty)) { return false; } return ty % 2 == 1; }
+fn tuple_info(ty: i32) -> i32 { if (is_record(ty)) { return record_members(ty); } return boot_vec_get(state(TUPLE_TYPES), (ty - ARRAY_BASE) / 2); }
 fn tuple_type(members: i32) -> i32 {
     let table = state(TUPLE_TYPES); var i = 0;
     while (i < boot_vec_len(members)) {
@@ -12,29 +12,146 @@ fn tuple_type(members: i32) -> i32 {
     }
     boot_vec_push(table, members); return ARRAY_BASE + i * 2 + 1;
 }
-fn parse_tuple_type(signature: i32) -> i32 {
-    let members = boot_vec_new();
-    if (vx_accept(RPAREN) != 0) { return tuple_type(members); }
-    let first = parse_type(signature); var lifetime = state(PARSED_LIFETIME);
-    if (vx_accept(COMMA) == 0) { vx_need(RPAREN); return first; }
-    let lives = boot_vec_new(); boot_vec_push(lives, lifetime); var mixed = lifetime < -1; var borrowed = has_loan(first); boot_vec_push(members, first);
-    var more = vx_peek() != RPAREN;
-    while (more) {
-        let member = parse_type(signature);
-        boot_vec_push(lives, state(PARSED_LIFETIME));
-        if (has_loan(member)) {
-            if (state(PARSED_LIFETIME) < -1) { mixed = true; }
-            if (borrowed) { if (lifetime != state(PARSED_LIFETIME)) { mixed = true; } }
-            lifetime = state(PARSED_LIFETIME); borrowed = true;
-        }
-        boot_vec_push(members, member); more = vx_accept(COMMA) != 0;
-        if (vx_peek() == RPAREN) { more = false; }
+// Within a tuple pattern, this marker represents the unexpanded parameter pack.
+const PACK_SPREAD_BASE: i32 = -536870912;
+fn pack_spread(ty: i32) -> bool {
+    if (ty <= ASSOCIATED_BASE) { return false; } return ty <= PACK_SPREAD_BASE;
+}
+fn spread_item(types: i32, lives: i32, binding: i32, life: i32) -> i32 {
+    if (binding < 0) {
+        if (binding <= ASSOCIATED_BASE) { return fail("expected type parameter pack"); }
+        boot_vec_push(lives, life);
+        return boot_vec_push(types, PACK_SPREAD_BASE - ((-1 - binding) / 3));
     }
-    vx_need(RPAREN); if (mixed) { lifetime = -2 - lives; } set_state(PARSED_LIFETIME, lifetime); return tuple_type(members);
+    if (!is_tuple(binding)) { return fail("expected type parameter pack"); }
+    let items = tuple_info(binding); var i = 0;
+    while (i < boot_vec_len(items)) {
+        boot_vec_push(types, boot_vec_get(items, i)); var item_life = life;
+        if (state(RECORD_FIELD_DECL) != 0) { if (life > 0) { item_life = life + i; } }
+        if (life < -1) { item_life = boot_vec_get(-2 - life, i); }
+        boot_vec_push(lives, item_life); i = i + 1;
+    }
+    return 0;
+}
+// Return whether the source item was a pack expansion; a one-item expansion
+// in parentheses still constructs a tuple, including when that pack is empty.
+fn read_type_item(types: i32, lives: i32, signature: i32) -> bool {
+    if (vx_peek() == NAME) { if (field(4) == ELLIPSIS) {
+        let row = find(state(TYPE_NAMES), field(1));
+        if (row == 0) { fail("expected type parameter pack"); }
+        if (boot_vec_len(row) != 3) { fail("expected type parameter pack"); }
+        let index = boot_vec_get(row, 1); vx_take(); vx_take();
+        var binding = -1 - index * 3; let args = state(TYPE_ARGS);
+        if (args != 0) { binding = boot_vec_get(args, index); }
+        var life = 0;
+        if (state(RECORD_FIELD_DECL) != 0) {
+            life = 1 + boot_vec_len(boot_vec_get(state(RECORD_FIELD_DECL), 4)) + index;
+        }
+        spread_item(types, lives, binding, life); return true;
+    } }
+    let ty = parse_type(signature); boot_vec_push(types, ty); boot_vec_push(lives, state(PARSED_LIFETIME)); return false;
+}
+fn parse_tuple_type(signature: i32) -> i32 {
+    let members = boot_vec_new(); let lives = boot_vec_new();
+    if (vx_accept(RPAREN) != 0) { return tuple_type(members); }
+    let spread = read_type_item(members, lives, signature);
+    if (vx_accept(COMMA) == 0) {
+        vx_need(RPAREN);
+        if (!spread) { set_state(PARSED_LIFETIME, last(lives)); return last(members); }
+    } else {
+        var more = vx_peek() != RPAREN;
+        while (more) {
+            read_type_item(members, lives, signature);
+            more = vx_accept(COMMA) != 0; if (vx_peek() == RPAREN) { more = false; }
+        }
+        vx_need(RPAREN);
+    }
+    set_state(PARSED_LIFETIME, tuple_lifetime(lives)); return tuple_type(members);
+}
+fn tuple_lifetime(lives: i32) -> i32 {
+    if (boot_vec_len(lives) == 0) { return 0; }
+    let first = boot_vec_get(lives, 0); if (first < -1) { return -2 - lives; }
+    var i = 1;
+    while (i < boot_vec_len(lives)) { if (boot_vec_get(lives, i) != first) { return -2 - lives; } i = i + 1; }
+    return first;
+}
+// A template's lifetime descriptor has the shape of its declaration. Each
+// expanded element needs its own slot in the concrete parameter/return contract.
+fn substituted_lifetime(pattern: i32, desc: i32, args: i32) -> i32 {
+    return expanded_lifetime(pattern, desc, args, 0);
+}
+fn expanded_lifetime(pattern: i32, desc: i32, args: i32, first_type_life: i32) -> i32 {
+    if (desc >= -1) { if (first_type_life == 0) { return desc; } }
+    if (pattern < 0) { if (pattern > PACK_SPREAD_BASE) { if ((-1 - pattern) % 3 == 0) {
+        let index = (-1 - pattern) / 3;
+        return type_argument_lifetime(desc, first_type_life, index, boot_vec_get(args, index));
+    } } }
+    if (is_array(pattern)) { return expanded_lifetime(member_kind(pattern, 0), desc, args, first_type_life); }
+    if (!product_type(pattern)) { return desc; }
+    let members = tuple_info(pattern); let lives = boot_vec_new(); var i = 0;
+    while (i < boot_vec_len(members)) {
+        let ty = boot_vec_get(members, i); let life = member_lifetime(pattern, desc, i);
+        if (pack_spread(ty)) {
+            let pack = boot_vec_get(args, PACK_SPREAD_BASE - ty);
+            if (is_tuple(pack)) {
+                let elements = tuple_info(pack); var j = 0;
+                while (j < boot_vec_len(elements)) {
+                    boot_vec_push(lives, type_argument_lifetime(life, first_type_life, PACK_SPREAD_BASE - ty + j, boot_vec_get(elements, j))); j = j + 1;
+                }
+            } else { boot_vec_push(lives, life); }
+        } else { boot_vec_push(lives, expanded_lifetime(ty, life, args, first_type_life)); }
+        i = i + 1;
+    }
+    return tuple_lifetime(lives);
+}
+fn substitute_tuple_members(members: i32, types: i32) -> i32 {
+    let result = boot_vec_new(); var i = 0;
+    while (i < boot_vec_len(members)) {
+        let member = boot_vec_get(members, i);
+        if (pack_spread(member)) {
+            let binding = boot_vec_get(types, PACK_SPREAD_BASE - member);
+            if (binding == 0) { return 0; }
+            spread_item(result, boot_vec_new(), binding, 0);
+        } else {
+            let ty = substitute_type(member, types); if (ty == 0) { return 0; }
+            boot_vec_push(result, ty);
+        }
+        i = i + 1;
+    }
+    return tuple_type(result);
+}
+fn match_tuple_members(patterns: i32, actuals: i32, bindings: i32, infer: i32) -> bool {
+    var spread = 0; var count = 0; var i = 0;
+    while (i < boot_vec_len(patterns)) {
+        let ty = boot_vec_get(patterns, i);
+        if (pack_spread(ty)) {
+            if (count > 0) { if (spread != ty) { fail("multiple independent packs cannot be deduced"); } }
+            spread = ty; count = count + 1;
+        }
+        i = i + 1;
+    }
+    var extra = boot_vec_len(actuals) - boot_vec_len(patterns) + count;
+    if (count > 0) {
+        if (extra < 0) { return false; } if (extra % count != 0) { return false; } extra = extra / count;
+    } else { if (extra != 0) { return false; } }
+    i = 0; var j = 0;
+    while (i < boot_vec_len(patterns)) {
+        var pattern = boot_vec_get(patterns, i); var actual = 0;
+        if (pack_spread(pattern)) {
+            let components = boot_vec_new(); let end = j + extra;
+            while (j < end) { boot_vec_push(components, boot_vec_get(actuals, j)); j = j + 1; }
+            actual = tuple_type(components); pattern = -1 - 3 * (PACK_SPREAD_BASE - pattern);
+        } else { actual = boot_vec_get(actuals, j); j = j + 1; }
+        if (infer != 0) { infer_type(pattern, actual, bindings); }
+        else { if (!match_impl_type(pattern, actual, bindings)) { return false; } }
+        i = i + 1;
+    }
+    return true;
 }
 fn aggregate_member_text(dst: i32, ty: i32) -> i32 {
     if (is_array(ty)) { return array_spelling(dst, ty); }
-    if (is_tuple(ty)) { return tuple_spelling(dst, ty); }
+    if (product_type(ty)) { return tuple_spelling(dst, ty); }
+    if (dynamic_type(ty)) { return append(dst, "struct<(ptr, ptr)>"); }
     if (function_type(ty)) { return append(dst, "struct<(ptr, ptr)>"); }
     if (pointer_address(ty)) { return append(dst, "ptr"); }
     if (ty == OWNER) { return append(dst, "ptr"); }
@@ -43,6 +160,7 @@ fn aggregate_member_text(dst: i32, ty: i32) -> i32 {
 }
 fn tuple_spelling(dst: i32, ty: i32) -> i32 {
     append(dst, "struct<("); let members = tuple_info(ty); var i = 0;
+    if (is_record(ty)) { if (boot_vec_len(members) == 0) { append(dst, "i8"); } }
     while (i < boot_vec_len(members)) {
         if (i > 0) { append(dst, ", "); } aggregate_member_text(dst, boot_vec_get(members, i)); i = i + 1;
     }
@@ -65,12 +183,17 @@ fn parenthesized(wanted: i32) -> i32 {
     if (vx_accept(RPAREN) != 0) { return make_tuple(items); }
     var context = wanted; if (is_tuple(wanted)) { context = tuple_context(wanted, 0); }
     if (!integer_type(context)) { if (!float_type(context)) { if (!ends_expression()) { context = 0; } } }
-    let first = expression_with_type(1, context);
-    if (vx_accept(COMMA) == 0) { vx_need(RPAREN); return first; }
-    boot_vec_push(items, first);
+    if (starts_right_fold()) { return right_pack_fold(context); }
+    if (vx_accept(ELLIPSIS) != 0) { return unary_left_fold(); }
+    let spread = value_spread();
+    if (spread) { read_value_spread(items); } else { boot_vec_push(items, expression_with_type(1, context)); }
+    if (vx_accept(COMMA) == 0) {
+        vx_need(RPAREN); if (spread) { return make_tuple(items); } return last(items);
+    }
     var more = vx_peek() != RPAREN;
     while (more) {
-        boot_vec_push(items, expression_with_type(1, tuple_context(wanted, boot_vec_len(items))));
+        if (value_spread()) { read_value_spread(items); }
+        else { boot_vec_push(items, expression_with_type(1, tuple_context(wanted, boot_vec_len(items)))); }
         more = vx_accept(COMMA) != 0; if (vx_peek() == RPAREN) { more = false; }
     }
     vx_need(RPAREN); return make_tuple(items);

@@ -10,7 +10,7 @@ foreach(pair IN ITEMS "VYX_MLIR_OPT|mlir-opt" "VYX_MLIR_TRANSLATE|mlir-translate
 endforeach()
 
 set(bin "${CMAKE_CURRENT_BINARY_DIR}")
-set(sources vec runtime lexer scalars casts constant_values constants arrays tuples aggregates callables closures abi layout pointers heap aliases parser emitter ownership lifetimes member_lifetimes generics interpolation text driver)
+set(sources vec runtime lexer scalars casts constant_values constants arrays tuples aggregates destructors callables closures records methods traits dynamic bounds packs abi layout pointers heap aliases parser emitter ownership lifetimes member_lifetimes generics interpolation text driver)
 set(program "")
 foreach(part IN LISTS sources)
     set(path "${CMAKE_CURRENT_SOURCE_DIR}/compiler/${part}.vyx")
@@ -164,6 +164,13 @@ add_custom_target(bootstrap
     DEPENDS "${stage2}" VERBATIM)
 include(CTest)
 if(BUILD_TESTING)
+    find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME language.combinations COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/combinations.py" --compiler "${stage2}" --cases 4
+            --out "${bin}/test-output/combinations")
+        set_tests_properties(language.combinations PROPERTIES FIXTURES_REQUIRED bootstrapped)
+    endif()
     add_test(NAME bootstrap.fixed_point COMMAND "${CMAKE_COMMAND}" --build "${bin}" --target bootstrap)
     add_test(NAME bootstrap.vec COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${compiler}"
         "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}" "-DEXE=${exe}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_vec.cmake")

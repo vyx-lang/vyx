@@ -1,13 +1,14 @@
 fn parse_type(signature: i32) -> i32 {
     set_state(PARSED_LIFETIME, 0);
     if (vx_accept(STAR) != 0) {
-        let target = parse_type(signature); set_state(PARSED_LIFETIME, 0);
+        let previous = state(RECORD_INDIRECT_TYPE); set_state(RECORD_INDIRECT_TYPE, 1);
+        let target = parse_type(signature); set_state(RECORD_INDIRECT_TYPE, previous); set_state(PARSED_LIFETIME, 0);
         return pointer_type(target);
     }
     if (vx_accept(FN) != 0) { return parse_callable_type(signature); }
     if (vx_accept(LPAREN) != 0) { return parse_tuple_type(signature); }
     if (vx_accept(LBRACKET) != 0) { return parse_array_type(signature); }
-    if (vx_peek() == NAME) { return named_type(0); }
+    if (vx_peek() == NAME) { if (equals(field(1), "dyn")) { return fail("bare dyn trait is unsized; use a borrow"); } return named_type(0); }
     if (vx_peek() >= I8) { if (vx_peek() <= VOID) { return vx_take(); } }
     if (vx_accept(I32) != 0) { return I32; }
     if (vx_accept(RAWPTR) != 0) { return RAWPTR; }
@@ -21,7 +22,7 @@ fn parse_type(signature: i32) -> i32 {
         let mutable: i32 = vx_accept(MUT);
         if (mutable != 0) { if (state(PARSED_LIFETIME) == -1) { return fail("exclusive static borrows are unsupported"); } }
         if (vx_accept(STR) != 0) { if (mutable != 0) { return MUT_STR; } return STR; }
-        if (vx_peek() == NAME) { return named_type(1 + mutable); }
+        if (vx_peek() == NAME) { if (equals(field(1), "dyn")) { vx_take(); return dyn_type(mutable); } return named_type(1 + mutable); }
         if (vx_accept(OWNER) != 0) { return scalar_ref(OWNER, mutable); }
         let lifetime = state(PARSED_LIFETIME); var composite = vx_peek() == LBRACKET;
         if (vx_peek() == STAR) { composite = true; }
@@ -54,9 +55,11 @@ fn precedence(op: i32) -> i32 {
 }
 
 fn parse_call(name: i32, wanted: i32) -> i32 {
+    if (vx_peek() == COLON) { if (field(8) == NAME) { return parameter_associated_call(qualified_type(name), wanted, type_parameter_index(name)); } }
     if (layout_query(name)) { if (vx_peek() == COLON) { return emit_constant(layout_constant(name)); } }
     if (equals(name, "new")) { return heap_new(wanted); }
     if (equals(name, "delete")) { return heap_delete(); }
+    if (raw_storage_builtin(name)) { return raw_storage_call(name); }
     let local = find(state(LOCALS), name);
     if (local != 0) { return invoke_local(local); }
     let types: i32 = call_type_args(); if (vx_peek() != LPAREN) { return named_callable(name, types, wanted); } vx_need(LPAREN);
@@ -67,8 +70,8 @@ fn parse_call(name: i32, wanted: i32) -> i32 {
     }
     vx_call_start(name, types, wanted);
     if (vx_accept(RPAREN) != 0) { return vx_call_end(); }
-    vx_call_arg(parse_argument());
-    while (vx_accept(COMMA) != 0) { vx_call_arg(parse_argument()); }
+    read_call_argument();
+    while (vx_accept(COMMA) != 0) { read_call_argument(); }
     vx_need(RPAREN);
     return vx_call_end();
 }
@@ -114,10 +117,27 @@ fn primary(wanted: i32) -> i32 {
     if (vx_peek() == FLOATING) { return emit_constant(scalar_constant(wanted, 0)); }
     if (vx_peek() == CHARACTER) { return vx_literal(CHAR, read_token(CHARACTER)); }
     let name: i32 = vx_read_name();
-    if (vx_accept(46) != 0) { return owner_method(name); }
+    if (equals(name, "Self")) { if (vx_peek() == LBRACE) {
+        let owner = state(METHOD_OWNER); if (!is_record(owner)) { return fail("Self is not a struct"); }
+        return record_constructor(record_name(owner), owner);
+    } }
+    if (vx_peek() == LBRACE) {
+        let alias = find(state(ALIASES), name);
+        if (alias != 0) {
+            let target = resolve_alias(alias);
+            if (!is_record(target)) { return fail("named fields require a struct"); }
+            return record_constructor_for(target, 0, state(PARSED_LIFETIME));
+        }
+    }
+    if (record_decl(name) != 0) {
+        if (vx_peek() == COLON) { if (field(8) == LT) { vx_take(); vx_need(COLON); } }
+        if (vx_peek() == LBRACE) { return record_constructor(name, wanted); }
+        if (vx_peek() == LT) { return record_constructor(name, wanted); }
+    }
+    if (is_projection()) { return local_projection(name, 0); }
+    if (method_dot()) { return local_method(name, wanted); }
     if (vx_peek() == LPAREN) { return parse_call(name, wanted); }
     if (vx_peek() == COLON) { return parse_call(name, wanted); }
-    if (is_projection()) { return local_projection(name, 0); }
     if (find(state(LOCALS), name) == 0) {
         if (find(state(FUNCTIONS), name) != 0) { return named_callable(name, 0, wanted); }
         if (find(state(TEMPLATES), name) != 0) { return named_callable(name, 0, wanted); }
@@ -132,18 +152,24 @@ fn call_suffix(first: i32) -> i32 {
 }
 fn expression(minimum: i32) -> i32 { return expression_with_type(minimum, 0); }
 fn expression_with_type(minimum: i32, wanted: i32) -> i32 {
-    var left: i32 = primary(operand_context(wanted));
-    var more = true; while (more) {
-        if (is_projection()) {
-            let slot = allocate_slot(value_type(left)); assign_node(slot, value_node(left)); store_slot(slot, left);
-            left = projected(0, slot, 0, origin(left));
-        } else { if (vx_peek() == LPAREN) { left = call_suffix(left); } else { more = false; } }
-    }
+    var left = expression_suffix(primary(operand_context(wanted)), wanted);
     while (vx_accept(AS) != 0) { left = cast_value(left, parse_type(0)); }
     while (precedence(vx_peek()) >= minimum) {
-        let op: i32 = vx_take();
-        let right: i32 = expression_with_type(precedence(op) + 1, value_type(left));
-        left = vx_binary(op, left, right);
+        let op = vx_take();
+        if (vx_accept(ELLIPSIS) != 0) { left = fold_pack(left, op); } else {
+            let right = expression_with_type(precedence(op) + 1, value_type(left));
+            left = vx_binary(op, left, right);
+        }
+    }
+    if (dynamic_type(wanted)) { return dyn_coerce(left, wanted); }
+    return left;
+}
+fn expression_suffix(value: i32, wanted: i32) -> i32 {
+    var left = value; var more = true; while (more) {
+        if (method_dot()) { left = value_method(left, wanted); } else { if (is_projection()) {
+            let slot = allocate_slot(value_type(left)); assign_node(slot, value_node(left)); store_slot(slot, left);
+            left = projected(0, slot, 0, origin(left));
+        } else { if (vx_peek() == LPAREN) { left = call_suffix(left); } else { more = false; } } }
     }
     return left;
 }
@@ -177,16 +203,14 @@ fn statement() -> i32 {
         write_referent(address, value); return vx_need(SEMI);
     }
     if (vx_peek() == NAME) {
-        let name: i32 = vx_read_name();
+        let start = state(CURSOR); let name = vx_read_name();
         if (is_projection()) { return local_projection(name, 1); }
         if (vx_accept(ASSIGN) != 0) {
-            let row: i32 = find(state(LOCALS), name);
-            var wanted: i32 = 0;
+            let row = find(state(LOCALS), name); var wanted = 0;
             if (row != 0) { wanted = value_type(boot_vec_get(row, 1)); }
             vx_assign_local(name, expression_with_type(1, wanted));
         } else {
-            if (vx_accept(46) != 0) { discard_value(owner_method(name)); }
-            else { discard_value(call_suffix(parse_call(name, 0))); }
+            set_state(CURSOR, start); discard_value(expression(1));
         }
         return vx_need(SEMI);
     }
@@ -213,18 +237,23 @@ fn statement() -> i32 {
         if (kind != LET) { return vx_syntax_error(LET); }
     }
     let name: i32 = vx_read_name();
-    var ty: i32 = 0;
-    if (vx_accept(COLON) != 0) { ty = parse_type(0); }
+    var ty: i32 = 0; var pattern = 0;
+    if (vx_accept(COLON) != 0) { let start = state(CURSOR); ty = parse_type(0); pattern = annotation_pattern(start); }
     if (ty == VOID) { return fail("void binding"); }
     vx_need(ASSIGN);
     let initial: i32 = expression_with_type(1, ty);
+    if (ty == 0) { pattern = expression_pattern(initial); }
     if (ty == 0) { ty = value_type(initial); }
     if (ty == VOID) { return fail("void binding"); }
     vx_bind_local(name, ty, initial, kind);
+    remember_local(last(state(LOCALS)), pattern);
     return vx_need(SEMI);
 }
 
 fn declaration() -> i32 {
+    if (vx_accept(IMPL_DECL) != 0) { return impl_declaration(); }
+    if (vx_accept(TRAIT_DECL) != 0) { return trait_decl(); }
+    if (vx_accept(STRUCT_DECL) != 0) { return record_declaration(); }
     if (vx_accept(TYPE_DECL) != 0) {
         let alias = find(state(ALIASES), vx_read_name()); resolve_alias(alias);
         return set_state(CURSOR, boot_vec_get(alias, 3));
@@ -261,7 +290,7 @@ fn function_decl(native: i32) -> i32 {
     }
     vx_need(RPAREN);
     vx_need(ARROW);
-    let result: i32 = parse_type(1);
+    let result: i32 = parse_type(1); read_bounds();
     if (boot_vec_len(state(TYPE_NAMES)) > 0) {
         if (native != 0) { return fail("generic C declarations are unsupported"); }
         if (equals(state(FN_NAME), "main")) { return fail("main cannot have type parameters"); }

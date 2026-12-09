@@ -1,0 +1,213 @@
+"""Generate and run reproducible Vyx client programs. See --help for replay options."""
+import argparse
+import json
+import os
+from pathlib import Path
+import random
+import secrets
+import shutil
+import subprocess
+import tempfile
+
+
+SUPPORT = """
+extern "C" { fn putchar(c: i32) -> i32; }
+struct Wrap<T> { item: T }
+fn identity<T>(x: T) -> T { return x; }
+fn bundle<Ts...>(xs: Ts...) -> (Ts...) { return (xs...); }
+trait Measured { fn size(&self) -> i32; }
+struct Label { text: String }
+impl Measured for Label { fn size(&self) -> i32 { return str_len(&self.text); } }
+fn dynamic_size(x: &dyn Measured) -> i32 { return x.size(); }
+fn static_size<T>(x: T) -> i32 where T: Measured { return x.size(); }
+"""
+
+
+def generate(seed, steps):
+    rng = random.Random(seed)
+    fixture = Path(__file__).with_name("container_foundation.vyx").read_text(encoding="utf-8")
+    library, marker, _ = fixture.partition("fn main()")
+    if not marker:
+        raise ValueError("container fixture has no main entry point")
+    lines = [library, SUPPORT, "fn main() -> i32 {"]
+    vector = []
+    entries = {}
+    mutations = []
+    checks = 0
+
+    def emit(line):
+        lines.append("    " + line)
+
+    def check(condition):
+        nonlocal checks
+        checks += 1
+        emit(f"if ({condition}) {{ return {1 + (checks - 1) % 120}; }} // check {checks}")
+
+    def literal():
+        return "".join(rng.choices(["a", "b", "9", "界", "é"], k=rng.randrange(12)))
+
+    def observe(name, value):
+        data = value.encode()
+        check(f"str_len(&{name}) != {len(data)}")
+        for pos, byte in enumerate(data):
+            check(f"str_byte(&{name}, {pos}) != {byte}")
+
+    emit("var v = Vec<String>::create();")
+    emit("var d = Dict<Id, String>::create();")
+    for n in range(steps):
+        emit("{")
+        if vector and rng.randrange(3) == 0:
+            value = vector.pop()
+            emit("var s = v.pop();")
+        else:
+            value = literal()
+            emit(f'var s = String::from("{value}");')
+
+        # Compose nested owner types, then unwind in reverse through real moves.
+        expr = "s"
+        ty = "String"
+        wrappers = []
+        for i in range(rng.randrange(1, 6)):
+            kind = rng.choice(["record", "pack", "array", "identity", "heap", "closure"])
+            name = f"layer{i}"
+            if kind == "record":
+                emit(f"let {name} = Wrap {{ item: {expr} }};")
+                ty = f"Wrap<{ty}>"
+            elif kind == "pack":
+                emit(f"let {name} = bundle({n}, {expr}, true);")
+                ty = f"(i32, {ty}, bool)"
+            elif kind == "array":
+                emit(f"let {name} = [{expr}];")
+                ty = f"[{ty}; 1]"
+            elif kind == "heap":
+                # Move payload out of raw storage before freeing it via libc.
+                emit(f"let {name} = malloc(sizeof::<{ty}>()) as *{ty};")
+                emit(f"ptr_write({name}, {expr});")
+                ty = f"*{ty}"
+            elif kind == "closure":
+                emit(f"let take{i} = fn[](x: {ty}) -> {ty} {{ return x; }};")
+                emit(f"let {name} = take{i}({expr});")
+            else:
+                emit(f"let {name} = identity({expr});")
+            wrappers.append(kind)
+            expr = name
+        for i, kind in reversed(list(enumerate(wrappers))):
+            name = f"out{i}"
+            if kind == "heap":
+                emit(f"let {name} = ptr_read({expr});")
+                emit(f"free({expr} as rawptr);")
+            else:
+                suffix = {"record": ".item", "pack": ".1", "array": "[0]"}.get(kind, "")
+                emit(f"let {name} = {expr}{suffix};")
+            expr = name
+        emit(f"var text = {expr};")
+        mutations.append((len(lines), f"identity({expr});", "moved"))
+        mutations.append((len(lines), "let view = &text; identity(text); str_len(view);", "borrow"))
+        tail = literal()
+        emit(f'text.push_str("{tail}");')
+        value += tail
+        observe("text", value)
+        emit("let label = Label { text: text.clone() };")
+        mutations.append((len(lines), "static_size(Wrap { item: label });", "does not implement"))
+        dispatch = rng.choice(["dynamic_size(&label)", "static_size(label)"])
+        check(f"{dispatch} != {len(value.encode())}")
+        key = rng.randrange(max(6, steps // 3))
+        emit(f"d.insert(Id {{ id: {key} }}, text.clone());")
+        entries[key] = value
+        emit("v.push(text);")
+        mutations.append((len(lines), "str_len(&text);", "moved"))
+        vector.append(value)
+        if rng.randrange(2) == 0:
+            emit("let extra = v.pop(); v.push(extra.clone()); v.push(extra);")
+            vector.append(value)
+        check(f"v.len != {len(vector)}")
+        check(f"d.entries.len != {len(entries)}")
+        emit("}")
+
+    for key, value in reversed(list(entries.items())):
+        emit("{ let entry = d.entries.pop();")
+        check(f"entry.key.id != {key}")
+        emit("let content = entry.value;")
+        observe("content", value)
+        emit("}")
+    for value in reversed(vector):
+        emit("{ let content = v.pop();")
+        observe("content", value)
+        emit("}")
+    lines.extend(["    putchar(75); return 0;", "}", ""])
+    positive = "\n".join(lines)
+    position, statement, diagnostic = rng.choice(mutations)
+    lines.insert(position, "    " + statement)
+    return positive, "\n".join(lines), diagnostic
+
+
+def run_case(folder, compiler, positive, negative, diagnostic, timeout):
+    exe = folder / ("client.exe" if os.name == "nt" else "client")
+    source = folder / "client.vyx"
+    invalid = folder / "invalid.vyx"
+    source.write_text(positive, encoding="utf-8")
+    invalid.write_text(negative, encoding="utf-8")
+    if compiler is None:
+        return
+    commands = [
+        ([compiler, source, "--emit=exe", "-o", exe], "compile"),
+        ([exe], "run"),
+        ([compiler, invalid, "--emit=mlir", "-o", folder / "invalid.mlir"], "reject"),
+    ]
+    for cmd, phase in commands:
+        result = subprocess.run(cmd, cwd=folder, capture_output=True, timeout=timeout)
+        (folder / (phase + ".stdout")).write_bytes(result.stdout)
+        (folder / (phase + ".stderr")).write_bytes(result.stderr)
+        if phase == "reject":
+            good = result.returncode == 1 and diagnostic.encode() in result.stderr
+        else:
+            good = result.returncode == 0 and (phase != "run" or result.stdout == b"K")
+        if not good:
+            raise ValueError(f"{phase} returned {result.returncode}; stdout={result.stdout[-300:]!r}, "
+                             f"stderr={result.stderr[-500:]!r}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--compiler", type=Path, help="path to the native Vyx compiler")
+    mode.add_argument("--generate-only", action="store_true", help="save sources without compiling")
+    parser.add_argument("--seed", type=int, help="first seed; default: random 63-bit integer")
+    parser.add_argument("--cases", type=int, default=8, help="number of consecutive seeds")
+    parser.add_argument("--steps", type=int, default=12, help="container operations per seed")
+    parser.add_argument("--timeout", type=int, default=60, help="seconds per subprocess")
+    parser.add_argument("--out", type=Path, default=Path("combination-results"),
+                        help="parent for failure artifacts and generate-only output")
+    args = parser.parse_args()
+    if min(args.cases, args.steps, args.timeout) < 1:
+        parser.error("cases, steps and timeout must be positive")
+    compiler = args.compiler.resolve() if args.compiler else None
+    if compiler and not compiler.is_file():
+        parser.error(f"compiler missing: {compiler}")
+    first = args.seed if args.seed is not None else secrets.randbits(63)
+    print(f"seed={first} cases={args.cases} steps={args.steps}", flush=True)
+    args.out.mkdir(parents=True, exist_ok=True)
+    for seed in range(first, first + args.cases):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            positive, negative, diagnostic = generate(seed, args.steps)
+            error = None
+            try:
+                run_case(folder, compiler, positive, negative, diagnostic, args.timeout)
+            except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                error = str(exc)
+            if args.generate_only or error is not None:
+                dest = Path(tempfile.mkdtemp(prefix=f"seed-{seed}-", dir=args.out))
+                shutil.copytree(folder, dest, dirs_exist_ok=True)
+                meta = dict(seed=seed, steps=args.steps, compiler=str(compiler) if compiler else None, error=error,
+                            expected_stdout="K", expected_exit=0, expected_diagnostic=diagnostic)
+                (dest / "case.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                print(dest.resolve(), flush=True)
+            if error is not None:
+                parser.exit(1, f"{error}\nReplay with --seed {seed} --cases 1 --steps {args.steps}\n")
+    print(f"{'Generated' if args.generate_only else 'Passed'} {args.cases} program pairs.")
+
+
+if __name__ == "__main__":
+    main()
+
