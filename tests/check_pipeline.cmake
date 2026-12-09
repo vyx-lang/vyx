@@ -1,5 +1,43 @@
 set(dir "${CMAKE_CURRENT_BINARY_DIR}/test-output/pipeline")
 file(MAKE_DIRECTORY "${dir}")
+file(WRITE "${dir}/places.vyx" [[fn bump(p:&mut i32)->i32 { *p = *p + 1; return *p; }
+fn choose(flag:bool)->i32 {
+    var value = 41;
+    if(flag){return bump(&mut value);}
+    if(2==3){return 37491;}
+    return value;
+}]])
+execute_process(COMMAND "${COMPILER}" "${dir}/places.vyx" --emit=hir OUTPUT_VARIABLE hir COMMAND_ERROR_IS_FATAL ANY)
+foreach(fragment IN ITEMS "hir fn " "call _Z4bumpRi" ": &mut i32" "project.deref.read" "project.deref.write" "literal 41")
+    string(FIND "${hir}" "${fragment}" where)
+    if(where LESS 0)
+        message(FATAL_ERROR "Missing '${fragment}' in HIR: ${hir}")
+    endif()
+endforeach()
+foreach(level IN ITEMS 0 1)
+    execute_process(COMMAND "${COMPILER}" "${dir}/places.vyx" "--mir-opt=${level}" --emit=mir
+        OUTPUT_VARIABLE mir COMMAND_ERROR_IS_FATAL ANY)
+    if(NOT mir MATCHES "mir fn " OR NOT mir MATCHES "entry:" OR NOT mir MATCHES "branch %v"
+       OR (level EQUAL 0 AND NOT mir MATCHES "literal 37491") OR (level EQUAL 1 AND mir MATCHES "literal 37491"))
+        message(FATAL_ERROR "Incorrect MIR for optimization level ${level}: ${mir}")
+    endif()
+endforeach()
+execute_process(COMMAND "${COMPILER}" "${SOURCE}/dynamic.vyx" --emit=hir OUTPUT_VARIABLE hir COMMAND_ERROR_IS_FATAL ANY)
+if(NOT hir MATCHES "call.dynamic" OR NOT hir MATCHES "&dyn Meter")
+    message(FATAL_ERROR "Missing trait dispatch or erased receiver in HIR")
+endif()
+file(WRITE "${dir}/join.vyx" [[fn choose(x:i32)->i32 {
+    var flag=1; if(x>0){flag=2;}else{flag=2;}
+    if(flag==2){return 42;} return 37491;
+}]])
+foreach(level IN ITEMS 0 2)
+    execute_process(COMMAND "${COMPILER}" "${dir}/join.vyx" "--mir-opt=${level}" --llvm-opt=0
+        --emit=lowered-mlir -o "${dir}/join-${level}.mlir" COMMAND_ERROR_IS_FATAL ANY)
+    file(READ "${dir}/join-${level}.mlir" ir)
+    if((level EQUAL 0 AND NOT ir MATCHES "37491") OR (level EQUAL 2 AND ir MATCHES "37491|llvm.alloca"))
+        message(FATAL_ERROR "unexpected join after MIR optimization level ${level}: ${ir}")
+    endif()
+endforeach()
 set(ENV{VYX_PYTHON} "${dir}/missing-python")
 foreach(stage IN ITEMS mlir opt-mlir lowered-mlir llvm asm bc obj exe)
     set(file "${dir}/native.${stage}")

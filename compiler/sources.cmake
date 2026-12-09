@@ -52,6 +52,7 @@ set(vyx_compiler_sources
     types/aliases.vyx
     evaluation/loops.vyx
     frontend/parser.vyx
+    codegen/intermediate.vyx
     codegen/emitter.vyx
     ownership/ownership.vyx
     ownership/lifetimes.vyx
