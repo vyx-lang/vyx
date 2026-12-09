@@ -39,7 +39,7 @@ fn main()->i32 {
     cpp = [*command, "--lang", "cpp", "--compiler", args.clang, "--provider", "provider.hpp",
            "--target", triple, "-o", "bridge.o"]
     run(*cpp)
-    run(args.clang, "client.o", "bridge.o", "-o", "cpp.exe")
+    run(args.clang, "--driver-mode=g++", "client.o", "bridge.o", "-o", "cpp.exe")
     run(str(root / "cpp.exe"), expected=42)
     write("provider.hpp", "namespace math { template<class T> void twice(T) {} }")
     run(*cpp, expected=1)
