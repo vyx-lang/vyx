@@ -14,6 +14,10 @@ SUPPORT = """
 extern "C" { fn putchar(c: i32) -> i32; }
 struct Wrap<T> { item: T }
 class ClassWrap<T> { item: T; }
+enum Layer<T> { Item(T), Tagged(i32, T) }
+fn unwrap_layer<T>(layer: Layer<T>) -> T {
+    return match layer { case Layer::Item(v) => v, case Layer::Tagged(_, v) => v, };
+}
 fn identity<T>(x: T) -> T { return x; }
 fn bundle<Ts...>(xs: Ts...) -> (Ts...) { return (xs...); }
 trait Measured { fn size(&self) -> i32; }
@@ -69,12 +73,16 @@ def generate(seed, steps):
         ty = "String"
         wrappers = []
         for i in range(rng.randrange(1, 6)):
-            kind = rng.choice(["record", "class", "pack", "array", "identity", "heap", "closure"])
+            kind = rng.choice(["record", "class", "enum", "pack", "array", "identity", "heap", "closure"])
             name = f"layer{i}"
             if kind in ("record", "class"):
                 wrapper = "Wrap" if kind == "record" else "ClassWrap"
                 emit(f"let {name} = {wrapper} {{ item: {expr} }};")
                 ty = f"{wrapper}<{ty}>"
+            elif kind == "enum":
+                variant = rng.choice([f"Item({expr})", f"Tagged({i}, {expr})"])
+                emit(f"let {name} = Layer::{variant};")
+                ty = f"Layer<{ty}>"
             elif kind == "pack":
                 emit(f"let {name} = bundle({n}, {expr}, true);")
                 ty = f"(i32, {ty}, bool)"
@@ -95,7 +103,9 @@ def generate(seed, steps):
             expr = name
         for i, kind in reversed(list(enumerate(wrappers))):
             name = f"out{i}"
-            if kind == "heap":
+            if kind == "enum":
+                emit(f"let {name} = unwrap_layer({expr});")
+            elif kind == "heap":
                 emit(f"let {name} = ptr_read({expr});")
                 emit(f"free({expr} as rawptr);")
             else:
