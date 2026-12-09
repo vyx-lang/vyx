@@ -282,6 +282,7 @@ reject("fn bundle<Ts...>(xs: Ts...) -> (Ts...) { return (xs...); } fn bad<'a,'b>
 reject("fn first<T,U>(a: T, b: U) -> T { return b; } fn bad<'a,'b>(a: &'a i32, b: &'b i32) -> &'a i32 { return first(a,b); }" "violates declared lifetime")
 
 run_example(destructors)
+run_example(clone)
 reject("struct R {} impl R { fn drop(&mut self) -> void {} } fn f(x: R) -> void { let y = x; let z = x; }" "moved")
 reject("struct R { s: String } impl R { fn drop(&mut self) -> void {} } fn f(x: R) -> String { return x.s; }" "record with drop")
 reject("struct R {} impl R { fn drop(&mut self) -> void {} } fn f() -> void { var r = R {}; r.drop(); }" "automatically")
