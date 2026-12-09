@@ -158,6 +158,12 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 
 实现位于 `compiler/derive.vyx`、`compiler/derive_values.vyx` 和 `compiler/derive_operators.vyx`。按声明顺序处理记录字段及组合基类，枚举先比较变体，再处理活动载荷。字段上的显式 trait 实现参与外层派生；自定义析构的类型可自行实现 `Clone`。六种比较运算可共享借用两个操作数，`Ord::cmp` 的负值、零与正值分别表示小于、等于和大于。插值可通过 `Display` 格式化具名记录。原生验收使用 `tests/derive.vyx`。
 
+## 条件、匹配与编译期执行
+
+语句支持 `if (cond) { ... } elif (cond) { ... } else { ... }`。条件表达式的每个分支产生同一类型的值，必须提供最终的 `else`。`&&` 和 `||` 按需从左向右求值，`&&` 优先级较高。匹配支持 `case let x` 整值绑定、`case _` 通配、枚举载荷解构和 `if` 守卫。守卫成功后才转移载荷。
+
+`comptime { ... }` 可用标量局部变量、条件、`while`、计数式 `for` 和有可用函数体的标量自由函数计算常量。支持递归，求值有步数和调用深度上限。顶层常量和 `static_assert` 使用同一求值器，包括 `sizeof::<T>()` 等布局查询。编译期解释器当前需要无重载歧义的具体函数，不执行 C FFI。用 `tests/control_composition.vyx` 回归这两行与迭代、错误传播的组合。
+
 ## 循环与迭代
 
 `for (var i = 0; i < n; i = i + 1) { ... }` 在正常完成循环体和 `continue` 后执行更新表达式。三个子句均可省略。循环标签支持 `outer: while (...)`、`break outer;` 和 `continue outer;`，也可把标签写成 `'outer`。跳转按逆序清理途中退出的作用域，包含 `defer` 及已经初始化的拥有者。
