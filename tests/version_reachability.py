@@ -45,6 +45,30 @@ pub fn historical() -> i32 { return 2; }
             assert subprocess.run([exe]).returncode == 42
         current.write_text(current.read_text().replace('"2.0.0", "x"', '"3.0.0", "x"'),encoding="utf8")
         compile_source(current, error="migration destination version mismatch")
+        point = '''@[version("3.0.0")] module Model;
+pub struct Point {
+    @[migrate("1.0.0", "3.0.0", "x")]
+    @[migrate("1.1.0", "3.0.0", "x")]
+    @[migrate("2.0.0", "3.0.0", "horizontal")]
+    pub left: i32
+}
+'''
+        current.write_text(point, encoding="utf8")
+        client.write_text("use Model; fn main() -> i32 { var p = Point { x: 1 }; "
+                          "p.horizontal = 40; return p.x + p.left - 38; }", encoding="utf8")
+        interface = root / "point.vyi"
+        compile_source(current, "--emit=vyi", "-o", interface)
+        producer_facts = compile_source(current, "--emit=effects")
+        rows = [r.split("\t") for r in producer_facts.splitlines() if "\tmigrate\t" in r]
+        assert len(rows) == 3 and all(r[1].endswith("::Point::left") for r in rows), rows
+        assert {r[6] for r in rows} == {'"1.0.0","3.0.0","x"', '"1.1.0","3.0.0","x"',
+                                        '"2.0.0","3.0.0","horizontal"'}, rows
+        for option, provider in (("--interface", interface), ("--module-source", current)):
+            assert compile_source(client, option, provider, "--emit=effects") == producer_facts
+            compile_source(client, option, provider, "--emit=exe", "-o", exe)
+            assert subprocess.run([exe]).returncode == 42
+        current.write_text(point.replace("1.1.0", "1.0.0"), encoding="utf8")
+        compile_source(client, "--module-source", current, error="duplicate field migration from version")
 
 
 if __name__ == "__main__":
