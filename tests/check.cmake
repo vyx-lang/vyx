@@ -184,6 +184,15 @@ run_example(callables)
 reject("type A = B; type B = A;" "cyclic type alias")
 reject("fn f(x: bool) -> i32 { return 1; } fn g() -> fn(i32) -> i32 { return f; }" "function signature mismatch")
 run_example(closures)
+reject([[struct Observer<'a> { src: &'a str }
+impl<'a> Observer<'a> { fn drop(&mut self) -> void { str_len(self.src); } }
+fn bad() -> void {
+ var owner = String::new();
+ let guard = Observer { src: &owner };
+ let callback = fn[own guard]() -> i32 { return 1; };
+ owner = String::new();
+}
+]] "borrow")
 reject("fn f() -> fn() -> i32 { let x = 1; return fn[&x]() -> i32 { return *x; }; }" "outlives")
 reject("fn f() -> i32 { let x = 1; let g = fn[]() -> i32 { return x; }; return g(); }" "unknown value")
 reject("fn f() -> i32 { var x = 1; let g = fn[&mut x]() -> i32 { return *x; }; x = 2; return g(); }" "borrow")
