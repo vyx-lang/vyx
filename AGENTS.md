@@ -250,7 +250,7 @@ Direct 的按值记录使用全部字段公开、无析构钩子的具体记录�
 
 需要 CMake 3.20+、Ninja、Clang、MLIR 工具、llvm-ar（或 ar）和宿主链接器。回归基线为 MLIR 18。Windows 可在 x64 开发者终端构建；Ubuntu 24.04 可使用 `mlir-18-tools` 与 `clang-18`。安装在 PATH 之外时，为配置命令追加 `-DVYX_LLVM_BIN=/path/to/llvm/bin`，或分别设置 `VYX_MLIR_OPT`、`VYX_MLIR_TRANSLATE` 和 `VYX_CLANG`。
 
-日常构建按阶段清单从源码启动。单独使用 MLIR 快照时，在新的构建目录传入 `-DVYX_BOOTSTRAP_FROM_SNAPSHOT=ON`。CMake 将各源文件直接交给母本与后续两代编译器。已有兼容的 Vyx 编译器时，可在新的构建目录指定 `-DVYX_SEED_COMPILER=/absolute/path/to/vyxc`。
+日常构建按阶段清单从源码启动。从最早过渡提交自带的 MLIR 快照启动并继续构建后续母本时，在新的构建目录传入 `-DVYX_BOOTSTRAP_FROM_SNAPSHOT=ON`。CMake 将各源文件直接交给母本与后续两代编译器。已有兼容的 Vyx 编译器时，可在新的构建目录指定 `-DVYX_SEED_COMPILER=/absolute/path/to/vyxc`。
 
 ```sh
 cmake -S . -B build -G Ninja
@@ -264,4 +264,4 @@ ctest --test-dir build --output-on-failure
 
 1. `bootstrap` 目标让当前 `vyxc` 编译整份编译器源码得到第二代，两代再分别编译相同输入，逐字节比较 MLIR 和原生对象。
 2. CTest 用两代编译器分别编译并运行原生测试程序，检查输出 `AB` 和退出码 `42`。`bootstrap.vec` 独立检查句柄表增长、自追加、拷贝独立性、裁剪、越界和只读视图。`tests/ownership.vyx` 检查跨函数借用，`tests/generics.vyx` 检查递归实例、推导及拥有型实参。`tests/aggregates.vyx`、`tests/callables.vyx`、`tests/closures.vyx` 检查成员投影、函数间接调用及捕获的生命周期。两代还检查无效程序的诊断及 MLIR 实例数量。
-3. 更新 64 位 `bootstrap/seed.mlir` 或 32 位 `bootstrap/seed32.mlir` 时，从通过固定点测试的构建目录取 `stage2.mlir`。使用新的构建目录显式启用 `-DVYX_BOOTSTRAP_FROM_SNAPSHOT=ON` 从该快照构建，重跑 CTest，再用 `cmake -E compare_files bootstrap/seed.mlir <新构建目录>/stage2.mlir` 确认能重建同一快照，32 位构建比较 seed32.mlir。
+3. 已固定 SHA 的母本使用该提交自己的快照和运行库。验收当前源码时，可以用两个独立构建目录分别从 C++ 和最早母本的快照启动；在相同平台和工具链下比较两个目录中的 `stage2.mlir` 和原生对象。新增过渡提交时，按照上文的分支规则固定已验收的源码。
