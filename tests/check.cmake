@@ -198,6 +198,9 @@ reject("fn wrong<'a,'b>(a: &'a str, b: &'b str) -> (&'a str, &'b str) { return (
 reject([=[fn g<'a>(p: (&'a str, &'static str)) -> i32 { return 1; } fn f(s: String) -> i32 { return g(("ok", &s)); }]=] "static borrow")
 run_example(callables)
 reject("type A = B; type B = A;" "cyclic type alias")
+reject("type Invalid = cfn(String) -> i32; fn f(x: Invalid) -> void {}" "unsupported C callback parameter")
+reject("fn f(x: i32) -> i32 { return x; } fn g() -> cfn(i64) -> i32 { return f; }" "function signature mismatch")
+reject("fn g(n: i32) -> cfn(i32) -> i32 { return fn[own n](x: i32) -> i32 { return n + x; }; }" "function signature mismatch")
 reject("fn f(x: bool) -> i32 { return 1; } fn g() -> fn(i32) -> i32 { return f; }" "function signature mismatch")
 run_example(closures)
 reject([[struct Observer<'a> { src: &'a str }

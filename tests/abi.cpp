@@ -22,7 +22,13 @@ public:
 };
 template<class T> struct NativeFamily { template<class U> struct Part { U value; }; };
 int nested_sum(NativeFamily<int>::Part<int> const&, NativeFamily<bool>::Part<int> const&);
+using CCallback = int (*)(int);
+int callbacks(CCallback, CCallback);
+static int twice(int x) { return x * 2; }
+extern "C" int c_apply(CCallback cb, int value) { return cb(value); }
+extern "C" CCallback c_callback() { return twice; }
 extern "C" int abi_check() {
+    if (callbacks(twice, twice) != 13) return 8;
     if (nested_sum({19}, {23}) != 42) return 6;
     if (NativeMeter{40}.read() + NativeMeter::bias() != 42) return 5;
     if (read_packet(Packet<>{7}) + read_pair_packet(Packet<bool, int>{35}) != 42) return 2;
