@@ -20,7 +20,7 @@ def check_graph(args, root):
         "numbers": "module base.num; pub fn num() -> i32 { return hidden(); }",
         "private": "module base.num; fn hidden() -> i32 { return 17; }",
         "left": "module client.left; use base.num as numbers; pub fn left() -> i32 { return numbers::num(); }",
-        "right": "module client.right; use base.num; pub fn right() -> i32 { return num(); }",
+        "right": "module client.right; use base; pub fn right() -> i32 { return num.num(); }",
         "offset": "module independent; pub fn delta() -> i32 { return 8; }",
         "app": "module app; use client.left; use client.right; use independent; "
                "fn main() -> i32 { return left() + right() + delta(); }",

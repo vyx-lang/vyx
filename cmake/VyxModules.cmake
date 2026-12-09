@@ -3,7 +3,7 @@ include_guard(GLOBAL)
 # Use the selected compiler as the dependency scanner. Group source parts in
 # caller order; that order also determines static initialization within a module.
 function(vyx_add_executable target)
-    cmake_parse_arguments(PARSE_ARGV 1 arg "" "COMPILER;CLANG;RUNTIME" "SOURCES")
+    cmake_parse_arguments(PARSE_ARGV 1 arg "" "COMPILER;CLANG;RUNTIME" "SOURCES;ATTRIBUTE_SCHEMAS")
     if(arg_UNPARSED_ARGUMENTS OR arg_KEYWORDS_MISSING_VALUES OR NOT arg_SOURCES)
         message(FATAL_ERROR "vyx_add_executable expects COMPILER, CLANG, RUNTIME and SOURCES")
     endif()
@@ -14,6 +14,16 @@ function(vyx_add_executable target)
     endforeach()
     set(root "${CMAKE_CURRENT_BINARY_DIR}/vyx/${target}")
     set(api "${root}/interfaces")
+    set(schema_flags)
+    set(schema_inputs)
+    foreach(input IN LISTS arg_ATTRIBUTE_SCHEMAS)
+        get_filename_component(schema "${input}" REALPATH BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+        if(NOT EXISTS "${schema}")
+            message(FATAL_ERROR "Missing Vyx attribute schema: ${schema}")
+        endif()
+        list(APPEND schema_inputs "${schema}")
+        list(APPEND schema_flags --attr "${schema}")
+    endforeach()
     set(modules)
     set(sources)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${arg_COMPILER}")
@@ -24,7 +34,7 @@ function(vyx_add_executable target)
         endif()
         list(APPEND sources "${src}")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${src}")
-        execute_process(COMMAND "${arg_COMPILER}" "${src}" --emit=deps
+        execute_process(COMMAND "${arg_COMPILER}" "${src}" ${schema_flags} --emit=deps
             OUTPUT_VARIABLE header OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
         string(REPLACE "\r" "" header "${header}")
         string(REPLACE "\n" ";" lines "${header}")
@@ -47,6 +57,29 @@ function(vyx_add_executable target)
             endif()
             list(APPEND imports_${mod} "${CMAKE_MATCH_1}")
         endforeach()
+    endforeach()
+
+    # Expand namespace imports against logical declarations after all source
+    # parts have been scanned. A prefix may exist without a physical module.
+    foreach(mod IN LISTS modules)
+        set(prefixes ${imports_${mod}})
+        set(imports_${mod})
+        foreach(prefix IN LISTS prefixes)
+            set(found FALSE)
+            foreach(candidate IN LISTS modules)
+                string(FIND "${candidate}" "${prefix}." prefix_at)
+                if(candidate STREQUAL prefix OR prefix_at EQUAL 0)
+                    set(found TRUE)
+                    if(NOT candidate STREQUAL mod OR candidate STREQUAL prefix)
+                        list(APPEND imports_${mod} "${candidate}")
+                    endif()
+                endif()
+            endforeach()
+            if(NOT found)
+                message(FATAL_ERROR "Vyx module ${mod} imports missing module ${prefix}")
+            endif()
+        endforeach()
+        list(REMOVE_DUPLICATES imports_${mod})
     endforeach()
 
     # Compute reachability before emitting commands. Mutually reachable
@@ -94,16 +127,16 @@ function(vyx_add_executable target)
         set(obj "${root}/objects/${mod}.o")
         add_custom_command(OUTPUT "${iface}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${dir}"
-            COMMAND "${arg_COMPILER}" ${parts_${mod}} ${peer_flags} --emit=vyi -o "${iface}.tmp"
+            COMMAND "${arg_COMPILER}" ${parts_${mod}} ${peer_flags} ${schema_flags} --emit=vyi -o "${iface}.tmp"
             COMMAND "${CMAKE_COMMAND}" "-DINPUT=${iface}.tmp" "-DOUTPUT=${iface}"
                 -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake"
-            DEPENDS "${arg_COMPILER}" ${parts_${mod}} ${interface_inputs} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake"
+            DEPENDS "${arg_COMPILER}" ${schema_inputs} ${parts_${mod}} ${interface_inputs} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake"
             COMMENT "Publishing Vyx interface ${mod}" VERBATIM)
         add_custom_command(OUTPUT "${obj}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${root}/objects"
-            COMMAND "${arg_COMPILER}" ${parts_${mod}} ${object_flags} --emit=obj -o "${obj}.tmp"
+            COMMAND "${arg_COMPILER}" ${parts_${mod}} ${object_flags} ${schema_flags} --emit=obj -o "${obj}.tmp"
             COMMAND "${CMAKE_COMMAND}" -E rename "${obj}.tmp" "${obj}"
-            DEPENDS "${arg_COMPILER}" "${iface}" ${parts_${mod}} ${final_interfaces}
+            DEPENDS "${arg_COMPILER}" ${schema_inputs} "${iface}" ${parts_${mod}} ${final_interfaces}
             COMMENT "Compiling Vyx module ${mod}" VERBATIM)
         list(APPEND objects "${obj}")
     endforeach()

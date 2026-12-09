@@ -87,7 +87,7 @@ foreach(pkg IN ITEMS north south)
     endif()
     file(WRITE "${work}/${pkg}.vyx" "module logical.${pkg};
 pub const N: i32 = ${number};
-pub struct Box { n: i32 }
+pub struct Box { pub n: i32 }
 fn secret() -> i32 { return 1; }
 pub fn read(v: Box) -> i32 { return v.n; }")
     run("${COMPILER}" "${work}/${pkg}.vyx" --emit=vyi -o "${artifact}")
@@ -124,3 +124,77 @@ reject_alias("use logical.north as a; use logical.south as a;" "conflicting modu
 configure_file("${dist}/one/opaque.vyi" "${dist}/duplicate.vyi" COPYONLY)
 reject_alias("use logical.north;" "duplicate interface for logical.north")
 file(REMOVE "${dist}/duplicate.vyi")
+
+# Namespace prefixes need no interface of their own. File names are unrelated
+# to both module identities, and the imported modules share the same suffix.
+set(prefix_dir "${work}/prefix packages")
+file(MAKE_DIRECTORY "${prefix_dir}")
+foreach(prefix IN ITEMS A M)
+    if(prefix STREQUAL "A")
+        set(value 19)
+    else()
+        set(value 23)
+    endif()
+    file(WRITE "${work}/prefix-${prefix}.vyx"
+        "module ${prefix}.B.C; pub fn take() -> i32 { return ${value}; }")
+    run("${COMPILER}" "${work}/prefix-${prefix}.vyx" --emit=vyi -o "${prefix_dir}/${value}.vyi")
+    run("${COMPILER}" "${work}/prefix-${prefix}.vyx" --emit=obj -o "${work}/prefix-${prefix}.o")
+endforeach()
+file(WRITE "${work}/prefix.vyx" [[use A; use M; use M as other;
+fn main() -> i32 { return A.B.C.take() + other.B.C.take(); }]])
+run("${COMPILER}" "${work}/prefix.vyx" --interface-root "${prefix_dir}" --emit=obj -o "${work}/prefix.o")
+run("${CLANG}" "${work}/prefix.o" "${work}/prefix-A.o" "${work}/prefix-M.o"
+    "${RUNTIME}" -o "${work}/prefix${EXE}")
+check_program("${work}/prefix${EXE}")
+file(WRITE "${work}/prefix.vyx" [[use A; use M; fn main() -> i32 { return B.C.take(); }]])
+execute_process(COMMAND "${COMPILER}" "${work}/prefix.vyx" --interface-root "${prefix_dir}"
+    RESULT_VARIABLE code ERROR_VARIABLE error OUTPUT_QUIET)
+if(code STREQUAL "0" OR NOT error MATCHES "ambiguous module path")
+    message(FATAL_ERROR "Expected ambiguous module path, got ${code}: ${error}")
+endif()
+
+# Version-qualified calls and declaration aliases survive separate compilation
+# and publication of a generic function using the alias from its own module.
+set(versions "${work}/versions")
+file(MAKE_DIRECTORY "${versions}")
+file(WRITE "${work}/sum1.vyx" [[@[version("1.0.0")] module math;
+pub fn add(x: i32, y: i32) -> i32 { return x + y; }]])
+file(WRITE "${work}/sum2.vyx" [[@[version("2.0.0")] @[variant("beta")] module math;
+pub fn add(x: i32, y: i32) -> i32 { return x + y + 3; }]])
+foreach(v IN ITEMS 1 2)
+    run("${COMPILER}" "${work}/sum${v}.vyx" --emit=vyi -o "${versions}/sum${v}.vyi")
+    run("${COMPILER}" "${work}/sum${v}.vyx" --emit=obj -o "${work}/sum${v}.o")
+endforeach()
+file(WRITE "${work}/versions-facade.vyx" [[module sums;
+use math;
+use beta = math.add@2.0.0["beta"];
+pub fn total<T>(unused: T) -> i32 { return add@1.0.0(3,5) + beta(5,6) + math.add@1.0.0(10,10); }]])
+run("${COMPILER}" "${work}/versions-facade.vyx" --interface-root "${versions}" --emit=vyi -o "${versions}/facade.vyi")
+file(READ "${versions}/sum2.vyi" version_header)
+file(READ "${versions}/facade.vyi" version_facade)
+string(FIND "${version_header}" [=[@[version("2.0.0")] @[variant("beta")] module math;]=] header_pos)
+string(FIND "${version_facade}" [=[use beta = math.add@2.0.0["beta"];]=] import_pos)
+if(header_pos LESS 0 OR import_pos LESS 0 OR version_facade MATCHES "__vyx_v_")
+    message(FATAL_ERROR "Versioned interface did not preserve source-level module and import identities")
+endif()
+file(WRITE "${work}/versions-main.vyx" "use sums; fn main() -> i32 { return total(true); }")
+run("${COMPILER}" "${work}/versions-main.vyx" --interface-root "${versions}" --emit=obj -o "${work}/version-client.o")
+run("${CLANG}" "${work}/version-client.o" "${work}/sum1.o" "${work}/sum2.o" "${RUNTIME}" -o "${work}/version-client${EXE}")
+check_program("${work}/version-client${EXE}")
+
+function(reject_version source diagnostic)
+    file(WRITE "${work}/invalid-version.vyx" "${source}")
+    execute_process(COMMAND "${COMPILER}" "${work}/invalid-version.vyx" --interface-root "${versions}"
+        RESULT_VARIABLE code ERROR_VARIABLE error OUTPUT_QUIET)
+    if(code STREQUAL "0" OR NOT error MATCHES "${diagnostic}")
+        message(FATAL_ERROR "Expected ${diagnostic}, got ${code}: ${error}")
+    endif()
+endfunction()
+reject_version("use math; fn f() -> i32 { return add(1,2); }" "ambiguous imported name")
+reject_version("use a = math.add; fn f() -> i32 { return a(1,2); }" "ambiguous version")
+reject_version("use a = math.absent@1.0.0;" "no public declaration")
+reject_version("use a = math.add@1.0.1;" "no interface declares module")
+reject_version("use a = math.add@1.0.0; fn a() -> i32 { return 1; }" "conflicts with local declaration")
+
+reject_version("module math.__vyx_v_312E302E30_; fn fake() -> i32 { return 1; }" "reserved version identity")
+include("${SOURCE}/check_visibility.cmake")

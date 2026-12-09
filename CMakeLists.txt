@@ -166,6 +166,12 @@ include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME language.version_reachability COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/version_reachability.py" --compiler "${stage2}")
+        set_tests_properties(language.version_reachability PROPERTIES FIXTURES_REQUIRED bootstrapped)
+        add_test(NAME language.effects COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/effect_schemas.py" --compiler "${stage2}")
+        set_tests_properties(language.effects PROPERTIES FIXTURES_REQUIRED bootstrapped)
         add_test(NAME language.combinations COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/combinations.py" --compiler "${stage2}" --cases 4
             --out "${bin}/test-output/combinations")

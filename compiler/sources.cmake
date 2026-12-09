@@ -2,6 +2,14 @@
 set(vyx_compiler_sources
     support/vec.vyx
     support/runtime.vyx
+    effects/schemas.vyx
+    effects/facts.vyx
+    effects/annotations.vyx
+    effects/visibility.vyx
+    effects/versions.vyx
+    effects/migrations.vyx
+    effects/reachability.vyx
+    driver/namespaces.vyx
     driver/modules.vyx
     traits/derive/derive.vyx
     traits/derive/derive_values.vyx
