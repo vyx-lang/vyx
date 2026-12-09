@@ -75,6 +75,22 @@ attribute test.base {
         arrays = run("@[record] fn count(xs: [i32; 2]) -> i32 { return 2; } "
                      "@[record] fn count(xs: [i32; 3]) -> i32 { return 3; }")
         assert len({r.split("\t")[1] for r in arrays.splitlines() if r.startswith("F\t")}) == 2, arrays
+        generic = """module model;
+@[record] pub struct Box<T> { pub value: T }
+@[record] pub fn read<T>(box: Box<T>) -> T { return box.value; }
+"""
+        client = """fn main() -> i32 {
+    let one = read(Box::<i32>{value:20});
+    let two = read(Box::<u8>{value:2u8});
+    return one + read(Box::<i32>{value:20}) + (two as i32);
+}"""
+        local = run(generic + client)
+        instances = [row for row in local.splitlines() if row.startswith("I\t")]
+        assert len(instances) == len(set(instances)) == 4, local
+        assert sum(row.startswith("I\tmodel::Box\t") for row in instances) == 2, instances
+        source.write_text(generic, encoding="utf8")
+        subprocess.run([compiler, source, "--emit=vyi", "-o", root / "model.vyi"], cwd=root, check=True)
+        assert run("module caller; use model; " + client) == local
         producer = """@[record] module lib.api;
 @[record] use lib.dep as dep;
 @[record] pub struct First { @[reflect] value: i32 }

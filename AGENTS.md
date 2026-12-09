@@ -190,6 +190,8 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 
 ## Effect 与字段迁移
 
+`--emit=effects` 的 v2 清单以 `T` 行给出目标三元组、Itanium 编码、指针位宽和异常 ABI。每条声明事实的 `F` 行附带提供模块的逻辑身份。已标注属性的泛型记录、枚举、类、函数或方法实例化后，`I` 行把声明和属性关联到具体的 Itanium 类型编码或函数符号。消费模块可通过生产端的 `.vyi` 实例化并查询这些关系。
+
 函数、方法和字段可以标记 `@[discard(logLevel=warning, "请改用新接口")]`。编译器在调用、取得函数值或访问字段的位置报告所选声明的说明。未使用的标记保持静默；构建可执行文件时，未引用且没有保留要求的标记函数可提前裁枝。可用级别为 `info`、`warning`、`error`，默认 `warning`，其中 `error` 中止编译。说明可省略，也可写作 `desc="..."`。生产端可发布标记接口，消费端经重载、泛型、别名或历史字段名使用时仍按声明的级别报告。专项用例见 `tests/discard.py`。
 
 用 `--attr path/to/name.attr` 加载属性定义，可重复传入。CMake 的 `vyx_add_executable` 通过 `ATTRIBUTE_SCHEMAS` 将同一组定义提供给扫描、接口发布和对象编译。属性可继承参数、指定标量默认值和适用的声明种类。`consequence: record` 记录事实，`retain` 将声明加入保留集合，`reflect` 登记可查询的元数据。`vyxc source.vyx --emit=effects` 按稳定顺序输出事实。生产接口携带使用过的 schema 及其父项的签名，消费端加载定义时核对签名。
