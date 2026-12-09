@@ -50,13 +50,45 @@ impl Writer for Setter {
 """
 
 
+def comptime_method_case(seed):
+    # Cycle through all five independent choices in 32 consecutive seeds.
+    receiver_type = "u8" if seed & 1 else "i32"
+    argument_type = "u8" if seed & 2 else "i32"
+    member = f"read::<{argument_type}>" if seed & 4 else "read"
+    argument = f"1{argument_type}"
+    if seed & 8:
+        argument = "delta: " + argument
+    initial = f"Probe {{ value: 0{receiver_type} }}"
+    place, initializer = ("cells[0]", f"var cells = [{initial}];") if seed & 16 else ("cell", f"var cell = {initial};")
+    return f"""
+trait ProbeNumber {{}}
+impl ProbeNumber for u8 {{}}
+impl ProbeNumber for i32 {{}}
+struct Probe<T> {{ value: T }}
+const PROBE_SHIFT = 1;
+impl<T> Probe<T> {{
+    fn set(&mut self, x:T) -> void {{ self.value = x; }}
+    fn read<U>(&self, delta:U, shift:i32=PROBE_SHIFT) -> i32 where U:ProbeNumber {{
+        return self.value as i32 + delta as i32 + shift;
+    }}
+}}
+fn method_probe() -> i32 {{
+    let PROBE_SHIFT = 25;
+    {initializer}
+    {place}.set(40{receiver_type});
+    return {place}.{member}({argument});
+}}
+static_assert(method_probe() == 42);
+"""
+
+
 def generate(seed, steps):
     rng = random.Random(seed)
     fixture = Path(__file__).with_name("container_foundation.vyx").read_text(encoding="utf-8")
     library, marker, _ = fixture.partition("fn main()")
     if not marker:
         raise ValueError("container fixture has no main entry point")
-    lines = [library, SUPPORT,
+    lines = [library, SUPPORT, comptime_method_case(seed),
              "fn retained<'a,'b>(x: &'a str, y: &'b str, writer: &dyn Writer) -> &'a str {",
              '    var d = Views { keep: x, change: y };',
              '    let callback = set_view;']
@@ -94,6 +126,7 @@ def generate(seed, steps):
                      "return keep_view(&env.views);",
                      "return Views {keep:env.views.keep, change:y}.kept();")))
     lines.extend(["}", "fn main() -> i32 {", "    let setter = Setter {};"])
+    check("method_probe() != 42")
     emit("var v = Vec<String>::create();")
     emit("var d = Dict<Id, String>::create();")
     for n in range(steps):
