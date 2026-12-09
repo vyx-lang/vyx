@@ -343,6 +343,13 @@ reject("fn first<T,U>(a: T, b: U) -> T { return b; } fn bad<'a,'b>(a: &'a i32, b
 
 run_example(destructors)
 run_example(temporary_drops)
+run_example(branch_views)
+reject([[fn bad<'a,'b>(a: &'a str, b: &'b str, c: bool) -> &'a str {
+    var p = (a, b); if (c) { p.0 = b; } else { p.0 = a; } return p.0;
+}]] "violates declared lifetime")
+reject([[fn bad<'a,'b>(a: &'a str, b: &'b str, i: i32) -> &'a str {
+    var items = [a, a]; items[i] = b; return items[0];
+}]] "violates declared lifetime")
 reject("struct Cell { n: i32 } impl Cell { fn view(&self) -> &i32 { return &self.n; } } fn f() -> i32 { let leak = Cell { n: 1 }.view(); return *leak; }" "outlives temporary")
 run_example(clone)
 run_example(defer)
