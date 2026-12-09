@@ -126,6 +126,54 @@ pub fn drive<T>(x: T) -> i32 {
         compile_source(client, "--module-source", current, "--emit=exe", "-o", exe)
         assert subprocess.run([exe]).returncode == 42
 
+        # A historical spelling resolves to the selected function, preserving
+        # its signature, symbol and reachability through source and interfaces.
+        hooks = '''@[version("2.0.0")] module Bridge;
+@[migrate("1.0.0","2.0.0","compute")] pub fn revised(x: i32) -> i32 { return x + 1; }
+pub fn revised(x: bool) -> i32 { return 0; }
+@[variant("fast")] @[migrate("1.0.0","2.0.0","compute")] pub fn revised(x: i32) -> i32 { return x + 2; }
+@[migrate("1.0.0","2.0.0")] pub fn same<T>(value: T) -> T { return value; }
+@[migrate("1.0.0","2.0.0","secret")] fn hidden() -> i32 { return 9; }
+'''
+        current.write_text(hooks, encoding="utf8")
+        hook_api = root / "hooks.vyi"
+        compile_source(current, "--emit=vyi", "-o", hook_api)
+        cases = [
+            ("use Bridge;", "compute@1.0.0(41)"),
+            ("use Bridge;", "same@1.0.0::<i32>(42)"),
+            ('use Bridge;', 'compute@1.0.0["fast"](40)'),
+            ('use saved = Bridge.compute@1.0.0["fast"];', "saved(40)"),
+            ("use Bridge as b;", "b.compute@1.0.0(41)"),
+            ("use Bridge;", "Bridge.compute@1.0.0(41)"),
+            ("use saved = Bridge.compute@1.0.0;", "saved(41)"),
+        ]
+        for imports, expr in cases:
+            client.write_text(f"module Client; {imports} fn main() -> i32 {{ return {expr}; }}", encoding="utf8")
+            compile_source(client, "--module-source", current, "--emit=exe", "-o", exe)
+            assert subprocess.run([exe]).returncode == 42
+            imported = compile_source(client, "--interface", hook_api)
+            assert ("same" if "same@" in expr else "revised") in imported, imported
+        client.write_text("use Bridge; fn main() -> i32 { return compute@1.0.0(true); }", encoding="utf8")
+        compile_source(client, "--module-source", current, error="expected i32")
+        client.write_text("use saved = Bridge.compute@1.0.0; fn main() -> i32 { return 42; }", encoding="utf8")
+        assert "revised" not in compile_source(client, "--module-source", current)
+        wrapper = root / "wrapper.vyx"
+        wrapper_api = root / "wrapper.vyi"
+        wrapper.write_text('module Wrapper; use old = Bridge.compute@1.0.0["fast"]; '
+                           'pub fn run<T>(tag: T) -> i32 { return old(40); }', encoding="utf8")
+        compile_source(wrapper, "--interface", hook_api, "--emit=vyi", "-o", wrapper_api)
+        assert 'Bridge.compute@1.0.0["fast"]' in wrapper_api.read_text(), wrapper_api.read_text()
+        client.write_text('use Wrapper; fn main() -> i32 { return run(true); }', encoding="utf8")
+        compile_source(client, "--module-source", current, "--interface", wrapper_api, "--emit=exe", "-o", exe)
+        assert subprocess.run([exe]).returncode == 42
+        client.write_text("use saved = Bridge.secret@1.0.0; fn main() -> i32 { return saved(); }", encoding="utf8")
+        compile_source(client, "--module-source", current, error="no public declaration")
+        previous.write_text('@[version("1.0.0")] module Bridge; pub fn compute(x: i32) -> i32 { return x; }', encoding="utf8")
+        client.write_text("use Bridge; fn main() -> i32 { return compute@1.0.0(42); }", encoding="utf8")
+        for providers in [(current, previous), (previous, current)]:
+            compile_source(client, "--module-source", providers[0], "--module-source", providers[1], "--emit=exe", "-o", exe)
+            assert subprocess.run([exe]).returncode == 42
+
         # A dead definition can reference an optional native library. Its
         # declaration is valid, and a complete executable has no use for it.
         program = '''module App;
