@@ -35,6 +35,8 @@
 
 ## 原生 ABI
 
+Vyx 的 `class` 是 `struct`、`impl` 与 trait 的语法糖。基类按书写顺序成为记录字段，具体类型的借用使用普通字段投影。动态派发复用 trait 对象，所有权、析构和布局沿用记录规则。DCI class 的跨语言契约属于独立机制。
+
 Vyx 原生符号在所有平台统一使用 Itanium 编码。自由函数编码参数类型，泛型实例还编码类型实参及模板签名，例如 `combine(i32, i32)` 为 `_Z7combineii`，`identity::<i32>(T) -> T` 为 `_Z8identityIiET_S0_`。类型别名展开，借用寿命在符号中擦除。`String`、元组、闭包等 Vyx 特有类型使用厂商扩展类型编码。可调用值以代码地址和环境地址表示。`extern "C"` 与 `main` 使用平台 C 符号，目标机决定字长、对齐、寄存器传参与对象格式。Windows 上的 C++ 调用方测试使用 Clang 的 Windows GNU 目标产生 Itanium 符号。
 
 ## 源码入口

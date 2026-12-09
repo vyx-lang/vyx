@@ -13,6 +13,7 @@ import tempfile
 SUPPORT = """
 extern "C" { fn putchar(c: i32) -> i32; }
 struct Wrap<T> { item: T }
+class ClassWrap<T> { item: T; }
 fn identity<T>(x: T) -> T { return x; }
 fn bundle<Ts...>(xs: Ts...) -> (Ts...) { return (xs...); }
 trait Measured { fn size(&self) -> i32; }
@@ -68,11 +69,12 @@ def generate(seed, steps):
         ty = "String"
         wrappers = []
         for i in range(rng.randrange(1, 6)):
-            kind = rng.choice(["record", "pack", "array", "identity", "heap", "closure"])
+            kind = rng.choice(["record", "class", "pack", "array", "identity", "heap", "closure"])
             name = f"layer{i}"
-            if kind == "record":
-                emit(f"let {name} = Wrap {{ item: {expr} }};")
-                ty = f"Wrap<{ty}>"
+            if kind in ("record", "class"):
+                wrapper = "Wrap" if kind == "record" else "ClassWrap"
+                emit(f"let {name} = {wrapper} {{ item: {expr} }};")
+                ty = f"{wrapper}<{ty}>"
             elif kind == "pack":
                 emit(f"let {name} = bundle({n}, {expr}, true);")
                 ty = f"(i32, {ty}, bool)"
@@ -97,7 +99,7 @@ def generate(seed, steps):
                 emit(f"let {name} = ptr_read({expr});")
                 emit(f"free({expr} as rawptr);")
             else:
-                suffix = {"record": ".item", "pack": ".1", "array": "[0]"}.get(kind, "")
+                suffix = {"record": ".item", "class": ".item", "pack": ".1", "array": "[0]"}.get(kind, "")
                 emit(f"let {name} = {expr}{suffix};")
             expr = name
         emit(f"var text = {expr};")
