@@ -53,26 +53,32 @@ Vyx 原生符号在所有平台统一使用 Itanium 编码。自由函数编码�
 
 ## 源码入口
 
+新增编译器源码时，按职责放入下列目录，并将相对路径加入 `compiler/sources.cmake`。清单顺序决定自举输入 `compiler.vyx` 的拼接顺序。Vyx 模块名由源码中的 `module` 声明决定。
+
 | 路径 | 职责 |
 | --- | --- |
-| `compiler/lexer.vyx` | 带行列位置的 token、关键字、字符串和嵌套注释 |
-| `compiler/parser.vyx` | 声明块、表达式优先级、语句及两遍函数处理 |
-| `compiler/emitter.vyx` | 名称和类型检查、作用域、控制流、MLIR 发射 |
-| `compiler/driver.vyx` | CLI、编译流程、LLVM 方言降低、LLVM IR 翻译和 Clang 调用 |
-| `compiler/vec.vyx` | 编译器私有的 i32 向量、稳定句柄表、扩容和只读视图检查 |
+| `compiler/frontend/lexer.vyx` | 带行列位置的 token、关键字、字符串和嵌套注释 |
+| `compiler/frontend/parser.vyx` | 声明块、表达式优先级、语句及两遍函数处理 |
+| `compiler/codegen/emitter.vyx` | 名称和类型检查、作用域、控制流、MLIR 发射 |
+| `compiler/driver/driver.vyx` | CLI、编译流程、LLVM 方言降低、LLVM IR 翻译和 Clang 调用 |
+| `compiler/driver/modules.vyx` | 模块声明索引、导入解析与接口读写 |
+| `compiler/support/vec.vyx` | 编译器私有的 i32 向量、稳定句柄表、扩容和只读视图检查 |
 | `runtime/memory.mlir` | 自举用原始存储、指针读写和字节数计算 |
-| `compiler/records.vyx`、`compiler/methods.vyx`、`compiler/traits.vyx`、`compiler/bounds.vyx` | 命名记录、方法解析、协议实现与泛型约束检查 |
-| `compiler/arrays.vyx`、`compiler/tuples.vyx`、`compiler/aggregates.vyx`、`compiler/member_lifetimes.vyx` | 聚合布局、投影、部分移动和成员借用来源 |
-| `compiler/aliases.vyx`、`compiler/callables.vyx`、`compiler/closures.vyx` | 类型别名、函数值、闭包环境的构造和析构 |
-| `compiler/abi.vyx`、`tests/check_abi.cmake` | Itanium 符号编码及独立 C++ 对象链接测试 |
-| `compiler/pointers.vyx`、`compiler/layout.vyx`、`compiler/heap.vyx`、`runtime/heap.vyx` | 类型指针、目标布局查询、堆对象与默认分配器 |
-| `compiler/lifetimes.vyx` | 函数签名中的生命周期、返回来源集合及调用点替换 |
-| `compiler/generics.vyx` | 函数模板、类型推导、单态实例缓存及按需发射 |
-| `compiler/scalars.vyx`、`compiler/casts.vyx`、`compiler/constant_values.vyx` | 标量、显式转换和常量计算 |
-| `compiler/interpolation.vyx`、`runtime/text.vyx` | 插值词法、格式化、文本拼接与缓冲区增长 |
-| `compiler/text.vyx` | UTF-8 校验、字面量表示、字符串操作和分配代码生成 |
-| `compiler/ownership.vyx` | 所有者初始化状态、借用来源、控制流检查、自动析构 |
-| `compiler/runtime.vyx`、`runtime/host.c`、`runtime/panic.c` | 编译器状态、文件、进程及诊断输出 |
+| `compiler/declarations/records.vyx`、`compiler/declarations/methods.vyx`、`compiler/traits/traits.vyx`、`compiler/generics/bounds.vyx` | 命名记录、方法解析、协议实现与泛型约束检查 |
+| `compiler/declarations/classes/` | 将类、组合基类、嵌套声明及虚方法映射到记录和 trait |
+| `compiler/traits/derive/` | 按聚合字段生成 trait 方法及对应运算 |
+| `compiler/evaluation/` | 编译期求值、常量声明、模式匹配和循环 |
+| `compiler/types/arrays.vyx`、`compiler/types/tuples.vyx`、`compiler/types/aggregates.vyx`、`compiler/ownership/member_lifetimes.vyx` | 聚合布局、投影、部分移动和成员借用来源 |
+| `compiler/types/aliases.vyx`、`compiler/types/callables.vyx`、`compiler/declarations/closures.vyx` | 类型别名、函数值、闭包环境的构造和析构 |
+| `compiler/codegen/abi.vyx`、`tests/check_abi.cmake` | Itanium 符号编码及独立 C++ 对象链接测试 |
+| `compiler/types/pointers.vyx`、`compiler/types/layout.vyx`、`compiler/codegen/heap.vyx`、`runtime/heap.vyx` | 类型指针、目标布局查询、堆对象与默认分配器 |
+| `compiler/ownership/lifetimes.vyx` | 函数签名中的生命周期、返回来源集合及调用点替换 |
+| `compiler/generics/generics.vyx` | 函数模板、类型推导、单态实例缓存及按需发射 |
+| `compiler/types/scalars.vyx`、`compiler/types/casts.vyx`、`compiler/evaluation/constant_values.vyx` | 标量、显式转换和常量计算 |
+| `compiler/frontend/interpolation.vyx`、`runtime/text.vyx` | 插值词法、格式化、文本拼接与缓冲区增长 |
+| `compiler/types/text.vyx` | UTF-8 校验、字面量表示、字符串操作和分配代码生成 |
+| `compiler/ownership/ownership.vyx` | 所有者初始化状态、借用来源、控制流检查、自动析构 |
+| `compiler/support/runtime.vyx`、`runtime/host.c`、`runtime/panic.c` | 编译器状态、文件、进程及诊断输出 |
 | `bootstrap/seed.mlir` | Vyx 编译器生成的整机 MLIR 快照，用于可选快速构建 |
 | `tests/native.vyx`、`tests/check.cmake` | 原生执行、C ABI 实参顺序及错误诊断回归 |
 
@@ -107,7 +113,7 @@ extern "C" {
 
 函数可在签名中声明借用结果的来源。例如 `fn first<'a, 'b>(x: &'a str, y: &'b str) -> &'a str` 允许调用方在 `y` 的所有者释放后继续使用结果。多个输入共享返回寿命时，调用方按所有可能来源检查。输入寿命唯一时可省略标注。多个来源无法消歧时须显式标注。共享的 `&'static str` 可以接受字面量。
 
-带借用字段的记录可通过可变形参更新。例如 `fn install<'a>(dst: &mut View<'a>, src: &'a str) -> void` 将 `src` 的寿命与可写入的字段关联。直接、递归、函数值和动态派发调用都按声明检查可能写入的来源。可能写回的独占引用按移动传参。调用之后按所有可能来源检查目标的读取、再次借用和析构。对应实现和用例位于 `compiler/writebacks.vyx` 与 `tests/writebacks.vyx`。
+带借用字段的记录可通过可变形参更新。例如 `fn install<'a>(dst: &mut View<'a>, src: &'a str) -> void` 将 `src` 的寿命与可写入的字段关联。直接、递归、函数值和动态派发调用都按声明检查可能写入的来源。可能写回的独占引用按移动传参。调用之后按所有可能来源检查目标的读取、再次借用和析构。对应实现和用例位于 `compiler/ownership/writebacks.vyx` 与 `tests/writebacks.vyx`。
 可变记录实参的字段按形参声明的寿命合并可能来源。两个不同寿命的字段经调用后仍可分别返回。把两个独立的可写寿命转交给要求二者相同的形参会报错。投影或擦除后的别名缺少确切目标时，检查覆盖所有可能的目标。清理点还会检查仍存活的析构钩子所读取的借用，确保相应所有者届时仍然有效。
 
 
@@ -143,7 +149,7 @@ fn sum<Ts...>(xs: Ts...) -> i32 { return (0 + ... + xs); }
 fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 ```
 
-`&dyn Measure` 和 `&mut dyn Measure` 是借用的协议对象，分别持有数据地址和实现表地址。对同一个形参调用方法时，运行期根据传入的实现表选择目标。接收者的可变性和返回借用的寿命仍由编译器检查。用于动态派发的方法须有借用接收者，并且擦除实现类型后仍有确定的签名。实现位于 `compiler/dynamic.vyx`，参数包处理位于 `compiler/packs.vyx`。使用 `tests/dynamic.vyx`、`tests/packs.vyx` 和 `tests/type_generics.vyx` 验收。
+`&dyn Measure` 和 `&mut dyn Measure` 是借用的协议对象，分别持有数据地址和实现表地址。对同一个形参调用方法时，运行期根据传入的实现表选择目标。接收者的可变性和返回借用的寿命仍由编译器检查。用于动态派发的方法须有借用接收者，并且擦除实现类型后仍有确定的签名。实现位于 `compiler/traits/dynamic.vyx`，参数包处理位于 `compiler/generics/packs.vyx`。使用 `tests/dynamic.vyx`、`tests/packs.vyx` 和 `tests/type_generics.vyx` 验收。
 
 底层改动须用普通 Vyx 客户代码验证。`tests/container_foundation.vyx` 用 `Vec<T>` 搬迁已初始化元素，用 `Dict<K, V>` 处理哈希碰撞、重建桶以及替换拥有型值。`tests/destructors.vyx` 按运行时计数检查提前返回、部分移动、覆盖、数组与堆对象的析构。原生执行应返回 42。
 
@@ -156,7 +162,7 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 
 在顶层的记录、类或枚举前写 `derive(Clone, Copy, Eq, Ord, Hashable, Debug, Display)`，可按需选择其中几项。方法分别为 `clone() -> Self`、`eq(other: &Self) -> bool`、`cmp(other: &Self) -> i32`、`hash() -> u64`、`debug() -> String` 和 `display() -> String`，均共享借用接收者。标记协议 `Copy` 按具体字段、独占借用与析构责任判定，泛型实例逐个检查。浮点字段支持克隆与格式化，含浮点的类型需要显式定义相等、全序及哈希策略。
 
-实现位于 `compiler/derive.vyx`、`compiler/derive_values.vyx` 和 `compiler/derive_operators.vyx`。按声明顺序处理记录字段及组合基类，枚举先比较变体，再处理活动载荷。字段上的显式 trait 实现参与外层派生；自定义析构的类型可自行实现 `Clone`。六种比较运算可共享借用两个操作数，`Ord::cmp` 的负值、零与正值分别表示小于、等于和大于。插值可通过 `Display` 格式化具名记录。原生验收使用 `tests/derive.vyx`。
+实现位于 `compiler/traits/derive/derive.vyx`、`compiler/traits/derive/derive_values.vyx` 和 `compiler/traits/derive/derive_operators.vyx`。按声明顺序处理记录字段及组合基类，枚举先比较变体，再处理活动载荷。字段上的显式 trait 实现参与外层派生；自定义析构的类型可自行实现 `Clone`。六种比较运算可共享借用两个操作数，`Ord::cmp` 的负值、零与正值分别表示小于、等于和大于。插值可通过 `Display` 格式化具名记录。原生验收使用 `tests/derive.vyx`。
 
 ## 条件、匹配与编译期执行
 

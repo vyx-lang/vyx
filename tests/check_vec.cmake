@@ -1,4 +1,4 @@
-file(READ "${ROOT}/compiler/vec.vyx" implementation)
+file(READ "${ROOT}/compiler/support/vec.vyx" implementation)
 file(READ "${ROOT}/tests/vec.vyx" cases)
 set(work "${CMAKE_CURRENT_BINARY_DIR}/test-output/vec")
 file(MAKE_DIRECTORY "${work}")
