@@ -332,6 +332,8 @@ register_adapter(AdapterPlugin(
 # --------------------------------------------------------------------------
 
 _ZIG_PARAMETERS: tuple[OptionSpec, ...] = (
+    OptionSpec(dest="resource", flags=("--resource",), kind="append",
+               help="Zig owner factory and consuming releaser, FACTORY=RELEASE; repeatable"),
     param("compiler", "--zig", doctor=True, help="zig to probe (default: discovered)"),
     param("compiler_arg", "--zig-arg"),
     param("namespace", "--crate-name"),
@@ -355,6 +357,8 @@ def _zig_build_argv(request: AdapterRequest) -> list[str]:
         argv.extend(["--artifact", artifact])
     for compiler_arg in request.compiler_args:
         argv.append("--zig-arg=" + compiler_arg)
+    for pair in request.many("resource"):
+        argv.extend(["--resource", pair])
     argv.extend(request.passthrough)
     if request.has("deny_rejected"):
         argv.append("--deny-rejected")

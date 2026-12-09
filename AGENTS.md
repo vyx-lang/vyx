@@ -357,6 +357,8 @@ Direct 的按值记录使用全部字段公开、无析构钩子的具体记录�
 
 同一属性也可写在泛型记录上。例如 `@[dci_open("math.Pair")] pub struct Pair<T> { pub first:T, pub second:T }`。调用 `@[dci_open("math.Pair.sum")] pub fn total<T>(p:&Pair<T>)->T;` 时，生产端按接收者实例定位 `sum` 方法。独占借用匹配可变方法。每个闭合记录的请求携带类型实参、大小、对齐、字段名、类型及偏移。生产编译器验证这些事实、字段集合和可复制性后生成方法入口。借用记录按地址传递。按值传参与返回时，Vyx 为闭合函数生成保持 Vyx 调用约定的入口，生产端桥接函数通过独立的记录存储读入或写回。已验证的记录也可作为开放函数的类型实参。记录的字段与其自身类型参数目前支持上文标量。
 
+Zig 生产端可在生成契约时使用 `--resource acquire=recycle` 声明分配函数与消费指针的释放函数。转换后的 Vyx 工厂返回可移动的拥有者；生产端允许空指针时返回 `Option<Owned_recycle>`。析构运行契约指定的释放入口。`ptr_is_null(p)` 可检查类型指针或 `rawptr`。用 `tests/dci_multilanguage.py` 验收 Zig 页面分配器的成功、空返回与释放次数。
+
 ### 反射验收
 
 `Type.of(Counter)`、`Type.of::<Counter>()` 与对具名实例调用 `getType(c)` 得到可跨函数传递的 `TypeInfo<Counter>`。查询具名实例的类型保留其所有权。`abiName()` 返回闭合类型的 Itanium 类型编码。`fieldCount()`、`methodCount()`、`findField(name)` 和 `findMethod(name)` 只查询对当前模块可见且具有 `reflect` 后果的成员。查找失败返回 `-1`。字段索引对应实际布局，方法索引在按可见性过滤前按登记身份排序，同版本的生产者与消费者可交换索引。字段迁移的历史名称与当前名称对应同一个索引。

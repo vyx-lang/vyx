@@ -43,14 +43,24 @@ pub fn dispatch(obj: &mut dyn Transform, n: i32) -> i32 {
 }
 """)
         write("pair.zig", "pub const Pair = extern struct { a: i32, b: i32 };\n"
-              "export fn zig_sum(p: Pair) i32 { return p.a +% p.b; }")
+              """export fn zig_sum(p: Pair) i32 { return p.a +% p.b; }
+const heap = @import("std").heap.page_allocator;
+var count: i32 = 0;
+export fn acquire(x: i32) ?*i32 {
+    if (x == 0) return null;
+    const p = heap.create(i32) catch return null;
+    p.* = x; return p;
+}
+export fn recycle(p: *i32) void { heap.destroy(p); count += 1; }
+export fn releases() i32 { return count; }
+""")
         try:
             run(vyxc, "dci", "adapter", "--language", "cpp", "add.hpp", "--toolchain", "clang",
                 "--compiler", tools.clang, "--target", triple, "--extractor", tools.clang, "-o", "cpp.dcib")
             run(vyxc, "dci", "adapter", "--language", "rust", "check.rs", "--compiler", tools.rustc,
                 "--target", rust_target, "--namespace", "check", "-o", "rust.dcib")
             run(vyxc, "dci", "adapter", "--language", "zig", "pair.zig", "--compiler", tools.zig,
-                "--target", zig_target, "--namespace", "pair", "-o", "zig.dcib")
+                "--target", zig_target, "--namespace", "pair", "--resource", "acquire=recycle", "-o", "zig.dcib")
             run(vyxc, "dci", "adapter", "--language", "rust", "borrow.rs", "--compiler", tools.rustc,
                 "--target", rust_target, "--emit-views", "--native-lib-out", "borrow.a", "-o", "borrow.dcib")
             probe = run(tools.rustc, "--crate-type=staticlib", "--print=native-static-libs", "borrow.rs", "-o", "probe.a")
@@ -72,7 +82,12 @@ pub fn dispatch(obj: &mut dyn Transform, n: i32) -> i32 {
             write("main.vyx", """module client; use cpp_api; use rust_api; use zig_api; use borrow_api; use actions;
 fn scale(context: rawptr, x: i32) -> i32 { return *(context as *i32) * x; }
 fn finish(context: rawptr, x: i32) -> i32 { return *(context as *i32) + x; }
+fn take_resource(x: i32) -> i32 {
+    return match acquire(x) { case Some(item) => *(item.as_raw() as *i32), case None => 0, };
+}
 fn main() -> i32 {
+    if (take_resource(0) != 0 || releases() != 0) { return 4; }
+    if (take_resource(42) != 42 || releases() != 1) { return 5; }
     let base = 7;
     let cb = TransformCallbacks { context: ptr_from_ref(&base) as rawptr, on_apply: scale, on_finish: finish };
     if (dispatch(&cb, 5) != 42) { return 3; }

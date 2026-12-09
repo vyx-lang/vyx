@@ -2073,6 +2073,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target", "--triplet", dest="target", help="target triple; defaults to host")
     parser.add_argument("--crate-name", help="DCI namespace; defaults to crate-root stem")
     parser.add_argument("--artifact", action="append", default=[], help="native object/library represented by the contract")
+    parser.add_argument("--resource", action="append", default=[], help="FACTORY=RELEASE owner transfer")
     parser.add_argument("--zig-arg", action="append", default=[], help="extra zig argument; repeat as needed")
     parser.add_argument("--deny-rejected", action="store_true", help="fail if any attempted public export is unsupported")
     return parser
@@ -2100,6 +2101,9 @@ def main(argv: list[str] | None = None) -> int:
             root, module, crate_name, zig, identity, target, zig_args,
             args.artifact, args.deny_rejected,
         )
+        if args.resource:
+            from zig_resources import declare
+            declare(document, args.resource)
         output = Path(args.output).expanduser()
         debug = Path(args.debug_json_out).expanduser() if args.debug_json_out else None
         write_contract(document, output, debug)
@@ -2110,7 +2114,7 @@ def main(argv: list[str] | None = None) -> int:
             f"{len(document['exports']['rejected_symbols'])} rejected)"
         )
         return 0
-    except (ZigAdapterError, OSError, UnicodeError, dcib.DcibError) as exc:
+    except (ZigAdapterError, OSError, ValueError, dcib.DcibError) as exc:
         print(f"dci-zig: error: {exc}", file=sys.stderr)
         return 2
 

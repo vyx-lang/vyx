@@ -151,6 +151,14 @@ def consumer_exports(document):
         exports["vyx_wrappers"] = bind_byte_slices(exports, document["target"]["pointer_width"])
         exports["layouts"] = [l for l in exports["layouts"]
                               if l.get("rust", {}).get("measured_by") != "rustc-native-borrow-view"]
+    if document["source"]["language"] == "zig":
+        if __package__:
+            from .zig_resources import bind
+        else:
+            from zig_resources import bind
+        from copy import deepcopy
+        exports = deepcopy(exports)
+        exports["vyx_wrappers"] = bind(exports, document["target"]["pointer_width"] // 8)
     return rewrite(exports)
 
 
