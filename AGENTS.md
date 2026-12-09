@@ -353,6 +353,29 @@ post-build = ["verify", "build/finish.vyx"]
 
 项目模块接口、Vyx 对象、C 和 C++ 翻译单元均通过 `runtime/parallel/` 的 oneTBB 任务图调度。`-j` 限制单次构建的并发回调数。每个 Vyx 编译任务使用独立编译器进程；接口内容不变时保留时间戳，依赖它的消费者可复用已有对象。CMake 和 Ninja 负责最终的归档和链接。开发 Vyx 线程库时继续采用 oneTBB 后端；宿主构建器与目标程序分别使用适合各自 ABI 的库。
 
+## SDK 容器与反射
+
+在应用的 `Vyx.toml` 声明 SDK 依赖，并把依赖别名列入使用它们的目标。
+
+```toml
+[dependencies]
+collections = "std:collections"
+reflect = { sdk = "std:std", version = "0.1.0" }
+
+[targets.app]
+kind = "exe"
+sources = ["main.vyx"]
+deps = ["collections", "reflect"]
+```
+
+Vyx 源文件用 `use std.collections;` 和 `use std.reflect;` 导入模块。SDK 包随编译器分发；`VYX_STDLIB` 可指定包含两个包目录的安装位置。锁文件记录 SDK 身份、目标和版本，移动 SDK 后仍可用 `--locked` 构建。
+
+`Vec<T>` 使用连续存储。通过 `push`、`pop`、`remove` 转移元素，`try_reserve` 报告扩容失败，`at` 和 `at_mut` 返回受容器生命周期约束的引用，越界终止。对 `Copy` 元素，`get` 返回 `Option<T>`。`Dict<K,V>` 要求 `K: Eq + Hashable`；相等键必须产生相同的哈希。插入等价键保留原键并返回旧值，`get`、`get_mut` 返回可选借用，`remove` 移出值。两种容器均支持消费式 `for in`，提前退出会析构剩余元素。
+
+`fields::<T>()` 和 `methods::<T>()` 枚举已登记且对世界可见的成员；可用运行时字符串调用 `find`，用 `borrowField::<T,V>(&object, name)` 按类型取得字段共享引用，或用方法 ID 和 `getType(object).bind(id, &object)` 创建具有明确签名的函数值。元数据由编译器在编译期生成，名称查询和遍历位于 Vyx 标准库。反射 ID 用于当前构建与具体类型。用 `build.stdlib` 验收 SDK 重定位、锁文件、分离编译和容器与反射的联合使用。
+
+`ptr_borrow(p, owner)` 和 `ptr_borrow_mut(p, owner)` 用于容器内部把裸存储投影为借用。调用者须保证指针对齐、已初始化、落在拥有者管理的存储中，且所给权限符合实际别名关系。编译器用拥有者的引用跟踪结果的寿命与独占性。
+
 ## 构建和验证
 
 ### DCI 验收

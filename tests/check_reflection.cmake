@@ -79,3 +79,20 @@ check_program("${dir}/generic${EXE}")
 
 reject_reflection([[fn f(c: Counter) -> i32 { let g = getType(c).method("read").bind(&c); return g(0); }]] "ambiguous reflected method")
 reject_reflection([[fn f(c: Counter) -> i32 { let g: fn(u64) -> i32 = getType(c).method("read").bind(&c); return 0; }]] "no registered method matches")
+
+# A dynamic lookup through the published SDK keeps its result tied to the instance.
+run("${COMPILER}" "${SOURCE}/../stdlib/std/reflect.vyx" --emit=vyi -o "${dir}/reflect.vyi")
+file(WRITE "${dir}/escape.vyx" [[module probe;
+use model;
+use std.reflect;
+fn bad() -> Option<&'static i32> {
+    let c = make();
+    return borrowField::<Counter,i32>(&c, "current");
+}
+]])
+execute_process(COMMAND "${COMPILER}" "${dir}/escape.vyx" ${schema}
+    --interface "${dir}/moved.vyi" --interface "${dir}/reflect.vyi" --emit=obj -o "${dir}/escape.o"
+    RESULT_VARIABLE status ERROR_VARIABLE error)
+if(NOT status STREQUAL "1" OR NOT error MATCHES "outlives")
+    message(FATAL_ERROR "Expected dynamic field borrow to expire with its owner, got ${status}: ${error}")
+endif()
