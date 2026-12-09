@@ -169,6 +169,14 @@ if(BUILD_TESTING)
         add_test(NAME language.combinations COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/combinations.py" --compiler "${stage2}" --cases 4
             --out "${bin}/test-output/combinations")
+        find_program(VYX_TEST_NINJA NAMES ninja ninja-build HINTS "${VYX_LLVM_BIN}")
+        if(VYX_TEST_NINJA)
+            add_test(NAME build.module_graph COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/module_build.py" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}"
+                --helper "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VyxModules.cmake" --compiler "${stage2}"
+                --clang "${VYX_CLANG}" --runtime "${VYX_RUNTIME}")
+            set_tests_properties(build.module_graph PROPERTIES FIXTURES_REQUIRED bootstrapped)
+        endif()
         set_tests_properties(language.combinations PROPERTIES FIXTURES_REQUIRED bootstrapped)
     endif()
     add_test(NAME bootstrap.fixed_point COMMAND "${CMAKE_COMMAND}" --build "${bin}" --target bootstrap)

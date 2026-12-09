@@ -1,0 +1,113 @@
+include_guard(GLOBAL)
+
+# Use the selected compiler as the dependency scanner. Group source parts in
+# caller order; that order also determines static initialization within a module.
+function(vyx_add_executable target)
+    cmake_parse_arguments(PARSE_ARGV 1 arg "" "COMPILER;CLANG;RUNTIME" "SOURCES")
+    if(arg_UNPARSED_ARGUMENTS OR arg_KEYWORDS_MISSING_VALUES OR NOT arg_SOURCES)
+        message(FATAL_ERROR "vyx_add_executable expects COMPILER, CLANG, RUNTIME and SOURCES")
+    endif()
+    foreach(tool IN ITEMS COMPILER CLANG RUNTIME)
+        if(NOT EXISTS "${arg_${tool}}")
+            message(FATAL_ERROR "Missing Vyx ${tool}: ${arg_${tool}}")
+        endif()
+    endforeach()
+    set(root "${CMAKE_CURRENT_BINARY_DIR}/vyx/${target}")
+    set(api "${root}/interfaces")
+    set(modules)
+    set(sources)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${arg_COMPILER}")
+    foreach(input IN LISTS arg_SOURCES)
+        get_filename_component(src "${input}" REALPATH BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+        if(src IN_LIST sources)
+            message(FATAL_ERROR "Duplicate Vyx source: ${src}")
+        endif()
+        list(APPEND sources "${src}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${src}")
+        execute_process(COMMAND "${arg_COMPILER}" "${src}" --emit=deps
+            OUTPUT_VARIABLE header OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+        string(REPLACE "\r" "" header "${header}")
+        string(REPLACE "\n" ";" lines "${header}")
+        list(POP_FRONT lines declaration)
+        if(NOT declaration MATCHES "^module ([a-zA-Z_][a-zA-Z_0-9.]*)$")
+            message(FATAL_ERROR "Invalid module header from ${src}: ${declaration}")
+        endif()
+        set(mod "${CMAKE_MATCH_1}")
+        if(NOT mod IN_LIST modules)
+            list(APPEND modules "${mod}")
+            set(parts_${mod})
+            set(imports_${mod})
+            string(REPLACE "." "/" relative "${mod}")
+            set(iface_${mod} "${api}/${relative}.vyi")
+        endif()
+        list(APPEND parts_${mod} "${src}")
+        foreach(line IN LISTS lines)
+            if(NOT line MATCHES "^use ([a-zA-Z_][a-zA-Z_0-9.]*)$")
+                message(FATAL_ERROR "Invalid dependency from ${src}: ${line}")
+            endif()
+            list(APPEND imports_${mod} "${CMAKE_MATCH_1}")
+        endforeach()
+    endforeach()
+
+    # An importer reads transitive interfaces when resolving layouts and
+    # template bodies. Record those file edges even when a facade is unchanged.
+    set(todo ${modules})
+    set(done)
+    set(objects)
+    while(NOT "${todo}" STREQUAL "")
+        set(progress FALSE)
+        foreach(mod IN LISTS todo)
+            set(ready TRUE)
+            set(deps)
+            foreach(dep IN LISTS imports_${mod})
+                if(NOT dep IN_LIST modules)
+                    message(FATAL_ERROR "Vyx module ${mod} imports missing module ${dep}")
+                endif()
+                if(NOT dep IN_LIST done)
+                    set(ready FALSE)
+                endif()
+                list(APPEND deps "${iface_${dep}}" ${closure_${dep}})
+            endforeach()
+            if(NOT ready)
+                continue()
+            endif()
+            list(REMOVE_DUPLICATES deps)
+            set(closure_${mod} "${deps}")
+            set(iface "${iface_${mod}}")
+            get_filename_component(dir "${iface}" DIRECTORY)
+            set(obj "${root}/objects/${mod}.o")
+            add_custom_command(OUTPUT "${iface}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${dir}"
+                COMMAND "${arg_COMPILER}" ${parts_${mod}} --interface-root "${api}" --emit=vyi -o "${iface}.tmp"
+                COMMAND "${CMAKE_COMMAND}" "-DINPUT=${iface}.tmp" "-DOUTPUT=${iface}"
+                    -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake"
+                DEPENDS "${arg_COMPILER}" ${parts_${mod}} ${deps} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake"
+                COMMENT "Publishing Vyx interface ${mod}" VERBATIM)
+            add_custom_command(OUTPUT "${obj}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${root}/objects"
+                COMMAND "${arg_COMPILER}" ${parts_${mod}} --interface-root "${api}" --emit=obj -o "${obj}.tmp"
+                COMMAND "${CMAKE_COMMAND}" -E rename "${obj}.tmp" "${obj}"
+                DEPENDS "${arg_COMPILER}" "${iface}" ${parts_${mod}} ${deps}
+                COMMENT "Compiling Vyx module ${mod}" VERBATIM)
+            list(APPEND objects "${obj}")
+            list(APPEND done "${mod}")
+            set(progress TRUE)
+        endforeach()
+        if(NOT progress)
+            list(JOIN todo ", " blocked)
+            message(FATAL_ERROR "Unresolved Vyx module import cycle; blocked modules: ${blocked}")
+        endif()
+        list(REMOVE_ITEM todo ${done})
+    endwhile()
+    set(executable "${root}/${target}${CMAKE_EXECUTABLE_SUFFIX}")
+    set(libraries "${arg_RUNTIME}")
+    if(UNIX)
+        list(APPEND libraries -lm)
+    endif()
+    add_custom_command(OUTPUT "${executable}"
+        COMMAND "${arg_CLANG}" ${objects} ${libraries} -o "${executable}"
+        DEPENDS "${arg_CLANG}" "${arg_RUNTIME}" ${objects}
+        COMMENT "Linking Vyx executable ${target}" VERBATIM)
+    add_custom_target("${target}" ALL DEPENDS "${executable}")
+    set_property(TARGET "${target}" PROPERTY VYX_EXECUTABLE "${executable}")
+endfunction()
