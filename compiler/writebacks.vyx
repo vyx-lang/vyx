@@ -1,0 +1,200 @@
+const WRITEBACK_PARAMS: i32 = 159;
+const PARSED_POINTEE: i32 = 160;
+// Parameter rows have fixed arities for packs and defaults. Keep the pointee
+// lifetime tree alongside those rows, separate from the reference's own lifetime.
+fn remember_writeback(param: i32, desc: i32) -> i32 {
+    if (desc == 0) { return 0; }
+    return boot_vec_push(state(WRITEBACK_PARAMS), pair(param, desc));
+}
+fn writeback_desc(param: i32) -> i32 {
+    let ty = boot_vec_get(param, 1); if (!borrowed_aggregate(ty)) { return 0; }
+    if (!exclusive_view(ty)) { return 0; }
+    let entries = state(WRITEBACK_PARAMS); var i = boot_vec_len(entries);
+    while (i > 0) { i = i - 1; let row = boot_vec_get(entries, i);
+        if (boot_vec_get(row, 0) == param) { return boot_vec_get(row, 1); }
+    } return 0;
+}
+fn writeback_field(base: i32, desc: i32, path: i32) -> i32 {
+    var ty = base; var life = desc; var i = 0;
+    while (i < boot_vec_len(path)) {
+        let index = boot_vec_get(path, i); life = member_lifetime(ty, life, index);
+        ty = member_kind(ty, index); i = i + 1;
+    } return life;
+}
+// An abstract destination may outlive the callee. Each incoming loan must be
+// an input whose declared lifetime is permitted in this particular field.
+fn permits_writeback(ty: i32, desc: i32, base: i32, path: i32, input_life: i32) -> bool {
+    if (ty == base) { return writeback_field(base, desc, path) == input_life; }
+    if (is_array(ty)) { return permits_writeback(member_kind(ty, 0), desc, base, path, input_life); }
+    if (product_type(ty)) {
+        let members = tuple_info(ty); var i = 0; var found = false;
+        while (i < boot_vec_len(members)) {
+            let member = boot_vec_get(members, i);
+            if (writeback_storage(member, base)) {
+                if (!permits_writeback(member, member_lifetime(ty, desc, i), base, path, input_life)) { return false; }
+                found = true;
+            }
+            i = i + 1;
+        } return found;
+    } return false;
+}
+fn check_writeback_input(atom: i32, base: i32, path: i32, incoming: i32) -> i32 {
+    let inputs = state(INPUT_ATOMS); let input = boot_vec_get(inputs, -1 - atom);
+    let param = boot_vec_get(state(PARAMS), boot_vec_get(input, 0)); let ty = boot_vec_get(param, 1);
+    if (!borrowed_aggregate(ty)) { return fail("borrow outlives its source on write-back"); }
+    let desc = writeback_desc(param); var i = 0;
+    while (i < boot_vec_len(incoming)) {
+        let src = boot_vec_get(incoming, i); var allowed = false;
+        if (src < 0) { let life = boot_vec_get(boot_vec_get(inputs, -1 - src), 1);
+            if (life > 0) { allowed = permits_writeback(referent_type(ty), desc, base, path, life); }
+        }
+        if (!allowed) { return fail("borrow outlives its source on write-back"); }
+        i = i + 1;
+    } return 0;
+}
+fn add_writeback_origins(row: i32, source: i32) -> i32 {
+    let previous = boot_vec_get(row, ORIGIN); let all = union_origins(previous, source);
+    if (all == previous) { return 0; }
+    boot_vec_set(row, ORIGIN, all);
+    // The possible target may be a projected field. A later projection must
+    // consider the new sources even along a path where the callee wrote nothing.
+    let slot = boot_vec_get(row, 1);
+    boot_vec_set(state(MEMBER_ORIGINS), slot, 0);
+    return boot_vec_set(state(CAPTURE_WRITES), slot, -1);
+}
+fn writeback_storage(ty: i32, base: i32) -> bool {
+    if (ty == base) { return true; }
+    if (is_array(ty)) { return writeback_storage(member_kind(ty, 0), base); }
+    if (product_type(ty)) {
+        let members = tuple_info(ty); var i = 0;
+        while (i < boot_vec_len(members)) {
+            if (writeback_storage(boot_vec_get(members, i), base)) { return true; } i = i + 1;
+        }
+    }
+    return false;
+}
+fn writeback_places(origins: i32, base: i32) -> i32 {
+    if (origins == 0) { return 0; } let places = boot_vec_new(); var i = 0;
+    while (i < boot_vec_len(origins)) {
+        let atom = boot_vec_get(origins, i);
+        if (atom > 0) {
+            if (boot_vec_get(atom, DEPTH) != TEMPORARY_DEPTH) {
+                if (writeback_storage(value_type(boot_vec_get(atom, 1)), base)) { boot_vec_push(places, atom); }
+            } else { boot_vec_push(places, atom); }
+        } else {
+            let input = boot_vec_get(state(INPUT_ATOMS), -1 - atom);
+            let p = boot_vec_get(state(PARAMS), boot_vec_get(input, 0)); let ty = boot_vec_get(p, 1);
+            // A reference recovered from an erased return or a by-value
+            // aggregate can also designate external storage.
+            if (has_exclusive(ty)) { boot_vec_push(places, atom); }
+        }
+        i = i + 1;
+    }
+    if (boot_vec_len(places) == 0) { return 0; } return places;
+}
+fn check_writeback_cleanup(place: i32, incoming: i32) -> i32 {
+    if (boot_vec_get(place, DEPTH) == TEMPORARY_DEPTH) {
+        let drops = state(EXPRESSION_DROPS); var i = 0;
+        while (i < boot_vec_len(drops)) {
+            let item = boot_vec_get(drops, i);
+            if (has_atom(boot_vec_get(item, 2), place)) {
+                boot_vec_set(item, 2, union_origins(boot_vec_get(item, 2), incoming));
+            }
+            i = i + 1;
+        } return 0;
+    }
+    if (!contains_destructor(value_type(boot_vec_get(place, 1)))) { return 0; }
+    let locals = state(LOCALS); var later = false; var i = 0;
+    while (i < boot_vec_len(locals)) {
+        let row = boot_vec_get(locals, i);
+        if (later) { if (has_atom(incoming, row)) {
+            if (has_drop(value_type(boot_vec_get(row, 1)))) { return fail("borrow outlives its owner during write-back cleanup"); }
+        } }
+        if (row == place) { later = true; } i = i + 1;
+    } return 0;
+}
+fn writeback_sources(origins: i32, base: i32, path: i32, incoming: i32) -> i32 {
+    if (incoming == 0) { return 0; }
+    let places = writeback_places(origins, base);
+    if (places == 0) { return fail("borrow outlives its source on write-back"); }
+    var i = 0; while (i < boot_vec_len(places)) {
+        let atom = boot_vec_get(places, i);
+        if (atom > 0) {
+            if (has_atom(incoming, atom)) { return fail("cannot store a borrow into its own aggregate"); }
+            if (is_static_row(atom)) { return fail("static binding requires a static borrow"); }
+            check_lifetime(incoming, boot_vec_get(atom, DEPTH)); check_writeback_cleanup(atom, incoming);
+        } else { check_writeback_input(atom, base, path, incoming); }
+        i = i + 1;
+    }
+    let locals = state(LOCALS); i = 0; while (i < boot_vec_len(locals)) {
+        let row = boot_vec_get(locals, i); let ty = value_type(boot_vec_get(row, 1));
+        if (has_loan(ty)) {
+            var touches = has_atom(places, row); let origins = boot_vec_get(row, ORIGIN);
+            var j = 0; if (origins != 0) { while (j < boot_vec_len(origins)) {
+                if (has_atom(places, boot_vec_get(origins, j))) { touches = true; } j = j + 1;
+            } }
+            if (touches) { add_writeback_origins(row, incoming); }
+        }
+        i = i + 1;
+    }
+    // Static proxies are outside LOCALS and were checked above.
+    return 0;
+}
+fn writeback_value(places: i32, base: i32, path: i32, ty: i32, node: i32) -> i32 {
+    if (!has_loan(ty)) { return 0; }
+    let source = boot_vec_get(node, 0); if (source == 0) { return 0; }
+    if (aggregate_type(ty)) {
+        var i = 0; var n = child_count(ty, node);
+        while (i < n) {
+            boot_vec_push(path, i); writeback_value(places, base, path, member_kind(ty, i), node_child(node, i)); pop(path); i = i + 1;
+        } return 0;
+    }
+    return writeback_sources(places, base, path, source);
+}
+fn writeback_contract(places: i32, base: i32, path: i32, ty: i32, desc: i32, index: i32, params: i32, args: i32) -> i32 {
+    if (!has_loan(ty)) { return 0; }
+    if (desc < -1) {
+        var n = 1; if (product_type(ty)) { n = boot_vec_len(tuple_info(ty)); }
+        var i = 0; var sources = 0; while (i < n) {
+            boot_vec_push(path, i);
+            let s = writeback_contract(places, base, path, member_kind(ty, i), member_lifetime(ty, desc, i), index, params, args);
+            sources = union_origins(sources, s); pop(path); i = i + 1;
+        } return sources;
+    }
+    if (desc <= 0) { return 0; }
+    var sources = 0; var i = 0; while (i < boot_vec_len(args)) {
+        if (i != index) {
+            let p = boot_vec_get(params, i); let value = boot_vec_get(args, i);
+            sources = union_origins(sources, sources_for(boot_vec_get(p, 1), boot_vec_get(p, 2), desc, value_node(value)));
+        } i = i + 1;
+    }
+    writeback_sources(places, base, path, sources); return sources;
+}
+fn apply_call_writebacks(params: i32, args: i32) -> i32 {
+    var i = 0; while (i < boot_vec_len(params)) {
+        let p = boot_vec_get(params, i); let desc = writeback_desc(p);
+        if (desc != 0) {
+            let value = boot_vec_get(args, i); let base = referent_type(boot_vec_get(p, 1));
+            let old = origin(value); let sources = writeback_contract(old, base, boot_vec_new(), base, desc, i, params, args);
+            if (sources != 0) { assign_node(value, pair(union_origins(old, sources), 0)); }
+        } i = i + 1;
+    } return 0;
+}
+
+// A borrowed argument retained in mutable storage escapes for exactly the
+// same reason as a borrowed result. In particular, an exclusive argument
+// must transfer its loan instead of being reborrowed for just this call.
+fn writeback_argument_escapes(params: i32, index: i32) -> bool {
+    let p = boot_vec_get(params, index); let input = boot_vec_get(p, 2);
+    if (input <= 0) { return false; }
+    var i = 0; while (i < boot_vec_len(params)) {
+        if (i != index) {
+            let dst = boot_vec_get(params, i); let desc = writeback_desc(dst);
+            if (desc != 0) {
+                let lives = boot_vec_new(); alternatives(desc, referent_type(boot_vec_get(dst, 1)), lives);
+                if (has_atom(lives, input)) { return true; }
+            }
+        }
+        i = i + 1;
+    } return false;
+}
