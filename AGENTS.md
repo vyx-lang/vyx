@@ -188,7 +188,7 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 
 语句支持 `if (cond) { ... } elif (cond) { ... } else { ... }`。条件表达式的每个分支产生同一类型的值，必须提供最终的 `else`。`&&` 和 `||` 按需从左向右求值，`&&` 优先级较高。匹配支持 `case let x` 整值绑定、`case _` 通配、枚举载荷解构和 `if` 守卫。守卫成功后才转移载荷。
 
-`comptime { ... }` 可用标量局部变量、条件、`while`、计数式 `for` 和有可用函数体的标量自由函数计算常量。支持递归，求值有步数和调用深度上限。顶层常量和 `static_assert` 使用同一求值器，包括 `sizeof::<T>()` 等布局查询。编译期解释器当前需要无重载歧义的具体函数，不执行 C FFI。用 `tests/control_composition.vyx` 回归这两行与迭代、错误传播的组合。
+`comptime { ... }` 支持标量、静态 UTF-8 文本借用以及嵌套的数组和元组，可作为局部绑定、函数实参和返回值。`str_len` 和 `str_byte` 可在编译期读取文本字节。数组支持索引与按值 `for in`，元组支持投影与解包。可变绑定按值更新聚合成员。条件、`while`、计数式 `for`、带标签的 `break` 和 `continue` 沿用运行期控制流语义。有可用函数体的具体自由函数支持命名和默认实参。支持递归，求值有步数和调用深度上限。顶层常量和 `static_assert` 使用同一求值器，包括 `sizeof::<T>()` 等布局查询。编译期解释器当前需要无重载歧义的具体函数，不执行 C FFI。用 `tests/comptime_values.vyx`、`tests/comptime_loops.vyx` 和 `tests/control_composition.vyx` 对照编译期结果与原生执行。
 
 ## 循环与迭代
 
