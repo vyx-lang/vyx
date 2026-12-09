@@ -2,6 +2,7 @@ int combine(int, int);
 int shared(int const&, int const&);
 int indirect(int*, int*);
 template<class T> T identity(T);
+template<int N> int padded_extent(int const (&)[N + 1]);
 template<class... Ts> int pack_total(Ts...);
 struct Accumulator {
     int first;
@@ -26,6 +27,8 @@ extern "C" int abi_check() {
     if (NativeMeter{40}.read() + NativeMeter::bias() != 42) return 5;
     if (read_packet(Packet<>{7}) + read_pair_packet(Packet<bool, int>{35}) != 42) return 2;
     if (pack_total() != 0 || pack_total(12, 30) != 42) return 3;
+    int slots[4]{};
+    if (padded_extent<3>(slots) != 3) return 7;
     int a = 19, b = 23;
     if (combine(a, b) != 42 || shared(a, b) != 42 || indirect(&a, &b) != 42) return 1;
     Accumulator x{18, 22}; x.add(2);
