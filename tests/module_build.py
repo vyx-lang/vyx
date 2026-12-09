@@ -74,6 +74,24 @@ def check_graph(args, root):
     if "imports missing module missing.unit" not in command(*make, succeeds=False):
         raise AssertionError("missing import was not diagnosed")
 
+    # Close a cycle. Each member must publish an independent interface and
+    # object, including when neither artifact existed at the start.
+    (src / "left.vyx").write_text(files["left"] +
+        "\npub fn even(n: i32) -> bool { if (n == 0) { return true; } return odd(n - 1); }",
+        encoding="utf-8")
+    (src / "numbers.vyx").write_text(
+        "module base.num; use client.left; "
+        "pub fn num() -> i32 { if (even(4)) { return hidden(); } return 0; } "
+        "pub fn odd(n: i32) -> bool { if (n == 0) { return false; } return even(n - 1); }",
+        encoding="utf-8")
+    command(args.cmake, "--build", build, "--target", "clean")
+    command(*make)
+    result(44)
+    check_rebuild({}, set())
+    check_rebuild({"private": files["private"].replace("17", "19")},
+                  {"objects/base.num.o", executable.name})
+    result(46)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

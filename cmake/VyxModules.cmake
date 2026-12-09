@@ -49,56 +49,61 @@ function(vyx_add_executable target)
         endforeach()
     endforeach()
 
-    # An importer reads transitive interfaces when resolving layouts and
-    # template bodies. Record those file edges even when a facade is unchanged.
-    set(todo ${modules})
-    set(done)
+    # Compute reachability before emitting commands. Mutually reachable
+    # modules exchange declarations from source during interface publication.
+    # Consumers of a component wait for every final interface they may read.
+    foreach(mod IN LISTS modules)
+        set(work ${imports_${mod}})
+        set(reachable_${mod})
+        while(NOT "${work}" STREQUAL "")
+            list(POP_BACK work dep)
+            if(NOT dep IN_LIST modules)
+                message(FATAL_ERROR "Vyx module ${mod} imports missing module ${dep}")
+            endif()
+            if(NOT dep IN_LIST reachable_${mod})
+                list(APPEND reachable_${mod} "${dep}")
+                list(APPEND work ${imports_${dep}})
+            endif()
+        endwhile()
+    endforeach()
+
     set(objects)
-    while(NOT "${todo}" STREQUAL "")
-        set(progress FALSE)
-        foreach(mod IN LISTS todo)
-            set(ready TRUE)
-            set(deps)
-            foreach(dep IN LISTS imports_${mod})
-                if(NOT dep IN_LIST modules)
-                    message(FATAL_ERROR "Vyx module ${mod} imports missing module ${dep}")
-                endif()
-                if(NOT dep IN_LIST done)
-                    set(ready FALSE)
-                endif()
-                list(APPEND deps "${iface_${dep}}" ${closure_${dep}})
-            endforeach()
-            if(NOT ready)
+    foreach(mod IN LISTS modules)
+        set(interface_inputs)
+        set(peer_flags)
+        set(final_interfaces)
+        foreach(dep IN LISTS reachable_${mod})
+            if(dep STREQUAL mod)
                 continue()
             endif()
-            list(REMOVE_DUPLICATES deps)
-            set(closure_${mod} "${deps}")
-            set(iface "${iface_${mod}}")
-            get_filename_component(dir "${iface}" DIRECTORY)
-            set(obj "${root}/objects/${mod}.o")
-            add_custom_command(OUTPUT "${iface}"
-                COMMAND "${CMAKE_COMMAND}" -E make_directory "${dir}"
-                COMMAND "${arg_COMPILER}" ${parts_${mod}} --interface-root "${api}" --emit=vyi -o "${iface}.tmp"
-                COMMAND "${CMAKE_COMMAND}" "-DINPUT=${iface}.tmp" "-DOUTPUT=${iface}"
-                    -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake"
-                DEPENDS "${arg_COMPILER}" ${parts_${mod}} ${deps} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake"
-                COMMENT "Publishing Vyx interface ${mod}" VERBATIM)
-            add_custom_command(OUTPUT "${obj}"
-                COMMAND "${CMAKE_COMMAND}" -E make_directory "${root}/objects"
-                COMMAND "${arg_COMPILER}" ${parts_${mod}} --interface-root "${api}" --emit=obj -o "${obj}.tmp"
-                COMMAND "${CMAKE_COMMAND}" -E rename "${obj}.tmp" "${obj}"
-                DEPENDS "${arg_COMPILER}" "${iface}" ${parts_${mod}} ${deps}
-                COMMENT "Compiling Vyx module ${mod}" VERBATIM)
-            list(APPEND objects "${obj}")
-            list(APPEND done "${mod}")
-            set(progress TRUE)
+            list(APPEND final_interfaces "${iface_${dep}}")
+            if(mod IN_LIST reachable_${dep})
+                foreach(peer_file IN LISTS parts_${dep})
+                    list(APPEND peer_flags --module-source "${dep}=${peer_file}")
+                    list(APPEND interface_inputs "${peer_file}")
+                endforeach()
+            else()
+                list(APPEND interface_inputs "${iface_${dep}}")
+            endif()
         endforeach()
-        if(NOT progress)
-            list(JOIN todo ", " blocked)
-            message(FATAL_ERROR "Unresolved Vyx module import cycle; blocked modules: ${blocked}")
-        endif()
-        list(REMOVE_ITEM todo ${done})
-    endwhile()
+        set(iface "${iface_${mod}}")
+        get_filename_component(dir "${iface}" DIRECTORY)
+        set(obj "${root}/objects/${mod}.o")
+        add_custom_command(OUTPUT "${iface}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${dir}"
+            COMMAND "${arg_COMPILER}" ${parts_${mod}} ${peer_flags} --interface-root "${api}" --emit=vyi -o "${iface}.tmp"
+            COMMAND "${CMAKE_COMMAND}" "-DINPUT=${iface}.tmp" "-DOUTPUT=${iface}"
+                -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake"
+            DEPENDS "${arg_COMPILER}" ${parts_${mod}} ${interface_inputs} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake"
+            COMMENT "Publishing Vyx interface ${mod}" VERBATIM)
+        add_custom_command(OUTPUT "${obj}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${root}/objects"
+            COMMAND "${arg_COMPILER}" ${parts_${mod}} --interface-root "${api}" --emit=obj -o "${obj}.tmp"
+            COMMAND "${CMAKE_COMMAND}" -E rename "${obj}.tmp" "${obj}"
+            DEPENDS "${arg_COMPILER}" "${iface}" ${parts_${mod}} ${final_interfaces}
+            COMMENT "Compiling Vyx module ${mod}" VERBATIM)
+        list(APPEND objects "${obj}")
+    endforeach()
     set(executable "${root}/${target}${CMAKE_EXECUTABLE_SUFFIX}")
     set(libraries "${arg_RUNTIME}")
     if(UNIX)
