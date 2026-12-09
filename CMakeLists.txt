@@ -11,20 +11,17 @@ endforeach()
 
 set(bin "${CMAKE_CURRENT_BINARY_DIR}")
 include(compiler/sources.cmake)
-set(program "")
+set(source)
+set(compiler_inputs)
 foreach(part IN LISTS vyx_compiler_sources)
-    set(path "${CMAKE_CURRENT_SOURCE_DIR}/compiler/${part}")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
-    file(READ "${path}" content)
-    string(APPEND program "${content}\n")
+    list(APPEND source "${CMAKE_CURRENT_SOURCE_DIR}/compiler/${part}")
 endforeach()
-set(source "${bin}/compiler.vyx")
-if(EXISTS "${source}")
-    file(READ "${source}" previous_source)
-endif()
-if(NOT program STREQUAL previous_source)
-    file(WRITE "${source}" "${program}")
-endif()
+set(compiler_inputs ${source})
+foreach(part IN LISTS vyx_import_sources)
+    set(path "${CMAKE_CURRENT_SOURCE_DIR}/compiler/${part}")
+    list(APPEND source --module-source "${path}")
+    list(APPEND compiler_inputs "${path}")
+endforeach()
 
 if(CMAKE_HOST_WIN32)
     set(exe .exe)
@@ -82,70 +79,25 @@ if((VYX_BOOTSTRAP_FROM_CPP AND VYX_SEED_COMPILER) OR
     message(FATAL_ERROR "Choose only one explicit bootstrap source")
 endif()
 
-if(NOT VYX_SEED_COMPILER AND NOT VYX_BOOTSTRAP_FROM_CPP AND NOT VYX_BOOTSTRAP_FROM_SNAPSHOT)
-    set(lineage "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/lineage.txt")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${lineage}")
-    file(STRINGS "${lineage}" transitions)
-    list(FILTER transitions EXCLUDE REGEX "^([ 	]*#.*|[ 	]*)$")
-    if(transitions)
-        include(cmake/lineage.cmake)
-        vyx_build_lineage()
-    else()
-        set(VYX_BOOTSTRAP_FROM_CPP ON)
-    endif()
-endif()
-
-if(VYX_BOOTSTRAP_FROM_CPP)
-    message(STATUS "Vyx bootstrap root: frozen C++")
-    enable_language(CXX)
-    set(frozen "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/cpp")
-    set(bridge "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/handoff")
-    configure_file("${frozen}/src/tools_config.hpp.in" tools_config.hpp @ONLY)
-    add_executable(vyxc_cpp_seed "${frozen}/main.cpp" "${frozen}/src/seed.cpp"
-        "${frozen}/src/lexer.cpp" "${frozen}/src/backend.cpp" "${frozen}/src/toolchain.cpp")
-    target_compile_features(vyxc_cpp_seed PRIVATE cxx_std_20)
-    target_include_directories(vyxc_cpp_seed PRIVATE "${bin}")
-    add_custom_command(OUTPUT "${bin}/handoff.mlir"
-        COMMAND vyxc_cpp_seed "${bridge}/compiler.vyx" -o "${bin}/handoff.mlir"
-        DEPENDS vyxc_cpp_seed "${bridge}/compiler.vyx" VERBATIM)
-    add_custom_command(OUTPUT "${bin}/handoff_entry${obj}"
-        COMMAND "${VYX_CLANG}" -std=c11 -c "${bridge}/entry.c" -o "${bin}/handoff_entry${obj}"
-        DEPENDS "${bridge}/entry.c" "${bridge}/literals.inc" VERBATIM)
-    add_custom_command(OUTPUT "${bin}/legacy_host${obj}"
-        COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro} "-I${bin}"
-                -c "${bridge}/legacy_host.c" -o "${bin}/legacy_host${obj}"
-        DEPENDS "${bridge}/legacy_host.c" "${bin}/config.h" VERBATIM)
-    set(handoff "${bin}/vyxc_handoff${exe}")
-    vyx_link_mlir("${handoff}" "${bin}/handoff.mlir" "${bin}/handoff_entry${obj}" "${bin}/legacy_host${obj}")
-    add_custom_command(OUTPUT "${bin}/cold-seed.mlir"
-        COMMAND "${handoff}" "${bridge}/seed.vyx" "${bin}/cold-seed.mlir"
-        DEPENDS "${handoff}" "${bridge}/seed.vyx" VERBATIM)
-    set(seed "${bin}/vyxc_seed${exe}")
-    vyx_link_mlir("${seed}" "${bin}/cold-seed.mlir")
-elseif(VYX_SEED_COMPILER)
+if(VYX_SEED_COMPILER)
     get_filename_component(seed "${VYX_SEED_COMPILER}" ABSOLUTE)
     if(NOT EXISTS "${seed}")
         message(FATAL_ERROR "VYX_SEED_COMPILER does not exist: ${seed}")
     endif()
-elseif(VYX_BOOTSTRAP_FROM_SNAPSHOT)
-    set(seed "${bin}/vyxc_seed${exe}")
-    execute_process(COMMAND "${VYX_CLANG}" -dM -E -x c "${bin}/config.h"
-        OUTPUT_VARIABLE predefined COMMAND_ERROR_IS_FATAL ANY)
-    if(predefined MATCHES "#define __SIZEOF_POINTER__ 4[\r\n]")
-        set(snapshot seed32.mlir)
-    elseif(predefined MATCHES "#define __SIZEOF_POINTER__ 8[\r\n]")
-        set(snapshot seed.mlir)
-    else()
-        message(FATAL_ERROR "No snapshot for the configured Clang pointer width")
-    endif()
-    vyx_link_mlir("${seed}" "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/${snapshot}")
+else()
+    set(lineage "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/lineage.txt")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${lineage}")
+    file(STRINGS "${lineage}" transitions)
+    list(FILTER transitions EXCLUDE REGEX "^([ \t]*#.*|[ \t]*)$")
+    include(cmake/lineage.cmake)
+    vyx_build_lineage()
 endif()
 
 set(compiler "${bin}/vyxc${exe}")
 set(stage2 "${bin}/vyxc_stage2${exe}")
 add_custom_command(OUTPUT "${bin}/compiler.mlir"
-    COMMAND "${seed}" "${source}" --emit=mlir -o "${bin}/compiler.mlir"
-    DEPENDS ${seed_target} "${seed}" "${source}" VERBATIM)
+    COMMAND "${seed}" ${source} --emit=mlir -o "${bin}/compiler.mlir"
+    DEPENDS ${seed_target} "${seed}" ${compiler_inputs} VERBATIM)
 vyx_link_mlir("${compiler}" "${bin}/compiler.mlir")
 foreach(unit IN ITEMS text heap)
     add_custom_command(OUTPUT "${bin}/${unit}${obj}"
@@ -156,16 +108,32 @@ vyx_archive("${VYX_RUNTIME}" ${platform_objects} "${bin}/text${obj}" "${bin}/hea
 add_custom_target(Vyxc ALL DEPENDS "${compiler}" "${VYX_RUNTIME}")
 
 add_custom_command(OUTPUT "${stage2}"
-    COMMAND "${compiler}" "${source}" --emit=exe -o "${stage2}"
-    DEPENDS "${compiler}" "${source}" "${VYX_RUNTIME}" VERBATIM)
+    COMMAND "${compiler}" ${source} --emit=exe -o "${stage2}"
+    DEPENDS "${compiler}" ${compiler_inputs} "${VYX_RUNTIME}" VERBATIM)
+# Run each compiler invocation separately. Ninja on Windows otherwise combines
+# the four complete module lists into one cmd.exe command line.
+foreach(generation IN ITEMS 1 2)
+    if(generation EQUAL 1)
+        set(stage_compiler "${compiler}")
+    else()
+        set(stage_compiler "${stage2}")
+    endif()
+    foreach(format IN ITEMS mlir obj)
+        if(format STREQUAL "mlir")
+            set(extension .mlir)
+        else()
+            set(extension "${obj}")
+        endif()
+        set(output "${bin}/stage${generation}${extension}")
+        add_custom_command(OUTPUT "${output}"
+            COMMAND "${stage_compiler}" ${source} "--emit=${format}" -o "${output}"
+            DEPENDS "${stage_compiler}" ${compiler_inputs} "${VYX_RUNTIME}" VERBATIM)
+    endforeach()
+endforeach()
 add_custom_target(bootstrap
-    COMMAND "${compiler}" "${source}" -o stage1.mlir
-    COMMAND "${stage2}" "${source}" -o stage2.mlir
     COMMAND "${CMAKE_COMMAND}" -E compare_files stage1.mlir stage2.mlir
-    COMMAND "${compiler}" "${source}" --emit=obj -o stage1${obj}
-    COMMAND "${stage2}" "${source}" --emit=obj -o stage2${obj}
     COMMAND "${CMAKE_COMMAND}" -E compare_files stage1${obj} stage2${obj}
-    DEPENDS "${stage2}" VERBATIM)
+    DEPENDS "${bin}/stage1.mlir" "${bin}/stage2.mlir" "${bin}/stage1${obj}" "${bin}/stage2${obj}" VERBATIM)
 include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 3.8 QUIET COMPONENTS Interpreter)

@@ -1,11 +1,11 @@
 // Older seeds supply the four C callbacks directly. The archive linker
 // selects this adapter only for compilers that export Itanium names.
-extern int _Z12boot_vec_newv(void);
-extern int _Z12boot_vec_leni(int);
-extern int _Z12boot_vec_getii(int, int);
-extern int _Z13boot_vec_pushii(int, int);
+extern int _ZN4vyxc7buffers12boot_vec_newEv(void);
+extern int _ZN4vyxc7buffers12boot_vec_lenEi(int);
+extern int _ZN4vyxc7buffers12boot_vec_getEii(int, int);
+extern int _ZN4vyxc7buffers13boot_vec_pushEii(int, int);
 
-int boot_vec_new(void) { return _Z12boot_vec_newv(); }
-int boot_vec_len(int id) { return _Z12boot_vec_leni(id); }
-int boot_vec_get(int id, int index) { return _Z12boot_vec_getii(id, index); }
-int boot_vec_push(int id, int value) { return _Z13boot_vec_pushii(id, value); }
+int boot_vec_new(void) { return _ZN4vyxc7buffers12boot_vec_newEv(); }
+int boot_vec_len(int id) { return _ZN4vyxc7buffers12boot_vec_lenEi(id); }
+int boot_vec_get(int id, int index) { return _ZN4vyxc7buffers12boot_vec_getEii(id, index); }
+int boot_vec_push(int id, int value) { return _ZN4vyxc7buffers13boot_vec_pushEii(id, value); }

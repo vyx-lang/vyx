@@ -1,6 +1,5 @@
-# Ordered input for the single-source bootstrap compiler. Paths are relative to compiler/.
+# Physical parts of the compiler core. Imported modules are listed separately.
 set(vyx_compiler_sources
-    support/vec.vyx
     support/runtime.vyx
     effects/schemas.vyx
     effects/discard.vyx
@@ -62,4 +61,12 @@ set(vyx_compiler_sources
     dci/records.vyx
     dci/contracts.vyx
     driver/driver.vyx
+)
+
+set(vyx_import_sources
+    support/vec.vyx
+    codegen/ir.vyx
+    frontend/tokens.vyx
+    ownership/flow.vyx
+    dci/binary.vyx
 )

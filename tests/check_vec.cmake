@@ -1,10 +1,8 @@
-file(READ "${ROOT}/compiler/support/vec.vyx" implementation)
-file(READ "${ROOT}/tests/vec.vyx" cases)
 set(work "${CMAKE_CURRENT_BINARY_DIR}/test-output/vec")
 file(MAKE_DIRECTORY "${work}")
-file(WRITE "${work}/test.vyx" "${implementation}\n${cases}\n")
+
 set(program "${work}/test${EXE}")
-execute_process(COMMAND "${COMPILER}" "${work}/test.vyx" --emit=exe -o "${program}"
+execute_process(COMMAND "${COMPILER}" "${ROOT}/tests/vec.vyx" --module-source "${ROOT}/compiler/support/vec.vyx" --emit=exe -o "${program}"
                 COMMAND_ERROR_IS_FATAL ANY)
 function(check expected message)
     execute_process(COMMAND "${program}" ${ARGN} RESULT_VARIABLE status

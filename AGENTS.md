@@ -12,7 +12,7 @@
 - `bootstrap/v1` 收录冻结 C++ 路径能够从源码引导的变更，清单为空。`transition/v1` 标记经这条路径验证、可作为下一阶段母本的提交。首个母本为 `4c67393d5f82c825b50b5d872ba2dc2bc7579960`。
 - `main` 独立开发，清单最后一行是当前母本，前面的行是从 C++ 开始的全部过渡提交。日常提交和功能发布均不增加自举阶段号。
 - 当变更开始需要当前母本尚不能解析的语法或语义时，先在仍兼容的线上提交并验证能处理新源码的编译器。将这个最后兼容的提交标记为下一份过渡提交，再在下一代清单末尾追加它的完整 SHA。先提交编译器能力，再提交依赖该能力的编译器源码。
-- 例如，`bootstrap/v2` 使用 `transition/v1` 为母本，保留能由它构建的维护线；`transition/v2` 标记该线验收过的交接点。随后 `main` 的清单依次记录 v1 和 v2。保留旧分支、过渡标签和祖先提交。阶段按母本兼容性递增。
+- `bootstrap/v2` 使用 `transition/v1` 为母本，保留能由它构建的维护线；`transition/v2` 标记交接点 `75cda47f98883bdb05b383ba67d908488705c47f`。随后 `main` 的清单依次记录 v1 和 v2。保留旧分支、过渡标签和祖先提交。阶段按母本兼容性递增。
 - GitHub Actions 对推送、拉取请求和手动运行执行默认构建、固定点及语言测试，随后上传带源码 SHA、母本清单和运行库的 Linux x86-64 压缩包。包内入口为 `bin/vyxc`，使用 LLVM/MLIR 18 工具。新阶段可先在开发分支验证，向主线合并同时需要更新对应清单。
 
 按[设计文档](设计文档.md)的表格顺序逐行验收。“值与类型”已验收绑定、编译期标量常量、标量、字面量与转换、原语字符串、拥有型字符串、数组与元组、类型名与函数类型、指针与布局。“声明与组合”和“所有权、借用与析构”按下表定位回归用例。新增语法或调整类型规则时，同时验收合法程序的行为与非法程序的诊断。
@@ -53,7 +53,7 @@ Vyx 原生符号在所有平台统一使用 Itanium 编码。自由函数编码�
 
 ## 源码入口
 
-新增编译器源码时，按职责放入下列目录，并将相对路径加入 `compiler/sources.cmake`。清单顺序决定自举输入 `compiler.vyx` 的拼接顺序。Vyx 模块名由源码中的 `module` 声明决定。
+新增编译器源码时，按职责放入下列目录，并将相对路径加入 `compiler/sources.cmake`。`vyx_compiler_sources` 列出共同声明 `module vyxc.core;` 的源文件；`vyx_import_sources` 列出通过 `--module-source` 注册的模块文件。调用方用 `use` 导入所需模块。Vyx 模块名由源码中的 `module` 声明决定。
 
 | 路径 | 职责 |
 | --- | --- |
@@ -242,7 +242,7 @@ Direct 的按值记录使用全部字段公开、无析构钩子的具体记录�
 
 需要 CMake 3.20+、Ninja、Clang、MLIR 工具、llvm-ar（或 ar）和宿主链接器。回归基线为 MLIR 18。Windows 可在 x64 开发者终端构建；Ubuntu 24.04 可使用 `mlir-18-tools` 与 `clang-18`。安装在 PATH 之外时，为配置命令追加 `-DVYX_LLVM_BIN=/path/to/llvm/bin`，或分别设置 `VYX_MLIR_OPT`、`VYX_MLIR_TRANSLATE` 和 `VYX_CLANG`。
 
-日常构建按阶段清单从源码启动。单独使用 MLIR 快照时，在新的构建目录传入 `-DVYX_BOOTSTRAP_FROM_SNAPSHOT=ON`。CMake 将 Vyx 源码按显式清单合并到构建目录的 `compiler.vyx`。已有兼容的 Vyx 编译器时，可在新的构建目录指定 `-DVYX_SEED_COMPILER=/absolute/path/to/vyxc`。
+日常构建按阶段清单从源码启动。单独使用 MLIR 快照时，在新的构建目录传入 `-DVYX_BOOTSTRAP_FROM_SNAPSHOT=ON`。CMake 将各源文件直接交给母本与后续两代编译器。已有兼容的 Vyx 编译器时，可在新的构建目录指定 `-DVYX_SEED_COMPILER=/absolute/path/to/vyxc`。
 
 ```sh
 cmake -S . -B build -G Ninja
