@@ -129,11 +129,11 @@ pub fn drive<T>(x: T) -> i32 {
         # A historical spelling resolves to the selected function, preserving
         # its signature, symbol and reachability through source and interfaces.
         hooks = '''@[version("2.0.0")] module Bridge;
-@[migrate("1.0.0","2.0.0","compute")] pub fn revised(x: i32) -> i32 { return x + 1; }
+@[migrate("1.0.0","2.0.0",fromSig=fn compute(i32)->i32;, "use revised")] pub fn revised(x: i32) -> i32 { return x + 1; }
 pub fn revised(x: bool) -> i32 { return 0; }
-@[variant("fast")] @[migrate("1.0.0","2.0.0","compute")] pub fn revised(x: i32) -> i32 { return x + 2; }
+@[variant("fast")] @[migrate("1.0.0","2.0.0",fromSig=fn compute(i32)->i32;)] pub fn revised(x: i32) -> i32 { return x + 2; }
 @[migrate("1.0.0","2.0.0")] pub fn same<T>(value: T) -> T { return value; }
-@[migrate("1.0.0","2.0.0","secret")] fn hidden() -> i32 { return 9; }
+@[migrate("1.0.0","2.0.0",fromSig=fn secret()->i32;)] fn hidden() -> i32 { return 9; }
 '''
         current.write_text(hooks, encoding="utf8")
         hook_api = root / "hooks.vyi"
@@ -173,6 +173,46 @@ pub fn revised(x: bool) -> i32 { return 0; }
         for providers in [(current, previous), (previous, current)]:
             compile_source(client, "--module-source", providers[0], "--module-source", providers[1], "--emit=exe", "-o", exe)
             assert subprocess.run([exe]).returncode == 42
+
+        # The historical overload set may now lead to different current names.
+        current.write_text(hooks + """
+type Count = i32;
+@[migrate("1.0.0","2.0.0",desc="flag case",fromSig=fn compute(bool)->Count;)]
+pub fn revised_flag(flag: bool) -> Count { if (flag) { return 42; } return 0; }
+@[migrate("1.0.0","2.0.0","friendly text")] pub fn unchanged() -> i32 { return 42; }
+pub struct Cell { @[migrate("1.0.0","2.0.0","old",desc="renamed field")] pub current: i32 }
+""", encoding="utf8")
+        facts = compile_source(current, "--emit=effects")
+        for value in ('fromSig=fn compute(i32)->i32;', 'desc="use revised"', 'desc="renamed field"'):
+            assert value in facts, facts
+        compile_source(current, "--emit=vyi", "-o", hook_api)
+        published = hook_api.read_text()
+        assert 'fromSig=fn compute(bool)->Count;' in published and "flag case" in published
+        client.write_text("use old = Bridge.compute@1.0.0; use Bridge; fn main() -> i32 { "
+                          "if (old(true) != 42 || unchanged@1.0.0() != 42) { return 1; } return old(41); }",
+                          encoding="utf8")
+        compile_source(client, "--module-source", current, "--emit=exe", "-o", exe)
+        assert subprocess.run([exe]).returncode == 42
+        assert "revised_flag" in compile_source(client, "--interface", hook_api)
+        for signature in ("fn other(bool)->i32;", "fn other(i32)->bool;", "fn other(i32,i32)->i32;"):
+            current.write_text(hooks.replace("fn compute(i32)->i32;", signature, 1), encoding="utf8")
+            compile_source(current, "--emit=vyi", "-o", hook_api, error="fromSig does not match")
+        current.write_text(hooks + """
+@[migrate("1.0.0","2.0.0",fromSig=fn compute(i32)->i32;)] pub fn conflict(n:i32)->i32{return n;}
+""", encoding="utf8")
+        compile_source(current, "--emit=vyi", "-o", hook_api, error="ambiguous historical function migration")
+
+        types = root / "types.vyx"
+        types.write_text("module Shared; pub type Count = i32;", encoding="utf8")
+        current.write_text(
+            '@[version("2.0.0")] module Bridge; use Shared as S; '
+            '@[migrate("1.0.0","2.0.0",fromSig=fn sum(S.Count,S.Count)->S.Count;)] '
+            'pub fn combine(a:S.Count,b:S.Count)->S.Count { return a+b; }', encoding="utf8")
+        client.write_text("use Bridge; fn main()->i32 { return sum@1.0.0(20,22); }", encoding="utf8")
+        compile_source(client, "--module-source", current, "--module-source", types, "--emit=exe", "-o", exe)
+        assert subprocess.run([exe]).returncode == 42
+        compile_source(current, "--module-source", types, "--emit=vyi", "-o", hook_api)
+        assert "combine" in compile_source(client, "--interface", hook_api, "--module-source", types)
 
         # A dead definition can reference an optional native library. Its
         # declaration is valid, and a complete executable has no use for it.

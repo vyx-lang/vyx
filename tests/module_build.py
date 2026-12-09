@@ -21,7 +21,7 @@ def check_graph(args, root):
         "private": "module base.num; fn hidden() -> i32 { return 17; }",
         "left": "module client.left; use base.num as numbers; pub fn left() -> i32 { return numbers::num(); }",
         "right": "module client.right; use base; pub fn right() -> i32 { return num.num(); }",
-        "offset": '@[version("1.0.0")] module independent; @[migrate("0.9.0","1.0.0","adjust")] @[variant("fast")] pub fn delta() -> i32 { return 8; }',
+        "offset": '@[version("1.0.0")] module independent; @[migrate("0.9.0","1.0.0",fromSig=fn adjust()->i32;)] @[variant("fast")] pub fn delta() -> i32 { return 8; }',
         "app": 'module app; use client.left; use client.right; use delta = independent.delta@1.0.0["fast"]; '
                'use migrated = independent.adjust@0.9.0["fast"]; '
                "fn main() -> i32 { return left() + right() + delta() + migrated() - 8; }",
