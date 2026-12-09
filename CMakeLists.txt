@@ -61,9 +61,13 @@ vyx_archive("${bootstrap_runtime}" ${platform_objects})
 
 # Both initial seeds use the same lowering passes and platform runtime.
 function(vyx_link_mlir program input)
+    set(linkage_passes)
+    if(WIN32)
+        list(APPEND linkage_passes --llvm-add-comdats)
+    endif()
     add_custom_command(OUTPUT "${program}"
         COMMAND "${VYX_MLIR_OPT}" "${input}" --convert-arith-to-llvm --convert-cf-to-llvm
-                --finalize-memref-to-llvm --convert-func-to-llvm --reconcile-unrealized-casts
+                --finalize-memref-to-llvm --convert-func-to-llvm ${linkage_passes} --reconcile-unrealized-casts
                 -o "${program}.lowered.mlir"
         COMMAND "${VYX_MLIR_TRANSLATE}" --mlir-to-llvmir "${program}.lowered.mlir" -o "${program}.ll"
         COMMAND "${VYX_CLANG}" -Wno-override-module "${program}.ll" ${ARGN} "${bootstrap_runtime}" ${math_lib} -o "${program}"

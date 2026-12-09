@@ -21,8 +21,8 @@ def check_graph(args, root):
         "private": "module base.num; fn hidden() -> i32 { return 17; }",
         "left": "module client.left; use base.num as numbers; pub fn left() -> i32 { return numbers::num(); }",
         "right": "module client.right; use base; pub fn right() -> i32 { return num.num(); }",
-        "offset": "module independent; pub fn delta() -> i32 { return 8; }",
-        "app": "module app; use client.left; use client.right; use independent; "
+        "offset": '@[version("1.0.0")] module independent; @[variant("fast")] pub fn delta() -> i32 { return 8; }',
+        "app": 'module app; use client.left; use client.right; use delta = independent.delta@1.0.0["fast"]; '
                "fn main() -> i32 { return left() + right() + delta(); }",
     }
     for name, source in files.items():

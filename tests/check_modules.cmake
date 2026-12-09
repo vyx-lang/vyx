@@ -197,5 +197,43 @@ reject_version("use a = math.add@1.0.1;" "no interface declares module")
 reject_version("use a = math.add@1.0.0; fn a() -> i32 { return 1; }" "conflicts with local declaration")
 
 reject_version("module math.__vyx_v_312E302E30_; fn fake() -> i32 { return 1; }" "reserved version identity")
+# A function variant and its default can share an identical signature in a single source module.
+file(WRITE "${work}/variant-functions.vyx" [=[@[version("4.0.0")] module ops;
+pub fn value<T>(unused: T) -> i32 { return 2; }
+@[retain] @[variant("fast")] pub fn value<T>(unused: T) -> i32 { return 10; }
+@[variant("fast")] pub fn value(unused: i32, more: i32) -> i32 { return unused + more; }
+pub fn both() -> i32 { return value@4.0.0(false) + value@4.0.0["fast"](false); }
+]=])
+file(WRITE "${work}/variant-client.vyx" [=[module variant_view;
+use ops;
+use fast = ops.value@4.0.0["fast"];
+pub fn answer<T>(unused: T) -> i32 {
+    return both() + fast(true) + ops.value@4.0.0["fast"](6,4) + value@4.0.0["fast"](true);
+}
+]=])
+file(WRITE "${work}/variant-entry.vyx" "use variant_view; fn main() -> i32 { return answer(true); }")
+set(variant_dir "${work}/per-function-variants")
+file(MAKE_DIRECTORY "${variant_dir}")
+run("${COMPILER}" "${work}/variant-entry.vyx" --module-source "${work}/variant-functions.vyx"
+    --module-source "${work}/variant-client.vyx" --emit=exe -o "${work}/variants-source${EXE}")
+check_program("${work}/variants-source${EXE}")
+run("${COMPILER}" "${work}/variant-functions.vyx" --emit=vyi -o "${variant_dir}/ops.vyi")
+run("${COMPILER}" "${work}/variant-functions.vyx" --emit=obj -o "${work}/variant-ops.o")
+run("${COMPILER}" "${work}/variant-client.vyx" --interface-root "${variant_dir}" --emit=vyi -o "${variant_dir}/view.vyi")
+run("${COMPILER}" "${work}/variant-entry.vyx" --interface-root "${variant_dir}" --emit=obj -o "${work}/variant-entry.o")
+run("${CLANG}" "${work}/variant-ops.o" "${work}/variant-entry.o" "${RUNTIME}" -o "${work}/variants-linked${EXE}")
+check_program("${work}/variants-linked${EXE}")
+file(WRITE "${work}/invalid-variant.vyx" [=[@[version("4.0.0")] module ops;
+@[variant("first")] @[variant("second")] fn value() -> i32 { return 2; }
+]=])
+execute_process(COMMAND "${COMPILER}" "${work}/invalid-variant.vyx" RESULT_VARIABLE invalid ERROR_VARIABLE diagnostic)
+if(invalid STREQUAL "0" OR NOT diagnostic MATCHES "duplicate function variant")
+    message(FATAL_ERROR "Expected duplicate function variant diagnostic: ${diagnostic}")
+endif()
+file(READ "${variant_dir}/view.vyi" view)
+string(FIND "${view}" [=[use fast = ops.value@4.0.0["fast"];]=] pos)
+if(pos LESS 0)
+    message(FATAL_ERROR "Function variant alias lost its selector in published interface")
+endif()
 include("${SOURCE}/check_visibility.cmake")
 include("${SOURCE}/check_reflection.cmake")
