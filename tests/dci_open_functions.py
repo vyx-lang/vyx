@@ -62,6 +62,15 @@ template<class T> T same(T value) { return value; }
     write("provider.hpp", header)
     cpp = [*command, "--lang", "cpp", "--compiler", args.clang, "--provider", "provider.hpp",
            "--target", triple, "-o", "bridge.o"]
+    # Manifests from independent consumers may arrive before their dependencies.
+    nested = next(row for row in rows if row.startswith("@layout\t") and "val:" in row)
+    leaf = next(row for row in rows if row.startswith("@layout\t") and "val:" not in row)
+    write("requests", "\n".join(row for row in rows if row != leaf))
+    assert "missing layout" in run(*cpp, expected=1).stderr
+    key = nested.split("\t")[1]
+    write("requests", "\n".join([leaf, nested.replace("val:" + leaf.split("\t")[1], "val:" + key)]))
+    assert "cyclic open DCI layouts" in run(*cpp, expected=1).stderr
+    write("requests", "\n".join([nested, *(row for row in rows if row != nested)]))
     run(*cpp)
     run(args.clang, "--driver-mode=g++", "client.o", "bridge.o", "-o", "cpp.exe")
     run(str(root / "cpp.exe"), expected=42)

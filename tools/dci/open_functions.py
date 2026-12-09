@@ -1,5 +1,5 @@
 """Close the concrete functions and record layouts requested by Vyx."""
-from graphlib import TopologicalSorter
+from graphlib import CycleError, TopologicalSorter
 import re
 import subprocess
 import tempfile
@@ -134,7 +134,11 @@ def read_requests(files):
             if dependency not in layouts:
                 raise ValueError(f"missing layout for {dependency} required by {key}")
         graph.add(key, *dependencies)
-    return [requests[key] for key in sorted(requests)], {key: layouts[key] for key in graph.static_order()}
+    try:
+        ordered = {key: layouts[key] for key in graph.static_order()}
+    except CycleError as error:
+        raise ValueError("cyclic open DCI layouts: " + " -> ".join(error.args[1])) from error
+    return [requests[key] for key in sorted(requests)], ordered
 
 
 def value_type(ty, layouts, *, cpp):
