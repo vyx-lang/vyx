@@ -14,6 +14,9 @@ SUPPORT = """
 extern "C" { fn putchar(c: i32) -> i32; }
 struct Wrap<T> { item: T }
 class ClassWrap<T> { item: T; }
+class Cache<Tag> { static var text: String = String::new(); }
+static var caption: &str = "";
+fn replace_cache<Tag>(value: String) -> void { Cache<Tag>::text = value; }
 enum Layer<T> { Item(T), Tagged(i32, T) }
 fn unwrap_layer<T>(layer: Layer<T>) -> T {
     return match layer { case Layer::Item(v) => v, case Layer::Tagged(_, v) => v, };
@@ -37,6 +40,7 @@ def generate(seed, steps):
     lines = [library, SUPPORT, "fn main() -> i32 {"]
     vector = []
     entries = {}
+    cache = {"i32": "", "bool": ""}
     mutations = []
     checks = 0
 
@@ -126,7 +130,22 @@ def generate(seed, steps):
         key = rng.randrange(max(6, steps // 3))
         emit(f"d.insert(Id {{ id: {key} }}, text.clone());")
         entries[key] = value
-        emit("v.push(text);")
+        tag = rng.choice(list(cache))
+        other_tag = "i32" if tag == "bool" else "bool"
+        target = f"Cache<{tag}>::text"
+        emit(f'caption = "{tail}";')
+        check(f"str_len(caption) != {len(tail.encode())}")
+        mutations.append((len(lines), "caption = &text;", "static borrow"))
+        emit(f"let prior = &Cache<{other_tag}>::text;")
+        mutations.append((len(lines), f"replace_cache::<{other_tag}>(String::new());", "borrowed static"))
+        if rng.randrange(2):
+            emit(f"replace_cache::<{tag}>(text.clone());")
+            emit("v.push(text);")
+        else:
+            emit(f"replace_cache::<{tag}>(text);")
+            emit(f"v.push({target}.clone());")
+        check(f"str_len(prior) != {len(cache[other_tag].encode())}")
+        cache[tag] = value
         mutations.append((len(lines), "str_len(&text);", "moved"))
         vector.append(value)
         if rng.randrange(2) == 0:
@@ -136,6 +155,8 @@ def generate(seed, steps):
         check(f"d.entries.len != {len(entries)}")
         emit("}")
 
+    for tag, value in cache.items():
+        observe(f"Cache<{tag}>::text", value)
     for key, value in reversed(list(entries.items())):
         emit("{ let entry = d.entries.pop();")
         check(f"entry.key.id != {key}")
