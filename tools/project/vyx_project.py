@@ -164,7 +164,12 @@ def ordered_targets(targets, roots):
 def sources(root, target):
     found = []
     for pattern in target.sources:
-        paths = sorted(root.glob(pattern)) if not Path(pattern).is_absolute() else [Path(pattern)]
+        if Path(pattern).is_absolute():
+            paths = [Path(pattern)]
+        else:
+            include_cache = ".vyx" in Path(pattern).parts
+            paths = sorted(p for p in root.glob(pattern)
+                           if p.is_file() and (include_cache or ".vyx" not in p.relative_to(root).parts))
         if not paths:
             raise ValueError(f"source pattern matches no files: {pattern}")
         for p in paths:
@@ -289,7 +294,10 @@ def make_graph(compiler, clang, opt, translate, system, triple, native_triple, f
         env = ["VYX_TARGET_FLAGS=" + json.dumps(flags), "VYX_TARGET_LAYOUT=" + layout,
                "VYX_CLANG=" + str(clang), "VYX_MLIR_OPT=" + str(opt), "VYX_MLIR_TRANSLATE=" + str(translate)]
         object_flags = list(flags)
-        if system != "Windows":
+        if system == "Windows" and "msvc" in triple:
+            # Match the Vyx driver's reproducible COFF output.
+            object_flags.append("-mno-incremental-linker-compatible")
+        elif system != "Windows":
             object_flags.append("-fPIC")
         schema_args = ["ATTRIBUTE_SCHEMAS", *schemas] if schemas else []
         emit("vyx_compile_modules", "modules", "PLAN", plan, "COMPILER", compiler, "CLANG", clang, "TARGET_FLAGS",
@@ -327,6 +335,8 @@ def make_graph(compiler, clang, opt, translate, system, triple, native_triple, f
         if libs:
             emit("target_link_libraries", label, scope, *libs)
         link_args = target.link_args + strings(platform.get("link_args", []), "platform link_args")
+        if system == "Windows" and "msvc" in triple and target.kind in ("exe", "shared"):
+            link_args = ["LINKER:/Brepro", *link_args]
         if link_args:
             emit("target_link_options", label, "INTERFACE" if target.kind == "static" else "PRIVATE", *link_args)
     return "\n".join(lines) + "\n"
@@ -381,10 +391,12 @@ def build(args, tools, run_args):
     cmake = tool(os.environ.get("VYX_CMAKE", "cmake"))
     ninja = tool(os.environ.get("VYX_NINJA", "ninja"))
     # CMake caches the compiler after language detection; isolate different toolchains.
-    identity = json.dumps([str(clang), os.getenv("VYX_CLANGXX"), str(ninja), flags])
+    build_type = os.environ.get("CMAKE_BUILD_TYPE")
+    identity = json.dumps([str(manifest), str(clang), os.getenv("VYX_CLANGXX"), str(ninja), flags, build_type])
     variant = hashlib.sha256(identity.encode()).hexdigest()[:12]
     storage = root / ".vyx"
-    base = storage / "build" / triple / variant
+    build_root = Path(args.build_dir).resolve() if args.build_dir else storage / "build"
+    base = build_root / triple / variant
     generated, build_dir = base / "config", base / "work"
     env = os.environ.copy()
     if str(manifest) in json.loads(env.get("VYX_HOOK_PROJECTS", "[]")):
@@ -404,8 +416,10 @@ def build(args, tools, run_args):
                            platform, inputs, native_objects, plan)
         atomic_write(generated / "CMakeLists.txt", graph.encode())
         if not (build_dir / "build.ninja").exists():
-            subprocess.run([cmake, "-S", generated, "-B", build_dir, "-G", "Ninja",
-                            f"-DCMAKE_MAKE_PROGRAM={ninja}"], check=True)
+            configure = [cmake, "-S", generated, "-B", build_dir, "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"]
+            if build_type:
+                configure.append(f"-DCMAKE_BUILD_TYPE={build_type}")
+            subprocess.run(configure, check=True)
         else:
             # Refresh the scanner graph if manifest, schema, or module imports changed.
             subprocess.run([ninja, "-C", build_dir, "-j1", "build.ninja"], check=True)
@@ -439,6 +453,7 @@ def main(argv):
     for command in ("build", "run"):
         parser = commands.add_parser(command)
         parser.add_argument("--manifest", default="Vyx.toml")
+        parser.add_argument("--build-dir", help="build output root (default: .vyx/build under the project)")
         parser.add_argument("--target", action="append", metavar="NAME")
         parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1)
         parser.add_argument("--triplet")

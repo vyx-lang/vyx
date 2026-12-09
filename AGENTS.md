@@ -226,7 +226,11 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 ## 项目构建与线程后端
 
-仓库根目录的 `Vyx.toml` 也可用于构建编译器本身。完成整机自举后，在仓库根目录执行 `build/vyxc_stage2 build -j4 --artifact-file build/modular-compiler.txt`，即可按逻辑模块分别编译源码并取得新编译器的路径。
+`compiler/Vyx.toml` 将编译器源码树声明为可执行目标 `vyxc`。在 `compiler/` 下运行 `vyxc build -j4` 即可构建。仓库根目录的 `Vyx.toml` 也提供原有的根目录入口。
+
+宿主 SDK 构建到 `build/` 后，可在仓库根目录运行 `ctest --test-dir build -R bootstrap.project_fixed_point --output-on-failure` 验收项目模式自举。测试以宿主编译器读取 `compiler/Vyx.toml` 生成第一代，再由第一代读取同一清单生成第二代。每代使用独立的空构建目录，共用宿主运行库和工具链。测试逐字节比较各模块接口、对象文件和最终的 Release 可执行文件，并用第二代编译运行 `tests/native.vyx`，检查输出 `AB` 和退出码 `42`。
+
+手工构建时可用 `--build-dir PATH` 选择各代的构建根目录，用 `--artifact-file FILE` 取得下一步要执行的编译器路径。两个参数的相对路径均相对于调用命令时的工作目录。
 
 在空目录的父目录执行 `vyxc new hello`，进入 `hello` 后执行 `vyxc build -j4`。项目清单名为 `Vyx.toml`。项目工具使用 Python 3.11+、CMake、Ninja、Clang，以及宿主 SDK 的 oneTBB 调度库。
 
