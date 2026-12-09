@@ -4803,11 +4803,11 @@ def _native_bridge_type(type_text: str, index: int) -> tuple[str, str] | None:
     if compact.startswith("&mut[") and compact.endswith("]"):
         elem = compact[5:-1]
         return f"{name}_data: *mut {elem}, {name}_len: usize", \
-            f"core::slice::from_raw_parts_mut({name}_data, {name}_len)"
+            f"core::slice::from_raw_parts_mut(if {name}_len == 0 {{ core::ptr::NonNull::<{elem}>::dangling().as_ptr() }} else {{ {name}_data }}, {name}_len)"
     if compact.startswith("&[") and compact.endswith("]"):
         elem = compact[2:-1]
         return f"{name}_data: *const {elem}, {name}_len: usize", \
-            f"core::slice::from_raw_parts({name}_data, {name}_len)"
+            f"core::slice::from_raw_parts(if {name}_len == 0 {{ core::ptr::NonNull::<{elem}>::dangling().as_ptr() }} else {{ {name}_data }}, {name}_len)"
     if compact == "&mutstr":
         return f"{name}_data: *mut u8, {name}_len: usize", \
             f"core::str::from_utf8_unchecked_mut(core::slice::from_raw_parts_mut({name}_data, {name}_len))"

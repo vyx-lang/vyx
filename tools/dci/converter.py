@@ -140,6 +140,17 @@ def consumer_exports(document):
             return result
         return value
 
+    if document["source"]["language"] == "rust":
+        if __package__:
+            from .rust_views import bind_byte_slices
+        else:
+            from rust_views import bind_byte_slices
+        # Work on a private copy before mapping producer-qualified names.
+        from copy import deepcopy
+        exports = deepcopy(exports)
+        exports["vyx_wrappers"] = bind_byte_slices(exports, document["target"]["pointer_width"])
+        exports["layouts"] = [l for l in exports["layouts"]
+                              if l.get("rust", {}).get("measured_by") != "rustc-native-borrow-view"]
     return rewrite(exports)
 
 
@@ -262,5 +273,5 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
             done.add(name)
     for s in sorted(by_owner[""], key=lambda s: (s["name"], s["link_name"])):
         out.append("    " + declaration(s))
-    out += ["}", ""]
+    out += ["}", *exports.get("vyx_wrappers", []), ""]
     return "\n".join(out), rejected

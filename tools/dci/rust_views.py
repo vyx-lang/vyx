@@ -88,3 +88,88 @@ def measure_slice_views(root, crate, values, types, rustc, target, edition, rust
                 if original_key == key:
                     bindings[original.spelling] = name
     return bindings, layouts
+
+def bind_byte_slices(exports, pointer_bits):
+    """Expose the rustc-produced C bridge using length-inferred Vyx arrays."""
+    import hashlib
+
+    width = pointer_bits // 8
+    layouts = {item["type_name"]: item for item in exports["layouts"]}
+    scalar_names = {"i32", "u32", "i64", "u64", "f32", "f64"}
+    declarations = {symbol["name"] for symbol in exports["symbols"]}
+
+    def scalar(value):
+        ty = value["type"]
+        return (value["ownership"] == "copy" and ty["kind"] == "primitive"
+                and ty.get("reference", "value") == "value" and ty["name"] in scalar_names)
+
+    def byte_slice(param, lowering, index):
+        ty = param["type"]
+        layout = layouts.get(ty.get("binding_name"), {})
+        mutable = ty.get("rust_type", "").replace(" ", "") == "&mut[u8]"
+        fields = layout.get("fields", [])
+        return (param["ownership"] == ("borrow_mut" if mutable else "borrow")
+                and ty.get("rust_type", "").replace(" ", "") in {"&[u8]", "&mut[u8]"}
+                and bool(ty.get("pointee_const")) == (not mutable)
+                and ty.get("wide") and ty.get("metadata_kind") == "len"
+                and ty.get("nullable") is False and ty.get("reference") == "pointer"
+                and layout.get("rust", {}).get("measured_by") == "rustc-native-borrow-view"
+                and layout.get("size") == ty.get("size") == 2 * width
+                and layout.get("alignment") == ty.get("alignment") == width
+                and [(f["name"], f["offset"], f["type"]["name"], f["type"]["reference"]) for f in fields]
+                    == [("data", 0, "u8", "pointer"), ("len", width, "usize", "value")]
+                and lowering == {"passing": "split", "index": index, "size": 2 * width,
+                                 "registers": ["ptr", f"i{pointer_bits}"], "register_offsets": [0, width]})
+
+    wrappers = []
+    for symbol in exports["symbols"]:
+        abi = symbol["abi"]
+        original = symbol.get("rust_link_name", "")
+        bridge = "__vyx_dci_export_" + hashlib.sha256(original.encode()).hexdigest()[:24]
+        name = symbol["name"]
+        if (not original or symbol["link_name"] != bridge or symbol["kind"] != "function"
+                or not re.fullmatch(r"[A-Za-z_]\w*", name) or symbol.get("owner")
+                or symbol.get("visibility") != "public" or symbol.get("linkage") != "external"
+                or symbol["calling_convention"] != "rust" or abi["calling_convention"] != "rust"
+                or abi.get("variadic") or abi.get("hidden_parameters") or abi.get("receiver")
+                or symbol.get("return") and not scalar(symbol["return"])):
+            continue
+        params, lowered, generic, args, call = [], [], [], [], []
+        source_params = symbol["params"]
+        if len(abi["parameters"]) != len(source_params):
+            continue
+        for i, (param, plan) in enumerate(zip(source_params, abi["parameters"])):
+            var = f"arg{i}"
+            if byte_slice(param, plan, i):
+                size = f"N{i}"
+                generic.append(f"const {size}: usize")
+                mut = "mut " if param["ownership"] == "borrow_mut" else ""
+                args.append(f"{var}: &{mut}[u8; {size}]")
+                call.extend([f"ptr_from_ref({var}) as rawptr", f"{size} as u{pointer_bits}"])
+                void = {"name": "void", "kind": "primitive", "reference": "value"}
+                ptr = {"name": "void", "kind": "primitive", "reference": "pointer", "nullable": True, "pointee": void}
+                length = {"name": f"u{pointer_bits}", "kind": "primitive", "reference": "value"}
+                for suffix, ty in (("data", ptr), ("len", length)):
+                    lowered.append({"passing": "direct", "index": len(params), "size": width})
+                    params.append({"name": f"{var}_{suffix}", "type": ty, "ownership": "copy"})
+            elif scalar(param):
+                lowered.append(dict(plan, index=len(params)))
+                params.append(param)
+                args.append(f"{var}: {param['type']['name']}")
+                call.append(var)
+            else:
+                break
+        else:
+            if not generic:
+                continue
+            if bridge in declarations:
+                raise ValueError("duplicate Rust slice bridge name: " + bridge)
+            declarations.add(bridge)
+            symbol.update(name=bridge, params=params, calling_convention="c")
+            abi.update(calling_convention="c", parameters=lowered)
+            result = symbol.get("return")
+            result_type = result["type"]["name"] if result else "void"
+            action = "return " if result else ""
+            wrappers.append(f"pub fn {name}<{', '.join(generic)}>({', '.join(args)}) -> {result_type} "
+                            f"{{ {action}{bridge}({', '.join(call)}); }}")
+    return wrappers

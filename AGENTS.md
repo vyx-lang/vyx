@@ -326,6 +326,8 @@ post-build = ["verify", "build/finish.vyx"]
 
 ### DCI 验收
 
+Rust 生产者可用 `vyxc dci adapter --language rust lib.rs --emit-views --native-lib-out producer.a -o api.dcib` 导出切片桥接库。转换后的 Vyx 函数接收 `&[u8; N]` 或 `&mut [u8; N]`，长度从实参推导。消费端检查生产者量测的指针、长度、偏移和借用方式。用 `rustc --print=native-static-libs --crate-type=staticlib` 查询最终链接所需的宿主库。底层 `ptr_from_ref(ref)` 得到指向有尺寸对象的裸指针，调用者负责裸指针的有效期和别名规则。
+
 `@[dci_export]` 发布已闭合的自由函数。`@[dci_export(symbol="native_sum")]` 额外提供指定名称的原生入口，普通 Vyx 调用仍使用 Itanium 符号。`vyxc provider.vyx --emit=dcib -o api.dcib` 原生生成 DCIB v1，目标信息由负责对象发射的 Clang 提供。对同一源码使用 `--emit=obj` 得到配套对象。导出检查具体调用和析构路径，外部调用、递归或间接派发会使当前无展开证明失败。
 
 `vyxc dci validate --strict api.dcib` 验证契约，`vyxc dci convert api.dcib --module foreign -o foreign.vyx` 生成带 `@[dci_import]` 的声明块。消费者按目标、签名、调用约定、参数传递和控制流事实检查声明。Direct 支持 `i32/u32/i64/u64/f32/f64`、指向这些标量的单层裸指针、`rawptr` 和 `void` 返回值。Vyx 导出的裸指针按值复制地址。导入的可空指针形参可声明 `copy`、`borrow` 或 `borrow_mut`，指针返回值可声明 `copy` 或 `borrow`。调用者负责裸地址有效期。消费端拒绝转移所有权、只读指针结果和未支持的指针形状。单独编译的 `.vyi` 保留契约路径。CMake 的 `LINK_LIBRARIES` 接收用于最终链接的原生库或对象。

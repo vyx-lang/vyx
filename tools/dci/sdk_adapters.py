@@ -235,6 +235,10 @@ _RUST_PARAMETERS: tuple[OptionSpec, ...] = (
     param("compiler", "--rustc", doctor=True, help="rustc to probe (default: discovered)"),
     param("compiler_arg", "--rustc-arg"),
     param("namespace", "--crate-name"),
+    OptionSpec(dest="emit_views", flags=("--emit-views",), kind="flag",
+               help="measure native Rust borrow views"),
+    OptionSpec(dest="native_lib_out", flags=("--native-lib-out",), metavar="PATH",
+               help="build the measured Rust library with linkable bridge entries"),
     OptionSpec(
         dest="edition", flags=("--edition",), choices=("2015", "2018", "2021", "2024"),
         help="Rust edition (defaults to Cargo.toml or 2021)",
@@ -270,6 +274,10 @@ def _rust_build_argv(request: AdapterRequest) -> list[str]:
         argv.extend(["--debug-json-out", str(request.debug_json)])
     if request.stub_out is not None:
         argv.extend(["--stub-out", str(request.stub_out)])
+    if request.has("emit_views"):
+        argv.append("--emit-views")
+    if request.has("native_lib_out"):
+        argv.extend(["--native-lib-out", request.get("native_lib_out")])
     for artifact in request.artifacts:
         argv.extend(["--artifact", artifact])
     for instance in request.many("export_instance"):
