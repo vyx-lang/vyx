@@ -170,6 +170,9 @@ include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME language.discard COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/discard.py" "${stage2}")
+        set_tests_properties(language.discard PROPERTIES FIXTURES_REQUIRED bootstrapped)
         add_test(NAME language.version_reachability COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/version_reachability.py" --compiler "${stage2}")
         set_tests_properties(language.version_reachability PROPERTIES FIXTURES_REQUIRED bootstrapped)

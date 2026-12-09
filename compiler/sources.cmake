@@ -3,6 +3,7 @@ set(vyx_compiler_sources
     support/vec.vyx
     support/runtime.vyx
     effects/schemas.vyx
+    effects/discard.vyx
     effects/facts.vyx
     effects/annotations.vyx
     effects/visibility.vyx

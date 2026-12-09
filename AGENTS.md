@@ -178,6 +178,8 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 
 ## Effect 与字段迁移
 
+函数、方法和字段可以标记 `@[discard(logLevel=warning, "请改用新接口")]`。编译器在调用、取得函数值或访问字段的位置报告所选声明的说明。未使用的标记保持静默；构建可执行文件时，未引用且没有保留要求的标记函数可提前裁枝。可用级别为 `info`、`warning`、`error`，默认 `warning`，其中 `error` 中止编译。说明可省略，也可写作 `desc="..."`。生产端可发布标记接口，消费端经重载、泛型、别名或历史字段名使用时仍按声明的级别报告。专项用例见 `tests/discard.py`。
+
 用 `--attr path/to/name.attr` 加载属性定义，可重复传入。CMake 的 `vyx_add_executable` 通过 `ATTRIBUTE_SCHEMAS` 将同一组定义提供给扫描、接口发布和对象编译。属性可继承参数、指定标量默认值和适用的声明种类。`consequence: record` 记录事实，`retain` 将声明加入保留集合，`reflect` 登记可查询的元数据。`vyxc source.vyx --emit=effects` 按稳定顺序输出事实。生产接口携带使用过的 schema 及其父项的签名，消费端加载定义时核对签名。
 
 在 `@[version("3.0.0")] module geometry;` 中，字段 `@[migrate("1.0.0", "3.0.0", "x")] pub left: i32` 接受历史拼写 `x`。可叠加来自不同版本的多条迁移。每条关系都进入 Effect 清单。构造、投影、借用、写入与可见性检查复用当前字段的存储和权限。同一字段重复声明来源版本、多个字段争用同一历史名或目标版本与模块不匹配时，编译器给出诊断。验收入口为 `tests/effect_schemas.py` 和 `tests/version_reachability.py`。

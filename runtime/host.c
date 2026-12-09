@@ -162,6 +162,7 @@ static void write_bytes(FILE *f, int data) {
     int len = boot_vec_len(data);
     for (int i = 0; i < len; ++i) if (fputc(boot_vec_get(data, i), f) == EOF) file_error("write");
 }
+int rt_stderr(int data) { write_bytes(stderr, data); return 0; }
 int rt_stdout(int data) { write_bytes(stdout, data); return 0; }
 int rt_write(int path, int data) {
     char *s = as_string(path); FILE *f = fopen(s, "wb"); if (!f) file_error(s);
