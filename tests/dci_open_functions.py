@@ -22,15 +22,17 @@ def verify(args, root):
     compiler = str(Path(args.compiler).resolve())
     write("provider.vyx", """module interface_api;
 @[dci_open("math.twice")] pub fn twice<T>(x:T)->T;
-@[dci_open("math.Pair")] pub struct Pair<T> { pub first:T, pub second:T }
+@[dci_open("math.Pair")] pub struct Pair<T> { pub first:T, pub second:T, pub extra:i64, pub last:i64 }
 @[dci_open("math.Pair.sum")] pub fn total<T>(pair:&Pair<T>)->T;
 @[dci_open("math.Pair.set")] pub fn update<T>(pair:&mut Pair<T>, next:T)->void;
+@[dci_open("math.same")] pub fn identity<T>(value:T)->T;
+@[dci_open("math.make")] pub fn make<T>(first:T,second:T)->Pair<T>;
 """)
     write("client.vyx", """module client; use interface_api;
 fn relay<T>(x:T)->T { return twice(x); }
 fn main()->i32 {
     if (twice::<i64>(3) != 6) { return 1; }
-    var pair = Pair<i32> { first: relay::<i32>(10), second: 0 };
+    var pair: Pair<i32> = identity(make(relay::<i32>(10), 0));
     update::<i32>(&mut pair, twice::<i32>(11));
     return total::<i32>(&pair);
 }""")
@@ -39,17 +41,20 @@ fn main()->i32 {
     run(*client, "--emit=dci-requests", "-o", "requests")
     rows = (root / "requests").read_text().splitlines()
     calls = [row.split("\t") for row in rows if row.startswith("math.twice\t")]
-    assert len(rows) == 5 and {cols[2] for cols in calls} == {"i32", "i64"}, rows
+    assert len(rows) == 7 and {cols[2] for cols in calls} == {"i32", "i64"}, rows
     assert sum(row.startswith("@layout\t") for row in rows) == 1, rows
     run(*client, "--emit=obj", "-o", "client.o")
     command = [compiler, "dci", "close-functions", "--requests", "requests", "--requests", "requests"]
     triple = run(args.clang, "-dumpmachine").stdout.strip()
     header = """namespace math {
 template<class T> T twice(T x) { return x+x; }
-template<class T> struct Pair { T first, second;
+template<class T> struct Pair { T first, second; __INT64_TYPE__ extra, last;
     T sum() const { return first + second; }
     void set(T n) { second = n; }
-}; }"""
+};
+template<class T> Pair<T> make(T first,T second) { return {first,second}; }
+template<class T> T same(T value) { return value; }
+}"""
     write("provider.hpp", header)
     cpp = [*command, "--lang", "cpp", "--compiler", args.clang, "--provider", "provider.hpp",
            "--target", triple, "-o", "bridge.o"]
@@ -63,11 +68,14 @@ template<class T> struct Pair { T first, second;
     if args.rustc:
         write("provider.rs", """pub mod math {
 pub fn twice<T: Copy+std::ops::Add<Output=T>>(x:T)->T { x+x }
-#[repr(C)] #[derive(Copy, Clone)] pub struct Pair<T> { pub first:T, pub second:T }
+#[repr(C)] #[derive(Copy, Clone)] pub struct Pair<T> { pub first:T, pub second:T, pub extra:i64, pub last:i64 }
 impl<T: Copy+std::ops::Add<Output=T>> Pair<T> {
     pub fn sum(&self) -> T { self.first + self.second }
     pub fn set(&mut self, n:T) { self.second = n; }
-}}""")
+}
+pub fn make<T>(first:T,second:T) -> Pair<T> { Pair {first,second,extra:0,last:0} }
+pub fn same<T>(value:T) -> T {value}
+}""")
         rust_target = next(s.removeprefix("host: ") for s in run(args.rustc, "-vV").stdout.splitlines()
                            if s.startswith("host: "))
         result = run(*command, "--lang", "rust", "--compiler", args.rustc, "--provider", "provider.rs",

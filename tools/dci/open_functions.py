@@ -18,6 +18,10 @@ def valid_path(name):
     return all(IDENT.fullmatch(part) for part in name.split("."))
 
 
+def record_value(name):
+    return bool(re.fullmatch(r"val:[A-Za-z0-9_]+", name))
+
+
 def scalar(name):
     return name in CPP_TYPES and name != "void"
 
@@ -94,8 +98,9 @@ class Request:
         types = tuple(concrete.split(","))
         params = tuple(params.split(",")) if params else ()
         if (not valid_path(name) or not re.fullmatch(r"_Z[A-Za-z_0-9]+", symbol)
-                or result not in CPP_TYPES or not all(map(scalar, types))
-                or any(not scalar(t) and not re.fullmatch(r"&(?:mut:)?[A-Za-z0-9_]+", t) for t in params)):
+                or (result not in CPP_TYPES and not record_value(result))
+                or any(not scalar(t) and not record_value(t) for t in types)
+                or any(not scalar(t) and not record_value(t) and not re.fullmatch(r"&(?:mut:)?[A-Za-z0-9_]+", t) for t in params)):
             raise ValueError("invalid open DCI name or signature")
         return cls(name, symbol, types, params, result)
 
@@ -118,32 +123,49 @@ def read_requests(files):
     return [requests[key] for key in sorted(requests)], dict(sorted(layouts.items()))
 
 
+def value_type(ty, layouts, *, cpp):
+    if record_value(ty):
+        layout = layouts.get(ty[4:])
+        if layout is None:
+            raise ValueError(f"missing layout for {ty}")
+        return layout.alias
+    return CPP_TYPES[ty] if cpp else ("()" if ty == "void" else ty)
+
+
 def param_info(params, layouts, *, cpp):
-    spellings = []
-    owners = []
+    spellings, owners = [], []
     for ty in params:
         owner = None
         if ty.startswith("&"):
             mutable = ty.startswith("&mut:")
             key = ty[5:] if mutable else ty[1:]
-            if key not in layouts:
+            owner = layouts.get(key)
+            if owner is None:
                 raise ValueError(f"missing layout for borrowed record {key}")
-            owner = layouts[key]
             if cpp:
                 spelling = owner.alias + ("&" if mutable else " const&")
             else:
                 spelling = ("&mut " if mutable else "&") + owner.alias
         else:
-            spelling = CPP_TYPES[ty] if cpp else ty
+            spelling = value_type(ty, layouts, cpp=cpp)
         spellings.append(spelling)
         owners.append(owner)
     return spellings, owners
 
 
+def bridge_symbol(req):
+    if any(record_value(t) for t in (*req.params, req.result)):
+        return "__vyx_dci_bridge" + req.symbol
+    return req.symbol
+
+
 def cpp_wrapper(req, layouts):
     params, owners = param_info(req.params, layouts, cpp=True)
-    result = CPP_TYPES[req.result]
-    signature = ", ".join(f"{t} a{i}" for i, t in enumerate(params))
+    result = value_type(req.result, layouts, cpp=True)
+    out = record_value(req.result)
+    signature = [f"{result} *out"] if out else []
+    signature += [f"{t} const* a{i}" if record_value(kind) else f"{t} a{i}"
+                  for i, (kind, t) in enumerate(zip(req.params, params))]
     method = owners and owners[0] and req.path.rpartition(".")[0] == owners[0].path
     if method:
         const = "" if req.params[0].startswith("&mut:") else " const"
@@ -152,28 +174,40 @@ def cpp_wrapper(req, layouts):
         proto = f"{result} ({owners[0].alias}::*)({', '.join(params[1:])}){const}"
         call = "(a0.*f)"
     else:
-        target = "::" + req.path.replace(".", "::") + "<" + ", ".join(CPP_TYPES[t] for t in req.types) + ">"
+        template_args = ", ".join(value_type(t, layouts, cpp=True) for t in req.types)
+        target = "::" + req.path.replace(".", "::") + "<" + template_args + ">"
         proto = f"{result} (*)({', '.join(params)})"
         call = "f"
-    args = ", ".join(f"a{i}" for i in range(1 if method else 0, len(params)))
-    return (f'extern "C" {result} {req.symbol}({signature}) noexcept {{\n'
+    args = ", ".join(("*" if record_value(req.params[i]) else "") + f"a{i}"
+                     for i in range(1 if method else 0, len(params)))
+    invoke = f"{call}({args})"
+    body = f"auto value = {invoke}; __builtin_memcpy(out, &value, sizeof(value));" if out else f"return {invoke};"
+    return (f'extern "C" {"void" if out else result} {bridge_symbol(req)}({", ".join(signature)}) noexcept {{\n'
             f'    using Signature = {proto};\n'
             f'    constexpr Signature f = static_cast<Signature>(&{target});\n'
-            f'    return {call}({args});\n}}\n')
+            f'    {body}\n}}\n')
 
 
 def rust_wrapper(req, layouts):
     params, owners = param_info(req.params, layouts, cpp=False)
-    result = "()" if req.result == "void" else req.result
-    signature = ", ".join(f"a{i}: {t}" for i, t in enumerate(params))
-    args = ", ".join(f"a{i}" for i in range(len(params)))
+    result = value_type(req.result, layouts, cpp=False)
+    out = record_value(req.result)
+    signature = [f"out: *mut {result}"] if out else []
+    signature += [f"a{i}: &{t}" if record_value(kind) else f"a{i}: {t}"
+                  for i, (kind, t) in enumerate(zip(req.params, params))]
+    args = ", ".join(("*" if record_value(kind) else "") + f"a{i}" for i, kind in enumerate(req.params))
     method = owners and owners[0] and req.path.rpartition(".")[0] == owners[0].path
     if method:
         target = owners[0].alias + "::" + req.path.rpartition(".")[2]
     else:
-        target = "producer::" + req.path.replace(".", "::") + "::<" + ", ".join(req.types) + ">"
-    return (f'#[unsafe(no_mangle)]\npub extern "C" fn {req.symbol}({signature}) -> {result} {{\n'
-            f'    let f: fn({", ".join(params)}) -> {result} = {target};\n    f({args})\n}}\n')
+        template_args = ", ".join(value_type(t, layouts, cpp=False) for t in req.types)
+        target = "producer::" + req.path.replace(".", "::") + "::<" + template_args + ">"
+    invoke = f"f({args})"
+    body = f"unsafe {{ out.write({invoke}); }}" if out else invoke
+    return (f'#[unsafe(no_mangle)]\npub extern "C" fn {bridge_symbol(req)}({", ".join(signature)}) -> '
+            f'{"()" if out else result} {{\n'
+            f'    let f: fn({", ".join(params)}) -> {result} = {target};\n    {body}\n}}\n')
+
 
 def materialize(args):
     requests, layouts = read_requests(args.requests)

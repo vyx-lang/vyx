@@ -63,6 +63,7 @@ set(vyx_compiler_sources
     types/text.vyx
     dci/writer.vyx
     dci/records.vyx
+    dci/open.vyx
     dci/contracts.vyx
     driver/driver.vyx
     driver/cuda_bundle.vyx
