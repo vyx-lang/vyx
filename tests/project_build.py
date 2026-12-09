@@ -92,6 +92,25 @@ post-build = ["post.vyx"]
     manifest.write_text(config.replace('deps = ["utils"]', 'deps = []'))
     assert "undeclared target dependency" in run("build", "--target", "client", "--target", "utils", code=1)
     manifest.write_text(config)
+    # Consume a library whose producer did not use this project's build tree.
+    import shutil
+    cc = os.environ.get("VYX_CLANG", "clang")
+    archive = root / "foreign lib.a"
+    ar = shutil.which("llvm-ar", path=str(Path(shutil.which(cc)).parent)) or shutil.which("ar")
+    (root / "foreign.c").write_text("int extra(void) { return 2; }")
+    subprocess.run([cc, "-c", "foreign.c", "-o", "foreign.o"], cwd=root, check=True)
+    subprocess.run([ar, "rcs", archive, "foreign.o"], cwd=root, check=True)
+    binary_config = config.replace('"parts/*.vyx", "extra.c", "answer.cpp"',
+                                   '"parts/*.vyx", "answer.cpp"').replace(
+        '[targets.plugin]', 'deps = ["foreignlib"]\n[targets.foreignlib]\n'
+        'kind = "prebuilt"\nartifact = "foreign lib.a"\n[targets.plugin]')
+    manifest.write_text(binary_config)
+    run("run", "--", "argument", code=43)
+    run("build", "--target", "foreignlib", "--artifact-file", "archive.txt")
+    assert Path((root / "archive.txt").read_text().strip()) == archive
+    archive.unlink()
+    assert "missing prebuilt artifact" in run("build", code=1)
+    manifest.write_text(config)
     (root / "pre.vyx").write_text("fn main()->i32 {return 5;}")
     assert "Q" not in run("build", code=1).splitlines()
 
