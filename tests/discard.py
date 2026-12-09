@@ -54,6 +54,20 @@ fn main()->i32 {return 42;}''',encoding="utf8")
         assert not run("unused.vyx","--emit=exe","-o","unused.exe").stderr
         assert subprocess.run([root/"unused.exe"]).returncode == 42
 
+        (root / "math.vyx").write_text('''@[version("2.0.0")] module Math;
+@[migrate("1.0.0","2.0.0", fromSig=fn sum(i32,i32)->i32;, desc="renamed")]
+@[discard(logLevel=warning,"use add")] pub fn legacy(a:i32,b:i32)->i32 {return a+b;}
+@[migrate("1.0.0","2.0.0", fromSig=fn sum(bool,bool)->i32;)]
+pub fn flags(a:bool,b:bool)->i32 {return 42;}
+''', encoding="utf8")
+        assert not run("math.vyx", "--emit=vyi", "-o", "math.vyi").stderr
+        for option, provider in (("--module-source", "math.vyx"), ("--interface", "math.vyi")):
+            for call, warnings in (("42", 0), ("old(true,false)", 0), ("old(40,2)", 1)):
+                (root / "caller.vyx").write_text(
+                    f"use old = Math.sum@1.0.0; fn main()->i32 {{return {call};}}", encoding="utf8")
+                messages = run("caller.vyx", option, provider).stderr
+                assert messages.count("use add") == warnings, (call, messages)
+
 
 if __name__ == "__main__":
     main()
