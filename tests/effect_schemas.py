@@ -92,6 +92,14 @@ attribute test.base {
                        cwd=root, check=True, capture_output=True)
         client = "module client; use lib.api; fn main() -> i32 { return f(42); }"
         assert run(client) == facts
+        headers = '@[version("2.0.0")] @[variant("nightly")] module lib.tagged; '
+        tagged = run(headers + "pub fn ping() -> i32 { return 42; }")
+        assert '\tmodule\tversion\t1\tversion\t"2.0.0"' in tagged, tagged
+        assert '\tmodule\tvariant\t1\tvariant\t"nightly"' in tagged, tagged
+        part = root / "part.vyx"
+        part.write_text(headers + "fn helper() -> i32 { return 1; }", encoding="utf8")
+        subprocess.run([compiler, source, part, "--emit=vyi", "-o", root / "tagged.vyi"], cwd=root, check=True)
+        assert run('module client; use lib.tagged; fn main() -> i32 { return ping@2.0.0["nightly"](); }') == tagged
         version = root / "version.vyx"
         version.write_text('''@[version("1.0.0")] module Archive;
 @[retain] fn saved() -> i32 { return helper(); }
