@@ -290,6 +290,7 @@ reject([[fn consume(s: String) -> bool { return true; } fn f(cond: bool, s: Stri
 reject([[fn f(c: bool) -> &str { let s = String::new(); return if (c) { &s } else { "" }; }]] "outlives")
 reject([[fn f(c: bool) -> bool { return c || 1; }]] "type|expected")
 run_example(propagation)
+run_example(control_composition)
 reject([[fn bad(x: Option<i32>) -> i32 { return x?; }]] "matching Option or Result")
 reject([[fn bad(x: i32) -> Option<i32> { return Some(try x); }]] "requires an Option or Result operand")
 reject([[fn bad(x: Result<i32,bool>) -> Result<i32,String> { return Ok(x?); }]] "type")
