@@ -34,7 +34,7 @@ def main(compiler):
 
         for triple, key, absent in [("x86_64-unknown-linux-gnu", "value", "other"),
                                     ("x86_64-pc-windows-msvc", "other", "value")]:
-            assert run(triple, disabled, "--emit=deps").strip() == "inactive"
+            assert run(triple, disabled, "--emit=deps").strip() == "inactive model"
             api = run(triple, model, disabled, "--emit=vyi")
             assert key in api and absent not in api and "MissingType" not in api, api
             assert "platform.select" in run(triple, model, "--emit=effects")
@@ -69,6 +69,18 @@ sources = ["model.vyx", "disabled.vyx"]
             api, = output.rglob("model.vyi")
             published = api.read_text(encoding="utf-8")
             assert key in published and absent not in published, published
+
+        # Even the target exposing only the common declarations needs its own
+        # interface identity when another target sees an extra module part.
+        model.write_text("module model; pub fn common()->i32{return 42;}", encoding="utf-8")
+        disabled.write_text('@[platform(linux)] module model; pub fn linux_only()->i32{return 1;}', encoding="utf-8")
+        for triple in ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"):
+            output = directory / "build" / triple
+            run(triple, "build", "--target", "model", "--triplet", triple, "--build-dir", output)
+            api, = output.rglob("model.vyi")
+            published = api.read_text(encoding="utf-8")
+            assert "// vyx-platform " + triple in published and "common" in published, published
+            assert ("linux_only" in published) == ("linux" in triple), published
 
         model.write_text('@[platform("")] fn f()->i32{return 0;}', encoding="utf-8")
         assert "empty platform selector" in run("aarch64-apple-darwin23", model, ok=False)

@@ -92,7 +92,8 @@ function(vyx_compile_modules target)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${src}")
         execute_process(COMMAND ${compiler_command} "${src}" ${schema_flags} --emit=deps
             OUTPUT_VARIABLE header OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-        if(header STREQUAL "inactive")
+        if(header MATCHES "^inactive ([a-zA-Z_][a-zA-Z_0-9.]*)$")
+            list(APPEND inactive_${CMAKE_MATCH_1} "${src}")
             set_property(SOURCE "${src}" PROPERTY VYX_INACTIVE TRUE)
             continue()
         endif()
@@ -146,6 +147,17 @@ function(vyx_compile_modules target)
     # Expand namespace imports against logical declarations after all source
     # parts have been scanned. A prefix may exist without a physical module.
     foreach(mod IN LISTS modules)
+        # The interface of a common part also depends on declarations excluded
+        # on this target. Keep their headers in the frontend input so it can
+        # stamp that interface, including when no selected part has a predicate.
+        if(NOT binary_${mod})
+            foreach(part IN LISTS inactive_${mod})
+                get_property(owner SOURCE "${part}" PROPERTY VYX_OWNER)
+                if("${owner}" STREQUAL "${owner_${mod}}")
+                    list(APPEND parts_${mod} "${part}")
+                endif()
+            endforeach()
+        endif()
         set(prefixes ${imports_${mod}})
         set(imports_${mod})
         foreach(prefix IN LISTS prefixes)
