@@ -176,6 +176,12 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 
 `for value in sequence { ... }` 对序列求值一次。按值迭代数组依次移出元素，中途退出时释放余下元素；对 `&array` 与 `&mut array` 迭代分别取得共享和独占元素引用。自定义序列的无参 `iter()` 返回迭代器，也可直接传入迭代器。循环反复调用 `next()`，用枚举 `Some(item)` 取得元素，`None` 结束。固有方法、带 `where` 的协议实现及动态协议调用沿用普通方法的借用规则。用 `tests/loops.vyx` 和 `tests/check.cmake` 验收。
 
+## Effect 与字段迁移
+
+用 `--attr path/to/name.attr` 加载属性定义，可重复传入。CMake 的 `vyx_add_executable` 通过 `ATTRIBUTE_SCHEMAS` 将同一组定义提供给扫描、接口发布和对象编译。属性可继承参数、指定标量默认值和适用的声明种类。`consequence: record` 记录事实，`retain` 将声明加入保留集合，`reflect` 登记可查询的元数据。`vyxc source.vyx --emit=effects` 按稳定顺序输出事实。生产接口携带使用过的 schema 及其父项的签名，消费端加载定义时核对签名。
+
+在 `@[version("3.0.0")] module geometry;` 中，字段 `@[migrate("1.0.0", "3.0.0", "x")] pub left: i32` 接受历史拼写 `x`。可叠加来自不同版本的多条迁移。每条关系都进入 Effect 清单。构造、投影、借用、写入与可见性检查复用当前字段的存储和权限。同一字段重复声明来源版本、多个字段争用同一历史名或目标版本与模块不匹配时，编译器给出诊断。验收入口为 `tests/effect_schemas.py` 和 `tests/version_reachability.py`。
+
 ## 跨模块借用契约
 
 函数、记录、枚举、类型别名、常量、记录字段和固有方法默认对声明模块私有。同一模块的多个源文件共享访问权限。`pub` 等价于 `@[vis(world)]`，`private` 等价于 `@[vis(module)]`。`@[visibility(...)]` 与 `@[vis(...)]` 通用。`package` 匹配逻辑模块名首段，`friend("partner.client")` 授权指定模块。用 `&` 求访问范围的交集，用 `|` 求并集。交集优先，括号可以改变结合顺序。例如 `@[vis(package | friend("partner.client"))]` 允许包内模块和指定友元访问。对字段的构造、读取、写入和历史字段名访问均检查同一条规则。跨模块构造记录时，要能访问初始化的每个字段。
