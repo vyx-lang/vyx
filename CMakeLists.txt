@@ -211,5 +211,6 @@ if(BUILD_TESTING)
     add_test(NAME language.stage2 COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
         "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check.cmake")
     set_tests_properties(bootstrap.fixed_point PROPERTIES FIXTURES_SETUP bootstrapped)
-    set_tests_properties(language.stage2 language.itanium PROPERTIES FIXTURES_REQUIRED bootstrapped)
+    set_tests_properties(bootstrap.vec language.modules.compiler language.native language.stage2 language.itanium
+        PROPERTIES FIXTURES_REQUIRED bootstrapped)
 endif()
