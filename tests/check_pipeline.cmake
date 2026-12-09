@@ -9,6 +9,20 @@ foreach(fragment IN ITEMS "doc\t0\t7" "group\t12\t14" "doc\t15\t25" "comment\t26
         message(FATAL_ERROR "Missing syntax span '${fragment}' in ${tree}")
     endif()
 endforeach()
+file(MAKE_DIRECTORY "${dir}/tool paths")
+file(WRITE "${dir}/fail-stage.c" "int main(void) { return 7; }\n")
+set(failed_tool "${dir}/tool paths/failed-stage.exe")
+execute_process(COMMAND "${CLANG}" "${dir}/fail-stage.c" -o "${failed_tool}" COMMAND_ERROR_IS_FATAL ANY)
+foreach(tool IN ITEMS VYX_MLIR_OPT VYX_MLIR_TRANSLATE VYX_CLANG)
+    file(WRITE "${dir}/existing.o" "previous artifact")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env "${tool}=${failed_tool}"
+        "${COMPILER}" "${SOURCE}/native.vyx" -O2 --emit=obj -o "${dir}/existing.o"
+        RESULT_VARIABLE status ERROR_VARIABLE diagnostic TIMEOUT 20)
+    file(READ "${dir}/existing.o" existing)
+    if(NOT status STREQUAL "1" OR NOT diagnostic MATCHES "vyxc:" OR NOT existing STREQUAL "previous artifact")
+        message(FATAL_ERROR "Pipeline error in ${tool}: ${status}, ${diagnostic}")
+    endif()
+endforeach()
 file(WRITE "${dir}/places.vyx" [[fn bump(p:&mut i32)->i32 { *p = *p + 1; return *p; }
 fn choose(flag:bool)->i32 {
     var value = 41;

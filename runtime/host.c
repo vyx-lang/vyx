@@ -16,6 +16,8 @@
 #include <process.h>
 #else
 #include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -176,13 +178,23 @@ int rt_interface_files(int directory) {
 }
 int rt_read(int path) {
     char *s = as_string(path); FILE *f = fopen(s, "rb"); if (!f) file_error(s);
-    int v = boot_vec_new(), c; while ((c = fgetc(f)) != EOF) boot_vec_push(v, c);
+    int v = boot_vec_new();
+    unsigned char buf[8192]; size_t count;
+    while ((count = fread(buf, 1, sizeof buf, f)) != 0)
+        for (size_t i = 0; i < count; ++i) boot_vec_push(v, buf[i]);
     if (ferror(f) || fclose(f)) file_error(s);
     free(s); return v;
 }
 static void write_bytes(FILE *f, int data) {
     int len = boot_vec_len(data);
-    for (int i = 0; i < len; ++i) if (fputc(boot_vec_get(data, i), f) == EOF) file_error("write");
+    unsigned char buf[8192];
+    for (int pos = 0; pos < len;) {
+        int count = len - pos;
+        if (count > (int)sizeof buf) count = (int)sizeof buf;
+        for (int i = 0; i < count; ++i) buf[i] = (unsigned char)boot_vec_get(data, pos + i);
+        if (fwrite(buf, 1, (size_t)count, f) != (size_t)count) file_error("write");
+        pos += count;
+    }
 }
 int rt_stderr(int data) { write_bytes(stderr, data); return 0; }
 int rt_stdout(int data) { write_bytes(stdout, data); return 0; }
@@ -329,6 +341,137 @@ static int run_tool(int args, int checked) {
 #endif
     for (int i = 0; i < n; ++i) free(argv[i]);
     free(argv); return result;
+}
+
+/* Start native backend tools before waiting. The producer writes only to its
+   immediate consumer. Parent-owned pipe ends never survive a child exec. */
+#ifdef _WIN32
+typedef HANDLE PipeEnd;
+typedef HANDLE Child;
+#define NO_PIPE NULL
+static void close_end(PipeEnd end) { if (end) CloseHandle(end); }
+static int make_pipe(PipeEnd ends[2]) { return CreatePipe(&ends[0], &ends[1], NULL, 65536) != 0; }
+
+static HANDLE child_stream(HANDLE stream, DWORD access) {
+    HANDLE dup = NULL;
+    if (stream && stream != INVALID_HANDLE_VALUE) {
+        if (DuplicateHandle(GetCurrentProcess(), stream, GetCurrentProcess(), &dup,
+                            0, TRUE, DUPLICATE_SAME_ACCESS)) return dup;
+        if (GetLastError() != ERROR_INVALID_HANDLE) return NULL;
+    }
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+    dup = CreateFileA("NUL", access, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    return dup == INVALID_HANDLE_VALUE ? NULL : dup;
+}
+static int launch_stage(char **argv, PipeEnd in, PipeEnd out, Child *child) {
+    STARTUPINFOEXA si = {0};
+    PROCESS_INFORMATION pi = {0};
+    HANDLE handles[] = {
+        child_stream(in ? in : GetStdHandle(STD_INPUT_HANDLE), GENERIC_READ),
+        child_stream(out ? out : GetStdHandle(STD_OUTPUT_HANDLE), GENERIC_WRITE),
+        child_stream(GetStdHandle(STD_ERROR_HANDLE), GENERIC_WRITE)
+    };
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = handles[0]; si.StartupInfo.hStdOutput = handles[1];
+    si.StartupInfo.hStdError = handles[2];
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    si.lpAttributeList = resize(NULL, size, 1);
+    BOOL initialized = InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
+    BOOL ok = FALSE;
+    if (initialized && handles[0] && handles[1] && handles[2] &&
+        UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                  handles, sizeof(handles), NULL, NULL)) {
+        size_t length = 0;
+        for (int i = 0; argv[i]; ++i) length += strlen(argv[i])*2 + 4;
+        char *line = resize(NULL, length, 1), *p = line;
+        for (int i = 0; argv[i]; ++i) {
+            char *arg = quote(argv[i]);
+            if (i) *p++ = ' ';
+            size_t len = strlen(arg); memcpy(p, arg, len); p += len; free(arg);
+        }
+        *p = 0;
+        ok = CreateProcessA(NULL, line, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT,
+                            NULL, NULL, &si.StartupInfo, &pi);
+        free(line);
+    }
+    if (initialized) DeleteProcThreadAttributeList(si.lpAttributeList);
+    free(si.lpAttributeList);
+    for (int i = 0; i < 3; ++i) close_end(handles[i]);
+    if (ok) { CloseHandle(pi.hThread); *child = pi.hProcess; }
+    return ok != 0;
+}
+static void stop_child(Child child) { TerminateProcess(child, 1); }
+static int finish_child(Child child) {
+    DWORD code = 1;
+    if (WaitForSingleObject(child, INFINITE) == WAIT_OBJECT_0) GetExitCodeProcess(child, &code);
+    CloseHandle(child); return code == 0;
+}
+#else
+typedef int PipeEnd;
+typedef pid_t Child;
+#define NO_PIPE (-1)
+static void close_end(PipeEnd end) { if (end >= 0) close(end); }
+static int make_pipe(PipeEnd ends[2]) {
+    if (pipe(ends) < 0) return 0;
+    for (int i = 0; i < 2; ++i) {
+        /* Keep file actions valid even if the caller closed a standard fd. */
+        if (ends[i] <= STDERR_FILENO) {
+            int fd = fcntl(ends[i], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            if (fd < 0) goto fail;
+            close(ends[i]); ends[i] = fd;
+        } else if (fcntl(ends[i], F_SETFD, FD_CLOEXEC) < 0) goto fail;
+    }
+    return 1;
+fail:
+    close(ends[0]); close(ends[1]); return 0;
+}
+static int launch_stage(char **argv, PipeEnd in, PipeEnd out, Child *child) {
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions)) return 0;
+    int rc = 0;
+    if (in != NO_PIPE) rc = posix_spawn_file_actions_adddup2(&actions, in, STDIN_FILENO);
+    if (!rc && out != NO_PIPE) rc = posix_spawn_file_actions_adddup2(&actions, out, STDOUT_FILENO);
+    if (!rc) rc = posix_spawnp(child, argv[0], &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions); return !rc;
+}
+static void stop_child(Child child) { kill(child, SIGKILL); }
+static int finish_child(Child child) {
+    int status; pid_t rc;
+    do { rc = waitpid(child, &status, 0); } while (rc < 0 && errno == EINTR);
+    return rc == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+#endif
+int rt_run_pipeline(int commands) {
+    int count = boot_vec_len(commands);
+    if (!count) fatal("empty tool pipeline");
+    if (count == 1) return run_tool(boot_vec_get(commands, 0), 1);
+    Child *children = resize(NULL, count, sizeof *children);
+    int started = 0, failed = -1;
+    PipeEnd input = NO_PIPE;
+    for (int i = 0; i < count; ++i) {
+        PipeEnd ends[2] = {NO_PIPE, NO_PIPE};
+        if (i+1 < count && !make_pipe(ends)) { failed = i; break; }
+        int args = boot_vec_get(commands, i), n = boot_vec_len(args);
+        char **argv = resize(NULL, (size_t)n+1, sizeof *argv);
+        for (int j = 0; j < n; ++j) argv[j] = as_string(boot_vec_get(args, j));
+        argv[n] = NULL;
+        int ok = n && launch_stage(argv, input, ends[1], &children[i]);
+        for (int j = 0; j < n; ++j) free(argv[j]);
+        free(argv); close_end(input); close_end(ends[1]); input = ends[0];
+        if (!ok) { failed = i; break; }
+        ++started;
+    }
+    close_end(input);
+    if (failed >= 0) for (int i = 0; i < started; ++i) stop_child(children[i]);
+    for (int i = 0; i < started; ++i) {
+        if (!finish_child(children[i]) && failed < 0) failed = i;
+    }
+    free(children);
+    if (failed >= 0) fatal(as_string(boot_vec_get(boot_vec_get(commands, failed), 0)));
+    return 0;
 }
 
 int rt_run(int args) { return run_tool(args, 1); }
