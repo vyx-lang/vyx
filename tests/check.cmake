@@ -319,6 +319,8 @@ reject("fn bundle<Ts...>(xs: Ts...) -> (Ts...) { return (xs...); } fn bad<'a,'b>
 reject("fn first<T,U>(a: T, b: U) -> T { return b; } fn bad<'a,'b>(a: &'a i32, b: &'b i32) -> &'a i32 { return first(a,b); }" "violates declared lifetime")
 
 run_example(destructors)
+run_example(temporary_drops)
+reject("struct Cell { n: i32 } impl Cell { fn view(&self) -> &i32 { return &self.n; } } fn f() -> i32 { let leak = Cell { n: 1 }.view(); return *leak; }" "outlives temporary")
 run_example(clone)
 run_example(defer)
 reject("struct Watch<'a> { value: &'a i32 } impl<'a> Watch<'a> { fn drop(&mut self) -> void { let r = self.value; let n = *r; } } fn f() -> void { var n = 1; let w = Watch { value: &n }; n = 2; }" "borrowed")
