@@ -66,6 +66,7 @@ set(vyx_compiler_sources
 
 set(vyx_import_sources
     support/vec.vyx
+    generics/jobs.vyx
     driver/index.vyx
     types/identity.vyx
     codegen/ir.vyx

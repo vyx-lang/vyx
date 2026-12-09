@@ -65,6 +65,7 @@ Vyx 原生符号在所有平台统一使用 Itanium 编码。自由函数编码�
 | `compiler/frontend/tokens.vyx` | `vyxc.tokens` 按源字节识别词法入口，解析上下文位于 `frontend/parser.vyx` |
 | `compiler/types/identity.vyx` | `vyxc.types` 定义类型标识的取值范围、标量分类和引用判定 |
 | `compiler/driver/index.vyx` | `vyxc.modules` 按模块名和 token 区间查找编译单元，并将位置映射到源文件字节偏移 |
+| `compiler/generics/jobs.vyx` | `vyxc.jobs` 管理单态实例缓存和延迟发射队列，新增任务按版本、协议、泛型、闭包、静态对象的顺序调度 |
 | `compiler/ownership/flow.vyx` | `vyxc.flow` 保存分支、循环和异常清理边的局部所有权事实 |
 | `compiler/codegen/ir.vyx` | `vyxc.ir` 写入 MLIR 值、基本块及分支指令 |
 | `compiler/dci/binary.vyx` | `vyxc.dcib` 编码二进制契约标签和值 |
