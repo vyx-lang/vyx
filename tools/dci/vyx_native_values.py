@@ -59,9 +59,43 @@ def bind(document):
     if not functions:
         return original
     selected = {owner(v) for s in functions for v in [*s["params"], s.get("return")] if owner(v)}
+    # A complete-object wrapper does not project its base subobjects into Vyx.
+    # Keep bases used elsewhere in the contract, including dependencies of
+    # other layouts and free functions.
+    all_layouts = {layout["type_name"]: layout for layout in original["layouts"]}
+    def base_names(layout):
+        return (base["type_name"] for base in layout.get("bases", []))
+
+    def dependencies(layout):
+        yield from base_names(layout)
+        for field in layout.get("fields", []):
+            yield field["type"].get("name")
+
+    def closure(roots, edges):
+        pending = list(roots)
+        seen = set()
+        while pending:
+            name = pending.pop()
+            if name in seen or name not in all_layouts:
+                continue
+            seen.add(name)
+            pending.extend(edges(all_layouts[name]))
+        return seen
+
+    ancestors = closure(selected, base_names)
+    independent = set(all_layouts) - ancestors
+    method_owners = {s.get("owner") for s in original["symbols"]}
+    independent.update(name for name in ancestors if all_layouts[name].get("is_pod") and name not in method_owners)
+    for symbol in original["symbols"]:
+        if symbol in functions or symbol.get("owner") in ancestors:
+            continue
+        for value in [*symbol["params"], symbol.get("return")]:
+            if value:
+                independent.add(value["type"].get("name"))
+    opaque = selected | (ancestors - closure(independent, dependencies))
     exports = deepcopy(original)
-    exports["layouts"] = [l for l in exports["layouts"] if l["type_name"] not in selected]
-    exports["symbols"] = [s for s in exports["symbols"] if s.get("owner") not in selected and s not in functions]
+    exports["layouts"] = [layout for layout in exports["layouts"] if layout["type_name"] not in opaque]
+    exports["symbols"] = [s for s in exports["symbols"] if s.get("owner") not in opaque and s not in functions]
     api = exports["vyx_wrappers"] = []
     bindings = exports["native_value_bindings"] = {}
     physical = {}
@@ -121,13 +155,41 @@ def bind(document):
         receiver = abi.get("receiver") or {}
         pointer = {"kind": "class", "name": name, "reference": "pointer"}
         result = pointer if constructor and windows else {"kind": "primitive", "name": "void"}
+        layout = layouts[name]
+        virtual_bases = (layout.get("traits", {}).get("has_virtual_bases")
+                         or layout.get("virtual_base_table_pointer_offsets")
+                         or any(base.get("is_virtual") for base in layout.get("bases", [])))
+        most_derived = bool(windows and virtual_bases and constructor)
+        expected_hidden = [{
+            "role": "most_derived", "passing": "direct",
+            "type": {"name": "i32", "kind": "primitive", "reference": "value"},
+            "position": 2, "value": 1,
+        }] if most_derived else []
+        if abi.get("hidden_parameters", []) != expected_hidden:
+            raise ValueError(f"{name} has an incompatible {action} hidden parameter plan")
+        # The Vyx owner holds storage for the exact complete object. An entry for
+        # a base subobject or a deleting destructor has different responsibilities.
+        if layout.get("bases") or layout.get("has_vtable") or sym.get("is_virtual"):
+            link = sym["link_name"]
+            if windows:
+                if constructor:
+                    complete = link.startswith(f"??0{name}@@")
+                elif virtual_bases:
+                    complete = link == f"??_D{name}@@QEAAXXZ"
+                else:
+                    complete = link in {f"??1{name}@@UEAA@XZ", f"??1{name}@@QEAA@XZ"}
+            else:
+                prefix = f"_ZN{len(name)}{name}"
+                complete = link.startswith(prefix + "C1E") if constructor else link == prefix + "D1Ev"
+            if not complete:
+                raise ValueError(f"{name} requires a complete-object {action} entry")
         if (sym.get("this_adjust", 0) != 0 or receiver.get("this_adjust", 0) != 0
                 or receiver.get("passing") != "direct" or receiver.get("type") != pointer
-                or receiver.get("ownership") != "borrow_mut" or abi.get("hidden_parameters")
+                or receiver.get("ownership") != "borrow_mut"
                 or abi["return"] != {"passing": "direct", "type": result}
                 or abi.get("variadic") or sym["calling_convention"] not in {convention, "c", "cdecl"}
                 or abi["calling_convention"] != sym["calling_convention"] or sym["linkage"] != "external"
-                or sym.get("is_virtual") or len(sym["params"]) != int(constructor)
+                or (constructor and sym.get("is_virtual")) or len(sym["params"]) != int(constructor)
                 or len(abi["parameters"]) != int(constructor)):
             raise ValueError(f"{name} has an unsupported {action} signature")
         if constructor:
@@ -139,11 +201,14 @@ def bind(document):
                     or plan["passing"] != "direct" or plan.get("index", 0) != 0 or plan["type"] != ty
                     or plan.get("attributes") or plan.get("registers")):
                 raise ValueError(f"{name} has a mismatched {action} source")
-        return entry(op["link_name"], ["rawptr"]*(2 if constructor else 1),
-                     "rawptr" if constructor and windows else "void")
+        args = ["rawptr", "rawptr"] if constructor else ["rawptr"]
+        if most_derived:
+            args.append("i32")
+        link = entry(op["link_name"], args, "rawptr" if constructor and windows else "void")
+        return link, most_derived
     for name in sorted(selected):
         layout = layouts[name]
-        if (not IDENT.fullmatch(name) or name in VYX_RESERVED or layout.get("bases") or layout.get("has_vtable")
+        if (not IDENT.fullmatch(name) or name in VYX_RESERVED
                 or layout.get("lifecycle", {}).get("ownership_model") != "value"):
             raise ValueError("unsupported native value class: "+name)
         n, align = layout["size"], layout["alignment"]
@@ -152,7 +217,7 @@ def bind(document):
         align = max(8,align)
         size = (n+align-1)//align*align
         allocation = f"{size},{align}" if windows else f"{align},{size}"
-        destroy = operation(name,"destroy")
+        destroy, _ = operation(name,"destroy")
         api += [f"pub struct {name} {{ storage:rawptr, initialized:bool }}",
                 f"impl {name} {{ fn drop(&mut self)->void {{ if (self.initialized) {{ {destroy}(self.storage); }} {free}(self.storage); }} }}",
                 f"fn storage_{name}()->{name} {{ let p = {alloc}({allocation}); if (ptr_is_null(p)) {{ abort(); }} return {name} {{ storage:p, initialized:false }}; }}"]
@@ -191,9 +256,10 @@ def bind(document):
                 if v["ownership"] not in {"move","copy"}:
                     raise ValueError("invalid native value parameter ownership")
                 move = v["ownership"]=="move"
-                ctor = operation(ty,"move_construct" if move else "copy_construct")
+                ctor, most_derived = operation(ty,"move_construct" if move else "copy_construct")
+                flag = ",1" if most_derived else ""
                 params.append(f"a{i}: " + (ty if move else "&"+ty))
-                statements += [f"var temp{i} = storage_{ty}();",f"{ctor}(temp{i}.storage,a{i}.storage);"]
+                statements += [f"var temp{i} = storage_{ty}();",f"{ctor}(temp{i}.storage,a{i}.storage{flag});"]
                 statements.append(f"temp{i}.initialized = true;")
                 if windows:
                     transfers.append(f"temp{i}.initialized = false;")

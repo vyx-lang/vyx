@@ -363,7 +363,7 @@ Rust 生产者可用 `vyxc dci adapter --language rust lib.rs --emit-views --nat
 
 Direct 的按值记录使用全部字段公开、无析构钩子的具体记录，可包含嵌套记录，并保留 packing 与显式对齐。生成契约和消费契约时，SDK 调用当前 Clang 量测字段偏移、尺寸、对齐和整次调用的原生传递方式。MLIR 适配入口负责寄存器拆分、间接参数和隐藏返回缓冲区。可用 `language.dci_records` 检查 C 与 Vyx 双向调用及接口分离编译。
 
-Windows x64 与 Linux x86-64 上，DCI Direct 可从 C++ 自由函数契约绑定带非平凡析构、无基类和虚表的值类。复制形参借用 Vyx 拥有者，移动形参消费拥有者。构造和析构直接使用生产者符号。共享异常 ABI 时，只有完成构造的对象承担析构责任。用 `tests/dci_native_values.py` 验收分离编译、原生构造失败和被调函数抛出时的清理，用 `tests/dci_packed_records.py` 验收嵌套压紧记录。
+Windows x64 与 Linux x86-64 上，DCI Direct 可从 C++ 自由函数契约绑定带非平凡析构的完整 C++ 值对象，包括带虚表的多继承和菱形虚继承对象。复制形参借用 Vyx 拥有者，移动形参消费拥有者。复制、移动和析构使用生产者的完整对象入口。对于带虚基类的 MSVC x64 对象，构造契约的 `abi.hidden_parameters` 记录 `most_derived` 的位置、类型和值；消费旧契约若缺少此项，应使用 C++ Adapter 重新量测。原生虚调用和基类子对象的清理由 C++ 生产端执行。共享异常 ABI 时，只有完成构造的对象承担析构责任。用 `tests/dci_native_values.py` 验收分离编译、原生构造失败和被调函数抛出时的清理，用 `tests/dci_packed_records.py` 验收嵌套压紧记录。
 
 导入和 SDK 命令使用 Python 3.10+ 和 `jsonschema>=4.18`。用 `VYX_PYTHON` 选择解释器，用 `VYX_DCI_DIRECT` 指定 SDK 中的 `vyx_direct.py`。CTest 的 `language.dci_direct` 验证 Vyx 原生写入、SDK 严格校验、C++ Adapter 量测、跨语言链接和错误契约诊断。
 

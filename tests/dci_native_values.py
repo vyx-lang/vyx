@@ -10,7 +10,30 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/dci"))
 import dcib
 
 
-def verify(compiler, clang, root):
+def verify(compiler, clang, root, hierarchy="plain"):
+    # The same client, including its exceptional exits, must work for all three
+    # native layouts. Access through Right exercises a nonzero base offset.
+    inherited = hierarchy != "plain"
+    shared_per_object = {"plain": 0, "multiple": 2, "diamond": 1}[hierarchy]
+    virtual = "virtual " if hierarchy == "diamond" else ""
+    bases = f"""
+struct Payload {{ int tag; }};
+int read_payload(Payload p) noexcept;
+struct Shared {{
+    int stamp;
+    Shared() noexcept;
+    ~Shared() noexcept;
+}};
+struct Left : {virtual}Shared {{
+    virtual int left() const noexcept;
+    virtual ~Left() noexcept;
+}};
+struct Right : {virtual}Shared {{
+    virtual int right() const noexcept;
+    virtual ~Right() noexcept;
+}};
+""" if inherited else ""
+
     def run(*command, expected=0):
         result = subprocess.run(command, cwd=root, capture_output=True, text=True,
                                 env=dict(os.environ, VYX_PYTHON=sys.executable))
@@ -18,7 +41,9 @@ def verify(compiler, clang, root):
         return result
 
     triple = run(clang, "-dumpmachine").stdout.strip()
-    (root / "native.hpp").write_text("""struct Token {
+    definition = "struct Token : Left, Right, Payload" if inherited else "struct Token"
+    overrides = "int right() const noexcept override;" if inherited else ""
+    header = bases + definition + " {\n" + overrides + """
     int value;
     Token(int n) noexcept;
     Token(const Token &other) noexcept;
@@ -31,25 +56,45 @@ int take_token(Token value) noexcept;
 /* dci-ownership
 {"take_token(Token)":{"parameters":{"0":"move"}}}
 dci-ownership-end */
-""", encoding="utf8")
-    (root / "native.cpp").write_text("""#include "native.hpp"
+"""
+    (root / "native.hpp").write_text(header, encoding="utf8")
+    base_impl = """
+int read_payload(Payload p) noexcept { return p.tag; }
+static int shared_live, shared_made;
+Shared::Shared() noexcept : stamp(17) { ++shared_live; ++shared_made; }
+Shared::~Shared() noexcept { --shared_live; }
+Left::~Left() noexcept = default;
+Right::~Right() noexcept = default;
+int Left::left() const noexcept { return -1; }
+int Right::right() const noexcept { return -2; }
+int Token::right() const noexcept { return value + Right::stamp - 17; }
+static int observe(const Right &r) { return r.right(); }
+""" if inherited else """
+static int shared_live, shared_made;
+static int observe(const Token &t) { return t.value; }
+"""
+    source = f'#include "native.hpp"\nconstexpr int shared_per_object = {shared_per_object};\n' + base_impl + """
 static int drops,copies,moves,live;
 Token::Token(int n) noexcept:value(n){++live;}
 Token::Token(const Token &x) noexcept:value(x.value){++live;++copies;}
 Token::Token(Token &&x) noexcept:value(x.value){x.value=-1;++live;++moves;}
 Token::~Token() noexcept {--live;++drops;}
 Token make_token(int n) noexcept {return Token(n);}
-int read_token(Token x) noexcept {return x.value;}
-int take_token(Token x) noexcept {return x.value;}
-extern "C" int counts(){return live==0 && drops==3 && copies==1 && moves==1;}
-""", encoding="utf8")
-    (root / "client.vyx").write_text("""module client; use binding;
+int read_token(Token x) noexcept {return observe(x);}
+int take_token(Token x) noexcept {return observe(x);}
+extern "C" int counts(){return shared_made==3*shared_per_object && shared_live==0 && live==0 && drops==3 && copies==1 && moves==1;}
+"""
+    (root / "native.cpp").write_text(source, encoding="utf8")
+    client = """module client; use binding;
 extern "C" {fn counts()->i32;}
 fn main()->i32 {
  let t = make_token(21); let a = read_token(&t); let b = take_token(t);
  if (counts() != 1) {return 9;} return a+b;
 }
-""", encoding="utf8")
+"""
+    if inherited:
+        client = client.replace("let t =", "if (read_payload(Payload { tag: 9 }) != 9) { return 1; } let t =")
+    (root / "client.vyx").write_text(client, encoding="utf8")
 
     run(compiler, "dci", "adapter", "--language", "cpp", "native.hpp", "--toolchain", "clang",
         "--compiler", clang, "--extractor", clang, "--target", triple, "-o", "native.dcib")
@@ -65,12 +110,30 @@ fn main()->i32 {
 
     contract = root / "native.dcib"
     measured = contract.read_bytes()
-    for field, diagnostic in (("receiver", "unsupported destroy signature"),
-                              ("return", "unsupported native scalar result ABI")):
+    cases = [("receiver", "unsupported destroy signature"), ("return", "unsupported native scalar result ABI")]
+    if inherited:
+        cases.append(("deleting", "complete-object destroy"))
+    if hierarchy == "diamond" and os.name == "nt":
+        cases.extend([("missing_flag", "hidden parameter plan"), ("wrong_flag", "hidden parameter plan")])
+    for field, diagnostic in cases:
         changed = dcib.decode(measured)
         symbols = changed["exports"]["symbols"]
-        if field == "receiver":
-            destroy = next(s for s in symbols if s["kind"] == "destructor")
+        layout = next(l for l in changed["exports"]["layouts"] if l["type_name"] == "Token")
+        if field == "deleting":
+            unsafe = "??_GToken@@UEAAPEAXI@Z" if os.name == "nt" else "_ZN5TokenD0Ev"
+            operation = layout["lifecycle"]["destroy"]
+            destructor = next(s for s in symbols if s["link_name"] == operation["link_name"])
+            destructor["link_name"] = destructor["mangled"] = operation["link_name"] = unsafe
+            layout["lifecycle"]["operations"]["destroy"]["symbol"] = unsafe
+        elif field in {"missing_flag", "wrong_flag"}:
+            constructor = next(s for s in symbols if s["link_name"] == layout["lifecycle"]["copy_construct"]["link_name"])
+            hidden = constructor["abi"]["hidden_parameters"]
+            if field == "missing_flag":
+                hidden.clear()
+            else:
+                hidden[0]["value"] = 0
+        elif field == "receiver":
+            destroy = next(s for s in symbols if s["kind"] == "destructor" and s["owner"] == "Token")
             destroy["abi"]["receiver"]["this_adjust"] = 4
         else:
             reader = next(s for s in symbols if s["name"] == "read_token")
@@ -100,11 +163,13 @@ Token project_token(Token) { return Token(-44); }
 extern "C" int enter(int);
 int main() {
     for (failure=41; failure<=44; ++failure) {
-        drops=copies=moves=0;
+        drops=copies=moves=shared_made=0;
         try { enter(failure); return 1; }
         catch (int value) {
             int expected_copies = failure==42 ? 2 : failure==43 ? 0 : 1;
-            if (value!=failure || live || moves || copies!=expected_copies || drops!=copies+1) return 2;
+            int attempts = failure==43 ? 2 : 3;
+            if (shared_made!=attempts*shared_per_object) return 3;
+            if (value!=failure || shared_live || live || moves || copies!=expected_copies || drops!=copies+1) return 2;
         }
     }
     return 42;
@@ -135,5 +200,6 @@ if __name__ == "__main__":
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--clang", required=True)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as root:
-        verify(args.compiler.resolve(), args.clang, Path(root))
+    for hierarchy in ("plain", "multiple", "diamond"):
+        with tempfile.TemporaryDirectory(prefix="vyx-dci-" + hierarchy + "-") as root:
+            verify(args.compiler.resolve(), args.clang, Path(root), hierarchy)

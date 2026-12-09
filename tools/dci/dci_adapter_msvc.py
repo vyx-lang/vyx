@@ -5167,6 +5167,15 @@ def symbol_json(
             "unwind": sym.unwind,
         },
     }
+    if native_constructor_return is not None and sym.mangled.startswith("??0"):
+        record = next((r for r in known_records if r.type_name == sym.owner), None)
+        # The layout dump includes virtual bases inherited through intermediate classes.
+        if record and any(base.is_virtual for base in record.bases):
+            payload["abi"]["hidden_parameters"] = [{
+                "role": "most_derived", "passing": "direct",
+                "type": {"name": "i32", "kind": "primitive", "reference": "value"},
+                "position": len(abi_params) + 1, "value": 1,
+            }]
     if sym.semantic_id:
         payload["semantic_id"] = sym.semantic_id
     if sym.native_template:
