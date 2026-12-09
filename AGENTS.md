@@ -138,6 +138,20 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 
 实现位于 `compiler/derive.vyx`、`compiler/derive_values.vyx` 和 `compiler/derive_operators.vyx`。按声明顺序处理记录字段及组合基类，枚举先比较变体，再处理活动载荷。字段上的显式 trait 实现参与外层派生；自定义析构的类型可自行实现 `Clone`。六种比较运算可共享借用两个操作数，`Ord::cmp` 的负值、零与正值分别表示小于、等于和大于。插值可通过 `Display` 格式化具名记录。原生验收使用 `tests/derive.vyx`。
 
+## 跨模块借用契约
+
+用 `module app.views;` 命名生产模块，`pub` 可标注自由函数、结构体、枚举、类型别名和标量常量。消费端用 `use app.views;` 导入。接口保留生命周期、参数名、默认值、可变形参写回所需的字段类型和固有方法。普通函数与析构器由生产端生成目标代码，泛型函数体随接口发布，消费端按定义模块解析其辅助函数、常量和记录。
+
+分别构建时，先创建 `api/app` 目录，再运行以下命令。链接使用相同目标平台和 ABI 的生产端目标文件、消费端目标文件以及所需运行库。
+
+```sh
+vyxc views.vyx --emit=vyi -o api/app/views.vyi
+vyxc views.vyx --emit=obj -o views.o
+vyxc client.vyx --interface-root api --emit=obj -o client.o
+```
+
+已有依赖源码时也可运行 `vyxc client.vyx --module-source app.views=views.vyx --emit=exe -o client`。两代编译器都要运行 `language.modules` 测试，覆盖分离链接、返回借用、方法写回、私有依赖身份和析构。当前跨模块静态存储访问采用保守检查。类、trait／interface 及其实现的公开接口、同模块多文件和重导出仍待实现。
+
 ## 构建和验证
 
 有 Python 3.8+ 时，CTest 的 `language.combinations` 用 Stage 2 编译并运行四组随机生成的 Vyx 客户程序。每组都检查合法程序的容器状态和一处非法变更的编译诊断。用 `python tests/combinations.py --compiler build/vyxc_stage2 --cases 100 --steps 20` 扩大测试，Windows 传入对应的 exe 路径。失败目录保存两份源码、预期结果和子进程日志。使用同一版本的生成器与容器样例，指定 `--seed N --cases 1 --steps S` 可重放失败种子。用 `--generate-only` 替换 `--compiler PATH` 可单独导出测试源码。

@@ -29,6 +29,19 @@ check_program("${work}/linked${EXE}")
 run("${COMPILER}" "${client}" --module-source "app.views=${provider}" --emit=exe -o "${work}/whole${EXE}")
 check_program("${work}/whole${EXE}")
 
+# Use a separate C++ translation unit to check the module and record namespace
+# components, including Itanium prefix substitution in the reference type.
+set(target)
+if(CMAKE_HOST_WIN32)
+    execute_process(COMMAND "${CLANG}" -dumpmachine OUTPUT_VARIABLE triple OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    string(REGEX REPLACE "-.*$" "" arch "${triple}")
+    set(target "--target=${arch}-w64-windows-gnu")
+endif()
+run("${CLANG}" ${target} -std=c++17 -fno-exceptions -fno-rtti -c "${SOURCE}/modules/caller.cpp" -o "${work}/cpp.o")
+file(WRITE "${work}/main.c" "int module_abi_check(void); int main(void) { return module_abi_check(); }\n")
+run("${CLANG}" "${work}/main.c" "${work}/provider.o" "${work}/cpp.o" "${RUNTIME}" -o "${work}/cpp${EXE}")
+check_program("${work}/cpp${EXE}")
+
 reject([[fn bad() -> &str { let s = String::new(); return first(&s, ""); }]] "outlives")
 reject([[fn bad() -> i32 { var d = Slot { text: "" }; { let s = String::new(); save(&mut d, &s); } return str_len(d.text); }]] "outlives")
 reject([[fn bad() -> i32 { var d = Slot { text: "" }; { let s = String::new(); d.replace(&s); } return str_len(d.text); }]] "outlives")
@@ -36,6 +49,10 @@ reject([[fn bad() -> i32 { let s = String::new(); var d = Slot { text: "" };
     save(&mut d, &s); let moved = s; return str_len(d.text); }]] "borrow")
 reject([[fn bad() -> i32 { return offset(42); }]] "unknown")
 reject([[fn bad(w: Weight) -> i32 { return 0; }]] "unknown")
+reject([[static var cache: String = String::new();
+fn test(p: *i32) -> i32 {
+    let v = &cache; { let object = Notify { log: p }; } return str_len(v);
+}]] "call conflicts with borrowed static storage")
 file(READ "${interface}" good)
 file(WRITE "${interface}" "module app.other;")
 reject([[fn f() -> void {}]] "module name mismatch")
