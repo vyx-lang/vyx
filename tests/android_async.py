@@ -1,0 +1,106 @@
+"""Link the SDK async client for Android's four NDK ABIs; optionally run it on adb."""
+import argparse
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import tempfile
+import uuid
+
+TESTS = Path(__file__).resolve().parent
+TARGETS = {
+    "arm64-v8a": ("aarch64-linux-android24", 183),
+    "armeabi-v7a": ("armv7a-linux-androideabi24", 40),
+    "x86_64": ("x86_64-linux-android24", 62),
+    "x86": ("i686-linux-android24", 3),
+}
+
+
+def run_on_device(adb, program, expected, libraries=()):
+    directory = "/data/local/tmp/vyx-async-" + uuid.uuid4().hex
+    subprocess.run([*adb, "shell", "mkdir", directory], check=True)
+    files = [program, *libraries]
+    try:
+        for file in files:
+            subprocess.run([*adb, "push", file, directory + "/"], check=True)
+        remote = directory + "/" + program.name
+        subprocess.run([*adb, "shell", "chmod", "700", remote], check=True)
+        result = subprocess.run([*adb, "shell", remote], timeout=30)
+        if result.returncode != expected:
+            raise AssertionError(f"{program.name} returned {result.returncode}, expected {expected}")
+    finally:
+        subprocess.run([*adb, "shell", "rm", "-f", *(directory + "/" + f.name for f in files)], check=True)
+        subprocess.run([*adb, "shell", "rmdir", directory], check=True)
+
+
+def verify(compiler, ndk, serial, root):
+    host = platform.system().lower() + "-x86_64"
+    clang = ndk / "toolchains" / "llvm" / "prebuilt" / host / "bin" / ("clang.exe" if os.name == "nt" else "clang")
+    env = dict(os.environ, VYX_CLANG=str(clang.resolve(strict=True)), VYX_STDLIB=str(TESTS.parent / "stdlib"))
+    shutil.copyfile(TESTS / "stdlib_tasks.vyx", root / "suite.vyx")
+    (root / "provider.vyx").write_text("""module android.provider; use std.tasks;
+pub async fn delayedValue(n: i32) -> i32 { await delay(1); return n + 1; }
+""", encoding="utf-8")
+    (root / "client.vyx").write_text("""module android.client; use std.tasks; use android.provider;
+fn main() -> i32 { return await delayedValue(41); }
+""", encoding="utf-8")
+    (root / "Vyx.toml").write_text("""[project]
+name = "android_client"
+default = "client"
+[dependencies]
+scheduler = "std:tasks"
+[targets.client]
+sources = ["client.vyx"]
+deps = ["scheduler", "provider"]
+[targets.provider]
+kind = "shared"
+sources = ["provider.vyx"]
+link_args = ["-Wl,--no-undefined"]
+deps = ["scheduler"]
+[targets.suite]
+sources = ["suite.vyx"]
+deps = ["scheduler"]
+""", encoding="utf-8")
+
+    device_abis = set()
+    if serial:
+        adb = ["adb", "-s", serial]
+        device_abis = set(subprocess.check_output(
+            [*adb, "shell", "getprop", "ro.product.cpu.abilist"], text=True).strip().split(","))
+        if not device_abis.intersection(TARGETS):
+            raise ValueError(f"No compatible ABI on {serial}: {device_abis}")
+
+    for abi, (target, machine) in TARGETS.items():
+        receipt = root / "artifact.txt"
+        products = {}
+        for name in ("client", "suite"):
+            subprocess.run([compiler, "build", "--target", name, "--triplet", target, "--artifact-file", receipt],
+                           check=True, env=env, cwd=root)
+            products[name] = Path(receipt.read_text().strip())
+        provider = products["client"].with_name("libprovider.so")
+        for file in (*products.values(), provider):
+            with file.open("rb") as binary:
+                header = binary.read(20)
+            if header[:4] != b"\x7fELF" or int.from_bytes(header[18:20], "little") != machine:
+                raise AssertionError(f"Wrong ELF architecture in {file} for {target}")
+
+        probe = root / ("context-" + abi)
+        runtime = TESTS.parent / "runtime"
+        subprocess.run([clang, "--target=" + target, "-O2", "-Wall", "-Wextra", "-Werror",
+                        runtime / "async.c", runtime / "android/context.S", TESTS / "async_runtime.c",
+                        "-lm", "-o", probe], check=True)
+        if abi in device_abis:
+            run_on_device(adb, probe, 0)
+            run_on_device(adb, products["suite"], 42)
+            run_on_device(adb, products["client"], 42, [provider])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--compiler", required=True, type=Path)
+    parser.add_argument("--ndk", required=True, type=Path)
+    parser.add_argument("--serial", help="adb device for native execution (Android API 24+)")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="vyx-android-") as tmp:
+        verify(args.compiler.resolve(strict=True), args.ndk.resolve(strict=True), args.serial, Path(tmp))

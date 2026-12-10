@@ -19,9 +19,14 @@ typedef void *NativeContext;
 #include <errno.h>
 #include <sys/mman.h>
 #include <time.h>
-#include <ucontext.h>
 #include <unistd.h>
+#if defined(__ANDROID__)
+typedef void *NativeContext;
+extern void vyx_android_switch(void **from, void *to, void (*entry)(void), void *shadow);
+#else
+#include <ucontext.h>
 typedef ucontext_t NativeContext;
+#endif
 #endif
 
 typedef struct Task Task;
@@ -41,6 +46,10 @@ struct Task {
 #ifndef _WIN32
     void *mapping;
     size_t mapping_size;
+#if defined(__ANDROID__)
+    void (*first_entry)(void);
+    void *shadow;
+#endif
 #endif
     void (*entry)(void *);
     void *context;
@@ -111,6 +120,8 @@ static void suspend(Task *task) {
 #ifdef _WIN32
     (void)task;
     SwitchToFiber(executor.root);
+#elif defined(__ANDROID__)
+    vyx_android_switch(&task->frame, executor.root, NULL, NULL);
 #else
     if (swapcontext(&task->frame, &executor.root)) fail("suspension failed");
 #endif
@@ -149,17 +160,33 @@ static void start(Task *task) {
     if (page <= 0) fail("invalid page size");
     size_t bytes = ((stack_size + page - 1) / page) * page;
     task->mapping_size = bytes + page;
+#if defined(__ANDROID__) && defined(__aarch64__)
+    // AArch64's shadow stack grows upwards. Place it below the guard page
+    // of the downward-growing native stack so both overflows hit the guard.
+    size_t shadow_size = ((64 * 1024 + page - 1) / page) * page;
+    task->mapping_size += shadow_size;
+#endif
     task->mapping = mmap(NULL, task->mapping_size, PROT_NONE,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (task->mapping == MAP_FAILED) fail("cannot allocate task stack");
     void *stack = (char *)task->mapping + page;
+#if defined(__ANDROID__) && defined(__aarch64__)
+    task->shadow = task->mapping;
+    if (mprotect(task->shadow, shadow_size, PROT_READ | PROT_WRITE)) fail("cannot protect shadow stack");
+    stack = (char *)stack + shadow_size;
+#endif
     if (mprotect(stack, bytes, PROT_READ | PROT_WRITE)) fail("cannot protect task stack");
+#if defined(__ANDROID__)
+    task->frame = (char *)stack + bytes;
+    task->first_entry = task_main;
+#else
     if (getcontext(&task->frame)) fail("getcontext failed");
     task->frame.uc_stack.ss_sp = stack;
     task->frame.uc_stack.ss_size = bytes;
     task->frame.uc_stack.ss_flags = 0;
     task->frame.uc_link = NULL;
     makecontext(&task->frame, task_main, 0);
+#endif
 #endif
     task->started = 1;
 }
@@ -189,7 +216,13 @@ static void run_one(void) {
     SwitchToFiber(task->frame);
     if (task->done) DeleteFiber(task->frame);
 #else
+#if defined(__ANDROID__)
+    void (*entry)(void) = task->first_entry;
+    task->first_entry = NULL;
+    vyx_android_switch(&executor.root, task->frame, entry, task->shadow);
+#else
     if (swapcontext(&executor.root, &task->frame)) fail("resumption failed");
+#endif
     if (task->done && munmap(task->mapping, task->mapping_size)) fail("cannot free task stack");
 #endif
     executor.current = NULL;

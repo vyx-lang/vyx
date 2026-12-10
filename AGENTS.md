@@ -121,6 +121,10 @@ Windows 使用 Fiber，Linux 使用带保护页的 `ucontext` 栈。挂起时任
 
 `promise::<T>()` 返回一对各自只能消费一次的 `(Promise<T>, Future<T>)`。`resolve(value)` 发布结果并唤醒等待者，`await future` 返回 `Some(value)`。生产端提前析构时返回 `None`。运行时队列和唤醒用 `tests/async_runtime.c` 验收，发布接口、嵌套等待、借用、移动和析构用 `tests/stdlib_tasks.vyx` 和 `tests/stdlib.py` 验收。
 
+Android 项目沿用 `std:tasks` 和同线程调度语义。`runtime/android/context.S` 分别保存 arm64-v8a、armeabi-v7a、x86_64 和 x86 的 ABI 寄存器及浮点控制状态。栈使用设备实际页大小布置保护页，arm64 任务另有独立的影子调用栈。任务依靠 `await`、`yieldNow()` 和定时器推进。在 Android 主线程从同步代码等待任务期间，系统 Looper 需要等该调用返回才能继续分发消息。
+
+将 `VYX_CLANG` 设为 NDK 自带的 `toolchains/llvm/prebuilt/<host>/bin/clang`（Windows 为 `clang.exe`），再运行 `vyxc build --triplet aarch64-linux-android24` 即可构建 ARM64、最低 API 24 的目标。项目构建会为可执行文件和共享库编译并链接同 ABI 的应用运行库，显式配置的 `platforms.<triplet>.runtime` 优先生效。运行 `python tests/android_async.py --compiler <vyxc> --ndk <NDK目录> --serial <adb设备号>` 可验证四个 ABI 的链接，并在指定设备上执行它支持的 ABI。
+
 ## 程序参数与输出
 
 进入 Vyx 的 `main` 后，任一函数可调用 `getArgs() -> (i32, **u8)`。元组的 `.0` 是含程序名的参数数量，`.1` 指向宿主提供的参数表。每个参数以零字节结尾，最后一个参数之后还有一个空指针。程序可在运行期间读取这块存储，释放由宿主管理。静态初始化器运行时入口尚未接收参数。

@@ -292,6 +292,14 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib.py" --compiler "${stage2}")
             set_tests_properties(build.stdlib PROPERTIES FIXTURES_REQUIRED bootstrapped
                 ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
+            set(VYX_ANDROID_NDK "$ENV{ANDROID_NDK_HOME}" CACHE PATH "Android NDK for cross-target async tests")
+            if(EXISTS "${VYX_ANDROID_NDK}/source.properties")
+                add_test(NAME build.android_async COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/android_async.py"
+                    --compiler "${stage2}" --ndk "${VYX_ANDROID_NDK}")
+                set_tests_properties(build.android_async PROPERTIES FIXTURES_REQUIRED bootstrapped
+                    ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
+            endif()
             add_test(NAME build.cpu_targets COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu_targets.py" "${stage2}")
             set_tests_properties(build.cpu_targets PROPERTIES FIXTURES_REQUIRED bootstrapped

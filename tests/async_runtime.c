@@ -2,6 +2,31 @@
 #include <assert.h>
 #include <string.h>
 
+#ifdef __ANDROID__
+#include <fenv.h>
+#include <pthread.h>
+
+static pthread_t creator;
+static void rounding(void *arg) {
+    int mode = *(int *)arg;
+    assert(pthread_equal(pthread_self(), creator));
+    assert(fesetround(mode) == 0);
+    for (int i = 0; i < 32; ++i) {
+        vyx_async_yield();
+        assert(fegetround() == mode);
+    }
+}
+static void check_android_context(void) {
+    creator = pthread_self();
+    int initial = fegetround(), down = FE_DOWNWARD, up = FE_UPWARD;
+    void *a = vyx_async_spawn(rounding, &down);
+    void *b = vyx_async_spawn(rounding, &up);
+    vyx_async_release(a);
+    vyx_async_release(b);
+    assert(fegetround() == initial);
+}
+#endif
+
 static int trace;
 static int wait_count;
 static void *target;
@@ -43,6 +68,9 @@ int main(int argc, char **argv) {
         vyx_async_wait(left);
         return 0;
     }
+#ifdef __ANDROID__
+    check_android_context();
+#endif
     int result = 0;
     target = vyx_async_spawn(parent, &result);
     void *first = vyx_async_spawn(observer, 0);
