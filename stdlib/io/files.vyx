@@ -1,0 +1,243 @@
+module std.io;
+use std.collections;
+
+extern "C" {
+    fn vxio_open(path: &str, mode: i32, error: *NativeError) -> rawptr;
+    fn vxio_standard(stream: i32) -> rawptr;
+    fn vxio_read(handle: rawptr, data: *u8, count: usize, error: *NativeError) -> usize;
+    fn vxio_get_byte(handle: rawptr, error: *NativeError) -> i32;
+    fn vxio_write(handle: rawptr, data: *u8, count: usize, error: *NativeError) -> usize;
+    fn vxio_flush(handle: rawptr, error: *NativeError) -> void;
+    fn vxio_close(handle: rawptr, error: *NativeError) -> void;
+    fn vxio_seek(handle: rawptr, offset: i64, from: i32, error: *NativeError) -> u64;
+    fn vxio_metadata(path: &str, size: *u64, error: *NativeError) -> i32;
+    fn vxio_path_op(path: &str, operation: i32, error: *NativeError) -> void;
+    fn vxio_rename(from: &str, to: &str, error: *NativeError) -> void;
+    fn vxio_cwd(error: *NativeError) -> *u8;
+    fn vxio_dir_open(path: &str, error: *NativeError) -> rawptr;
+    fn vxio_dir_next(handle: rawptr, error: *NativeError) -> *u8;
+    fn vxio_dir_close(handle: rawptr) -> void;
+}
+
+pub enum OpenMode { Read, Write, Append, Update }
+pub enum SeekFrom { Start, Current, End }
+derive(Eq, Copy)
+pub enum FileKind { File, Directory, Other }
+pub struct Metadata { pub kind: FileKind, pub size: u64 }
+
+const CHUNK: usize = 16384;
+struct IoBuffer { data: *u8 }
+impl IoBuffer {
+    fn drop(&mut self) -> void { free(self.data as rawptr); }
+}
+fn buffer(size: usize) -> Result<IoBuffer, IoError> {
+    let data = malloc(size) as *u8;
+    if (ptr_is_null(data)) { return Err(IoError { kind: ErrorKind::OutOfMemory, code: 0 }); }
+    return Ok(IoBuffer { data: data });
+}
+fn append_bytes(target: &mut Vec<u8>, data: *u8, count: usize) -> Result<(), IoError> {
+    if (!(target.try_reserve(count))) { return Err(IoError { kind: ErrorKind::OutOfMemory, code: 0 }); }
+    var i: usize = 0;
+    while (i < count) { target.push(*ptr_offset(data, i)); i = i + 1; }
+    return Ok(());
+}
+
+pub struct File { handle: rawptr, owned: bool }
+impl File {
+    pub fn open(path: &str, mode: OpenMode) -> Result<Self, IoError> {
+        let access = match mode {
+            case OpenMode::Read => 0, case OpenMode::Write => 1,
+            case OpenMode::Append => 2, case OpenMode::Update => 3,
+        };
+        var error = native_error();
+        let handle = vxio_open(path, access, ptr_from_ref(&mut error));
+        if (ptr_is_null(handle)) { return Err(io_error(error)); }
+        return Ok(Self { handle: handle, owned: true });
+    }
+
+    fn read_raw(&mut self, data: *u8, size: usize) -> Result<usize, IoError> {
+        var error = native_error();
+        let read = vxio_read(self.handle, data, size, ptr_from_ref(&mut error));
+        status(error)?;
+        return Ok(read);
+    }
+
+    pub fn read(&mut self, limit: usize) -> Result<Vec<u8>, IoError> {
+        var bytes = Vec::<u8>::new();
+        if (limit == 0) { return Ok(bytes); }
+        let size = if (limit < CHUNK) { limit } else { CHUNK };
+        let chunk = buffer(size)?;
+        let count = self.read_raw(chunk.data, size)?;
+        append_bytes(&mut bytes, chunk.data, count)?;
+        return Ok(bytes);
+    }
+
+    pub fn read_to_end(&mut self) -> Result<Vec<u8>, IoError> {
+        var bytes = Vec::<u8>::new();
+        let chunk = buffer(CHUNK)?;
+        var count = self.read_raw(chunk.data, CHUNK)?;
+        while (count > 0) {
+            append_bytes(&mut bytes, chunk.data, count)?;
+            count = self.read_raw(chunk.data, CHUNK)?;
+        }
+        return Ok(bytes);
+    }
+
+    pub fn read_line(&mut self) -> Result<Option<String>, IoError> {
+        var bytes = Vec::<u8>::new();
+        var error = native_error();
+        var byte = vxio_get_byte(self.handle, ptr_from_ref(&mut error));
+        while (byte >= 0) {
+            if (!(bytes.try_reserve(1))) { return Err(IoError { kind: ErrorKind::OutOfMemory, code: 0 }); }
+            bytes.push(byte as u8);
+            if (byte == 10) { break; }
+            byte = vxio_get_byte(self.handle, ptr_from_ref(&mut error));
+        }
+        status(error)?;
+        if (bytes.len() == 0) { return Ok(None); }
+        let line = bytes_to_text(&bytes)?;
+        return Ok(Some(line));
+    }
+
+    fn write_raw(&mut self, data: *u8, size: usize) -> Result<(), IoError> {
+        var offset: usize = 0;
+        while (offset < size) {
+            var error = native_error();
+            let count = vxio_write(self.handle, ptr_offset(data, offset), size - offset, ptr_from_ref(&mut error));
+            status(error)?;
+            if (count == 0) { return Err(IoError { kind: ErrorKind::WriteZero, code: 0 }); }
+            offset = offset + count;
+        }
+        return Ok(());
+    }
+
+    pub fn write(&mut self, bytes: &Vec<u8>) -> Result<(), IoError> {
+        let count = bytes.len();
+        if (count == 0) { return Ok(()); }
+        return self.write_raw(ptr_from_ref(bytes.at(0)), count);
+    }
+
+    pub fn write_text(&mut self, text: &str) -> Result<(), IoError> {
+        return self.write_raw(vxio_view_bytes(text), str_len(text) as usize);
+    }
+
+    pub fn flush(&mut self) -> Result<(), IoError> {
+        var error = native_error();
+        vxio_flush(self.handle, ptr_from_ref(&mut error));
+        return status(error);
+    }
+
+    pub fn seek(&mut self, offset: i64, from: SeekFrom) -> Result<u64, IoError> {
+        let base = match from { case SeekFrom::Start => 0, case SeekFrom::Current => 1, case SeekFrom::End => 2 };
+        var error = native_error();
+        let position = vxio_seek(self.handle, offset, base, ptr_from_ref(&mut error));
+        status(error)?;
+        return Ok(position);
+    }
+
+    pub fn close(self) -> Result<(), IoError> {
+        var file = self;
+        if (!(file.owned)) { return Ok(()); }
+        file.owned = false;
+        var error = native_error();
+        vxio_close(file.handle, ptr_from_ref(&mut error));
+        return status(error);
+    }
+
+    fn drop(&mut self) -> void {
+        if (self.owned) {
+            var error = native_error();
+            vxio_close(self.handle, ptr_from_ref(&mut error));
+        }
+    }
+}
+
+pub fn stdin() -> File { return File { handle: vxio_standard(0), owned: false }; }
+pub fn stdout() -> File { return File { handle: vxio_standard(1), owned: false }; }
+pub fn stderr() -> File { return File { handle: vxio_standard(2), owned: false }; }
+
+pub fn read_file(path: &str) -> Result<Vec<u8>, IoError> {
+    var file = File::open(path, OpenMode::Read)?;
+    return file.read_to_end();
+}
+fn bytes_to_text(bytes: &Vec<u8>) -> Result<String, IoError> {
+    if (bytes.len() == 0) { return Ok(String::new()); }
+    return decode_utf8(ptr_from_ref(bytes.at(0)), bytes.len());
+}
+pub fn read_text(path: &str) -> Result<String, IoError> {
+    let bytes = read_file(path)?;
+    return bytes_to_text(&bytes);
+}
+pub fn write_file(path: &str, bytes: &Vec<u8>) -> Result<(), IoError> {
+    var file = File::open(path, OpenMode::Write)?;
+    file.write(bytes)?;
+    return file.close();
+}
+pub fn write_text(path: &str, text: &str) -> Result<(), IoError> {
+    var file = File::open(path, OpenMode::Write)?;
+    file.write_text(text)?;
+    return file.close();
+}
+
+pub fn metadata(path: &str) -> Result<Metadata, IoError> {
+    var error = native_error();
+    var size: u64 = 0;
+    let mode = vxio_metadata(path, ptr_from_ref(&mut size), ptr_from_ref(&mut error));
+    status(error)?;
+    let kind = match mode { case 1 => FileKind::File, case 2 => FileKind::Directory, default => FileKind::Other };
+    return Ok(Metadata { kind: kind, size: size });
+}
+fn path_operation(path: &str, operation: i32) -> Result<(), IoError> {
+    var error = native_error();
+    vxio_path_op(path, operation, ptr_from_ref(&mut error));
+    return status(error);
+}
+pub fn create_dir(path: &str) -> Result<(), IoError> { return path_operation(path, 0); }
+pub fn remove_dir(path: &str) -> Result<(), IoError> { return path_operation(path, 1); }
+pub fn remove_file(path: &str) -> Result<(), IoError> { return path_operation(path, 2); }
+pub fn set_current_dir(path: &str) -> Result<(), IoError> { return path_operation(path, 3); }
+pub fn current_dir() -> Result<String, IoError> {
+    var error = native_error();
+    let path = vxio_cwd(ptr_from_ref(&mut error));
+    return take_text(path, error);
+}
+pub fn rename(from: &str, to: &str) -> Result<(), IoError> {
+    var error = native_error();
+    vxio_rename(from, to, ptr_from_ref(&mut error));
+    return status(error);
+}
+
+pub struct Directory { handle: rawptr }
+impl Directory {
+    pub fn open(path: &str) -> Result<Self, IoError> {
+        var error = native_error();
+        let handle = vxio_dir_open(path, ptr_from_ref(&mut error));
+        if (ptr_is_null(handle)) { return Err(io_error(error)); }
+        return Ok(Self { handle: handle });
+    }
+
+    pub fn next(&mut self) -> Result<Option<String>, IoError> {
+        var error = native_error();
+        let name = vxio_dir_next(self.handle, ptr_from_ref(&mut error));
+        status(error)?;
+        if (ptr_is_null(name)) { return Ok(None); }
+        let text = take_text(name, error)?;
+        return Ok(Some(text));
+    }
+
+    fn drop(&mut self) -> void { vxio_dir_close(self.handle); }
+}
+fn collect_entry(entries: &mut Vec<String>, name: String) -> bool {
+    entries.push(name);
+    return true;
+}
+pub fn read_dir(path: &str) -> Result<Vec<String>, IoError> {
+    var dir = Directory::open(path)?;
+    var entries = Vec::<String>::new();
+    while (true) {
+        let next = dir.next()?;
+        let collected = match next { case Some(name) => collect_entry(&mut entries, name), case None => false };
+        if (!collected) { return Ok(entries); }
+    }
+    return Ok(entries);
+}

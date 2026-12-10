@@ -435,6 +435,14 @@ Vyx 源文件用 `use std.collections;` 和 `use std.reflect;` 导入模块。SD
 
 `fields::<T>()` 和 `methods::<T>()` 枚举已登记且对世界可见的成员；可用运行时字符串调用 `find`，用 `borrowField::<T,V>(&object, name)` 按类型取得字段共享引用，或用方法 ID 和 `getType(object).bind(id, &object)` 创建具有明确签名的函数值。元数据由编译器在编译期生成，名称查询和遍历位于 Vyx 标准库。反射 ID 用于当前构建与具体类型。用 `build.stdlib` 验收 SDK 重定位、锁文件、分离编译和容器与反射的联合使用。
 
+## SDK 输入输出
+
+项目在 `[dependencies]` 中声明 `io = "std:io"`，把 `"io"` 加入目标的 `deps`，源码用 `use std.io;` 导入。错误以 `Result<T, IoError>` 返回，`kind` 给出分类，`code` 保留原生错误码。`File`、`Directory` 和 `Process` 移动其句柄并在析构时回收。写入方可用 `File.close()` 取得关闭错误，标准流包装借用宿主的流。
+
+`read_file` 和 `write_file` 使用 `Vec<u8>`。`read_text` 验证 UTF-8，`write_text` 保留内嵌零字节。`File` 支持分块读取、逐行读取、写入、追加、刷新和定位。逐行读取保留行尾的换行符，到达末尾时返回 `Ok(None)`。`Path` 提供按目标平台解析的路径拼接、父路径、文件名、扩展名和绝对路径判定。目录操作支持枚举、创建、删除和重命名。`metadata` 返回文件类别和大小。`args` 包含程序名，环境变量缺失时 `get_env` 返回 `Ok(None)`。Windows 的路径、环境变量和参数使用宽字符系统接口。
+
+`Process::spawn(program, &arguments)` 将参数逐个传给子进程，调用方可用 `try_wait`、`wait` 或 `await wait_async(process)` 取得退出状态。进程对象析构时回收子进程，仍在运行时会等待。`read_file_async`、`write_file_async`、`read_text_async` 和 `write_text_async` 使用 `std.tasks` 等待系统 I/O 完成，任务拥有路径与缓冲区直到完成。Windows 使用重叠 I/O，Android 使用内核 AIO，其他原生 POSIX 目标使用 POSIX AIO。用 `tests/stdlib_io.vyx` 和 `build.stdlib` 验收分离编译、Unicode 路径、二进制与异步文件、环境变量和子进程参数。
+
 `ptr_borrow(p, owner)` 和 `ptr_borrow_mut(p, owner)` 用于容器内部把裸存储投影为借用。调用者须保证指针对齐、已初始化、落在拥有者管理的存储中，且所给权限符合实际别名关系。编译器用拥有者的引用跟踪结果的寿命与独占性。
 
 ## 构建和验证

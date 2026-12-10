@@ -18,6 +18,7 @@ default = "vec"
 scheduler = "std:tasks"
 collections = "std:collections"
 reflection = { sdk = "std:std", version = "0.1.0" }
+io_sdk = "std:io"
 """
     env = dict(os.environ)
     env.pop("VYX_STDLIB", None)
@@ -30,7 +31,7 @@ reflection = { sdk = "std:std", version = "0.1.0" }
         return result.stdout
 
     targets = {"tasks": ["scheduler"], "vec": ["collections"], "dict": ["collections"], "reflect": ["reflection"],
-               "inventory": ["collections", "reflection"]}
+               "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"]}
     for target, deps in targets.items():
         file = f"stdlib_{target}.vyx"
         shutil.copyfile(tests / file, root / file)
@@ -38,7 +39,7 @@ reflection = { sdk = "std:std", version = "0.1.0" }
     manifest = root / "Vyx.toml"
     manifest.write_text(config, encoding="utf-8")
     graph = json.loads(run("metadata"))
-    assert {edge["sdk"] for edge in graph["edges"]} == {"std:collections", "std:std", "std:tasks"}
+    assert {edge["sdk"] for edge in graph["edges"]} == {"std:collections", "std:io", "std:std", "std:tasks"}
     lock = (root / "Vyx.lock").read_bytes()
     assert str(tests.parent).encode() not in lock
     # A moved SDK can consume the same lockfile.
@@ -46,18 +47,27 @@ reflection = { sdk = "std:std", version = "0.1.0" }
     shutil.copytree(tests.parent / "stdlib", relocated)
     env["VYX_STDLIB"] = str(relocated)
     for target in targets:
-        run("run", "--target", target, "--locked", status=42)
+        if target == "io":
+            receipt = root / "io-artifact.txt"
+            run("build", "--target", target, "--locked", "--artifact-file", receipt)
+            executable = Path(receipt.read_text(encoding="utf-8").strip())
+            process = subprocess.run([executable, "测试参数"], cwd=root, env=env,
+                                     text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            assert (process.returncode, process.stdout) == (42, "std.io\n"), process
+        else:
+            run("run", "--target", target, "--locked", status=42)
     assert lock == (root / "Vyx.lock").read_bytes()
     # Public element references must keep the vector borrowed across growth.
     invalid = root / "borrow.vyx"
-    invalid.write_text("""module borrower; use std.collections;
-fn invalid(v: &mut Vec<i32>) -> i32 {
-    let item = v.at(0); v.push(42); return *item;
-}
-""", encoding="utf-8")
     sources = [arg for path in sorted((relocated / "collections").glob("*.vyx"))
                for arg in ("--module-source", str(path))]
-    assert "borrow" in run(invalid, *sources, "--emit=mlir", status=1).lower().split(": ", 1)[-1]
+    for element, value, read in (("i32", "42", "*item"), ("String", 'String::from("next")', "str_len(item)")):
+        invalid.write_text(f"""module borrower; use std.collections;
+fn invalid(v: &mut Vec<{element}>) -> i32 {{
+    let item = v.at(0); v.push({value}); return {read};
+}}
+""", encoding="utf-8")
+        assert "borrow" in run(invalid, *sources, "--emit=mlir", status=1).lower().split(": ", 1)[-1]
     task_source = relocated / "tasks" / "tasks.vyx"
     for body, diagnostic in (
         ("async fn f(v: &mut i32)->i32 { yieldNow(); return *v; } "
