@@ -193,19 +193,20 @@ if(BUILD_TESTING)
         set_tests_properties(driver.interactive PROPERTIES FIXTURES_REQUIRED bootstrapped)
     endif()
     find_program(VYX_TEST_NODE NAMES node nodejs)
+    find_program(VYX_TEST_NINJA NAMES ninja ninja-build HINTS "${VYX_LLVM_BIN}")
     find_program(VYX_TEST_WASM_LD NAMES wasm-ld wasm-ld-18 HINTS "${VYX_LLVM_BIN}")
     set(VYX_TEST_BROWSER "" CACHE FILEPATH "Chromium executable for testing WebGPU rendering")
     set(VYX_TEST_WASI_SYSROOT "$ENV{WASI_SDK_PATH}/share/wasi-sysroot" CACHE PATH "WASI sysroot for the Web SDK test")
     set(VYX_TEST_EMSCRIPTEN_SYSROOT "$ENV{EMSDK}/upstream/emscripten/cache/sysroot" CACHE PATH "Emscripten sysroot for the Web SDK test")
     if(VYX_TEST_NODE AND VYX_TEST_WASM_LD)
-        foreach(mode IN ITEMS webgpu wasi emscripten local_statics)
+        foreach(mode IN ITEMS webgpu wasi emscripten local_statics shared_statics)
             string(TOUPPER "${mode}" sdk)
-            if(mode MATCHES "^(webgpu|local_statics)$" OR IS_DIRECTORY "${VYX_TEST_${sdk}_SYSROOT}/lib")
+            if(mode MATCHES "^(webgpu|local_statics|shared_statics)$" OR IS_DIRECTORY "${VYX_TEST_${sdk}_SYSROOT}/lib")
                 add_test(NAME build.web.${mode} COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
                     "-DNODE=${VYX_TEST_NODE}" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/web"
                     "-DWORK=${bin}/test-output/web/${mode}" "-DMODE=${mode}"
                     "-DSYSROOT=${VYX_TEST_${sdk}_SYSROOT}" "-DBROWSER=${VYX_TEST_BROWSER}"
-                    "-DCLANG=${VYX_CLANG}" "-DWASM_LD=${VYX_TEST_WASM_LD}"
+                    "-DCLANG=${VYX_CLANG}" "-DWASM_LD=${VYX_TEST_WASM_LD}" "-DNINJA=${VYX_TEST_NINJA}"
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_web.cmake")
                 set_tests_properties(build.web.${mode} PROPERTIES FIXTURES_REQUIRED bootstrapped)
             endif()
@@ -292,7 +293,6 @@ if(BUILD_TESTING)
         add_test(NAME language.combinations COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/combinations.py" --compiler "${stage2}" --cases 4
             --out "${bin}/test-output/combinations")
-        find_program(VYX_TEST_NINJA NAMES ninja ninja-build HINTS "${VYX_LLVM_BIN}")
         if(VYX_TEST_NINJA)
             add_test(NAME build.stdlib COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib.py" --compiler "${stage2}")

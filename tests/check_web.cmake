@@ -9,20 +9,56 @@ if(MODE STREQUAL "webgpu")
     if(BROWSER)
         execute_process(COMMAND "${NODE}" "${SOURCE}/browser.mjs" "${BROWSER}" "${out}" COMMAND_ERROR_IS_FATAL ANY)
     endif()
-elseif(MODE STREQUAL "local_statics")
+elseif(MODE MATCHES "^(local_statics|shared_statics)$")
     set(target wasm32-unknown-unknown)
+    set(compile_flags)
+    set(target_flags "[]")
+    set(link_flags --no-entry)
+    set(probe "${SOURCE}/probe.mjs" local_statics)
+    if(MODE STREQUAL "shared_statics")
+        set(compile_flags -matomics -mbulk-memory)
+        set(target_flags "[\"-matomics\",\"-mbulk-memory\"]")
+        list(APPEND link_flags --shared-memory --import-memory --initial-memory=2097152 --max-memory=2097152
+            --allow-undefined --export=__stack_pointer --export=__heap_base --export=read_once --export=try_read --export=recurse)
+        set(probe "${SOURCE}/shared_statics.mjs")
+    else()
+        list(APPEND link_flags --export=__wasm_call_ctors --export=bump --export=init_count
+            --export=try_init --export=retry_count --export=recurse)
+    endif()
     foreach(level IN ITEMS 0 2)
-        set(out "${WORK}/local-statics-O${level}")
+        set(out "${WORK}/${MODE}-O${level}")
         execute_process(COMMAND "${CMAKE_COMMAND}" -E env
             "VYX_TARGET_TRIPLE=${target}" "VYX_TARGET_LAYOUT=32,4,1,2,4,8,4,8,0"
-            "${COMPILER}" "${SOURCE}/local_statics.vyx" "--mir-opt=${level}" --emit=llvm -o "${out}.ll"
+            "VYX_TARGET_FLAGS=${target_flags}"
+            "${COMPILER}" "${SOURCE}/${MODE}.vyx" "--mir-opt=${level}" --emit=llvm -o "${out}.ll"
             COMMAND_ERROR_IS_FATAL ANY)
-        execute_process(COMMAND "${CLANG}" "--target=${target}" "-O${level}" -Wno-override-module
+        execute_process(COMMAND "${CLANG}" "--target=${target}" ${compile_flags} "-O${level}" -Wno-override-module
             -c "${out}.ll" -o "${out}.o" COMMAND_ERROR_IS_FATAL ANY)
-        execute_process(COMMAND "${WASM_LD}" --no-entry --export=__wasm_call_ctors --export=bump --export=init_count
-            --export=try_init --export=retry_count --export=recurse "${out}.o" -o "${out}.wasm" COMMAND_ERROR_IS_FATAL ANY)
-        execute_process(COMMAND "${NODE}" "${SOURCE}/probe.mjs" local_statics "${out}.wasm" COMMAND_ERROR_IS_FATAL ANY)
+        execute_process(COMMAND "${WASM_LD}" ${link_flags} "${out}.o" -o "${out}.wasm" COMMAND_ERROR_IS_FATAL ANY)
+        execute_process(COMMAND "${NODE}" ${probe} "${out}.wasm" TIMEOUT 30 COMMAND_ERROR_IS_FATAL ANY)
     endforeach()
+    if(MODE STREQUAL "shared_statics" AND NINJA)
+        set(project_dir "${WORK}/project")
+        file(MAKE_DIRECTORY "${project_dir}")
+        configure_file("${SOURCE}/shared_statics.vyx" "${project_dir}/shared_statics.vyx" COPYONLY)
+        file(WRITE "${project_dir}/Vyx.toml" [=[
+[project]
+name = "shared-statics"
+
+[targets.shared]
+kind = "wasm"
+sources = ["shared_statics.vyx"]
+exports = ["__stack_pointer", "__heap_base", "read_once", "try_read", "recurse"]
+link_args = ["--shared-memory", "--import-memory", "--initial-memory=2097152", "--max-memory=2097152", "--allow-undefined"]
+]=])
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E env "VYX_CMAKE=${CMAKE_COMMAND}" "VYX_NINJA=${NINJA}"
+            "VYX_CLANG=${CLANG}" "VYX_WASM_LD=${WASM_LD}"
+            "${COMPILER}" build --target shared --artifact-file artifact.txt
+            WORKING_DIRECTORY "${project_dir}" COMMAND_ERROR_IS_FATAL ANY)
+        file(READ "${project_dir}/artifact.txt" artifact)
+        string(STRIP "${artifact}" artifact)
+        execute_process(COMMAND "${NODE}" ${probe} "${artifact}" TIMEOUT 30 COMMAND_ERROR_IS_FATAL ANY)
+    endif()
 else()
     set(out "${WORK}/command.wasm")
     foreach(body IN ITEMS "fn main() -> i32 { return 42; }" "fn main(argc: i32, argv: rawptr) -> i32 { return argc + 40; }")

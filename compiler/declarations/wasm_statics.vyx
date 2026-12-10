@@ -1,0 +1,100 @@
+module vyxc.core;
+use vyxc.types;
+use vyxc.buffers;
+
+static var wasm_static_wait: i32 = -1;
+
+fn wasm_static_wait_enabled() -> bool {
+    if (wasm_static_wait < 0) {
+        let flags = c_abi_target_flags();
+        var enabled = 0; var i = 0;
+        while (i < boot_vec_len(flags)) {
+            let flag = boot_vec_get(flags, i);
+            if (equals(flag, "-matomics") || equals(flag, "-pthread")) { enabled = 1; }
+            elif (equals(flag, "-mno-atomics")) { enabled = 0; }
+            i = i + 1;
+        }
+        wasm_static_wait = enabled;
+    }
+    return wasm_static_wait != 0;
+}
+
+fn declare_wasm_static_wait(out: i32) -> void {
+    append(out, "  llvm.func @llvm.wasm.memory.atomic.wait32(!llvm.ptr, i32, i64) -> i32\n");
+    append(out, "  llvm.func @llvm.wasm.memory.atomic.notify(!llvm.ptr, i32) -> i32\n");
+}
+
+fn wasm_static_marker_name(symbol: i32) -> i32 {
+    let name = boot_vec_new(); append(name, "__vyx_static_active_"); boot_vec_append(name, symbol); return name;
+}
+
+// Address space 1 denotes a Wasm global, private to each instance. The value
+// slot and atomic guard stay in linear memory shared between Workers.
+fn emit_wasm_static_marker(out: i32, symbol: i32, linkage: i32) -> void {
+    append(out, "  llvm.mlir.global ");
+    if (linkage == 3) { append(out, "linkonce_odr "); } else { append(out, "internal "); }
+    function_name(out, wasm_static_marker_name(symbol));
+    append(out, "(0 : i32) {addr_space = 1 : i32} : i32\n");
+}
+
+fn wasm_static_marker_slot(symbol: i32) -> i32 {
+    let out = emission_state.allocs; let slot = instruction(out, I32, "llvm.mlir.addressof ");
+    function_name(out, wasm_static_marker_name(symbol)); append(out, " : !llvm.ptr<1>\n"); return slot;
+}
+
+fn store_wasm_static_marker(slot: i32, active: i32) -> void {
+    let value = vx_literal(I32, active); let out = body();
+    // Keep the Wasm global i32-typed through LLVM's global optimization.
+    append(out, "    llvm.store volatile "); operand(out, value); append(out, ", "); operand(out, slot);
+    append(out, " : i32, !llvm.ptr<1>\n");
+}
+
+fn wait_on_wasm_static(guard: i32, marker: i32, busy: i32) -> void {
+    let out = body(); let active = instruction(out, I32, "llvm.load volatile ");
+    operand(out, marker); append(out, " : !llvm.ptr<1> -> i32\n");
+    let recursive = next_label(); let wait = next_label();
+    choose(vx_binary(NE, active, vx_literal(I32, 0)), recursive, wait);
+    label(recursive); append(out, "    \"llvm.intr.trap\"() : () -> ()\n"); mir_unreachable(); label(wait);
+    if (wasm_static_wait_enabled()) {
+        // A finite wait also permits a retry after a release from an object
+        // that was compiled to use CAS and polling alone.
+        let timeout = vx_literal(I64, 10000000);
+        instruction(out, I32, "llvm.call @llvm.wasm.memory.atomic.wait32(");
+        operand(out, guard); append(out, ", "); operand(out, busy); append(out, ", "); operand(out, timeout);
+        append(out, ") : (!llvm.ptr, i32, i64) -> i32\n");
+    }
+}
+
+fn open_wasm_static_initializer(guard: i32, marker: i32) -> void {
+    let out = body();
+    let empty = vx_literal(I32, STATIC_UNINITIALIZED);
+    let busy = vx_literal(I32, STATIC_INITIALIZING);
+    let check = next_label(); let wait = next_label(); let decide = next_label();
+    jump(check); label(check);
+    let state = instruction(out, I32, "llvm.load ");
+    operand(out, guard); append(out, " atomic acquire {alignment = 4 : i64} : !llvm.ptr -> i32\n");
+    choose(vx_binary(EQ, state, busy), wait, decide);
+    label(wait); wait_on_wasm_static(guard, marker, busy); jump(check);
+    label(decide);
+    vx_if_test(vx_binary(EQ, state, empty)); vx_scope_open();
+    let exchange = instruction(out, RAWPTR, "llvm.cmpxchg ");
+    operand(out, guard); append(out, ", "); operand(out, empty); append(out, ", "); operand(out, busy);
+    append(out, " acq_rel acquire : !llvm.ptr, i32\n");
+    let acquired = instruction(out, BOOL, "llvm.extractvalue ");
+    operand(out, exchange); append(out, "[1] : !llvm.struct<(i32, i1)>\n");
+    let initialize = next_label(); choose(acquired, initialize, check); label(initialize);
+    store_wasm_static_marker(marker, 1);
+}
+
+fn finish_wasm_static_initializer(guard: i32, marker: i32, state: i32) -> i32 {
+    let out = body(); store_wasm_static_marker(marker, 0);
+    let value = vx_literal(I32, state);
+    append(out, "    llvm.store "); operand(out, value); append(out, ", "); operand(out, guard);
+    append(out, " atomic release {alignment = 4 : i64} : i32, !llvm.ptr\n");
+    if (wasm_static_wait_enabled()) {
+        let all = vx_literal(I32, -1);
+        instruction(out, I32, "llvm.call @llvm.wasm.memory.atomic.notify(");
+        operand(out, guard); append(out, ", "); operand(out, all); append(out, ") : (!llvm.ptr, i32) -> i32\n");
+    }
+    return 0;
+}
