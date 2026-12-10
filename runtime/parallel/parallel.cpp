@@ -2,11 +2,11 @@
 
 #include <oneapi/tbb/flow_graph.h>
 #include <oneapi/tbb/task_arena.h>
-#include <oneapi/tbb/task_group.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <future>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -35,19 +35,20 @@ bool validate(std::vector<std::vector<int>>& outgoing, std::vector<int> incoming
 // after submit returns. Nodes must stay alive through the last callback.
 struct run_state {
     oneapi::tbb::task_arena arena{oneapi::tbb::attach{}};
-    oneapi::tbb::task_group_context completion_context{oneapi::tbb::task_group_context::isolated};
-    oneapi::tbb::task_group completion{completion_context};
     flow::graph graph;
+    std::vector<int> roots;
     std::vector<std::unique_ptr<task_node>> nodes;
     std::atomic<int> status{0};
-    bool joined = false;
+    std::atomic<bool> started{false};
+    std::promise<int> completion;
+    std::shared_future<int> result{completion.get_future()};
 
     void fail(int result) {
         int success = 0;
         if (status.compare_exchange_strong(success, result)) graph.cancel();
     }
 
-    void dispatch(const std::vector<int>& roots) {
+    int dispatch() {
         try {
             for (int root : roots) nodes[root]->try_put(flow::continue_msg{});
         } catch (...) {
@@ -55,37 +56,29 @@ struct run_state {
         }
         try { graph.wait_for_all(); }
         catch (...) { fail(VYX_PARALLEL_RUNTIME_ERROR); }
-    }
-
-    void start(std::vector<int> roots) {
-        // Enqueue a task with a wait handle. It can drive the entire graph
-        // even when oneTBB's worker budget is limited to one CPU.
-        arena.enqueue(completion.defer([this, roots = std::move(roots)] { dispatch(roots); }));
-    }
-
-    int wait() {
-        if (!joined) {
-            try { arena.execute([&] { completion.wait(); }); }
-            catch (...) {
-                // If joining the arena failed, still drain the enqueued work
-                // before allowing its context and nodes to be destroyed.
-                fail(VYX_PARALLEL_RUNTIME_ERROR);
-                try { completion.wait(); } catch (...) {}
-            }
-            joined = true;
-        }
         return status.load();
     }
 
-    ~run_state() { wait(); }
-};
-}
+    void drive() {
+        if (!started.exchange(true)) completion.set_value(dispatch());
+    }
 
-int vyx_parallel_submit(int workers, int count, int edges,
-                        const int* predecessors, const int* successors,
-                        vyx_parallel_callback callback, void* context, void** handle) {
-    if (!handle) return VYX_PARALLEL_INVALID_GRAPH;
-    *handle = nullptr;
+    int wait() {
+        // An enqueued task is only eligible for execution at the outermost
+        // dispatch level. Joiners can drive the graph, or wait outside the
+        // arena if the background task has already started it.
+        if (!started.load()) {
+            try { arena.execute([this] { drive(); }); }
+            catch (...) { fail(VYX_PARALLEL_RUNTIME_ERROR); }
+        }
+        return result.get();
+    }
+};
+
+using run_handle = std::shared_ptr<run_state>;
+
+int prepare(int workers, int count, int edges, const int* predecessors, const int* successors,
+            vyx_parallel_callback callback, void* context, bool background, run_handle& run) {
     if (workers < 1 || count < 0 || edges < 0 || (count && !callback) ||
         (edges && (!predecessors || !successors))) return VYX_PARALLEL_INVALID_GRAPH;
 
@@ -103,10 +96,10 @@ int vyx_parallel_submit(int workers, int count, int edges,
         if (!validate(outgoing, incoming, roots)) return VYX_PARALLEL_INVALID_GRAPH;
         if (!count) return 0;
 
-        oneapi::tbb::task_arena arena(std::min(workers, count), 0);
-        std::unique_ptr<run_state> run;
+        oneapi::tbb::task_arena arena(std::min(workers, count), background ? 0 : 1);
         arena.execute([&] {
-            run = std::make_unique<run_state>();
+            run = std::make_shared<run_state>();
+            run->roots = std::move(roots);
             run->nodes.reserve(count);
             for (int i = 0; i < count; ++i) {
                 run->nodes.push_back(std::make_unique<task_node>(run->graph,
@@ -123,30 +116,52 @@ int vyx_parallel_submit(int workers, int count, int edges,
             for (int i = 0; i < count; ++i)
                 for (int next : outgoing[i]) flow::make_edge(*run->nodes[i], *run->nodes[next]);
         });
-        run->start(std::move(roots));
-        *handle = run.release();
         return 0;
     } catch (...) {
         return VYX_PARALLEL_RUNTIME_ERROR;
     }
 }
+}
+
+int vyx_parallel_submit(int workers, int count, int edges,
+                        const int* predecessors, const int* successors,
+                        vyx_parallel_callback callback, void* context, void** handle) {
+    if (!handle) return VYX_PARALLEL_INVALID_GRAPH;
+    *handle = nullptr;
+    run_handle run;
+    int status = prepare(workers, count, edges, predecessors, successors, callback, context, true, run);
+    if (status || !run) return status;
+    try {
+        auto owner = std::make_unique<run_handle>(run);
+        run->arena.enqueue([weak = std::weak_ptr<run_state>(run)] {
+            if (auto queued = weak.lock()) queued->drive();
+        });
+        *handle = owner.release();
+        return 0;
+    } catch (...) {
+        // Prevent the queued task from starting after a failed submission.
+        if (run->started.exchange(true)) run->result.wait();
+        return VYX_PARALLEL_RUNTIME_ERROR;
+    }
+}
 
 int vyx_parallel_wait(void* handle) {
-    return handle ? static_cast<run_state*>(handle)->wait() : 0;
+    return handle ? (*static_cast<run_handle*>(handle))->wait() : 0;
 }
 
 void vyx_parallel_release(void* handle) {
-    delete static_cast<run_state*>(handle);
+    std::unique_ptr<run_handle> owner(static_cast<run_handle*>(handle));
+    if (owner) (*owner)->wait();
 }
 
 int vyx_parallel_run(int workers, int count, int edges,
                      const int* predecessors, const int* successors,
                      vyx_parallel_callback callback, void* context) {
-    void* handle = nullptr;
-    int status = vyx_parallel_submit(workers, count, edges, predecessors, successors, callback, context, &handle);
-    if (!status) status = vyx_parallel_wait(handle);
-    vyx_parallel_release(handle);
-    return status;
+    run_handle run;
+    int status = prepare(workers, count, edges, predecessors, successors, callback, context, false, run);
+    if (status || !run) return status;
+    try { return run->arena.execute([&] { return run->dispatch(); }); }
+    catch (...) { return VYX_PARALLEL_RUNTIME_ERROR; }
 }
 
 uint64_t vyx_parallel_graph_id() {

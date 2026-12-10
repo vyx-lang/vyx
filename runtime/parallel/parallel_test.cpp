@@ -44,6 +44,28 @@ bool check(bool value, const char* label) {
     return value;
 }
 
+bool immediate_waits() {
+    auto work = [](int, void* context) -> int {
+        ++*static_cast<std::atomic<int>*>(context);
+        return 0;
+    };
+    for (int workers : {1, 2}) {
+        for (int trial = 0; trial < 512; ++trial) {
+            std::atomic<int> completed{0};
+            if (!check(vyx_parallel_run(workers, 2, 0, nullptr, nullptr, work, &completed) == 0 &&
+                       completed == 2, "short synchronous graph")) return false;
+
+            void* run = nullptr;
+            if (!check(vyx_parallel_submit(workers, 2, 0, nullptr, nullptr, work, &completed, &run) == 0,
+                       "short asynchronous submit")) return false;
+            const int status = vyx_parallel_wait(run);
+            vyx_parallel_release(run);
+            if (!check(status == 0 && completed == 4, "immediate asynchronous wait")) return false;
+        }
+    }
+    return true;
+}
+
 bool runs_before_wait() {
     using oneapi::tbb::global_control;
     global_control single_worker(global_control::max_allowed_parallelism, 1);
@@ -52,8 +74,12 @@ bool runs_before_wait() {
     void* run = nullptr;
     auto work = [](int, void* context) -> int {
         // Waiting for independent nested work also has to make progress.
-        const int status = vyx_parallel_run(1, 1, 0, nullptr, nullptr,
-            [](int, void*) -> int { return 0; }, nullptr);
+        auto leaf = [](int, void*) -> int { return 0; };
+        if (vyx_parallel_run(1, 1, 0, nullptr, nullptr, leaf, nullptr)) return 9;
+        void* nested = nullptr;
+        if (vyx_parallel_submit(1, 1, 0, nullptr, nullptr, leaf, nullptr, &nested)) return 9;
+        const int status = vyx_parallel_wait(nested);
+        vyx_parallel_release(nested);
         if (status) return 9;
         ++*static_cast<std::atomic<int>*>(context);
         return 0;
@@ -101,5 +127,5 @@ int main() {
         !check(vyx_parallel_run(1, 1, 0, nullptr, nullptr,
               [](int, void*) -> int { throw 1; }, nullptr) == -2, "exception boundary") ||
         !check(vyx_parallel_run(1, 0, 0, nullptr, nullptr, nullptr, nullptr) == 0, "empty")) return 1;
-    return runs_before_wait() ? 0 : 1;
+    return immediate_waits() && runs_before_wait() ? 0 : 1;
 }
