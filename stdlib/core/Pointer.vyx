@@ -1,0 +1,186 @@
+module std.core;
+
+extern "C" {
+    fn rt_panic(message: &str) -> i32;
+    fn rt_local_thread_id() -> u64;
+}
+
+fn pointer_fault(message: &str) -> void { rt_panic(message); }
+
+fn empty_pointer_value<T>() -> T {
+    pointer_fault("smart pointer payload is empty");
+    return empty_pointer_value::<T>();
+}
+
+fn require_pointer_value<T>(value: Option<T>) -> T {
+    return match value { case Some(item) => item, case None => empty_pointer_value::<T>() };
+}
+
+// Project the address. Getters tie the resulting borrow to the owning handle.
+fn pointer_value_address<T>(slot: *Option<T>) -> *T {
+    let view = ptr_borrow(slot, &slot);
+    return match view {
+        case Some(item) => ptr_from_ref(item),
+        case None => empty_pointer_value::<*T>(),
+    };
+}
+
+// Clear the active payload before freeing its allocation or dropping it.
+fn take_pointer_value<T>(slot: *Option<T>) -> Option<T> {
+    let value = ptr_read(slot);
+    ptr_write(slot, None);
+    return value;
+}
+
+pub struct Box<T> { data: *Option<T> }
+
+impl<T> Box<T> {
+    pub fn new(value: T) -> Self { return Self { data: new::<Option<T>>(Some(value)) }; }
+
+    pub fn get(&self) -> &T { return ptr_borrow(pointer_value_address(self.data), self); }
+    pub fn get_mut(&mut self) -> &mut T { return ptr_borrow_mut(pointer_value_address(self.data), self); }
+
+    pub fn deref(&self) -> &T { return self.get(); }
+    pub fn deref_mut(&mut self) -> &mut T { return self.get_mut(); }
+
+    pub fn into_inner(self) -> T { return require_pointer_value(take_pointer_value(self.data)); }
+
+    fn drop(&mut self) -> void { delete(self.data); }
+}
+
+impl<T> Clone for Box<T> where T: Clone {
+    fn clone(&self) -> Self { return Box<T>::new(self.get().clone()); }
+}
+
+struct RcOwner { id: u64, current: cfn() -> u64 }
+struct RcCounts { owner: RcOwner, strong: usize, weak: usize }
+struct RcStorage<T> { counts: RcCounts, value: Option<T> }
+
+pub struct Rc<T> { control: rawptr }
+pub struct Weak<T> { control: rawptr }
+
+fn capture_rc_owner() -> RcOwner {
+    let current: cfn() -> u64 = rt_local_thread_id;
+    return RcOwner { id: current(), current: current };
+}
+
+// Reading the prefix leaves T and the counters untouched. Keep the creator's
+// identity function so a second linked copy of the runtime uses the same ID.
+fn checked_rc_counts(control: rawptr) -> *RcCounts {
+    let owner = ptr_read(control as *RcOwner);
+    let current = owner.current;
+    if (owner.id != current()) { pointer_fault("Rc and Weak must stay on their creating thread"); }
+    return control as *RcCounts;
+}
+
+fn retain_pointer_count(count: usize) -> usize {
+    if (count == 0usize - 1usize) { pointer_fault("smart pointer reference count overflow"); }
+    return count + 1usize;
+}
+
+fn rc_value_slot<T>(control: rawptr) -> *Option<T> {
+    let pointer = control as *RcStorage<T>;
+    let storage = ptr_borrow(pointer, &pointer);
+    return ptr_from_ref(&storage.value);
+}
+
+impl<T> Rc<T> {
+    pub fn new(value: T) -> Self {
+        let counts = RcCounts { owner: capture_rc_owner(), strong: 1, weak: 1 };
+        let storage = RcStorage<T> { counts: counts, value: Some(value) };
+        return Self { control: new(storage) as rawptr };
+    }
+
+    pub fn get(&self) -> &T {
+        checked_rc_counts(self.control);
+        return ptr_borrow(pointer_value_address(rc_value_slot::<T>(self.control)), self);
+    }
+    pub fn deref(&self) -> &T { return self.get(); }
+
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        let counts = checked_rc_counts(self.control);
+        if ((*counts).strong != 1usize || (*counts).weak != 1usize) { return None; }
+        return Some(ptr_borrow_mut(pointer_value_address(rc_value_slot::<T>(self.control)), self));
+    }
+
+    pub fn strong_count(&self) -> usize { return (*checked_rc_counts(self.control)).strong; }
+    pub fn weak_count(&self) -> usize { return (*checked_rc_counts(self.control)).weak - 1usize; }
+    pub fn ptr_eq(&self, other: &Self) -> bool { return self.control == other.control; }
+
+    pub fn downgrade(&self) -> Weak<T> {
+        var pointer = checked_rc_counts(self.control);
+        let counts = ptr_borrow_mut(pointer, &mut pointer);
+        counts.weak = retain_pointer_count(counts.weak);
+        return Weak<T> { control: self.control };
+    }
+
+    pub fn try_unwrap(self) -> Result<T, Self> {
+        if (self.strong_count() != 1usize) { return Err(self); }
+        return Ok(require_pointer_value(take_pointer_value(rc_value_slot::<T>(self.control))));
+    }
+
+    fn drop(&mut self) -> void {
+        var pointer = checked_rc_counts(self.control);
+        let counts = ptr_borrow_mut(pointer, &mut pointer);
+        counts.strong -= 1;
+        if (counts.strong == 0usize) {
+            // The strong group already holds one implicit weak reference.
+            // Keep it through T's destructor so a Weak dropped by T is safe.
+            let keep_alive = Weak<T> { control: self.control };
+            let value = take_pointer_value(rc_value_slot::<T>(self.control));
+        }
+    }
+}
+
+impl<T> Clone for Rc<T> {
+    fn clone(&self) -> Self {
+        var pointer = checked_rc_counts(self.control);
+        let counts = ptr_borrow_mut(pointer, &mut pointer);
+        counts.strong = retain_pointer_count(counts.strong);
+        return Self { control: self.control };
+    }
+}
+
+impl<T> Weak<T> {
+    pub fn new() -> Self { return Self { control: null }; }
+
+    pub fn upgrade(&self) -> Option<Rc<T>> {
+        if (ptr_is_null(self.control)) { return None; }
+        var pointer = checked_rc_counts(self.control);
+        let counts = ptr_borrow_mut(pointer, &mut pointer);
+        let strong = counts.strong;
+        if (strong == 0usize) { return None; }
+        counts.strong = retain_pointer_count(strong);
+        return Some(Rc<T> { control: self.control });
+    }
+
+    pub fn strong_count(&self) -> usize {
+        if (ptr_is_null(self.control)) { return 0; }
+        return (*checked_rc_counts(self.control)).strong;
+    }
+    pub fn weak_count(&self) -> usize {
+        if (ptr_is_null(self.control)) { return 0; }
+        let counts = checked_rc_counts(self.control);
+        if ((*counts).strong == 0usize) { return 0; }
+        return (*counts).weak - 1usize;
+    }
+    pub fn ptr_eq(&self, other: &Self) -> bool { return self.control == other.control; }
+
+    fn drop(&mut self) -> void {
+        if (ptr_is_null(self.control)) { return; }
+        var pointer = checked_rc_counts(self.control);
+        let counts = ptr_borrow_mut(pointer, &mut pointer);
+        counts.weak -= 1;
+        if (counts.weak == 0usize) { delete(self.control as *RcStorage<T>); }
+    }
+}
+
+impl<T> Clone for Weak<T> {
+    fn clone(&self) -> Self {
+        if (ptr_is_null(self.control)) { return Self::new(); }
+        var pointer = checked_rc_counts(self.control);
+        let counts = ptr_borrow_mut(pointer, &mut pointer);
+        counts.weak = retain_pointer_count(counts.weak);
+        return Self { control: self.control };
+    }
+}

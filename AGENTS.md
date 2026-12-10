@@ -49,6 +49,10 @@
 
 `new::<T>(value)` 返回指向已初始化对象的 `*T`。`new::<T>(value, allocate, release)` 使用指定回调。分配器签名为 `fn(usize, usize) -> rawptr`，释放器签名为 `fn(rawptr, usize, usize) -> void`。两个尺寸参数分别是完整分配的字节数与对齐，包含保存释放器所需的空间。`delete(p)` 对空地址无操作；对来自 `new` 的有效地址先析构载荷，再用保存的释放器释放整块内存。调用者负责对每次成功分配恰好释放一次。堆中保存的借用须具备静态寿命。
 
+项目依赖 `std:core` 后可用 `use std.core;` 导入 `Pointer.vyx` 中的智能指针。`Box<T>::new(value)` 独占一个堆对象，支持 `get()`、`get_mut()` 和 `*` 借用访问。`into_inner()` 消费 `Box`，移出载荷并释放原分配。对实现 `Clone` 的 `T`，克隆 `Box` 会创建独立的堆对象。默认堆分配器遵守载荷的对齐要求。
+
+`Rc<T>::new(value)` 创建单线程共享所有者。`clone()` 增加强引用，`downgrade()` 创建配套的 `Weak<T>`。`get_mut()` 需要唯一强引用和零个显式弱引用，`try_unwrap()` 只要求唯一强引用。最后一个强引用释放时立即析构载荷，控制块保留到最后一个弱引用释放。`Weak<T>::new()` 创建空弱引用，载荷释放后 `upgrade()` 返回 `None`。`Rc` 和 `Weak` 在访问控制块前检查创建线程。用 `tests/stdlib_pointer.vyx` 和 `build.stdlib` 验收析构、借用、超对齐、重入和跨线程诊断。
+
 ## 原生 ABI
 
 Vyx 的 `class` 是 `struct`、`impl` 与 trait 的语法糖。基类按书写顺序成为记录字段，具体类型的借用使用普通字段投影。动态派发复用 trait 对象，所有权、析构和布局沿用记录规则。DCI class 的跨语言契约属于独立机制。

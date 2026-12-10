@@ -21,6 +21,7 @@ reflection = { sdk = "std:std", version = "0.1.0" }
 io_sdk = "std:io"
 delegates = "std:delegate"
 parallel = "std:sync"
+core = "std:core"
 """
     env = dict(os.environ)
     env.pop("VYX_STDLIB", None)
@@ -34,20 +35,23 @@ parallel = "std:sync"
 
     targets = {"tasks": ["scheduler"], "vec": ["collections"], "dict": ["collections"], "reflect": ["reflection"],
                "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"],
-               "delegate": ["delegates"], "jobs": ["parallel"], "sync": ["parallel", "collections"]}
+               "delegate": ["delegates"], "jobs": ["parallel"], "sync": ["parallel", "collections"],
+               "pointer": ["core"]}
     for target, deps in targets.items():
         file = f"stdlib_{target}.vyx"
         shutil.copyfile(tests / file, root / file)
         inputs = [file]
-        if target == "jobs":
-            shutil.copyfile(tests / "stdlib_jobs.c", root / "stdlib_jobs.c")
-            inputs.append("stdlib_jobs.c")
+        if target in ("jobs", "pointer"):
+            native = f"stdlib_{target}.c"
+            shutil.copyfile(tests / native, root / native)
+            inputs.append(native)
         config += f'\n[targets.{target}]\nsources = {json.dumps(inputs)}\ndeps = {json.dumps(deps)}\n'
+    config += '\n[targets.pointer_affinity]\nsources = ["pointer_affinity.vyx"]\ndeps = ["core", "parallel"]\n'
     manifest = root / "Vyx.toml"
     manifest.write_text(config, encoding="utf-8")
     graph = json.loads(run("metadata"))
     assert {edge["sdk"] for edge in graph["edges"]} == {
-        "std:collections", "std:delegate", "std:io", "std:std", "std:sync", "std:tasks"}
+        "std:collections", "std:core", "std:delegate", "std:io", "std:std", "std:sync", "std:tasks"}
     lock = (root / "Vyx.lock").read_bytes()
     assert str(tests.parent).encode() not in lock
     # A moved SDK can consume the same lockfile.
@@ -73,6 +77,19 @@ parallel = "std:sync"
             assert result.returncode == 42, result
         else:
             run("run", "--target", target, "--locked", status=42)
+    affinity = root / "pointer_affinity.vyx"
+    for setup, misuse in (
+        ("let handle = Rc<i32>::new(42);", "handle.get();"),
+        ("let owner = Rc<i32>::new(42); let handle = owner.downgrade();", "handle.upgrade();"),
+    ):
+        affinity.write_text("module pointer_affinity; use std.core; use std.sync;\n"
+                            "fn cross_thread() -> Result<(), SyncError> {\n"
+                            f"    {setup}\n"
+                            f"    let job = spawn_void([handle]() {{ {misuse} }})?;\n"
+                            "    return job.join();\n}\n"
+                            "fn main() -> i32 { cross_thread(); return 99; }\n", encoding="utf-8")
+        output = run("run", "--target", "pointer_affinity", "--locked", status=1)
+        assert "Rc and Weak must stay on their creating thread" in output, output
     assert lock == (root / "Vyx.lock").read_bytes()
     callback_sources = [arg for pkg in ("delegate", "collections")
                         for path in sorted((relocated / pkg).glob("*.vyx"))
@@ -114,6 +131,20 @@ parallel = "std:sync"
     ):
         invalid.write_text("module invalid; use std.sync; " + body, encoding="utf-8")
         error = run(invalid, *sync_sources, "--emit=mlir", status=1)
+        assert diagnostic in error, error
+    for body, diagnostic in (
+        ("fn bad() -> &'static i32 { let boxed = Box<i32>::new(1); return boxed.get(); }", "borrow"),
+        ("fn bad() -> &'static i32 { let owner = Rc<i32>::new(1); return owner.get(); }", "borrow"),
+        ("fn bad() -> i32 { let boxed = Box<i32>::new(1); let view = boxed.get(); "
+         "let value = boxed.into_inner(); return value + *view; }", "borrow"),
+        ("fn bad() -> i32 { var owner = Rc<i32>::new(1); let view = owner.get_mut(); "
+         "let cloned = owner.clone(); return match view { case Some(value) => *value, default => 0 }; }",
+         "exclusively borrowed"),
+        ("fn bad(owner: Rc<i32>) -> usize { let moved = owner; return owner.strong_count(); }", "moved"),
+        ("fn bad(weak: Weak<i32>) -> usize { let moved = weak; return weak.strong_count(); }", "moved"),
+    ):
+        invalid.write_text("module invalid; use std.core; " + body, encoding="utf-8")
+        error = run(invalid, "--module-source", relocated / "core" / "Pointer.vyx", "--emit=mlir", status=1)
         assert diagnostic in error, error
     # Public element references must keep the vector borrowed across growth.
     invalid = root / "borrow.vyx"
