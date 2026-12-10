@@ -246,6 +246,10 @@ reject("fn g(n: i32) -> cfn(i32) -> i32 { return [](x) { return n + x; }; }" "un
 reject("fn g() -> cfn(i32) -> i32 { return []() { return 1; }; }" "function signature mismatch")
 reject("fn g() -> cfn(i32) -> i32 { return [](x: i64) { return x as i32; }; }" "function signature mismatch")
 reject("fn g() -> cfn(i32) -> i32 { return [](x) -> i64 { return x as i64; }; }" "function signature mismatch")
+reject("fn f() -> void { let x = 1; let parts = c_callback::<cfn(rawptr) -> i32>([&x]() { *x }); }" "c_callback requires static borrows")
+reject("fn f() -> void { let parts = c_callback::<cfn(i32) -> i32>([](n) { n }); }" "userdata parameter must be rawptr")
+reject("fn f() -> void { let parts = c_callback::<cfn(rawptr) -> i32, 1>([]() { 42 }); }" "userdata index out of bounds")
+reject("fn f() -> void { let step: fn() -> i32 = []() { 42 }; let parts = c_callback::<cfn(rawptr) -> i32>(step); step(); }" "moved")
 file(WRITE "${work}/c_lambda_pruning.vyx" [[
 module c_lambda_pruning;
 extern "C" { fn unused_foreign(n: i32) -> i32; }

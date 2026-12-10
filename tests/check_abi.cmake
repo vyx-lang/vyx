@@ -38,7 +38,7 @@ if(NOT status STREQUAL "42")
     message(FATAL_ERROR "Vyx caller of an exported definition returned ${status}, expected 42")
 endif()
 
-foreach(fixture IN ITEMS c_values c_callbacks)
+foreach(fixture IN ITEMS c_values c_callbacks c_userdata)
     execute_process(COMMAND "${CLANG}" -O2 -c "${SOURCE}/${fixture}.c" -o "${work}/${fixture}_native.o"
         COMMAND_ERROR_IS_FATAL ANY)
     set(vyx_sources "${fixture}")

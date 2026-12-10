@@ -55,6 +55,7 @@ set(vyx_compiler_sources
     codegen/c_exports.vyx
     codegen/c_values.vyx
     codegen/c_callbacks.vyx
+    codegen/c_userdata.vyx
     types/c_layout.vyx
     types/layout.vyx
     types/pointers.vyx
