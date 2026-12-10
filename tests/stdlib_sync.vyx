@@ -5,6 +5,104 @@ use std.collections;
 struct Tracked { drops: AtomicI32, text: String }
 impl Tracked { fn drop(&mut self) -> void { self.drops.fetch_add(1); } }
 
+fn arc_payload_live(owner: &Arc<Tracked>) -> bool {
+    let payload = owner.get();
+    return payload.drops.load() == 0 && str_len(payload.text.as_str()) == 4;
+}
+
+fn race_arc_upgrade(observer: WeakArc<Tracked>, ready: AtomicI32, start: AtomicBool)
+    -> Result<JoinHandle<bool>, SyncError> {
+    let gate = start.clone();
+    let worker = spawn([observer, ready, gate]() {
+        let held = observer.upgrade();
+        ready.fetch_add(1);
+        while (!gate.load()) { yield_thread(); }
+        let initial = match held { case Some(owner) => arc_payload_live(&owner), case None => false };
+        if (!initial) { return false; }
+        var remaining = 64;
+        while (remaining > 0) {
+            let valid = match observer.upgrade() {
+                case Some(owner) => arc_payload_live(&owner),
+                case None => true,
+            };
+            if (!valid) { return false; }
+            remaining -= 1;
+            yield_thread();
+        }
+        return true;
+    });
+    // Let every previously launched worker exit if a thread could not start.
+    if (match &worker { case Ok(_) => false, case Err(_) => true }) { start.store(true); }
+    return worker;
+}
+
+fn release_arc<T>(owner: Arc<T>) -> void {}
+fn release_weak_arc<T>(observer: WeakArc<T>) -> void {}
+
+fn check_arc_race() -> Result<bool, SyncError> {
+    let drops = AtomicI32::new(0);
+    let owner = Arc<Tracked>::new(Tracked { drops: drops.clone(), text: String::from("live") });
+    let observer = owner.downgrade();
+    let start = AtomicBool::new(false);
+    let ready = AtomicI32::new(0);
+    var workers = Vec<JoinHandle<bool>>::new();
+    while (workers.len() < 4usize) {
+        workers.push(race_arc_upgrade(observer.clone(), ready.clone(), start.clone())?);
+    }
+    while (ready.load() != 4) { yield_thread(); }
+    var valid = drops.load() == 0;
+    start.store(true);
+    release_arc(owner);
+    for worker in workers {
+        if (!(worker.join()?)) { valid = false; }
+    }
+    let expired = observer.clone();
+    let none = match expired.upgrade() { case None => true, case Some(_) => false };
+    return Ok(valid && none && drops.load() == 1);
+}
+
+struct PausedArcDrop { armed: AtomicBool, entered: AtomicBool, finish: AtomicBool, drops: AtomicI32 }
+impl PausedArcDrop {
+    fn drop(&mut self) -> void {
+        if (self.armed.load()) {
+            self.entered.store(true);
+            while (!self.finish.load()) { yield_thread(); }
+        }
+        self.drops.fetch_add(1);
+    }
+}
+
+fn check_arc_drop_in_progress() -> Result<bool, SyncError> {
+    let entered = AtomicBool::new(false);
+    let finish = AtomicBool::new(false);
+    let drops = AtomicI32::new(0);
+    let owner = Arc<PausedArcDrop>::new(PausedArcDrop {
+        armed: AtomicBool::new(false), entered: entered.clone(), finish: finish.clone(), drops: drops.clone(),
+    });
+    let observer = owner.downgrade();
+    let worker = spawn_void([owner]() { owner.get().armed.store(true); })?;
+    while (!entered.load()) { yield_thread(); }
+    let candidate = observer.upgrade();
+    let expired = match &candidate { case None => true, case Some(_) => false };
+    release_weak_arc(observer);
+    finish.store(true);
+    worker.join()?;
+    return Ok(expired && drops.load() == 1);
+}
+
+fn check_arc() -> Result<bool, SyncError> {
+    let owner = Arc<i32>::new(40);
+    let two = 2;
+    let view = &two;
+    if (*owner + *view != 42 || *owner.get() != 40) { return Ok(false); }
+    var round = 0;
+    while (round < 32) {
+        if (!(check_arc_race()?)) { return Ok(false); }
+        round += 1;
+    }
+    return check_arc_drop_in_progress();
+}
+
 fn check_thread() -> Result<bool, SyncError> {
     let message = String::from("background");
     let worker = spawn([message]() { return message.clone(); })?;
@@ -256,6 +354,7 @@ fn run() -> Result<i32, SyncError> {
     if (!(check_barrier()?)) { return Ok(11); }
     let last_receiver = drop_last_receiver()?;
     if (!(last_receiver.join()?)) { return Ok(12); }
+    if (!(check_arc()?)) { return Ok(13); }
     return Ok(42);
 }
 

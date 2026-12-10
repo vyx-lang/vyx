@@ -20,7 +20,10 @@ VYX_PARALLEL_API void vyx_sync_join_release(void *handle);
 
 VYX_PARALLEL_API void *vyx_sync_ref_new(void);
 VYX_PARALLEL_API void vyx_sync_ref_retain(void *reference);
+VYX_PARALLEL_API int32_t vyx_sync_ref_try_retain(void *reference);
 VYX_PARALLEL_API int32_t vyx_sync_ref_release(void *reference);
+VYX_PARALLEL_API void vyx_sync_ref_weak_retain(void *reference);
+VYX_PARALLEL_API void vyx_sync_ref_weak_release(void *reference);
 
 VYX_PARALLEL_API void *vyx_sync_mutex_new(void);
 VYX_PARALLEL_API void vyx_sync_mutex_delete(void *mutex);

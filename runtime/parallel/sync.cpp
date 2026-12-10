@@ -21,7 +21,18 @@ using mutex_type = oneapi::tbb::mutex;
 using rw_type = oneapi::tbb::rw_mutex;
 using condition_type = std::condition_variable_any;
 using atomic_type = std::atomic<uint64_t>;
-using reference_type = std::atomic<std::size_t>;
+
+struct reference_counts {
+    std::atomic<std::size_t> strong{1};
+    // The strong group contributes one weak reference of its own.
+    std::atomic<std::size_t> weak{1};
+};
+
+constexpr auto reference_limit = std::numeric_limits<std::size_t>::max() / 2;
+
+void retain_reference(std::atomic<std::size_t>& count) {
+    if (count.fetch_add(1, std::memory_order_relaxed) >= reference_limit) std::abort();
+}
 
 struct work_state {
     vyx_sync_entry entry;
@@ -126,17 +137,37 @@ void vyx_sync_join_release(void* handle) {
     vyx_sync_join(owner.get());
 }
 
-void* vyx_sync_ref_new() { return make_handle<reference_type>(1); }
+void* vyx_sync_ref_new() { return make_handle<reference_counts>(); }
 
 void vyx_sync_ref_retain(void* handle) {
-    auto& count = *static_cast<reference_type*>(handle);
-    if (count.fetch_add(1, std::memory_order_relaxed) == std::numeric_limits<std::size_t>::max()) std::abort();
+    retain_reference(static_cast<reference_counts*>(handle)->strong);
+}
+
+int32_t vyx_sync_ref_try_retain(void* handle) {
+    auto& strong = static_cast<reference_counts*>(handle)->strong;
+    auto current = strong.load(std::memory_order_relaxed);
+    while (current != 0) {
+        if (current >= reference_limit) std::abort();
+        if (strong.compare_exchange_weak(current, current + 1, std::memory_order_acquire,
+                                         std::memory_order_relaxed)) return 1;
+    }
+    return 0;
+}
+
+void vyx_sync_ref_weak_retain(void* handle) {
+    retain_reference(static_cast<reference_counts*>(handle)->weak);
+}
+
+void vyx_sync_ref_weak_release(void* handle) {
+    auto* counts = static_cast<reference_counts*>(handle);
+    if (counts->weak.fetch_sub(1, std::memory_order_acq_rel) == 1) delete counts;
 }
 
 int32_t vyx_sync_ref_release(void* handle) {
-    auto* count = static_cast<reference_type*>(handle);
-    if (count->fetch_sub(1, std::memory_order_acq_rel) != 1) return 0;
-    delete count;
+    auto* counts = static_cast<reference_counts*>(handle);
+    if (counts->strong.fetch_sub(1, std::memory_order_acq_rel) != 1) return 0;
+    // The caller destroys its Vyx payload. It only needs the separate data allocation.
+    vyx_sync_ref_weak_release(handle);
     return 1;
 }
 

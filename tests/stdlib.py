@@ -124,6 +124,8 @@ core = "std:core"
          "return spawn([text](){ return text.as_str(); }); }", "borrow"),
         ("fn bad(h: JoinHandle<i32>) -> void { h.join(); h.join(); }", "moved"),
         ("fn bad() -> &'static i32 { let owner = Arc<i32>::new(1); return owner.get(); }", "borrow"),
+        ("fn bad() -> i32 { var owner = Arc<i32>::new(1); *owner = 2; return *owner; }", "deref_mut"),
+        ("fn bad(weak: WeakArc<i32>) -> void { let moved = weak; weak.upgrade(); }", "moved"),
         ("fn bad(m: &Mutex<i32>) -> &i32 { return m.with_lock::<&i32>([](p: &mut i32) -> &i32 { return &*p; }); }",
          "borrow"),
         ("fn bad(m: &RwLock<i32>) -> &i32 { return m.with_read::<&i32>([](p: &i32) -> &i32 { return p; }); }",
