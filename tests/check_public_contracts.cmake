@@ -161,3 +161,23 @@ execute_process(COMMAND "${COMPILER}" "${contracts}/invalid.vyx" --interface-roo
 if(status STREQUAL "0" OR NOT err MATCHES "static member is not visible")
     message(FATAL_ERROR "Expected private impl static to remain hidden: ${err}")
 endif()
+
+# Optimized callers can each inline the same template or its closure.
+file(WRITE "${contracts}/memo.vyx" [[module memo;
+pub fn advance<T>(delta:i32)->i32 { static var count = 0; count += delta; return count; }
+pub fn reader<T>(initial:i32)->fn() -> i32 {
+    return [initial]() { static let cached = initial; return cached; };
+}
+pub fn seed()->i32 { return advance::<i32>(19) + reader::<i32>(21)(); }
+]])
+file(WRITE "${contracts}/memo-client.vyx" [[module entry; use memo;
+fn main()->i32 {
+    if (seed() != 40 || advance::<bool>(7) != 7) { return 1; }
+    return advance::<i32>(2) + reader::<i32>(0)();
+}
+]])
+run("${COMPILER}" "${contracts}/memo.vyx" --emit=vyi -o "${apis}/memo.vyi")
+run("${COMPILER}" "${contracts}/memo.vyx" -O2 --emit=obj -o "${contracts}/memo.o")
+run("${COMPILER}" "${contracts}/memo-client.vyx" --interface-root "${apis}" -O2 --emit=obj -o "${contracts}/memo-client.o")
+run("${CLANG}" "${contracts}/memo.o" "${contracts}/memo-client.o" "${RUNTIME}" -o "${contracts}/memo-app${EXE}")
+check_program("${contracts}/memo-app${EXE}")

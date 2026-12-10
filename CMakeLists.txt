@@ -40,15 +40,20 @@ if(NOT VYX_LLI)
 endif()
 configure_file(runtime/config.h.in config.h @ONLY)
 find_program(VYX_AR NAMES llvm-ar llvm-ar-18 ar HINTS "${VYX_LLVM_BIN}" REQUIRED)
-foreach(unit IN ITEMS host native_abi text_io vec_bridge package_host async)
+foreach(unit IN ITEMS host native_abi text_io vec_bridge package_host async statics)
     set(extra_inputs)
+    set(runtime_flags ${repro})
     if(unit STREQUAL "package_host")
         set(extra_inputs runtime/vendor/tomlc99/toml.c runtime/vendor/tomlc99/toml.h)
-    elseif(unit STREQUAL "async")
+    elseif(unit STREQUAL "async" OR unit STREQUAL "statics")
         set(extra_inputs runtime/async.h)
     endif()
+    if((unit STREQUAL "async" OR unit STREQUAL "statics") AND NOT CMAKE_HOST_WIN32)
+        # The initialization guard identifies the owner using thread-local data.
+        list(APPEND runtime_flags -fPIC)
+    endif()
     add_custom_command(OUTPUT "${bin}/${unit}${obj}"
-        COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro} "-I${bin}"
+        COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${runtime_flags} "-I${bin}"
                 -c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.c" -o "${bin}/${unit}${obj}"
         DEPENDS runtime/${unit}.c "${bin}/config.h" ${extra_inputs} VERBATIM)
 endforeach()
@@ -122,7 +127,7 @@ foreach(unit IN ITEMS text heap console)
         COMMAND "${compiler}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.vyx" --emit=obj -o "${bin}/${unit}${obj}"
         DEPENDS "${compiler}" "runtime/${unit}.vyx" VERBATIM)
 endforeach()
-vyx_archive("${VYX_RUNTIME}" ${platform_objects} "${bin}/text${obj}" "${bin}/heap${obj}" "${bin}/console${obj}" "${bin}/text_io${obj}" "${bin}/async${obj}")
+vyx_archive("${VYX_RUNTIME}" ${platform_objects} "${bin}/text${obj}" "${bin}/heap${obj}" "${bin}/console${obj}" "${bin}/text_io${obj}" "${bin}/async${obj}" "${bin}/statics${obj}")
 add_custom_target(Vyxc ALL DEPENDS "${compiler}" "${VYX_RUNTIME}")
 
 add_custom_command(OUTPUT "${stage2}"

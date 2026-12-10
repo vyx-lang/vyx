@@ -354,6 +354,31 @@ reject([[struct Box { n: i32 } impl Box { static var state: String = String::new
 fn f() -> String { return Box::state; }]] "cannot move out of static storage")
 reject([[struct Box<T> { n: T } impl<T> Box<T> where T: Copy { static let n: i32 = 0; }
 fn f() -> i32 { return Box<String>::n; }]] "unknown|static member")
+execute_process(COMMAND "${COMPILER}" "${SOURCE}/local_statics.vyx" --emit=exe -o "${exe}" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${exe}" RESULT_VARIABLE status OUTPUT_VARIABLE stdout)
+if(NOT status STREQUAL "42" OR NOT stdout STREQUAL "AR")
+    message(FATAL_ERROR "local statics returned ${status}, printed '${stdout}', expected 42 and AR")
+endif()
+reject([[fn f(s: String) -> void { static let view = s.as_str(); }]] "static binding requires a static borrow")
+reject([[fn f() -> String { static let text = String::new(); return text; }]] "cannot move out of static storage")
+reject([[fn f() -> void { static let n = 0; n = 1; }]] "assignment requires var")
+reject([[fn f() -> void { static let n = 0; static var n = 1; }]] "duplicate local")
+reject([[fn f() -> i32 { if (true) { static let n = 42; } return n; }]] "unknown value")
+reject([[fn f(reenter: bool) -> i32 {
+    static var text = String::new();
+    if (reenter) { text.push('x'); }
+    let view = text.as_str(); f(true); return str_len(view);
+}]] "call conflicts with borrowed static storage")
+reject([[comptime fn x() -> i32 { static let n = 42; return n; } static_assert(x() == 42);]] "static local requires runtime execution")
+file(WRITE "${work}/recursive-static.vyx" [[
+fn recurse() -> i32 { static let n = recurse(); return n; }
+fn main() -> i32 { return recurse(); }
+]])
+execute_process(COMMAND "${COMPILER}" "${work}/recursive-static.vyx" --emit=exe -o "${exe}" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${exe}" RESULT_VARIABLE status ERROR_VARIABLE diagnostic TIMEOUT 5)
+if(NOT status STREQUAL "1" OR NOT diagnostic MATCHES "recursive initialization of a static local")
+    message(FATAL_ERROR "Expected a recursive static initialization diagnostic, got ${status}: ${diagnostic}")
+endif()
 
 execute_process(COMMAND "${COMPILER}" "${SOURCE}/class_virtual.vyx"
                 OUTPUT_VARIABLE class_ir COMMAND_ERROR_IS_FATAL ANY)

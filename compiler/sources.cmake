@@ -18,6 +18,7 @@ set(vyx_compiler_sources
     traits/derive/derive_values.vyx
     traits/derive/derive_operators.vyx
     declarations/statics.vyx
+    declarations/local_statics.vyx
     frontend/lexer.vyx
     frontend/async.vyx
     frontend/syntax.vyx

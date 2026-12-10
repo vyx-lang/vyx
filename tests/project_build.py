@@ -54,6 +54,7 @@ post-build = ["post.vyx"]
                        '@[repr(C)] struct Answer { left:i32, right:i32 } '
                        'extern "C" { fn native_answer(value:Answer)->Answer; } '
                        'export "C" { fn vyx_plugin_answer(value:i32)->i32 {return id(value)+2;} '
+                       'fn vyx_plugin_next()->i32 {static var n = 40; n += 1; return n;} '
                        'fn vyx_plugin_record(value:Answer)->Answer {return native_answer(value);} }'),
         "export.c": ("#ifdef _WIN32\n__declspec(dllexport)\n#endif\nint exported(void) { return 1; }\n"
                      "typedef struct { int left, right; } Answer;\n"
@@ -83,6 +84,7 @@ post-build = ["post.vyx"]
     run("build", "--target", "plugin", "--artifact-file", "plugin.txt")
     import ctypes
     library = ctypes.CDLL((root / "plugin.txt").read_text().strip())
+    assert (library.vyx_plugin_next(), library.vyx_plugin_next()) == (41, 42)
     assert library.exported() == 1
     library.vyx_plugin_answer.argtypes = [ctypes.c_int32]
     library.vyx_plugin_answer.restype = ctypes.c_int32

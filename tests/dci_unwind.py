@@ -37,18 +37,26 @@ fn inner(n:i32) -> i32 {
 }
 @[dci_export(symbol="probe_enter")] pub fn enter(n:i32) -> i32 {
     let a = Guard {digit:1}; let f: fn(i32)->i32 = inner; return f(n);
+}
+@[dci_export(symbol="probe_retry")] pub fn retry(n:i32) -> i32 {
+    static let value = risky(n);
+    return value;
 }''', encoding="utf8")
         (root/"caller.cpp").write_text('''struct Error { int value; };
 static int trace;
 extern "C" void note(int n) { trace = trace*10+n; }
 extern "C" int risky(int n) { if(n) throw Error{42}; return 9; }
 extern "C" int probe_enter(int);
+extern "C" int probe_retry(int);
 int main() {
     if(probe_enter(0)!=9 || trace!=321) return 1;
     trace=0;
-    try { probe_enter(1); }
-    catch(const Error& e) { return trace==321 ? e.value : 2; }
-    return 3;
+    try { probe_enter(1); return 2; }
+    catch(const Error& e) { if(trace!=321 || e.value!=42) return 3; }
+    try { probe_retry(1); return 4; }
+    catch(const Error& e) { if(e.value!=42) return 5; }
+    if(probe_retry(0)!=9 || probe_retry(1)!=9) return 6;
+    return 42;
 }''', encoding="utf8")
         run(compiler, "probe.vyx", "--emit=obj", "-o", "invalid.o", status=1)
         run(compiler, "probe.vyx", "--dci-unwind", abi, "--emit=obj", "-o", "probe.o")
@@ -59,7 +67,8 @@ int main() {
         assert "shared unwind" in run(compiler, "client.vyx", "--interface", "probe.vyi", status=1).stderr
         run(args.clang, "--driver-mode=g++", "-fexceptions", "probe.o", "caller.cpp",
             compiler.parent/"vyx_runtime.a", "-o", "app.exe")
-        run(root/"app.exe", status=42)
+        p = subprocess.run([root / "app.exe"], cwd=root, capture_output=True, text=True, timeout=10)
+        assert p.returncode == 42, (p.returncode, p.stdout, p.stderr)
 
 
 if __name__ == "__main__":

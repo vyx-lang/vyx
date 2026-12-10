@@ -63,6 +63,8 @@ struct Task {
 static _Thread_local Executor executor;
 static const size_t stack_size = 1024 * 1024;
 
+void *vyx_async_current(void) { return executor.current; }
+
 static void fail(const char *message) {
     fprintf(stderr, "Vyx async: %s\n", message);
     abort();

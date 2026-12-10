@@ -17,6 +17,7 @@ void vyx_async_release(void *handle);
 int32_t vyx_async_ready(void *handle);
 void vyx_async_yield(void);
 void vyx_async_sleep(uint64_t milliseconds);
+void *vyx_async_current(void);
 #ifdef __cplusplus
 }
 #endif

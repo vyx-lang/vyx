@@ -38,8 +38,12 @@ if(NOT status STREQUAL "42")
     message(FATAL_ERROR "Vyx caller of an exported definition returned ${status}, expected 42")
 endif()
 
-foreach(fixture IN ITEMS c_values c_callbacks c_userdata)
-    execute_process(COMMAND "${CLANG}" -O2 -c "${SOURCE}/${fixture}.c" -o "${work}/${fixture}_native.o"
+foreach(fixture IN ITEMS c_values c_callbacks c_userdata local_statics_threads)
+    set(thread_flags)
+    if(fixture STREQUAL "local_statics_threads" AND NOT CMAKE_HOST_WIN32)
+        set(thread_flags -pthread)
+    endif()
+    execute_process(COMMAND "${CLANG}" ${thread_flags} -O2 -c "${SOURCE}/${fixture}.c" -o "${work}/${fixture}_native.o"
         COMMAND_ERROR_IS_FATAL ANY)
     set(vyx_sources "${fixture}")
     if(fixture STREQUAL "c_callbacks")
@@ -62,9 +66,9 @@ foreach(fixture IN ITEMS c_values c_callbacks c_userdata)
             endif()
             list(APPEND objects "${object}")
         endforeach()
-        execute_process(COMMAND "${CLANG}" "${work}/${fixture}_native.o" ${objects} "${RUNTIME}" -o "${work}/${fixture}${EXE}"
+        execute_process(COMMAND "${CLANG}" ${thread_flags} "${work}/${fixture}_native.o" ${objects} "${RUNTIME}" -o "${work}/${fixture}${EXE}"
             COMMAND_ERROR_IS_FATAL ANY)
-        execute_process(COMMAND "${work}/${fixture}${EXE}" RESULT_VARIABLE status)
+        execute_process(COMMAND "${work}/${fixture}${EXE}" RESULT_VARIABLE status TIMEOUT 15)
         if(NOT status STREQUAL "42")
             message(FATAL_ERROR "${fixture} interoperability at -O${level} returned ${status}, expected 42")
         endif()

@@ -6,6 +6,7 @@ use vyxc.buffers;
 // Persistent bindings have one slot per declaration and enclosing type instance.
 // Function-local proxies give each global place an SSA address and a stable loan atom.
 const STATIC_READONLY: i32 = 376;
+const STATIC_PLACE_ITEM: i32 = 8;
 
 fn static_prefix() -> bool {
     if (vx_peek() != NAME) { return false; } if (!equals(field(1), "static")) { return false; }
@@ -45,7 +46,10 @@ fn collect_statics() -> i32 {
         if (depth == 0) { if (static_prefix()) {
             boot_vec_push(statics_state.decls, static_declarator(0));
         } else { let k = vx_take(); if (k == LBRACE) { depth = depth + 1; } } }
-        else { let k = vx_take(); if (k == LBRACE) { depth = depth + 1; } if (k == RBRACE) { depth = depth - 1; } }
+        else {
+            if (static_prefix()) { statics_state.used = 1; statics_state.local_syntax = true; }
+            let k = vx_take(); if (k == LBRACE) { depth = depth + 1; } if (k == RBRACE) { depth = depth - 1; }
+        }
     }
     parser_state.cursor = 0; return 0;
 }
@@ -216,11 +220,14 @@ fn storage_local(name: i32) -> i32 {
     let slot = static_slot(item); let decl = boot_vec_get(item, 1);
     let proxy = pair(symbol, slot); var kind = VAR; if (boot_vec_get(decl, 1) == LET) { kind = STATIC_READONLY; }
     boot_vec_push(proxy, kind); boot_vec_push(proxy, 1); boot_vec_push(proxy, 0); boot_vec_push(proxy, 0);
-    boot_vec_push(proxy, -1); boot_vec_push(proxy, 0); boot_vec_push(rows, proxy); return proxy;
+    boot_vec_push(proxy, -1); boot_vec_push(proxy, 0); boot_vec_push(proxy, item); boot_vec_push(rows, proxy); return proxy;
 }
 fn static_slot(item: i32) -> i32 {
-    let dst = emission_state.allocs; let slot = instruction(dst, boot_vec_get(item, 3), "llvm.mlir.addressof ");
-    function_name(dst, boot_vec_get(item, 0)); append(dst, " : !llvm.ptr\n"); return slot;
+    return static_address(boot_vec_get(item, 0), boot_vec_get(item, 3));
+}
+fn static_address(symbol: i32, ty: i32) -> i32 {
+    let dst = emission_state.allocs; let slot = instruction(dst, ty, "llvm.mlir.addressof ");
+    function_name(dst, symbol); append(dst, " : !llvm.ptr\n"); return slot;
 }
 fn is_static_row(row: i32) -> bool {
     if (statics_state.used == 0) { return false; } return boot_vec_get(row, DEPTH) == 0;
@@ -243,6 +250,7 @@ fn static_job_name(item: i32, release: bool) -> i32 {
 // Concrete associated storage has a single producing module. Generic storage
 // and its initialization guard coalesce across independently built consumers.
 fn static_storage_linkage(item: i32) -> i32 {
+    if (local_static_item(item)) { return boot_vec_get(item, 5); }
     let owner = boot_vec_get(item, 2); if (owner == 0) { return 0; }
     let pos = boot_vec_get(boot_vec_get(item, 1), 6);
     let unit = modules_state.units.at(pos); if (unit == 0 || boot_vec_get(unit, 0) == 0) { return 0; }
@@ -265,9 +273,37 @@ fn declare_static_comdat(out: i32, name: i32) -> void {
     append(out, "  llvm.comdat @__vyx_group_"); boot_vec_append(out, name);
     append(out, " { llvm.comdat_selector "); function_name(out, name); append(out, " any }\n");
 }
+fn emit_static_global(out: i32, symbol: i32, ty: i32, linkage: i32) -> void {
+    if (linkage == 3 && rt_windows() != 0) { declare_static_comdat(out, symbol); }
+    append(out, "  llvm.mlir.global ");
+    if (linkage == 0) { append(out, "internal "); } elif (linkage == 3) { append(out, "linkonce_odr "); }
+    function_name(out, symbol); append(out, "()");
+    if (linkage == 3 && rt_windows() != 0) { static_comdat_ref(out, symbol); }
+    append(out, " : "); type_text(out, ty); append(out, " {\n    %zero = llvm.mlir.zero : "); type_text(out, ty);
+    append(out, "\n    llvm.return %zero : "); type_text(out, ty); append(out, "\n  }\n");
+}
+fn static_registrar() -> i32 {
+    let params = boot_vec_new(); boot_vec_push(params, pair(0, RAWPTR));
+    return abi_function(text_bytes("rt_register_finalizer"), params);
+}
+fn register_static_finalizer(out: i32, item: i32) -> i32 {
+    if (!has_drop(boot_vec_get(item, 3))) { return 0; }
+    let target = instruction(out, RAWPTR, "func.constant ");
+    function_name(out, static_job_name(item, true)); append(out, " : () -> ()\n");
+    let callback = instruction(out, RAWPTR, "builtin.unrealized_conversion_cast ");
+    operand(out, target); append(out, " : () -> () to !llvm.ptr\n");
+    append(out, "    func.call "); function_name(out, static_registrar());
+    append(out, "("); operand(out, callback); return append(out, ") : (!llvm.ptr) -> ()\n");
+}
 fn emit_static_job(item: i32, release: bool) -> i32 {
     let decl = boot_vec_get(item, 1); let owner = boot_vec_get(item, 2); let ty = boot_vec_get(item, 3);
     let linkage = static_storage_linkage(item);
+    if (local_static_item(item) && !release) {
+        let out = emission_state.globals; let symbol = boot_vec_get(item, 0);
+        emit_static_global(out, symbol, ty, linkage);
+        emit_static_global(out, local_static_guard_name(symbol), USIZE, linkage);
+        return 0;
+    }
     if (linkage == 2) {
         if (!release) {
             let out = emission_state.globals; append(out, "  llvm.mlir.global external "); function_name(out, boot_vec_get(item, 0));
@@ -279,24 +315,19 @@ fn emit_static_job(item: i32, release: bool) -> i32 {
     parser_state.cursor = boot_vec_get(decl, 3); parser_state.statement_pos = parser_state.cursor;
     vx_function_start(static_job_name(item, release)); ownership_state.parsed_lifetime = 0; vx_signature(VOID, 0);
     static_type_context(decl, owner);
-    let slot = static_slot(item); statics_state.owner_init = boot_vec_get(item, 4);
+    let slot = static_slot(item);
+    if (!local_static_item(item)) { statics_state.owner_init = boot_vec_get(item, 4); }
     if (release) { destroy_place(slot); }
     else {
         let out = emission_state.globals;
         if (linkage == 3) {
             let guard = static_guard_name(item);
-            if (rt_windows() != 0) { declare_static_comdat(out, guard); declare_static_comdat(out, boot_vec_get(item, 0)); }
+            if (rt_windows() != 0) { declare_static_comdat(out, guard); }
             append(out, "  llvm.mlir.global linkonce_odr "); function_name(out, guard); append(out, "(false)");
             if (rt_windows() != 0) { static_comdat_ref(out, guard); }
             append(out, " : i1\n");
         }
-        append(out, "  llvm.mlir.global ");
-        if (linkage == 0) { append(out, "internal "); } elif (linkage == 3) { append(out, "linkonce_odr "); }
-        function_name(out, boot_vec_get(item, 0));
-        append(out, "()");
-        if (linkage == 3 && rt_windows() != 0) { static_comdat_ref(out, boot_vec_get(item, 0)); }
-        append(out, " : "); type_text(out, ty); append(out, " {\n    %zero = llvm.mlir.zero : "); type_text(out, ty);
-        append(out, "\n    llvm.return %zero : "); type_text(out, ty); append(out, "\n  }\n");
+        emit_static_global(out, boot_vec_get(item, 0), ty, linkage);
         let value = expression_with_type(1, ty); check_type(ty, value_type(value)); vx_need(SEMI);
         if (origin(value) != 0) { return fail("static binding requires a static borrow"); }
         store_slot(slot, value);
@@ -306,13 +337,27 @@ fn emit_static_job(item: i32, release: bool) -> i32 {
 fn static_lifecycle() -> i32 {
     let items = statics_state.instances; let count = boot_vec_len(items); if (count == 0) { return 0; }
     let out = emission_state.module_ir;
-    let params = boot_vec_new(); boot_vec_push(params, pair(0, RAWPTR));
-    let registrar = abi_function(text_bytes("rt_register_finalizer"), params);
+    let registrar = static_registrar();
     append(out, "  func.func private "); function_name(out, registrar); append(out, "(!llvm.ptr)\n");
-    append(out, "  llvm.mlir.global_ctors {ctors = [@__vyx_statics_init], priorities = [65535 : i32]}\n");
-    append(out, "  llvm.func internal @__vyx_statics_init() {\n"); var i = 0;
+    var i = 0; var eager = false; var lazy = false;
     while (i < count) {
-        let item = boot_vec_get(items, i); let linkage = static_storage_linkage(item);
+        let item = boot_vec_get(items, i);
+        if (local_static_item(item)) { lazy = true; }
+        elif (static_storage_linkage(item) != 2) { eager = true; }
+        i = i + 1;
+    }
+    if (lazy) {
+        append(out, "  func.func private @__vyx_static_enter(!llvm.ptr) -> i32\n");
+        append(out, "  func.func private @__vyx_static_commit(!llvm.ptr)\n");
+        append(out, "  func.func private @__vyx_static_abort(!llvm.ptr)\n");
+    }
+    if (!eager) { return 0; }
+    append(out, "  llvm.mlir.global_ctors {ctors = [@__vyx_statics_init], priorities = [65535 : i32]}\n");
+    append(out, "  llvm.func internal @__vyx_statics_init() {\n"); i = 0;
+    while (i < count) {
+        let item = boot_vec_get(items, i);
+        if (local_static_item(item)) { i = i + 1; continue; }
+        let linkage = static_storage_linkage(item);
         if (linkage == 2) { i = i + 1; continue; }
         if (linkage == 3) {
             append(out, "    %guard"); number(out, i); append(out, " = llvm.mlir.addressof "); function_name(out, static_guard_name(item));
@@ -352,7 +397,7 @@ fn require_effect(summary: i32, item: i32, access: i32) -> bool {
 }
 fn static_access(row: i32, write: i32) -> i32 {
     if (!is_static_row(row)) { return 0; }
-    let item = find(statics_state.instances, boot_vec_get(row, 0));
+    let item = boot_vec_get(row, STATIC_PLACE_ITEM);
     require_effect(effect_summary(declarations_state.fn_name), item, write);
     return 0;
 }
@@ -360,7 +405,7 @@ fn defer_static_check(callee: i32, source: i32, exclusive: i32) -> i32 {
     if (source == 0) { return 0; } var i = 0;
     while (i < boot_vec_len(source)) {
         let atom = loan_root(boot_vec_get(source, i)); if (atom > 0) { if (boot_vec_len(atom) > DEPTH) { if (is_static_row(atom)) {
-            let item = find(statics_state.instances, boot_vec_get(atom, 0));
+            let item = boot_vec_get(atom, STATIC_PLACE_ITEM);
             let check = pair(callee, item); boot_vec_push(check, exclusive); boot_vec_push(check, parser_state.statement_pos);
             boot_vec_push(statics_state.checks, check);
         } } } i = i + 1;
@@ -428,7 +473,7 @@ fn check_static_calls() -> i32 {
         let effects = boot_vec_get(effect_summary(callee), 1); var j = 0;
         while (j < boot_vec_len(effects)) { let effect = boot_vec_get(effects, j); let touched = boot_vec_get(effect, 0);
             if (item == 0) { if (touched == 0) { return fail("initializer may access uninitialized static"); }
-                if (boot_vec_get(touched, 4) >= boot_vec_get(check, 2)) { return fail("initializer accesses uninitialized static"); }
+                if (!local_static_item(touched) && boot_vec_get(touched, 4) >= boot_vec_get(check, 2)) { return fail("initializer accesses uninitialized static"); }
             } else {
                 var matches = touched == 0; if (touched == item) { matches = true; }
                 if (matches) { if (boot_vec_get(effect, 1) + boot_vec_get(check, 2) > 0) { return fail("call conflicts with borrowed static storage"); } }
