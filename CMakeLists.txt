@@ -40,10 +40,12 @@ if(NOT VYX_LLI)
 endif()
 configure_file(runtime/config.h.in config.h @ONLY)
 find_program(VYX_AR NAMES llvm-ar llvm-ar-18 ar HINTS "${VYX_LLVM_BIN}" REQUIRED)
-foreach(unit IN ITEMS host native_abi text_io vec_bridge package_host)
+foreach(unit IN ITEMS host native_abi text_io vec_bridge package_host async)
     set(extra_inputs)
     if(unit STREQUAL "package_host")
         set(extra_inputs runtime/vendor/tomlc99/toml.c runtime/vendor/tomlc99/toml.h)
+    elseif(unit STREQUAL "async")
+        set(extra_inputs runtime/async.h)
     endif()
     add_custom_command(OUTPUT "${bin}/${unit}${obj}"
         COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro} "-I${bin}"
@@ -120,7 +122,7 @@ foreach(unit IN ITEMS text heap console)
         COMMAND "${compiler}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.vyx" --emit=obj -o "${bin}/${unit}${obj}"
         DEPENDS "${compiler}" "runtime/${unit}.vyx" VERBATIM)
 endforeach()
-vyx_archive("${VYX_RUNTIME}" ${platform_objects} "${bin}/text${obj}" "${bin}/heap${obj}" "${bin}/console${obj}" "${bin}/text_io${obj}")
+vyx_archive("${VYX_RUNTIME}" ${platform_objects} "${bin}/text${obj}" "${bin}/heap${obj}" "${bin}/console${obj}" "${bin}/text_io${obj}" "${bin}/async${obj}")
 add_custom_target(Vyxc ALL DEPENDS "${compiler}" "${VYX_RUNTIME}")
 
 add_custom_command(OUTPUT "${stage2}"
@@ -171,6 +173,10 @@ if(TARGET vyx_parallel_test)
     add_dependencies(bootstrap vyx_parallel_test)
 endif()
 if(BUILD_TESTING)
+    add_test(NAME runtime.async COMMAND "${CMAKE_COMMAND}" "-DCLANG=${VYX_CLANG}"
+        "-DRUNTIME=${VYX_RUNTIME}" "-DOUTPUT=${bin}/async-runtime-test${exe}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_async_runtime.cmake")
+    set_tests_properties(runtime.async PROPERTIES FIXTURES_REQUIRED bootstrapped)
     add_executable(vyx_memory_gate_test tests/memory_gate.cpp)
     target_compile_features(vyx_memory_gate_test PRIVATE cxx_std_17)
     add_test(NAME build.memory_gate COMMAND vyx_memory_gate_test)

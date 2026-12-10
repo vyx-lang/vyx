@@ -1,0 +1,142 @@
+module vyxc.core;
+use vyxc.buffers;
+
+static var has_async_declaration: bool = false;
+static var async_source_maps: i32 = 0;
+
+// The native task switches stacks at suspension points. Its entry function
+// owns a tuple of arguments, so ordinary move and cleanup rules also apply
+// when an argument is consumed after suspension.
+struct AsyncSource { lines: i32, output: i32, spans: i32 }
+
+impl AsyncSource {
+    fn original(&self, first: i32, end: i32) -> void {
+        if (first == end) { return; }
+        let offset = boot_vec_len(self.output);
+        boot_vec_push(self.spans, offset); boot_vec_push(self.spans, offset + end - first);
+        boot_vec_push(self.spans, first);
+        boot_vec_append_range(self.output, parser_state.source, first, end);
+    }
+    fn copy(&self, dst: i32, first: i32, end: i32) -> void {
+        let begin = platform_byte(self.lines, first); let past = platform_byte(self.lines, end);
+        if (dst == self.output) { self.original(begin, past); }
+        else { boot_vec_append_range(dst, parser_state.source, begin, past); }
+    }
+
+    fn parameter_end(&self) -> i32 {
+        var parens = 0; var angles = 0; var brackets = 0;
+        while (true) {
+            let k = vx_peek();
+            if (parens == 0 && angles == 0 && brackets == 0) {
+                if (k == RPAREN || k == COMMA || k == ASSIGN) { return parser_state.cursor; }
+            }
+            if (k == LPAREN) { parens = parens + 1; }
+            if (k == RPAREN) { parens = parens - 1; }
+            if (k == LT) { angles = angles + 1; }
+            if (k == GT) { angles = angles - 1; }
+            if (k == LBRACKET) { brackets = brackets + 1; }
+            if (k == RBRACKET) { brackets = brackets - 1; }
+            vx_take();
+        }
+        return parser_state.cursor;
+    }
+
+    fn declaration(&self) -> void {
+        let start = parser_state.cursor; vx_need(FN); vx_read_name();
+        while (vx_peek() != LPAREN) { vx_take(); }
+        vx_take();
+        let names = boot_vec_new(); let types = boot_vec_new();
+        while (vx_peek() != RPAREN) {
+            if (vx_peek() == AMP) { fail("async methods require an owned self receiver"); }
+            let name = vx_read_name(); boot_vec_append(names, name); append(names, ",");
+            if (equals(name, "self") && vx_peek() != COLON) { append(types, "Self"); }
+            else {
+                vx_need(COLON); let first = parser_state.cursor; let end = self.parameter_end();
+                self.copy(types, first, end);
+            }
+            append(types, ",");
+            if (vx_accept(ASSIGN) != 0) { self.parameter_end(); }
+            if (vx_accept(COMMA) == 0) { break; }
+        }
+        vx_need(RPAREN); vx_need(ARROW);
+        let result = parser_state.cursor;
+        while (vx_peek() != LBRACE && vx_peek() != SEMI && !match_word("where")) { vx_take(); }
+        let end = parser_state.cursor; let unit = boot_vec_get(parser_state.tokens, result) == VOID;
+        while (vx_peek() != LBRACE && vx_peek() != SEMI) { vx_take(); }
+        let body_start = parser_state.cursor; let out = self.output;
+        self.copy(out, start, result); append(out, "std.tasks.Task<");
+        if (unit) { append(out, "()"); } else { self.copy(out, result, end); }
+        append(out, "> "); self.copy(out, end, body_start);
+        if (vx_accept(SEMI) != 0) { append(out, ";"); return; }
+        skip_body(); let body_end = parser_state.cursor;
+        append(out, "{ return std.tasks.");
+        if (unit) { append(out, "spawn_void_with"); } else { append(out, "spawn_with"); }
+        append(out, "(new(std.tasks.taskInput(("); boot_vec_append(out, names); append(out, "))), new([](");
+        // Keep the temporary binding invisible even when the body uses a global
+        // or a local with the same spelling.
+        let input = boot_vec_new(); append(input, "__vyx_async_args");
+        while (true) {
+            var p = start; var found = false;
+            while (p < body_end) {
+                if (boot_vec_get(parser_state.tokens, p) == NAME) {
+                    if (boot_vec_equal(boot_vec_get(parser_state.tokens, p + 1), input) != 0) { found = true; }
+                }
+                p = p + 4;
+            }
+            if (!found) { break; } append(input, "_");
+        }
+        boot_vec_append(out, input); append(out, ": ("); boot_vec_append(out, types); append(out, ")) -> ");
+        self.copy(out, result, end); append(out, "{ ");
+        if (boot_vec_len(names) != 0) {
+            append(out, "let ("); boot_vec_append(out, names); append(out, ") = "); boot_vec_append(out, input); append(out, "; ");
+        }
+        self.copy(out, body_start, body_end - 4); append(out, "} })); }");
+    }
+}
+
+fn lower_async_declarations() -> void {
+    let source = parser_state.source; let lines = platform_line_offsets(source);
+    let rewrite = AsyncSource { lines: lines, output: boot_vec_new(), spans: boot_vec_new() };
+    let tokens = parser_state.tokens; var copied = 0; var p = 0;
+    while (p + 4 < boot_vec_len(tokens)) {
+        if (boot_vec_get(tokens, p + 4) == FN && annotation_word(tokens, p, "async")) {
+            rewrite.original(copied, platform_byte(lines, p));
+            parser_state.cursor = p + 4; rewrite.declaration();
+            p = parser_state.cursor; copied = platform_byte(lines, p - 4) + 1;
+        } else { p = p + 4; }
+    }
+    rewrite.original(copied, boot_vec_len(source));
+    if (async_source_maps == 0) { async_source_maps = boot_vec_new(); }
+    let map = find(async_source_maps, parser_state.path);
+    let entry = pair(rewrite.output, platform_line_offsets(rewrite.output));
+    boot_vec_push(entry, lines); boot_vec_push(entry, rewrite.spans);
+    if (map == 0) { boot_vec_push(async_source_maps, pair(parser_state.path, entry)); }
+    else { boot_vec_set(map, 1, entry); }
+    parser_state.source = rewrite.output; parser_state.position = 0; parser_state.tokens = boot_vec_new();
+    parser_state.cursor = 0; tokenize();
+}
+
+// Interface publication needs locations in the lowered text. Diagnostics use
+// original locations for copied tokens and the preceding source boundary for
+// the instructions generated around the body.
+fn async_diagnostic_position(path: i32, line: i32, column: i32) -> i32 {
+    if (async_source_maps == 0 || path == 0 || line < 1 || column < 1) { return 0; }
+    let row = find(async_source_maps, path); if (row == 0) { return 0; }
+    let entry = boot_vec_get(row, 1);
+    if (parser_state.tokens != modules_state.combined_tokens && parser_state.source != boot_vec_get(entry, 0)) { return 0; }
+    let generated = boot_vec_get(entry, 1); if (line > boot_vec_len(generated)) { return 0; }
+    let offset = boot_vec_get(generated, line - 1) + column - 1;
+    let spans = boot_vec_get(entry, 3); var source = 0; var i = 0;
+    while (i < boot_vec_len(spans)) {
+        let first = boot_vec_get(spans, i); if (offset < first) { break; }
+        let end = boot_vec_get(spans, i + 1); source = boot_vec_get(spans, i + 2);
+        if (offset < end) { source = source + offset - first; break; }
+        source = source + end - first; i = i + 3;
+    }
+    let original = boot_vec_get(entry, 2); var lo = 0; var hi = boot_vec_len(original);
+    while (lo + 1 < hi) {
+        let mid = lo + (hi - lo) / 2;
+        if (boot_vec_get(original, mid) <= source) { lo = mid; } else { hi = mid; }
+    }
+    return pair(lo + 1, source - boot_vec_get(original, lo) + 1);
+}

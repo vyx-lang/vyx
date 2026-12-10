@@ -1,0 +1,23 @@
+#ifndef VYX_ASYNC_H
+#define VYX_ASYNC_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Task handles, contexts, and all operations belong to the spawning thread.
+ * A context must remain valid through completion. release consumes the handle. */
+void *vyx_async_event(void);
+void vyx_async_signal(void *handle);
+void *vyx_async_spawn(void (*entry)(void *), void *context);
+void vyx_async_wait(void *handle);
+void vyx_async_release(void *handle);
+int32_t vyx_async_ready(void *handle);
+void vyx_async_yield(void);
+void vyx_async_sleep(uint64_t milliseconds);
+#ifdef __cplusplus
+}
+#endif
+#endif
