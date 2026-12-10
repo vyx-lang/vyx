@@ -1,0 +1,450 @@
+module vyxc.mlir.sdk;
+
+// Descriptor tags shared with compiler/codegen/mlir_sdk.vyx.
+const TYPE_ARRAY: i32 = 1;
+const TYPE_STRUCT: i32 = 2;
+const TYPE_PACKED: i32 = 3;
+const TYPE_VECTOR: i32 = 4;
+const TYPE_FUNCTION: i32 = 5;
+const TYPE_LLVM_FUNCTION: i32 = 6;
+const TYPE_LLVM_VARARG: i32 = 7;
+
+const ATTR_SYMBOL: i32 = 1;
+const ATTR_STRING: i32 = 2;
+const ATTR_I64: i32 = 3;
+const ATTR_INT: i32 = 4;
+const ATTR_FLOAT: i32 = 5;
+const ATTR_TYPE: i32 = 6;
+const ATTR_I32_ARRAY: i32 = 7;
+const ATTR_I64_ARRAY: i32 = 8;
+const ATTR_UNIT: i32 = 9;
+const ATTR_BOOL: i32 = 10;
+const ATTR_ENUM: i32 = 11;
+const ATTR_SYMBOLS: i32 = 12;
+const ATTR_I32_LIST: i32 = 13;
+const ATTR_NESTED_SYMBOL: i32 = 14;
+const ATTR_DICT_ARRAY: i32 = 15;
+
+const OP_WIDTH: usize = 7;
+const BLOCK_WIDTH: usize = 3;
+
+struct HandleTable { items: *MlirHandle, capacity: usize }
+struct Builder {
+    input: *MlirInput,
+    context: MlirHandle,
+    location: MlirHandle,
+    types: HandleTable,
+    valid: bool,
+}
+struct BuildFrame { builder: *Builder, values: HandleTable }
+
+fn empty_table() -> HandleTable { return HandleTable { items: null, capacity: 0 }; }
+
+fn builder_view<T>(pointer: &mut *T) -> &mut T {
+    let address = *pointer;
+    return ptr_borrow_mut(address, pointer);
+}
+
+fn set_build_failed(builder: *Builder) -> void {
+    var pointer = builder;
+    let view = builder_view(&mut pointer);
+    view.valid = false;
+}
+
+fn cached(table: HandleTable, index: usize) -> MlirHandle {
+    if (index >= table.capacity) { return nil_handle(); }
+    return ptr_read(ptr_offset(table.items, index));
+}
+
+fn table_slot(table: *HandleTable, index: usize) -> *MlirHandle {
+    var pointer = table;
+    let view = builder_view(&mut pointer);
+    let old = view.capacity;
+    if (index >= old) {
+        let width = sizeof::<MlirHandle>();
+        let doubled = old * 2;
+        let capacity = if (index >= doubled) { index + 1 } else { doubled };
+        let memory = checked_memory(view.items as rawptr, capacity, width) as *MlirHandle;
+        memset(ptr_offset(memory, old) as rawptr, 0, (capacity - old) * width);
+        view.items = memory;
+        view.capacity = capacity;
+    }
+    return ptr_offset(view.items, index);
+}
+
+fn words(builder: *Builder, handle: i32) -> MlirWords {
+    if (handle == 0) { return MlirWords { items: null, count: 0 }; }
+    let read = (*(*builder).input).read;
+    return read(handle);
+}
+
+fn word(data: *i32, index: usize) -> i32 { return ptr_read(ptr_offset(data, index)); }
+
+fn scratch_handles() -> [usize; 16] { return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; }
+
+struct Spelling { bytes: TemporaryMemory, text: MlirText }
+
+fn spelling(builder: *Builder, handle: i32, stack: rawptr, capacity: usize) -> Spelling {
+    let source = words(builder, handle);
+    let bytes = temporary_memory(stack, capacity, source.count + 1, 1);
+    let data = bytes.address as *u8;
+    var index = 0usize;
+    while (index < source.count) {
+        ptr_write(ptr_offset(data, index), word(source.items, index) as u8);
+        index = index + 1;
+    }
+    ptr_write(ptr_offset(data, source.count), 0u8);
+    return Spelling { bytes: bytes, text: MlirText { data: data, size: source.count } };
+}
+
+fn type_slot(builder: *Builder, index: usize) -> *MlirHandle {
+    var pointer = builder;
+    let view = builder_view(&mut pointer);
+    return table_slot(ptr_from_ref(&mut view.types), index);
+}
+
+fn compound_type(builder: *Builder, record: *i32) -> MlirHandle {
+    let kind = word(record, 0);
+    let element = word(record, 1);
+    let payload = word(record, 2);
+    let context = (*builder).context;
+    if (kind == TYPE_ARRAY) { return mlirLLVMArrayTypeGet(physical_type(builder, element), payload as u32); }
+    if (kind == TYPE_VECTOR) {
+        let dimension = payload as i64;
+        return mlirVectorTypeGet(1, ptr_from_ref(&dimension), physical_type(builder, element));
+    }
+    let fields = words(builder, element);
+    var stack = scratch_handles();
+    let scratch = temporary_memory(ptr_from_ref(&mut stack) as rawptr, 16, fields.count, sizeof::<MlirHandle>());
+    let items = scratch.address as *MlirHandle;
+    var index = 0usize;
+    while (index < fields.count) {
+        ptr_write(ptr_offset(items, index), physical_type(builder, word(fields.items, index)));
+        index = index + 1;
+    }
+    if (kind == TYPE_STRUCT || kind == TYPE_PACKED) {
+        return mlirLLVMStructTypeLiteralGet(context, fields.count as isize, items, kind == TYPE_PACKED);
+    }
+    if (kind == TYPE_FUNCTION) {
+        if (payload == 0) { return mlirFunctionTypeGet(context, fields.count as isize, items, 0, null); }
+        let output = physical_type(builder, payload);
+        return mlirFunctionTypeGet(context, fields.count as isize, items, 1, ptr_from_ref(&output));
+    }
+    if (kind == TYPE_LLVM_FUNCTION || kind == TYPE_LLVM_VARARG) {
+        return mlirLLVMFunctionTypeGet(physical_type(builder, payload), fields.count as isize, items, kind == TYPE_LLVM_VARARG);
+    }
+    rt_panic("vyxc: invalid MLIR physical type descriptor");
+    return nil_handle();
+}
+
+fn physical_type(builder: *Builder, handle: i32) -> MlirHandle {
+    let context = (*builder).context;
+    if (handle == 0) { return mlirLLVMVoidTypeGet(context); }
+    if (handle == -100) { return mlirLLVMPointerTypeGet(context, 0); }
+    if (handle == -101) { return mlirLLVMPointerTypeGet(context, 1); }
+    if (handle == -102) { return mlirIndexTypeGet(context); }
+    if (handle == -103) { return mlirF32TypeGet(context); }
+    if (handle == -104) { return mlirF64TypeGet(context); }
+    if (handle < 0) { return mlirIntegerTypeGet(context, (-handle) as u32); }
+    let index = handle as usize;
+    let existing = cached((*builder).types, index);
+    if (!is_nil(existing)) { return existing; }
+    let physical = compound_type(builder, words(builder, handle).items);
+    // Recursive type construction can move the backing table.
+    ptr_write(type_slot(builder, index), physical);
+    return physical;
+}
+
+fn text_attribute(builder: *Builder, kind: i32, handle: i32) -> MlirHandle {
+    var stack = scratch_handles();
+    let text = spelling(builder, handle, ptr_from_ref(&mut stack) as rawptr, sizeof::<[usize; 16]>());
+    let context = (*builder).context;
+    if (kind == ATTR_SYMBOL) { return mlirFlatSymbolRefAttrGet(context, text.text); }
+    if (kind == ATTR_STRING) { return mlirStringAttrGet(context, text.text); }
+    return mlirAttributeParseGet(context, text.text);
+}
+
+fn wide_bits(row: *i32) -> u64 {
+    let low = word(row, 1) as u32;
+    let high = word(row, 2) as u32;
+    return (low as u64) | ((high as u64) << 32);
+}
+
+fn float_attribute(context: MlirHandle, row: *i32) -> MlirHandle {
+    // Hexadecimal syntax preserves signaling and quiet NaN payload bits.
+    let single = word(row, 0) == -103;
+    let digits = if (single) { 8usize } else { 16usize };
+    let bits = wide_bits(row);
+    var scratch = scratch_handles();
+    let bytes = (ptr_from_ref(&mut scratch) as rawptr) as *u8;
+    ptr_write(bytes, 48u8);
+    ptr_write(ptr_offset(bytes, 1), 120u8);
+    var index = 0usize;
+    while (index < digits) {
+        let shift = ((digits - 1 - index) * 4) as u64;
+        let digit = ((bits >> shift) & 15) as u8;
+        let code = if (digit < 10) { 48u8 + digit } else { 55u8 + digit };
+        ptr_write(ptr_offset(bytes, index + 2), code);
+        index = index + 1;
+    }
+    let suffix = ptr_offset(bytes, digits + 2);
+    literal_text(if (single) { " : f32" } else { " : f64" }, suffix);
+    return mlirAttributeParseGet(context, MlirText { data: bytes, size: digits + 8 });
+}
+
+fn integer_array_attribute(builder: *Builder, value: i32) -> MlirHandle {
+    let list = words(builder, value);
+    var stack = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+    let memory = temporary_memory(ptr_from_ref(&mut stack) as rawptr, 8, list.count, sizeof::<i64>());
+    let values = memory.address as *i64;
+    var index = 0usize;
+    while (index < list.count) {
+        ptr_write(ptr_offset(values, index), word(list.items, index) as i64);
+        index = index + 1;
+    }
+    return mlirDenseI64ArrayGet((*builder).context, list.count as isize, values);
+}
+
+fn attribute_array(builder: *Builder, kind: i32, value: i32) -> MlirHandle {
+    let list = words(builder, value);
+    var stack = scratch_handles();
+    let storage = temporary_memory(ptr_from_ref(&mut stack) as rawptr, 16, list.count, sizeof::<MlirHandle>());
+    let items = storage.address as *MlirHandle;
+    let context = (*builder).context;
+    let integer = mlirIntegerTypeGet(context, 32);
+    var index = 0usize;
+    while (index < list.count) {
+        let entry = word(list.items, index);
+        let attribute = if (kind == ATTR_SYMBOLS) { text_attribute(builder, ATTR_SYMBOL, entry) }
+            elif (kind == ATTR_I32_LIST) { mlirIntegerAttrGet(integer, entry as i64) }
+            else { dictionary_attribute(builder, words(builder, entry)) };
+        ptr_write(ptr_offset(items, index), attribute);
+        index = index + 1;
+    }
+    return mlirArrayAttrGet(context, list.count as isize, items);
+}
+
+fn named_attribute(builder: *Builder, row: *i32, value: MlirHandle) -> MlirNamedAttribute {
+    var stack = scratch_handles();
+    let key = spelling(builder, word(row, 1), ptr_from_ref(&mut stack) as rawptr, sizeof::<[usize; 16]>());
+    return mlirNamedAttributeGet(mlirIdentifierGet((*builder).context, key.text), value);
+}
+
+fn dictionary_attribute(builder: *Builder, entries: MlirWords) -> MlirHandle {
+    var stack = scratch_handles();
+    let storage = temporary_memory(ptr_from_ref(&mut stack) as rawptr, 8, entries.count, sizeof::<MlirNamedAttribute>());
+    let items = storage.address as *MlirNamedAttribute;
+    var index = 0usize;
+    while (index < entries.count) {
+        let row = words(builder, word(entries.items, index)).items;
+        let value = make_attribute(builder, row);
+        if (is_nil(value)) { return nil_handle(); }
+        ptr_write(ptr_offset(items, index), named_attribute(builder, row, value));
+        index = index + 1;
+    }
+    return mlirDictionaryAttrGet((*builder).context, entries.count as isize, items);
+}
+
+fn make_attribute(builder: *Builder, row: *i32) -> MlirHandle {
+    let context = (*builder).context;
+    let kind = word(row, 0);
+    let value = word(row, 2);
+    if (kind == ATTR_SYMBOL || kind == ATTR_STRING || kind == ATTR_ENUM) { return text_attribute(builder, kind, value); }
+    if (kind == ATTR_INT) {
+        let data = words(builder, value).items;
+        return mlirIntegerAttrGet(physical_type(builder, word(data, 0)), wide_bits(data) as i64);
+    }
+    if (kind == ATTR_I32_ARRAY) {
+        let list = words(builder, value);
+        return mlirDenseI32ArrayGet(context, list.count as isize, list.items);
+    }
+    if (kind == ATTR_NESTED_SYMBOL) {
+        let symbols = words(builder, value).items;
+        var scratch = scratch_handles();
+        let root = spelling(builder, word(symbols, 0), ptr_from_ref(&mut scratch) as rawptr, sizeof::<[usize; 16]>());
+        let leaf = text_attribute(builder, ATTR_SYMBOL, word(symbols, 1));
+        return mlirSymbolRefAttrGet(context, root.text, 1, ptr_from_ref(&leaf));
+    }
+    if (kind == ATTR_BOOL) { return mlirBoolAttrGet(context, (value != 0) as i32); }
+    if (kind == ATTR_SYMBOLS || kind == ATTR_I32_LIST || kind == ATTR_DICT_ARRAY) {
+        return attribute_array(builder, kind, value);
+    }
+    return match kind {
+        case ATTR_FLOAT => float_attribute(context, words(builder, value).items),
+        case ATTR_I64 => mlirIntegerAttrGet(mlirIntegerTypeGet(context, 64), value as i64),
+        case ATTR_TYPE => mlirTypeAttrGet(physical_type(builder, value)),
+        case ATTR_UNIT => mlirUnitAttrGet(context),
+        case ATTR_I64_ARRAY => integer_array_attribute(builder, value),
+        default => nil_handle(),
+    };
+}
+
+fn bind_value(frame: *BuildFrame, id: i32, value: MlirHandle) -> void {
+    var pointer = frame;
+    let view = builder_view(&mut pointer);
+    let binding = table_slot(ptr_from_ref(&mut view.values), id as usize);
+    ptr_write(binding, value);
+}
+
+fn build_block(frame: *BuildFrame, handle: i32) -> MlirHandle {
+    let builder = (*frame).builder;
+    let args = words(builder, handle);
+    let count = args.count / 2;
+    var type_scratch = scratch_handles();
+    var location_scratch = scratch_handles();
+    let types = temporary_memory(ptr_from_ref(&mut type_scratch) as rawptr, 16, count, sizeof::<MlirHandle>());
+    let locations = temporary_memory(ptr_from_ref(&mut location_scratch) as rawptr, 16, count, sizeof::<MlirHandle>());
+    let type_items = types.address as *MlirHandle;
+    let location_items = locations.address as *MlirHandle;
+    let location = (*builder).location;
+    var index = 0usize;
+    while (index < count) {
+        ptr_write(ptr_offset(type_items, index), physical_type(builder, word(args.items, index * 2 + 1)));
+        ptr_write(ptr_offset(location_items, index), location);
+        index = index + 1;
+    }
+    let block = mlirBlockCreate(count as isize, type_items, location_items);
+    index = 0;
+    while (index < count) {
+        bind_value(frame, word(args.items, index * 2), mlirBlockGetArgument(block, index as isize));
+        index = index + 1;
+    }
+    return block;
+}
+
+fn build_region(frame: *BuildFrame, handle: i32) -> MlirHandle {
+    let builder = (*frame).builder;
+    let blocks = words(builder, handle);
+    let region_handle = mlirRegionCreate();
+    if (blocks.count == 0) { return region_handle; }
+    let width = sizeof::<MlirHandle>();
+    var slots = 1usize;
+    var index = 0usize;
+    while (index < blocks.count) {
+        let end = (word(blocks.items, index) + 2) as usize;
+        if (end > slots) { slots = end; }
+        index = index + BLOCK_WIDTH;
+    }
+    let reserve = TemporaryMemory { address: checked_memory(null, slots, width), heap: true };
+    memset(reserve.address, 0, slots * width);
+    let labels = HandleTable { items: reserve.address as *MlirHandle, capacity: slots };
+    index = 0;
+    // Resolve successor block IDs before emitting operation bodies.
+    while (index < blocks.count) {
+        let block = build_block(frame, word(blocks.items, index + 1));
+        mlirRegionAppendOwnedBlock(region_handle, block);
+        ptr_write(ptr_offset(labels.items, (word(blocks.items, index) + 1) as usize), block);
+        index = index + BLOCK_WIDTH;
+    }
+    index = 0;
+    while ((*builder).valid && index < blocks.count) {
+        let block = cached(labels, (word(blocks.items, index) + 1) as usize);
+        emit_operations(frame, block, labels, word(blocks.items, index + 2));
+        index = index + BLOCK_WIDTH;
+    }
+    return region_handle;
+}
+
+fn fill_handles(table: HandleTable, values: MlirWords, output: *MlirHandle, adjustment: i32) -> bool {
+    var index = 0usize;
+    while (index < values.count) {
+        let handle = cached(table, (word(values.items, index) + adjustment) as usize);
+        if (is_nil(handle)) { return false; }
+        ptr_write(ptr_offset(output, index), handle);
+        index = index + 1;
+    }
+    return true;
+}
+
+fn build_operation(frame: *BuildFrame, labels: HandleTable, op: *i32) -> MlirHandle {
+    let builder = (*frame).builder;
+    var name_scratch = scratch_handles();
+    let name = spelling(builder, word(op, 0), ptr_from_ref(&mut name_scratch) as rawptr, sizeof::<[usize; 16]>());
+    let operands = words(builder, word(op, 3));
+    let targets = words(builder, word(op, 5));
+    let attributes = words(builder, word(op, 4));
+    var operand_scratch = scratch_handles();
+    var target_scratch = scratch_handles();
+    var attribute_scratch = scratch_handles();
+    let operand_memory = temporary_memory(ptr_from_ref(&mut operand_scratch) as rawptr, 16, operands.count, sizeof::<MlirHandle>());
+    let target_memory = temporary_memory(ptr_from_ref(&mut target_scratch) as rawptr, 16, targets.count, sizeof::<MlirHandle>());
+    let attribute_memory = temporary_memory(ptr_from_ref(&mut attribute_scratch) as rawptr, 8, attributes.count, sizeof::<MlirNamedAttribute>());
+    let operand_items = operand_memory.address as *MlirHandle;
+    let target_items = target_memory.address as *MlirHandle;
+    let attribute_items = attribute_memory.address as *MlirNamedAttribute;
+    if (!fill_handles((*frame).values, operands, operand_items, 0) || !fill_handles(labels, targets, target_items, 1)) {
+        invalid_operation(name.text, " references an undefined value or block\n");
+        return nil_handle();
+    }
+    var index = 0usize;
+    while (index < attributes.count) {
+        let row = words(builder, word(attributes.items, index)).items;
+        let value = make_attribute(builder, row);
+        if (is_nil(value)) {
+            invalid_operation(name.text, " has an invalid attribute\n");
+            return nil_handle();
+        }
+        ptr_write(ptr_offset(attribute_items, index), named_attribute(builder, row, value));
+        index = index + 1;
+    }
+    var state = mlirOperationStateGet(name.text, (*builder).location);
+    let setup = ptr_from_ref(&mut state);
+    let result = word(op, 1);
+    if (result != 0) {
+        let physical = physical_type(builder, result);
+        mlirOperationStateAddResults(setup, 1, ptr_from_ref(&physical));
+    }
+    if (operands.count != 0) { mlirOperationStateAddOperands(setup, operands.count as isize, operand_items); }
+    if (targets.count != 0) { mlirOperationStateAddSuccessors(setup, targets.count as isize, target_items); }
+    if (attributes.count != 0) { mlirOperationStateAddAttributes(setup, attributes.count as isize, attribute_items); }
+    let regions = words(builder, word(op, 6));
+    index = 0;
+    while ((*builder).valid && index < regions.count) {
+        let handle = word(regions.items, index);
+        var region_handle = nil_handle();
+        if (labels.capacity != 0) { region_handle = build_region(frame, handle); }
+        else {
+            var child = BuildFrame { builder: builder, values: empty_table() };
+            region_handle = build_region(ptr_from_ref(&mut child), handle);
+            free(child.values.items as rawptr);
+        }
+        mlirOperationStateAddOwnedRegions(setup, 1, ptr_from_ref(&region_handle));
+        index = index + 1;
+    }
+    return mlirOperationCreate(setup);
+}
+
+fn invalid_operation(name: MlirText, detail: &str) -> void {
+    let prefix = sdk_text("vyxc: MLIR ");
+    let suffix = sdk_text(detail);
+    diagnostic(prefix.text, null);
+    diagnostic(name, null);
+    diagnostic(suffix.text, null);
+}
+
+fn emit_operations(frame: *BuildFrame, block: MlirHandle, labels: HandleTable, handle: i32) -> void {
+    let builder = (*frame).builder;
+    let code = words(builder, handle);
+    var index = 0usize;
+    while ((*builder).valid && index < code.count) {
+        let op = ptr_offset(code.items, index);
+        let operation = build_operation(frame, labels, op);
+        if (is_nil(operation)) { set_build_failed(builder); return; }
+        mlirBlockAppendOwnedOperation(block, operation);
+        if (word(op, 1) != 0) { bind_value(frame, word(op, 2), mlirOperationGetResult(operation, 0)); }
+        index = index + OP_WIDTH;
+    }
+}
+
+fn build_mlir(context: MlirHandle, input: *MlirInput) -> MlirHandle {
+    let location = mlirLocationUnknownGet(context);
+    let module_handle = mlirModuleCreateEmpty(location);
+    var builder = Builder { input: input, context: context, location: location, types: empty_table(), valid: true };
+    var root = BuildFrame { builder: ptr_from_ref(&mut builder), values: empty_table() };
+    emit_operations(ptr_from_ref(&mut root), mlirModuleGetBody(module_handle), empty_table(), (*input).operations);
+    free(root.values.items as rawptr);
+    free(builder.types.items as rawptr);
+    if (builder.valid) { return module_handle; }
+    mlirModuleDestroy(module_handle);
+    return nil_handle();
+}

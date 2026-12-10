@@ -159,17 +159,18 @@ list(APPEND host_sources "${bin}/host-config.vyx" "${bin}/host-layout.vyx")
 add_custom_command(OUTPUT "${bin}/host${obj}" BYPRODUCTS "${bin}/host.ll"
     COMMAND "${compiler}" ${host_sources} --interface "${bin}/host-buffers.vyi" --emit=llvm -o "${bin}/host.ll"
     COMMAND "${VYX_CLANG}" ${app_flags} -Wno-override-module -O2 -c "${bin}/host.ll" -o "${bin}/host${obj}"
-    DEPENDS "${compiler}" vyx_mlir "${bin}/host-buffers.vyi" ${host_sources} VERBATIM)
+    DEPENDS "${compiler}" vyx_mlir_seed "${bin}/host-buffers.vyi" ${host_sources} VERBATIM)
 vyx_build_async(app_runtime "${compiler}" "${VYX_CLANG}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime"
-    "${bin}/async${obj}" "${async_platform}" FLAGS ${app_flags} DEPENDS vyx_mlir)
+    "${bin}/async${obj}" "${async_platform}" FLAGS ${app_flags} DEPENDS vyx_mlir_seed)
 foreach(unit IN ITEMS text heap console streams panic statics)
     add_custom_command(OUTPUT "${bin}/${unit}${obj}"
         COMMAND "${compiler}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.vyx" --emit=llvm -o "${bin}/${unit}.ll"
         COMMAND "${VYX_CLANG}" ${app_flags} -Wno-override-module -O2 -c "${bin}/${unit}.ll" -o "${bin}/${unit}${obj}"
-        DEPENDS "${compiler}" vyx_mlir "runtime/${unit}.vyx" VERBATIM)
+        DEPENDS "${compiler}" vyx_mlir_seed "runtime/${unit}.vyx" VERBATIM)
     list(APPEND app_runtime "${bin}/${unit}${obj}")
 endforeach()
 vyx_archive("${VYX_RUNTIME}" ${compiler_runtime} "${bin}/host${obj}" ${app_runtime})
+vyx_build_mlir("${compiler}" "${VYX_RUNTIME}")
 add_custom_target(Vyxc ALL DEPENDS "${compiler}" "${VYX_RUNTIME}")
 add_dependencies(Vyxc vyx_mlir)
 

@@ -1,0 +1,223 @@
+module vyxc.mlir.sdk;
+
+struct TextStorage { text: MlirText }
+impl TextStorage {
+    fn drop(&mut self) -> void { free(self.text.data as rawptr); }
+}
+
+fn sdk_text(value: &str) -> TextStorage {
+    let address = checked_memory(null, (str_len(value) as usize) + 1, 1);
+    return TextStorage { text: literal_text(value, address as *u8) };
+}
+
+struct Output { write: MlirWrite, user: rawptr }
+
+fn print_mlir(text: MlirText, user: rawptr) -> void {
+    let output = ptr_read(user as *Output);
+    let write = output.write;
+    write(text.data, text.size, output.user);
+}
+
+fn print_text(text: &str, output: *Output) -> void {
+    let bytes = sdk_text(text);
+    print_mlir(bytes.text, output as rawptr);
+}
+
+fn attach_companion(operation: MlirHandle, key: &str, source: MlirText) -> void {
+    if (ptr_is_null(source.data)) { return; }
+    let name = sdk_text(key);
+    let text = mlirStringAttrGet(mlirOperationGetContext(operation), source);
+    mlirOperationSetDiscardableAttributeByName(operation, name.text, text);
+}
+
+fn operation_is(operation: MlirHandle, name: &str) -> bool {
+    let symbol = mlirIdentifierStr(mlirOperationGetName(operation));
+    let count = str_len(name);
+    if (symbol.size != count as usize) { return false; }
+    var index = 0;
+    while (index < count) {
+        if (ptr_read(ptr_offset(symbol.data, index as usize)) != str_byte(name, index) as u8) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+fn graph_entry(output: rawptr, kind: u8, text: MlirText) -> void {
+    let size = text.size;
+    let header = [kind, size as u8, (size >> 8) as u8, (size >> 16) as u8, (size >> 24) as u8];
+    print_mlir(MlirText { data: ptr_from_ref(&header[0]), size: 5 }, output);
+    if (size != 0) { print_mlir(text, output); }
+}
+
+fn graph_call(operation: MlirHandle, output: rawptr) -> void {
+    if (operation_is(operation, "func.call")) {
+        let callee = sdk_text("callee");
+        let symbol = mlirOperationGetInherentAttributeByName(operation, callee.text);
+        graph_entry(output, 2, mlirFlatSymbolRefAttrGetValue(symbol));
+    } elif (operation_is(operation, "func.call_indirect") || operation_is(operation, "llvm.call")
+        || operation_is(operation, "llvm.invoke")) {
+        graph_entry(output, 3, MlirText { data: null, size: 0 });
+    }
+}
+
+fn print_call_graph(module_handle: MlirHandle, output: rawptr) -> void {
+    let name = sdk_text("sym_name");
+    var operation = mlirBlockGetFirstOperation(mlirModuleGetBody(module_handle));
+    while (!is_nil(operation)) {
+        if (operation_is(operation, "func.func") && !is_nil(mlirRegionGetFirstBlock(mlirOperationGetRegion(operation, 0)))) {
+            let symbol = mlirOperationGetInherentAttributeByName(operation, name.text);
+            graph_entry(output, 1, mlirStringAttrGetValue(symbol));
+            mlirOperationWalk(operation, graph_call, output, 0); // MlirWalkPreOrder
+        }
+        operation = mlirOperationGetNextInBlock(operation);
+    }
+}
+
+struct Assembly { data: *u8, length: usize, capacity: usize }
+impl Assembly {
+    fn drop(&mut self) -> void { free(self.data as rawptr); }
+
+    fn append(&mut self, text: MlirText) -> void {
+        let limit = 0usize - 1usize;
+        if (text.size >= limit - self.length) { rt_panic("vyxc: MLIR adapter is too large"); }
+        let next = self.length + text.size;
+        if (next >= self.capacity) {
+            var capacity = next + 1;
+            if (capacity <= limit / 2) { capacity = capacity * 2; }
+            self.data = checked_memory(self.data as rawptr, capacity, 1) as *u8;
+            self.capacity = capacity;
+        }
+        if (text.size != 0) { memcpy(ptr_offset(self.data, self.length) as rawptr, text.data as rawptr, text.size); }
+        ptr_write(ptr_offset(self.data, next), 0u8);
+        self.length = next;
+    }
+}
+
+fn append_assembly(text: MlirText, user: rawptr) -> void {
+    var anchor = user as *Assembly;
+    let source = ptr_borrow_mut(anchor, &mut anchor);
+    source.append(text);
+}
+
+// Textual DCI adapters need function declarations to resolve external calls.
+// The typed bodies and globals stay in the SDK-created module.
+fn import_adapters(context: MlirHandle, module_handle: MlirHandle, adapters: MlirText) -> bool {
+    let marker = sdk_text("vyx.dci_import_stub");
+    let name_key = sdk_text("sym_name");
+    let type_key = sdk_text("function_type");
+    let visibility_key = sdk_text("sym_visibility");
+    let private_visibility = sdk_text("private");
+    let function = sdk_text("func.func");
+    let newline = sdk_text("\n");
+    let location = mlirLocationUnknownGet(context);
+    var source = Assembly { data: null, length: 0, capacity: 0 };
+    let source_ptr = ptr_from_ref(&mut source) as rawptr;
+    let body = mlirModuleGetBody(module_handle);
+    var operation = mlirBlockGetFirstOperation(body);
+    while (!is_nil(operation)) {
+        if (operation_is(operation, "func.func")) {
+            let attributes = [
+                mlirNamedAttributeGet(mlirIdentifierGet(context, name_key.text), mlirOperationGetInherentAttributeByName(operation, name_key.text)),
+                mlirNamedAttributeGet(mlirIdentifierGet(context, type_key.text), mlirOperationGetInherentAttributeByName(operation, type_key.text)),
+                mlirNamedAttributeGet(mlirIdentifierGet(context, visibility_key.text), mlirStringAttrGet(context, private_visibility.text)),
+                mlirNamedAttributeGet(mlirIdentifierGet(context, marker.text), mlirUnitAttrGet(context)),
+            ];
+            var state = mlirOperationStateGet(function.text, location);
+            let setup = ptr_from_ref(&mut state);
+            mlirOperationStateAddAttributes(setup, 4, ptr_from_ref(&attributes[0]));
+            let region_handle = mlirRegionCreate();
+            mlirOperationStateAddOwnedRegions(setup, 1, ptr_from_ref(&region_handle));
+            let stub = mlirOperationCreate(setup);
+            mlirOperationPrint(stub, append_assembly, source_ptr);
+            source.append(newline.text);
+            mlirOperationDestroy(stub);
+        }
+        operation = mlirOperationGetNextInBlock(operation);
+    }
+    source.append(adapters);
+    let adapter_module = mlirModuleCreateParse(context, MlirText { data: source.data, size: source.length });
+    if (is_nil(adapter_module)) { return false; }
+    defer [adapter_module]() -> void { mlirModuleDestroy(adapter_module); };
+    operation = mlirBlockGetFirstOperation(mlirModuleGetBody(adapter_module));
+    while (!is_nil(operation)) {
+        let next = mlirOperationGetNextInBlock(operation);
+        if (is_nil(mlirOperationGetDiscardableAttributeByName(operation, marker.text))) {
+            mlirOperationRemoveFromParent(operation);
+            mlirBlockAppendOwnedOperation(body, operation);
+        }
+        operation = next;
+    }
+    return true;
+}
+
+fn initialize_mlir() -> MlirHandle {
+    let registry = mlirDialectRegistryCreate();
+    mlirRegisterAllDialects(registry);
+    let context = mlirContextCreateWithRegistry(registry, false);
+    mlirDialectRegistryDestroy(registry);
+    let dialects = ["arith", "builtin", "cf", "func", "llvm", "scf"];
+    for name in dialects {
+        let value = sdk_text(name);
+        mlirContextGetOrLoadDialect(context, value.text);
+    }
+    return context;
+}
+
+fn run_passes(context: MlirHandle, operation: MlirHandle, passes: MlirText) -> bool {
+    let manager = mlirPassManagerCreate(context);
+    defer [manager]() -> void { mlirPassManagerDestroy(manager); };
+    let nested = mlirPassManagerGetAsOpPassManager(manager);
+    let parsed = mlirParsePassPipeline(nested, passes, diagnostic, null);
+    if (parsed.value == 0) { return false; }
+    return mlirPassManagerRunOnOp(manager, operation).value != 0;
+}
+
+fn translate_llvm(context: MlirHandle, operation: MlirHandle, output: rawptr) -> bool {
+    mlirRegisterAllLLVMTranslations(context);
+    let llvm_context = LLVMContextCreate();
+    defer [llvm_context]() -> void { LLVMContextDispose(llvm_context); };
+    let llvm_module = mlirTranslateModuleToLLVMIR(operation, llvm_context);
+    if (ptr_is_null(llvm_module)) { return false; }
+    defer [llvm_module]() -> void { LLVMDisposeModule(llvm_module); };
+    let text = LLVMPrintModuleToString(llvm_module);
+    defer [text]() -> void { LLVMDisposeMessage(text); };
+    print_mlir(MlirText { data: text, size: strlen(text) }, output);
+    return true;
+}
+
+static var passes_registered: usize = 0;
+
+fn register_passes() -> void {
+    let state = ptr_from_ref(&mut passes_registered);
+    if (ptr_atomic_compare_exchange(state, 0, 1)) {
+        mlirRegisterAllPasses();
+        ptr_atomic_store(state, 2);
+    } else {
+        while (ptr_atomic_load(state) != 2) {}
+    }
+}
+
+export "C" {
+    fn vyx_mlir_transform_v2(input: *MlirInput, passes: *u8, format: i32, write: MlirWrite, user: rawptr) -> i32 {
+        let pipeline = MlirText { data: passes, size: strlen(passes) };
+        if (pipeline.size != 0) { register_passes(); }
+        let context = initialize_mlir();
+        defer [context]() -> void { mlirContextDestroy(context); };
+        let module_handle = build_mlir(context, input);
+        if (is_nil(module_handle)) { return 0; }
+        defer [module_handle]() -> void { mlirModuleDestroy(module_handle); };
+        let request = ptr_read(input);
+        if (request.adapters.size != 0 && !import_adapters(context, module_handle, request.adapters)) { return 0; }
+        let operation = mlirModuleGetOperation(module_handle);
+        attach_companion(operation, "vyx.cabi.imports", request.imports);
+        attach_companion(operation, "vyx.cabi.exports", request.exports);
+        if (!mlirOperationVerify(operation)) { return 0; }
+        if (pipeline.size != 0 && !run_passes(context, operation, pipeline)) { return 0; }
+        let output = Output { write: write, user: user };
+        let destination = ptr_from_ref(&output) as rawptr;
+        if (format == 1) { return translate_llvm(context, operation, destination) as i32; }
+        if (format == 2) { print_call_graph(module_handle, destination); }
+        else { mlirOperationPrint(operation, print_mlir, destination); print_text("\n", ptr_from_ref(&output)); }
+        return 1;
+    }
+}
