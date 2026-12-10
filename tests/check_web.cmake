@@ -61,7 +61,9 @@ link_args = ["--shared-memory", "--import-memory", "--initial-memory=2097152", "
     endif()
 else()
     set(out "${WORK}/command.wasm")
-    foreach(body IN ITEMS "fn main() -> i32 { return 42; }" "fn main(argc: i32, argv: rawptr) -> i32 { return argc + 40; }")
+    foreach(body IN ITEMS "fn main() -> i32 { return 42; }"
+        "fn main(argc: i32, argv: rawptr) -> i32 { return argc + 40; }"
+        "fn main() -> i32 { let (argc, argv) = getArgs(); return argc + 40; }")
         file(WRITE "${WORK}/command.vyx" "${body}\n")
         execute_process(COMMAND "${COMPILER}" web "${MODE}" "${WORK}/command.vyx" --sysroot "${SYSROOT}" -o "${out}"
             COMMAND_ERROR_IS_FATAL ANY)

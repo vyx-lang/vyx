@@ -124,12 +124,6 @@ run("${CMAKE_COMMAND}" -E env "VYX_TARGET_TRIPLE=${target}" "VYX_TARGET_LAYOUT=3
     "${compiler}" ${sources} ${frontend} --emit=llvm -o "${stage}/module.ll")
 run("${clang}" "--target=${target}" "${opt}" -Wno-override-module -x ir -c "${stage}/module.ll" -o "${stage}/module.o")
 
-if(NOT mode STREQUAL "webgpu")
-    file(STRINGS "${stage}/module.ll" main_signature REGEX "^define .*@main\\(")
-    if(main_signature MATCHES "@main\\(i32")
-        set(entry_flags -DVYX_MAIN_WITH_ARGS)
-    endif()
-endif()
 if(mode STREQUAL "webgpu")
     run("${clang}" "--target=${target}" -nostdlib "-Wl,--no-entry,--export=main"
         "${stage}/module.o" ${libraries} -o "${stage}/app.wasm")
@@ -144,12 +138,12 @@ elseif(mode STREQUAL "wasi")
     if(NOT EXISTS "${builtins}")
         set(builtins)
     endif()
-    run("${clang}" "--target=${target}" "--sysroot=${sysroot}" -nodefaultlibs ${entry_flags}
-        "${CMAKE_CURRENT_LIST_DIR}/wasi_entry.c" "${stage}/module.o" ${libraries} -lc ${builtins} -o "${stage}/${filename}")
+    run("${clang}" "--target=${target}" "--sysroot=${sysroot}" -nodefaultlibs
+        "${stage}/module.o" ${libraries} -lc ${builtins} -o "${stage}/${filename}")
 else()
     # Link the SDK's standalone startup and libc using LLVM's native driver.
     run("${clang}" "--target=${target}" "--sysroot=${sysroot}" -nostdlib "-L${emscripten_libdir}"
-        "${emscripten_libdir}/crt1.o" ${entry_flags} "${CMAKE_CURRENT_LIST_DIR}/wasi_entry.c" "${stage}/module.o" ${libraries} -lstandalonewasm -lc -lcompiler_rt
+        "${emscripten_libdir}/crt1.o" "${stage}/module.o" ${libraries} -lstandalonewasm -lc -lcompiler_rt
         -Wl,--export-memory -o "${stage}/${filename}")
 endif()
 foreach(result IN LISTS outputs)

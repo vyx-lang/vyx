@@ -418,7 +418,7 @@ post-build = ["scripts/check.vyx"]
 
 已有 PTX 文件时，`vyxc cuda-bundle input.ptx -o gpu.ptx.h --name vyx_gpu` 生成同一套启动器，可与 SDK 的 `runtime/cuda/vyx_cuda.h` 一同使用。单独检查设备链接可运行 `vyxc ptx-link --flag --target=nvptx64-nvidia-cuda --flag -march=sm_75 --kernel update --save-llvm linked.ll -o gpu.ptx kernel.bc support.a`，得到带 `ptx_kernel` 调用约定的链接后 LLVM IR 和对应 PTX。主机 ABI 符号沿用 Vyx 的 Itanium 编码。
 
-Web SDK 的三个入口均通过 `vyxc web` 调用。WASI 和 Emscripten 支持无参数或带 argc/argv 的 `main`，可以用 `--library` 链接目标 ABI 的额外库。WASI 可设置 `WASI_SDK_PATH`；Emscripten 可设置指向已初始化 SDK 的 `EMSDK`。
+Web SDK 的三个入口均通过 `vyxc web` 调用。WASI 和 Emscripten 支持无参数或带 argc/argv 的 `main`，由编译器在 MLIR 中生成 CRT 所需的 `__main_argc_argv` 入口。可以用 `--library` 链接目标 ABI 的额外库。WASI 可设置 `WASI_SDK_PATH`，Emscripten 可设置指向已初始化 SDK 的 `EMSDK`。
 
 ```sh
 vyxc web wasi command.vyx --sysroot /sdk/wasi-sysroot -o command.wasm
