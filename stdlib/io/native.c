@@ -7,6 +7,8 @@
 #include <unistd.h>
 #endif
 
+const int32_t vxio_overflow_error = EOVERFLOW;
+
 void vxio_set_error(IoError *error, int32_t kind, int32_t code) {
     error->kind = kind;
     error->code = code;

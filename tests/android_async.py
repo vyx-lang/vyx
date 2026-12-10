@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 import platform
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -17,7 +18,7 @@ TARGETS = {
 }
 
 
-def run_on_device(adb, program, expected, libraries=()):
+def run_on_device(adb, program, expected, libraries=(), args=()):
     directory = "/data/local/tmp/vyx-async-" + uuid.uuid4().hex
     subprocess.run([*adb, "shell", "mkdir", directory], check=True)
     files = [program, *libraries]
@@ -26,7 +27,8 @@ def run_on_device(adb, program, expected, libraries=()):
             subprocess.run([*adb, "push", file, directory + "/"], check=True)
         remote = directory + "/" + program.name
         subprocess.run([*adb, "shell", "chmod", "700", remote], check=True)
-        result = subprocess.run([*adb, "shell", remote], timeout=30)
+        command = f"cd {shlex.quote(directory)} && exec " + shlex.join([remote, *args])
+        result = subprocess.run([*adb, "shell", command], timeout=30)
         if result.returncode != expected:
             raise AssertionError(f"{program.name} returned {result.returncode}, expected {expected}")
     finally:
@@ -39,6 +41,7 @@ def verify(compiler, ndk, serial, root):
     clang = ndk / "toolchains" / "llvm" / "prebuilt" / host / "bin" / ("clang.exe" if os.name == "nt" else "clang")
     env = dict(os.environ, VYX_CLANG=str(clang.resolve(strict=True)), VYX_STDLIB=str(TESTS.parent / "stdlib"))
     shutil.copyfile(TESTS / "stdlib_tasks.vyx", root / "suite.vyx")
+    shutil.copyfile(TESTS / "stdlib_io.vyx", root / "io.vyx")
     (root / "native-probe.c").write_text(
         (TESTS / "async_runtime.c").read_text(encoding="utf-8").replace(
             '#include "../runtime/async.h"',
@@ -58,6 +61,8 @@ name = "android_client"
 default = "client"
 [dependencies]
 scheduler = "std:tasks"
+io_sdk = "std:io"
+collections = "std:collections"
 [targets.client]
 sources = ["client.vyx"]
 deps = ["scheduler", "provider"]
@@ -71,6 +76,9 @@ sources = ["suite.vyx"]
 deps = ["scheduler"]
 [targets.streams]
 sources = ["streams.vyx"]
+[targets.io]
+sources = ["io.vyx"]
+deps = ["io_sdk", "collections", "scheduler"]
 [targets.native-probe]
 sources = ["native-probe.c"]
 libs = ["m"]
@@ -87,7 +95,7 @@ libs = ["m"]
     receipt = root / "artifact.txt"
     for abi, (target, machine) in TARGETS.items():
         products = {}
-        for name in ("client", "suite", "native-probe"):
+        for name in ("client", "suite", "native-probe", "io"):
             subprocess.run([compiler, "build", "--target", name, "--triplet", target, "--artifact-file", receipt],
                            check=True, env=env, cwd=root)
             products[name] = Path(receipt.read_text().strip())
@@ -102,6 +110,7 @@ libs = ["m"]
             run_on_device(adb, products["native-probe"], 0)
             run_on_device(adb, products["suite"], 42)
             run_on_device(adb, products["client"], 42, [provider])
+            run_on_device(adb, products["io"], 42, args=("测试参数",))
 
     for abi in ("armeabi-v7a", "arm64-v8a"):
         target = TARGETS[abi][0][:-2] + "21"

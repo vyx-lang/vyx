@@ -5,14 +5,8 @@ use std.tasks;
 extern "C" {
     fn vxio_getenv(name: &str, error: *NativeError) -> *u8;
     fn vxio_setenv(name: &str, value: &str, remove: i32, error: *NativeError) -> void;
-    fn vxio_arg(argv: **u8, index: i32, error: *NativeError) -> *u8;
-    fn vxio_argv_new(count: usize, error: *NativeError) -> rawptr;
-    fn vxio_argv_set(args: rawptr, index: usize, value: &str, error: *NativeError) -> void;
-    fn vxio_argv_drop(args: rawptr, count: usize) -> void;
-    fn vxio_spawn(args: rawptr, error: *NativeError) -> rawptr;
-    fn vxio_wait(child: rawptr, block: i32, code: *u32, signal: *i32, error: *NativeError) -> i32;
-    fn vxio_terminate(child: rawptr, error: *NativeError) -> void;
-    fn vxio_process_drop(child: rawptr) -> void;
+    fn vxio_native_text(value: &str, error: *NativeError) -> *NativeChar;
+    fn calloc(count: usize, bytes: usize) -> rawptr;
 }
 
 fn valid_env_name(name: &str) -> bool {
@@ -48,11 +42,6 @@ pub fn remove_env(name: &str) -> Result<(), IoError> {
     return status(error);
 }
 
-fn read_arg(argv: **u8, index: i32) -> Result<String, IoError> {
-    var error = native_error();
-    let bytes = vxio_arg(argv, index, ptr_from_ref(&mut error));
-    return take_text(bytes, error);
-}
 pub fn arg(index: usize) -> Result<Option<String>, IoError> {
     let (count, argv) = getArgs();
     if (index >= count as usize) { return Ok(None); }
@@ -73,56 +62,92 @@ impl ExitStatus {
     pub fn success(&self) -> bool { return self.code == 0 && self.signal == 0; }
 }
 
-struct NativeArgs { table: rawptr, count: usize }
+struct NativeArgs { table: **NativeChar, count: usize }
 impl NativeArgs {
+    fn allocate(count: usize) -> Result<Self, IoError> {
+        let word = sizeof::<rawptr>();
+        if (count >= (0usize - 1usize) / word) { return Err(stream_error(ptr_read(extern_data::<i32>("vxio_overflow_error")))); }
+        let table = calloc(count + 1, word) as **NativeChar;
+        if (ptr_is_null(table)) { return Err(stream_error(12)); }
+        return Ok(Self { table: table, count: count });
+    }
+
     fn set(&self, index: usize, value: &str) -> Result<(), IoError> {
         var error = native_error();
-        vxio_argv_set(self.table, index, value, ptr_from_ref(&mut error));
+        let text = vxio_native_text(value, ptr_from_ref(&mut error));
+        ptr_write(ptr_offset(self.table, index), text);
         return status(error);
     }
-    fn drop(&mut self) -> void { vxio_argv_drop(self.table, self.count); }
+
+    fn drop(&mut self) -> void {
+        var index = 0usize;
+        while (index < self.count) {
+            free(ptr_read(ptr_offset(self.table, index)) as rawptr);
+            index = index + 1;
+        }
+        free(self.table as rawptr);
+    }
+}
+
+struct ProcessState { native: NativeProcess, finished: bool, status: ExitStatus }
+impl ProcessState {
+    fn remember(&mut self, value: ExitStatus) -> Result<Option<ExitStatus>, IoError> {
+        self.finished = true;
+        self.status = value;
+        return Ok(Some(value));
+    }
 }
 
 pub struct Process { handle: rawptr }
 impl Process {
     pub fn spawn(program: &str, arguments: &Vec<String>) -> Result<Self, IoError> {
+        if (str_len(program) == 0) { return Err(stream_error(22)); }
         let count = arguments.len() + 1;
-        var error = native_error();
-        let table = vxio_argv_new(count, ptr_from_ref(&mut error));
-        if (ptr_is_null(table)) { return Err(io_error(error)); }
-        let argv = NativeArgs { table: table, count: count };
+        let argv = NativeArgs::allocate(count)?;
         argv.set(0, program)?;
         var i: usize = 1;
         while (i < count) { argv.set(i, arguments.at(i - 1).as_str())?; i = i + 1; }
-        let child = vxio_spawn(table, ptr_from_ref(&mut error));
-        if (ptr_is_null(child)) { return Err(io_error(error)); }
-        return Ok(Self { handle: child });
+        let memory = malloc(sizeof::<ProcessState>());
+        if (ptr_is_null(memory)) { return Err(stream_error(12)); }
+        var owner = IoBuffer { data: memory as *u8 };
+        let handle = native_spawn(argv.table)?;
+        ptr_write(memory as *ProcessState, ProcessState { native: handle, finished: false,
+            status: ExitStatus { code: 0, signal: 0 } });
+        owner.data = null;
+        return Ok(Self { handle: memory });
     }
 
-    fn exit_status(&mut self, block: i32) -> Result<Option<ExitStatus>, IoError> {
-        var error = native_error();
-        var code: u32 = 0;
-        var signal = 0;
-        let ready = vxio_wait(self.handle, block, ptr_from_ref(&mut code), ptr_from_ref(&mut signal), ptr_from_ref(&mut error));
-        status(error)?;
-        if (ready == 0) { return Ok(None); }
-        return Ok(Some(ExitStatus { code: code, signal: signal }));
+    fn exit_status(&mut self, block: bool) -> Result<Option<ExitStatus>, IoError> {
+        var handle = self.handle as *ProcessState;
+        let state = ptr_borrow_mut(handle, &mut handle);
+        if (state.finished) { return Ok(Some(state.status)); }
+        let exit = native_wait(state.native, block)?;
+        return match exit {
+            case Some(value) => state.remember(value),
+            case None => Ok(None),
+        };
     }
 
-    pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, IoError> { return self.exit_status(0); }
+    pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, IoError> { return self.exit_status(false); }
     pub fn wait(&mut self) -> Result<ExitStatus, IoError> {
-        let state = self.exit_status(1)?;
+        let state = self.exit_status(true)?;
         return match state {
             case Some(value) => Ok(value),
             case None => Err(IoError { kind: ErrorKind::Other, code: 0 }),
         };
     }
     pub fn terminate(&mut self) -> Result<(), IoError> {
-        var error = native_error();
-        vxio_terminate(self.handle, ptr_from_ref(&mut error));
-        return status(error);
+        let observed = self.exit_status(false)?;
+        return match observed {
+            case Some(_) => Ok(()),
+            case None => native_terminate((*(self.handle as *ProcessState)).native),
+        };
     }
-    fn drop(&mut self) -> void { vxio_process_drop(self.handle); }
+    fn drop(&mut self) -> void {
+        self.exit_status(true);
+        native_close_process((*(self.handle as *ProcessState)).native);
+        free(self.handle);
+    }
 }
 
 pub fn run(program: &str, arguments: &Vec<String>) -> Result<ExitStatus, IoError> {
