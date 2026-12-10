@@ -501,6 +501,19 @@ reject("fn f(p: *&str) -> void { let s = String::new(); ptr_write(p, &s); }" "st
 reject([=[extern "C" { fn free(p: i32) -> void; } fn f() -> String { return String::new(); }]=] "incompatible C allocator")
 reject([=[extern "C" { fn malloc() -> rawptr; } fn f() -> String { return String::new(); }]=] "incompatible C allocator")
 run_example(packs)
+run_example(pack_access)
+reject([[fn f<Ts...>(xz: Ts...) -> i32 { return xz[0]; } fn main() -> i32 { return f(); }]] "parameter pack index out of bounds")
+reject([[fn f<Ts...>(xz: Ts...) -> i32 { return xz[-1]; } fn main() -> i32 { return f(1); }]] "parameter pack index out of bounds")
+reject([[fn f<Ts...>(xz: Ts...) -> i32 { return xz[2]; } const BAD = f(42, true);]] "parameter pack index out of bounds")
+reject([[fn f<Ts...>(index: i32, xz: Ts...) -> i32 { return xz[index]; } fn main() -> i32 { return f(0, 42); }]] "expected a compile-time constant")
+reject([[fn f<Ts...>(index: i32, xz: Ts...) -> i32 { return xz[index]; } const BAD = f(0, 42);]] "expected a compile-time constant")
+reject([[fn f<Ts...>(xz: Ts...) -> i32 { let moved = xz[0]; return str_len(&xz[0]); }
+fn main() -> i32 { return f(String::new()); }]] "moved")
+reject([[fn f<Ts...>(xz: Ts...) -> i32 { for x in xz { break; } return str_len(&xz[0]); }
+const BAD = f(String::new());]] "moved")
+reject([[struct R { n: i32 } impl R { fn drop(&mut self) -> void { let check = 1 / self.n; } }
+fn f<Ts...>(xz: Ts...) -> i32 { for x in xz { break; } return 42; }
+const BAD = f(R { n: 1 }, R { n: 0 });]] "division by zero")
 reject("fn f<Ts..., U>(x: U) -> U { return x; }" "type parameter pack must be last")
 reject("fn f<Ts...>(xs: Ts..., x: i32) -> i32 { return x; }" "value parameter pack must be last")
 reject("fn f<Ts...>(xs: Ts) -> i32 { return 0; }" "requires expansion")
