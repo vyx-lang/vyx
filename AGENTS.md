@@ -537,6 +537,8 @@ Vyx 源文件用 `use std.collections;` 和 `use std.reflect;` 导入模块。SD
 
 `Process::spawn(program, &arguments)` 将参数逐个传给子进程，调用方可用 `try_wait`、`wait` 或 `await wait_async(process)` 取得退出状态。进程对象析构时回收子进程，仍在运行时会等待。`read_file_async`、`write_file_async`、`read_text_async` 和 `write_text_async` 使用 `std.tasks` 等待系统 I/O 完成，任务拥有路径与缓冲区直到完成。Windows 使用重叠 I/O，Android 使用内核 AIO，其他原生 POSIX 目标使用 POSIX AIO。用 `tests/stdlib_io.vyx` 和 `build.stdlib` 验收分离编译、Unicode 路径、二进制与异步文件、环境变量和子进程参数。
 
+`stdlib/io/platform/` 使用项目清单的系统配置选择直接 FFI。`stdlib/io/layout.c` 提供目标头文件中的布局、常量和链接符号。异步文件在释放缓冲区前取消并回收未完成请求。`build.android_async` 同时交叉链接 `std.io` 回归程序，指定 adb 设备时可运行该程序。
+
 `ptr_borrow(p, owner)` 和 `ptr_borrow_mut(p, owner)` 用于容器内部把裸存储投影为借用。调用者须保证指针对齐、已初始化、落在拥有者管理的存储中，且所给权限符合实际别名关系。编译器用拥有者的引用跟踪结果的寿命与独占性。
 
 `ptr_atomic_load(p)`、`ptr_atomic_store(p, value)` 和 `ptr_atomic_compare_exchange(p, expected, desired)` 接受指向 32 位或 64 位整数的裸指针，以顺序一致的原子操作访问。比较交换返回写入是否成功。调用方保证地址在访问期间有效，并按整数的字节宽度对齐。原生函数局部 `static` 的守卫使用这些操作，初始化失败后允许再次尝试。用 `tests/local_statics_threads.c` 验证多个线程争用、失败后重试和结果复用。

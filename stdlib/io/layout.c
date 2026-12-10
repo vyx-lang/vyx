@@ -56,6 +56,32 @@ int (*const vxio_rename_entry)(const char *, const char *) = rename;
 int (*const vxio_seek_entry)(FILE *, off_t, int) = fseeko;
 off_t (*const vxio_tell_entry)(FILE *) = ftello;
 _Static_assert(sizeof(off_t) == 8, "64-bit file offsets");
+
+#ifdef __ANDROID__
+#include <linux/aio_abi.h>
+#include <sys/syscall.h>
+const intptr_t vxio_android_aio[] = {
+    SYS_io_setup, SYS_io_destroy, SYS_io_submit, SYS_io_getevents, IOCB_CMD_PREAD, IOCB_CMD_PWRITE,
+};
+_Static_assert(sizeof(aio_context_t) == sizeof(uintptr_t), "AIO context width");
+_Static_assert(sizeof(struct iocb) == 64 && offsetof(struct iocb, aio_buf) == 24 &&
+    offsetof(struct iocb, aio_offset) == 40, "AIO request layout");
+_Static_assert(sizeof(struct io_event) == 32 && offsetof(struct io_event, res) == 16, "AIO event layout");
+#else
+#include <aio.h>
+#include <signal.h>
+const size_t vxio_aio_layout[] = {
+    sizeof(struct aiocb), offsetof(struct aiocb, aio_fildes), offsetof(struct aiocb, aio_buf),
+    offsetof(struct aiocb, aio_nbytes), offsetof(struct aiocb, aio_offset),
+    offsetof(struct aiocb, aio_sigevent.sigev_notify), SIGEV_NONE, EINPROGRESS,
+};
+__typeof__(&aio_read) const vxio_aio_read_entry = aio_read;
+__typeof__(&aio_write) const vxio_aio_write_entry = aio_write;
+__typeof__(&aio_error) const vxio_aio_error_entry = aio_error;
+__typeof__(&aio_return) const vxio_aio_return_entry = aio_return;
+__typeof__(&aio_cancel) const vxio_aio_cancel_entry = aio_cancel;
+__typeof__(&aio_suspend) const vxio_aio_suspend_entry = aio_suspend;
+#endif
 #endif
 
 _Static_assert(sizeof(((Stat *)0)->st_size) == 8, "64-bit file size");
