@@ -175,6 +175,14 @@ fn run_pair(first: fn<'static>() -> void, second: fn<'static>() -> void) -> Resu
 
 项目构建将目标 ABI 的并行运行库与配套依赖放到应用产物目录。交叉构建可从 SDK 的 `lib/<triplet>` 查找目标库，或用 `platforms.<triplet>.parallel_runtime` 指定目标安装前缀。用目标工具链和目标 oneTBB 配置 `runtime/parallel` 的独立 CMake 项目即可生成该前缀。用 `parallel.dag` 和 `build.stdlib` 验证并发上限、执行顺序、取消、析构和 SDK 链接。
 
+### 线程、线程池与同步
+
+`spawn([capture]() { ... })` 启动独立的原生线程，入口在对应的 oneTBB arena 中执行。`ThreadPool::new(n)` 创建并发上限为 `n` 的 oneTBB arena，`submit()` 可在其中排队多项工作。两者交付同一种 `JoinHandle<T>`。`join()` 消费句柄并返回结果，提前析构句柄同样会等待。工作返回后在线程内析构闭包捕获，尚存的作业句柄持有其线程池资源，提交端可先析构。`spawn_void()` 和 `submit_void()` 接受 `void` 工作，汇合结果为空元组。跨线程闭包使用拥有型捕获或静态借用。线程绑定的资源仍须留在所属线程。
+
+`Arc<T>` 通过原子引用计数共享所有权，`clone()` 创建另一个共享所有者，`get()` 交付共享借用。`Mutex<T>::with_lock()` 在回调内独占访问载荷。`RwLock<T>::with_read()` 与 `with_write()` 分别提供共享和独占访问。对应的 `try_` 方法在无法获取锁时返回 `None`。编译器检查受锁保护的借用在回调结束前归还。`Condvar::wait_until(mutex, predicate, work)` 持锁检查条件，在等待期间释放锁，在条件成立后持锁执行 `work`。更新共享条件后可调用 `notify_one()` 或 `notify_all()`。`Barrier::wait()` 可重复使用，每轮恰有一个调用者获得 `true`。`Semaphore::acquire()` 和 `try_acquire()` 获得拥有型许可，许可析构归还名额。`AtomicBool`、`AtomicI32`、`AtomicU64` 提供顺序一致的原子读写、交换和比较交换，整数也支持回绕加减。
+
+`channel::<T>()` 创建无界队列，`bounded_channel::<T>(capacity)` 创建有界队列并要求正容量。`Sender<T>` 和 `Receiver<T>` 均可克隆，多个生产者和消费者共享同一 FIFO。`send()` 与 `recv()` 可阻塞，`try_send()` 和 `try_recv()` 会报告满、空或关闭。发送失败交还未发送的值。最后一个发送端释放或显式 `close()` 后，接收端可以读完已排队的值。最后一个接收端释放时会唤醒等待发送的线程，并在释放队列锁后析构剩余值。线程池的阻塞操作需要空余工作线程推进，独立线程适合互相等待的生产者与消费者。`tests/stdlib_sync.vyx` 和 `build.stdlib` 验收多线程争用、释放、闭包寿命与分离链接。
+
 ## 程序参数与输出
 
 进入 Vyx 的 `main` 后，任一函数可调用 `getArgs() -> (i32, **u8)`。元组的 `.0` 是含程序名的参数数量，`.1` 指向宿主提供的参数表。每个参数以零字节结尾，最后一个参数之后还有一个空指针。程序可在运行期间读取这块存储，释放由宿主管理。静态初始化器运行时入口尚未接收参数。

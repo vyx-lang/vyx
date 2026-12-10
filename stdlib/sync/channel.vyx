@@ -1,0 +1,162 @@
+module std.sync;
+use std.collections;
+
+pub enum TrySendError<T> { Full(T), Closed(T) }
+pub enum TryRecvError { Empty, Closed }
+
+struct ChannelQueue<T> {
+    incoming: Vec<T>, outgoing: Vec<T>, capacity: usize,
+    senders: usize, receivers: usize, closed: bool
+}
+
+impl<T> ChannelQueue<T> {
+    fn full(&self) -> bool {
+        return self.capacity != 0usize && self.incoming.len() + self.outgoing.len() >= self.capacity;
+    }
+    fn empty(&self) -> bool { return self.incoming.is_empty() && self.outgoing.is_empty(); }
+    fn send_closed(&self) -> bool { return self.closed || self.receivers == 0usize; }
+    fn recv_closed(&self) -> bool { return self.closed || self.senders == 0usize; }
+
+    fn reverse_item(&mut self) -> Option<()> {
+        let item = self.incoming.pop()?;
+        self.outgoing.push(item);
+        return Some(());
+    }
+
+    // Reverse batches on demand. Each item moves between the queues at most once.
+    fn pop(&mut self) -> Option<T> {
+        if (self.outgoing.is_empty()) {
+            while (!self.incoming.is_empty()) { self.reverse_item(); }
+        }
+        return self.outgoing.pop();
+    }
+
+    fn take_items(&mut self) -> (Vec<T>, Vec<T>) {
+        let incoming = ptr_from_ref(&mut self.incoming);
+        let outgoing = ptr_from_ref(&mut self.outgoing);
+        let discarded = (ptr_read(incoming), ptr_read(outgoing));
+        ptr_write(incoming, Vec<T>::new());
+        ptr_write(outgoing, Vec<T>::new());
+        return discarded;
+    }
+}
+
+struct ChannelState<T> { queue: Mutex<ChannelQueue<T>>, readable: Condvar, writable: Condvar }
+pub struct Sender<T> { state: Arc<ChannelState<T>> }
+pub struct Receiver<T> { state: Arc<ChannelState<T>> }
+
+fn make_channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
+    let queue = ChannelQueue<T> { incoming: Vec<T>::new(), outgoing: Vec<T>::new(), capacity: capacity,
+        senders: 1, receivers: 1, closed: false };
+    let state = Arc<ChannelState<T>>::new(ChannelState<T> { queue: Mutex<ChannelQueue<T>>::new(queue),
+        readable: Condvar::new(), writable: Condvar::new() });
+    return (Sender<T> { state: state.clone() }, Receiver<T> { state: state });
+}
+
+pub fn channel<T>() -> (Sender<T>, Receiver<T>) { return make_channel::<T>(0); }
+
+pub fn bounded_channel<T>(capacity: usize) -> Result<(Sender<T>, Receiver<T>), SyncError> {
+    if (capacity == 0usize) { return Err(SyncError::InvalidCapacity); }
+    return Ok(make_channel::<T>(capacity));
+}
+
+fn close_channel<T>(state: &ChannelState<T>) -> void {
+    var scope = state.queue.acquire();
+    let queue = state.queue.guarded(&mut scope);
+    queue.closed = true;
+    state.readable.notify_all(); state.writable.notify_all();
+}
+
+impl<T> Sender<T> {
+    pub fn clone(&self) -> Self {
+        let state = self.state.get();
+        var scope = state.queue.acquire();
+        let queue = state.queue.guarded(&mut scope);
+        queue.senders += 1;
+        return Self { state: self.state.clone() };
+    }
+
+    pub fn send(&self, value: T) -> Result<(), T> {
+        let state = self.state.get();
+        var scope = state.queue.acquire(); let handle = scope.handle;
+        let queue = state.queue.guarded(&mut scope);
+        while (queue.full() && !queue.send_closed()) { state.writable.wait(handle); }
+        if (queue.send_closed()) { return Err(value); }
+        queue.incoming.push(value);
+        state.readable.notify_one();
+        return Ok(());
+    }
+
+    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
+        let state = self.state.get();
+        var scope = state.queue.acquire();
+        let queue = state.queue.guarded(&mut scope);
+        if (queue.send_closed()) { return Err(TrySendError<T>::Closed(value)); }
+        if (queue.full()) { return Err(TrySendError<T>::Full(value)); }
+        queue.incoming.push(value);
+        state.readable.notify_one();
+        return Ok(());
+    }
+
+    pub fn close(&self) -> void { close_channel(self.state.get()); }
+
+    fn drop(&mut self) -> void {
+        let state = self.state.get();
+        var scope = state.queue.acquire();
+        let queue = state.queue.guarded(&mut scope);
+        queue.senders -= 1;
+        if (queue.senders == 0usize) { state.readable.notify_all(); }
+    }
+}
+
+impl<T> Receiver<T> {
+    pub fn clone(&self) -> Self {
+        let state = self.state.get();
+        var scope = state.queue.acquire();
+        let queue = state.queue.guarded(&mut scope);
+        queue.receivers += 1;
+        return Self { state: self.state.clone() };
+    }
+
+    pub fn recv(&self) -> Option<T> {
+        let state = self.state.get();
+        var scope = state.queue.acquire(); let handle = scope.handle;
+        let queue = state.queue.guarded(&mut scope);
+        while (queue.empty() && !queue.recv_closed()) { state.readable.wait(handle); }
+        if (queue.empty()) { return None; }
+        let value = queue.pop();
+        state.writable.notify_one();
+        return value;
+    }
+
+    pub fn try_recv(&self) -> Result<T, TryRecvError> {
+        let state = self.state.get();
+        var scope = state.queue.acquire();
+        let queue = state.queue.guarded(&mut scope);
+        if (queue.empty()) {
+            if (queue.recv_closed()) { return Err(TryRecvError::Closed); }
+            return Err(TryRecvError::Empty);
+        }
+        let value = queue.pop();
+        state.writable.notify_one();
+        return match value { case Some(item) => Ok(item), case None => Err(TryRecvError::Empty) };
+    }
+
+    pub fn close(&self) -> void { close_channel(self.state.get()); }
+
+    fn drop(&mut self) -> void {
+        // Last-receiver cleanup can run user destructors, so move the items out
+        // while holding the lock and let them drop after unlocking it.
+        var discarded: Option<(Vec<T>, Vec<T>)> = None;
+        let state = self.state.get();
+        {
+            var scope = state.queue.acquire();
+            let queue = state.queue.guarded(&mut scope);
+            queue.receivers -= 1;
+            if (queue.receivers == 0usize) {
+                discarded = Some(queue.take_items());
+                state.writable.notify_all();
+            }
+        }
+    }
+}

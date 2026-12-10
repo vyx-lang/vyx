@@ -1,0 +1,262 @@
+module sdk_sync;
+use std.sync;
+use std.collections;
+
+struct Tracked { drops: AtomicI32, text: String }
+impl Tracked { fn drop(&mut self) -> void { self.drops.fetch_add(1); } }
+
+fn check_thread() -> Result<bool, SyncError> {
+    let message = String::from("background");
+    let worker = spawn([message]() { return message.clone(); })?;
+    let text = worker.join()?;
+    let drops = AtomicI32::new(0);
+    {
+        let owned = Tracked { drops: drops.clone(), text: text };
+        let pending = spawn([owned]() { return str_len(owned.text.as_str()); })?;
+    }
+    return Ok(drops.load() == 1 && available_parallelism() > 0);
+}
+
+fn increment(count: Mutex<i32>, ready: Barrier) -> Result<JoinHandle<()>, SyncError> {
+    return spawn_void([count, ready]() {
+        ready.wait();
+        var n = 0;
+        while (n < 1000) {
+            count.with_lock([](value: &mut i32) { *value += 1; return (); });
+            n += 1;
+        }
+    });
+}
+
+fn check_mutex() -> Result<bool, SyncError> {
+    let count = Mutex<i32>::new(0);
+    let ready = Barrier::new(5)?;
+    let a = increment(count.clone(), ready.clone())?;
+    let b = increment(count.clone(), ready.clone())?;
+    let c = increment(count.clone(), ready.clone())?;
+    let d = increment(count.clone(), ready.clone())?;
+    ready.wait();
+    a.join()?; b.join()?; c.join()?; d.join()?;
+    let total = count.with_lock([](value: &mut i32) { return *value; });
+    return Ok(total == 4000);
+}
+
+fn reader(lock: RwLock<i32>, ready: Barrier, release: Barrier) -> Result<JoinHandle<i32>, SyncError> {
+    return spawn([lock, ready, release]() {
+        return lock.with_read([&ready, &release](value: &i32) {
+            ready.wait(); release.wait(); return *value;
+        });
+    });
+}
+
+fn check_rwlock() -> Result<bool, SyncError> {
+    let lock = RwLock<i32>::new(40);
+    let ready = Barrier::new(3)?;
+    let release = Barrier::new(3)?;
+    let a = reader(lock.clone(), ready.clone(), release.clone())?;
+    let b = reader(lock.clone(), ready.clone(), release.clone())?;
+    ready.wait();
+    let write = lock.try_with_write([](value: &mut i32) { *value += 99; return (); });
+    let read = lock.try_with_read([](value: &i32) { return *value; });
+    release.wait();
+    let first = a.join()?; let second = b.join()?;
+    let no_writer = match write { case None => true, default => false };
+    let reader_shared = match read { case Some(n) => n == 40, default => false };
+    let changed = lock.with_write([](value: &mut i32) { *value += 2; return *value; });
+    return Ok(no_writer && reader_shared && first == 40 && second == 40 && changed == 42);
+}
+
+fn check_condition() -> Result<bool, SyncError> {
+    let lock = Mutex<i32>::new(0);
+    let condition = Condvar::new();
+    let waiting = AtomicBool::new(false);
+    let worker_lock = lock.clone(); let worker_cv = condition.clone(); let worker_ready = waiting.clone();
+    let waiter = spawn([worker_lock, worker_cv, worker_ready]() {
+        return worker_cv.wait_until(&worker_lock, [&worker_ready](value: &i32) {
+            worker_ready.store(true);
+            return *value == 42;
+        }, [](value: &mut i32) { return *value; });
+    })?;
+    while (!waiting.load()) { yield_thread(); }
+    condition.notify_all();
+    lock.with_lock([](value: &mut i32) { *value = 42; return (); });
+    condition.notify_one();
+    return Ok(waiter.join()? == 42);
+}
+
+fn lead_barrier(barrier: &Barrier) -> i32 {
+    var rounds = 0; var led = 0;
+    while (rounds < 16) {
+        if (barrier.wait()) { led += 1; }
+        rounds += 1;
+    }
+    return led;
+}
+
+fn check_barrier() -> Result<bool, SyncError> {
+    let barrier = Barrier::new(2)?;
+    let worker_barrier = barrier.clone();
+    let worker = spawn([worker_barrier]() { return lead_barrier(&worker_barrier); })?;
+    let leaders = lead_barrier(&barrier);
+    let other = worker.join()?;
+    return Ok(leaders + other == 16);
+}
+
+fn check_semaphore() -> Result<bool, SyncError> {
+    let gate = Semaphore::new(1)?;
+    var unavailable = false;
+    {
+        let held = gate.acquire();
+        unavailable = match gate.try_acquire() { case None => true, default => false };
+    }
+    let available = match gate.try_acquire() { case Some(_) => true, default => false };
+    return Ok(unavailable && available);
+}
+
+fn nested_pool_job(pool: Arc<ThreadPool>) -> Result<i32, SyncError> {
+    let job = pool.get().submit([]() { return 42; })?;
+    return job.join();
+}
+
+fn queued_after_pool() -> Result<JoinHandle<i32>, SyncError> {
+    let pool = ThreadPool::new(1)?;
+    return pool.submit([]() { return 42; });
+}
+
+fn track_pool_job(active: &AtomicI32, peak: &AtomicI32) -> void {
+    let running = active.fetch_add(1) + 1;
+    var prior = peak.load();
+    while (prior < running) {
+        let status = peak.compare_exchange(prior, running);
+        prior = match status { case Ok(_) => running, case Err(actual) => actual };
+    }
+    var i = 0;
+    while (i < 200) { yield_thread(); i += 1; }
+    active.fetch_sub(1);
+}
+
+fn check_pool_limit() -> Result<bool, SyncError> {
+    let pool = ThreadPool::new(2)?;
+    let active = AtomicI32::new(0); let peak = AtomicI32::new(0);
+    var jobs = Vec<JoinHandle<()>>::new();
+    var i = 0;
+    while (i < 16) {
+        let count = active.clone(); let maximum = peak.clone();
+        jobs.push(pool.submit_void([count, maximum]() { track_pool_job(&count, &maximum); })?);
+        i += 1;
+    }
+    while (peak.load() == 0) { yield_thread(); }
+    for job in jobs { job.join()?; }
+    return Ok(active.load() == 0 && peak.load() <= 2);
+}
+
+fn check_pool() -> Result<bool, SyncError> {
+    let pool = Arc<ThreadPool>::new(ThreadPool::new(1)?);
+    let nested = pool.clone();
+    let job = pool.get().submit([nested]() { return nested_pool_job(nested.clone()); })?;
+    let result = job.join()?;
+    let value = result?;
+    let outside = queued_after_pool()?;
+    let after_drop = outside.join()?;
+    let rejected = match ThreadPool::new(0) { case Err(err) => match err { case InvalidWorkers => true, default => false }, default => false };
+    let limited = check_pool_limit()?;
+    return Ok(value == 42 && after_drop == 42 && rejected && limited);
+}
+
+fn send_items(sender: Sender<i32>, from: i32) -> Result<JoinHandle<()>, SyncError> {
+    return spawn_void([sender, from]() {
+        var i = 0;
+        while (i < 500) { sender.send(from + i); i += 1; }
+    });
+}
+
+fn receive_items(receiver: Receiver<i32>) -> Result<JoinHandle<i32>, SyncError> {
+    return spawn([receiver]() {
+        var sum = 0; var done = false;
+        while (!done) {
+            let value = match receiver.recv() { case Some(item) => item, default => 0 };
+            if (value == 0) { done = true; } else { sum += value; }
+        }
+        return sum;
+    });
+}
+
+fn check_mpmc() -> Result<bool, SyncError> {
+    let (sender, receiver) = bounded_channel::<i32>(13)?;
+    let a = send_items(sender.clone(), 1)?;
+    let b = send_items(sender, 501)?;
+    let x = receive_items(receiver.clone())?;
+    let y = receive_items(receiver)?;
+    // Closing follows producer completion even while its join handle still exists.
+    let sum = x.join()? + y.join()?;
+    a.join()?; b.join()?;
+    return Ok(sum == 500500);
+}
+
+fn check_channel_close() -> Result<bool, SyncError> {
+    let (sender, receiver) = bounded_channel::<String>(1)?;
+    let empty = match receiver.try_recv() {
+        case Err(error) => match error { case Empty => true, default => false }, default => false
+    };
+    sender.send(String::from("queued"));
+    let full = match sender.try_send(String::from("full")) {
+        case Err(error) => match error { case Full(value) => str_len(value.as_str()) == 4, default => false }, default => false
+    };
+    let ready = Barrier::new(2)?;
+    let worker_ready = ready.clone(); let worker_sender = sender.clone();
+    let waiting = spawn([worker_ready, worker_sender]() {
+        worker_ready.wait();
+        return match worker_sender.send(String::from("blocked")) { case Err(value) => str_len(value.as_str()), default => 0 };
+    })?;
+    ready.wait();
+    receiver.close();
+    let original = match receiver.recv() { case Some(value) => str_len(value.as_str()) == 6, default => false };
+    let closed = match receiver.recv() { case None => true, default => false };
+    let unsent = waiting.join()?;
+    let drops = AtomicI32::new(0);
+    let (out, last) = channel::<Tracked>();
+    out.send(Tracked { drops: drops.clone(), text: String::from("discarded") });
+    { let owned = last; }
+    return Ok(empty && full && original && closed && unsent == 7 && drops.load() == 1);
+}
+
+fn drop_last_receiver() -> Result<JoinHandle<bool>, SyncError> {
+    let (sender, receiver) = bounded_channel::<i32>(1)?;
+    sender.send(1);
+    let ready = Barrier::new(2)?;
+    let worker_ready = ready.clone();
+    let worker = spawn([worker_ready, sender]() {
+        worker_ready.wait();
+        return match sender.send(42) { case Err(unsent) => unsent == 42, default => false };
+    })?;
+    ready.wait();
+    return Ok(worker);
+}
+
+fn check_atomic() -> bool {
+    let value = AtomicI32::new(2147483647);
+    let high = value.fetch_add(1);
+    let low = value.fetch_sub(1);
+    let failed = match value.compare_exchange(0, 42) { case Err(actual) => actual == high, default => false };
+    let ok = match value.compare_exchange(high, 42) { case Ok(actual) => actual == high, default => false };
+    let atomic = AtomicU64::new(13);
+    return high == 2147483647 && low == (2147483648u32 as i32) && failed && ok && value.load() == 42 && atomic.exchange(42) == 13;
+}
+
+fn run() -> Result<i32, SyncError> {
+    if (!check_atomic()) { return Ok(1); }
+    if (!(check_thread()?)) { return Ok(2); }
+    if (!(check_mutex()?)) { return Ok(3); }
+    if (!(check_rwlock()?)) { return Ok(4); }
+    if (!(check_condition()?)) { return Ok(5); }
+    if (!(check_semaphore()?)) { return Ok(6); }
+    if (!(check_pool()?)) { return Ok(7); }
+    if (!(check_mpmc()?)) { return Ok(8); }
+    if (!(check_channel_close()?)) { return Ok(9); }
+    if (!(check_barrier()?)) { return Ok(11); }
+    let last_receiver = drop_last_receiver()?;
+    if (!(last_receiver.join()?)) { return Ok(12); }
+    return Ok(42);
+}
+
+fn main() -> i32 { return match run() { case Ok(value) => value, default => 10 }; }

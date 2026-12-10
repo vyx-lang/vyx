@@ -1,10 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
 project(VyxParallel LANGUAGES CXX)
 find_package(TBB CONFIG REQUIRED COMPONENTS tbb)
+find_package(Threads REQUIRED)
 
-add_library(vyx_parallel SHARED parallel.cpp)
+add_library(vyx_parallel SHARED parallel.cpp sync.cpp)
 target_compile_features(vyx_parallel PRIVATE cxx_std_17)
-target_link_libraries(vyx_parallel PRIVATE TBB::tbb)
+target_link_libraries(vyx_parallel PRIVATE TBB::tbb Threads::Threads)
 target_include_directories(vyx_parallel PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>")
 target_compile_definitions(vyx_parallel PRIVATE VYX_PARALLEL_BUILD)
 set_target_properties(vyx_parallel PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
@@ -32,7 +33,7 @@ if(tbb_type STREQUAL "SHARED_LIBRARY")
 endif()
 
 install(TARGETS vyx_parallel)
-install(FILES parallel.h DESTINATION include/vyx)
+install(FILES parallel.h sync.h DESTINATION include/vyx)
 
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     include(CTest)

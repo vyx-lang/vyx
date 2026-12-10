@@ -34,7 +34,7 @@ parallel = "std:sync"
 
     targets = {"tasks": ["scheduler"], "vec": ["collections"], "dict": ["collections"], "reflect": ["reflection"],
                "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"],
-               "delegate": ["delegates"], "jobs": ["parallel"]}
+               "delegate": ["delegates"], "jobs": ["parallel"], "sync": ["parallel", "collections"]}
     for target, deps in targets.items():
         file = f"stdlib_{target}.vyx"
         shutil.copyfile(tests / file, root / file)
@@ -62,11 +62,11 @@ parallel = "std:sync"
             process = subprocess.run([executable, "测试参数"], cwd=root, env=env,
                                      text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             assert (process.returncode, process.stdout) == (42, "std.io\n"), process
-        elif target == "jobs":
-            receipt = root / "jobs-artifact.txt"
+        elif target in ("jobs", "sync"):
+            receipt = root / f"{target}-artifact.txt"
             run("build", "--target", target, "--locked", "--artifact-file", receipt)
             executable = Path(receipt.read_text(encoding="utf-8").strip())
-            product = root / "moved job application"
+            product = root / f"moved {target} application"
             shutil.copytree(executable.parent, product)
             assert any(product.glob("*vyx_parallel.*"))
             result = subprocess.run([product / executable.name], cwd=product, env=env, timeout=20)
@@ -98,6 +98,22 @@ parallel = "std:sync"
     ):
         invalid.write_text("module invalid; use std.sync; " + body, encoding="utf-8")
         error = run(invalid, *job_sources, "--emit=mlir", status=1)
+        assert diagnostic in error, error
+    sync_sources = [*callback_sources, *(arg for path in sorted((relocated / "sync").glob("*.vyx"))
+                                         for arg in ("--module-source", str(path)))]
+    for body, diagnostic in (
+        ("fn bad() -> void { let n = 1; spawn([&n](){ *n; }); }", "static borrow"),
+        ("fn bad() -> Result<JoinHandle<&'static str>, SyncError> { let text = String::from(\"owned\"); "
+         "return spawn([text](){ return text.as_str(); }); }", "borrow"),
+        ("fn bad(h: JoinHandle<i32>) -> void { h.join(); h.join(); }", "moved"),
+        ("fn bad() -> &'static i32 { let owner = Arc<i32>::new(1); return owner.get(); }", "borrow"),
+        ("fn bad(m: &Mutex<i32>) -> &i32 { return m.with_lock::<&i32>([](p: &mut i32) -> &i32 { return &*p; }); }",
+         "borrow"),
+        ("fn bad(m: &RwLock<i32>) -> &i32 { return m.with_read::<&i32>([](p: &i32) -> &i32 { return p; }); }",
+         "borrow"),
+    ):
+        invalid.write_text("module invalid; use std.sync; " + body, encoding="utf-8")
+        error = run(invalid, *sync_sources, "--emit=mlir", status=1)
         assert diagnostic in error, error
     # Public element references must keep the vector borrowed across growth.
     invalid = root / "borrow.vyx"
