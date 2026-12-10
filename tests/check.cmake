@@ -241,7 +241,25 @@ reject([[@[repr(C)] struct Borrowed { data: &'static str } type Invalid = cfn(Bo
 reject([[@[repr(C)] struct Resource { value: i32 } type Invalid = cfn() -> Resource;
 impl Resource { fn drop(&mut self) -> void {} }]] "require trivial fields")
 reject("fn f(x: i32) -> i32 { return x; } fn g() -> cfn(i64) -> i32 { return f; }" "function signature mismatch")
-reject("fn g(n: i32) -> cfn(i32) -> i32 { return [n](x: i32) -> i32 { return n + x; }; }" "function signature mismatch")
+reject("fn g(n: i32) -> cfn(i32) -> i32 { return [n](x: i32) -> i32 { return n + x; }; }" "C callback lambda cannot capture")
+reject("fn g(n: i32) -> cfn(i32) -> i32 { return [](x) { return n + x; }; }" "unknown value")
+reject("fn g() -> cfn(i32) -> i32 { return []() { return 1; }; }" "function signature mismatch")
+reject("fn g() -> cfn(i32) -> i32 { return [](x: i64) { return x as i32; }; }" "function signature mismatch")
+reject("fn g() -> cfn(i32) -> i32 { return [](x) -> i64 { return x as i64; }; }" "function signature mismatch")
+file(WRITE "${work}/c_lambda_pruning.vyx" [[
+module c_lambda_pruning;
+extern "C" { fn unused_foreign(n: i32) -> i32; }
+fn unused_callback() -> cfn(i32) -> i32 { return [](n) { unused_foreign(n) }; }
+fn main() -> i32 {
+    let live: cfn(i32) -> i32 = [](n) { n + 2 };
+    return live(40);
+}
+]])
+execute_process(COMMAND "${COMPILER}" "${work}/c_lambda_pruning.vyx" --emit=exe -o "${exe}" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${exe}" RESULT_VARIABLE status)
+if(NOT status STREQUAL "42")
+    message(FATAL_ERROR "c_lambda_pruning.vyx returned ${status}, expected 42")
+endif()
 reject("fn f(x: bool) -> i32 { return 1; } fn g() -> fn(i32) -> i32 { return f; }" "function signature mismatch")
 run_example(closures)
 run_example(implicit_returns)

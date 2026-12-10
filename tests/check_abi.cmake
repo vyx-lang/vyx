@@ -41,17 +41,28 @@ endif()
 foreach(fixture IN ITEMS c_values c_callbacks)
     execute_process(COMMAND "${CLANG}" -O2 -c "${SOURCE}/${fixture}.c" -o "${work}/${fixture}_native.o"
         COMMAND_ERROR_IS_FATAL ANY)
+    set(vyx_sources "${fixture}")
+    if(fixture STREQUAL "c_callbacks")
+        # A second Vyx object also defines its own first C lambda.
+        list(APPEND vyx_sources c_lambda_scalar)
+    endif()
     foreach(level IN ITEMS 0 2)
-        if(level EQUAL 0)
-            execute_process(COMMAND "${COMPILER}" "${SOURCE}/${fixture}.vyx" --emit=obj -o "${work}/${fixture}_vyx.o"
-                COMMAND_ERROR_IS_FATAL ANY)
-        else()
-            execute_process(COMMAND "${COMPILER}" "${SOURCE}/${fixture}.vyx" "-O${level}" --emit=llvm -o "${work}/${fixture}_vyx.ll"
-                COMMAND_ERROR_IS_FATAL ANY)
-            execute_process(COMMAND "${CLANG}" -O2 -c -x ir "${work}/${fixture}_vyx.ll" -o "${work}/${fixture}_vyx.o"
-                COMMAND_ERROR_IS_FATAL ANY)
-        endif()
-        execute_process(COMMAND "${CLANG}" "${work}/${fixture}_native.o" "${work}/${fixture}_vyx.o" "${RUNTIME}" -o "${work}/${fixture}${EXE}"
+        set(objects)
+        foreach(unit IN LISTS vyx_sources)
+            set(object "${work}/${unit}_vyx.o")
+            if(level EQUAL 0)
+                execute_process(COMMAND "${COMPILER}" "${SOURCE}/${unit}.vyx" --emit=obj -o "${object}"
+                    COMMAND_ERROR_IS_FATAL ANY)
+            else()
+                set(llvm "${work}/${unit}_vyx.ll")
+                execute_process(COMMAND "${COMPILER}" "${SOURCE}/${unit}.vyx" "-O${level}" --emit=llvm -o "${llvm}"
+                    COMMAND_ERROR_IS_FATAL ANY)
+                execute_process(COMMAND "${CLANG}" -O2 -c -x ir "${llvm}" -o "${object}"
+                    COMMAND_ERROR_IS_FATAL ANY)
+            endif()
+            list(APPEND objects "${object}")
+        endforeach()
+        execute_process(COMMAND "${CLANG}" "${work}/${fixture}_native.o" ${objects} "${RUNTIME}" -o "${work}/${fixture}${EXE}"
             COMMAND_ERROR_IS_FATAL ANY)
         execute_process(COMMAND "${work}/${fixture}${EXE}" RESULT_VARIABLE status)
         if(NOT status STREQUAL "42")

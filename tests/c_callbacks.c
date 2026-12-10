@@ -13,11 +13,13 @@ typedef struct Loopback Loopback;
 struct Loopback { Loopback (*step)(Loopback); int32_t value; };
 
 typedef Pair (*PairCallback)(Pair, int8_t);
+typedef Envelope (*EnvelopeCallback)(Envelope);
+typedef Point (*PointCallback)(Point);
 typedef struct {
     PairCallback pair;
     Point (*point)(Point);
     Packed (*packed)(Packed);
-    Envelope (*envelope)(Envelope);
+    EnvelopeCallback envelope;
     int64_t (*pressure)(int64_t, int64_t, int64_t, int64_t, int64_t, Wide);
     Pair (*origin)(void);
     void (*sink)(Pair, int32_t *);
@@ -27,6 +29,15 @@ typedef struct {
 
 static Pair c_pair(Pair value, int8_t delta) { value.left += delta; return value; }
 PairCallback c_pair_callback(void) { return c_pair; }
+int32_t c_apply_pair(PairCallback callback) {
+    Pair result = callback((Pair){23, 22}, -3);
+    return result.left == 20 && result.right == 22 ? 42 : 1;
+}
+static EnvelopeCallback saved_envelope;
+void c_save_envelope(EnvelopeCallback callback) { saved_envelope = callback; }
+int32_t c_apply_scalar(int16_t (*callback)(int8_t)) {
+    return callback(-2) == 42 && callback(3) == 37 ? 42 : 1;
+}
 static Point c_point(Point value) { return (Point){value.y, value.x}; }
 static Packed c_packed(Packed value) { ++value.value; return value; }
 static Envelope c_envelope(Envelope value) { ++value.tail; return value; }
@@ -39,6 +50,9 @@ static bool c_matches(Pair value, bool expected) { return (value.left + value.ri
 static Loopback c_loopback(Loopback value) { ++value.value; return value; }
 
 PairCallback vyx_pair_callback(void);
+int32_t vyx_check_c_lambdas(void);
+int32_t vyx_check_scalar_lambda(void);
+PointCallback vyx_point_lambda(void);
 void vyx_fill_callbacks(Callbacks *);
 int32_t vyx_invoke_callbacks(Callbacks *);
 
@@ -62,6 +76,12 @@ int main(void) {
     int32_t out = 0;
     vyx.sink(pair, &out);
     if (out != 42) return 9;
+
+    if (vyx_check_c_lambdas() != 42 || !saved_envelope) return 20;
+    Envelope saved = saved_envelope((Envelope){11, {{20}, {22}}, 40});
+    if (saved.tag != 11 || saved.cells[0].number != 20 || saved.cells[1].number != 22 || saved.tail != 42) return 21;
+    Point swapped = vyx_point_lambda()((Point){1.25, 2.5});
+    if (swapped.x != 2.5 || swapped.y != 1.25 || vyx_check_scalar_lambda() != 42) return 22;
 
     Callbacks native = {c_pair, c_point, c_packed, c_envelope, c_pressure,
                         c_origin, c_sink, c_matches, c_loopback};
