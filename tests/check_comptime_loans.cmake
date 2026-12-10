@@ -13,7 +13,7 @@ const BAD = comptime { var n = 1; let p = &mut n; let q = forward(p); *p };]] "u
 reject([[const BAD = comptime { var xs=[1,2]; for x in &mut xs { xs[1]=3; } xs[1] };]] "comptime iteration borrows this storage")
 
 reject([[struct Entry { n:i32 } impl Entry { fn drop(&mut self)->void {} }
-const BAD=comptime { let old=Entry{n:2}; let moved=own old; let p=&old; 0 };]] "moved")
+const BAD=comptime { let old=Entry{n:2}; let moved=old; let p=&old; 0 };]] "moved")
 reject([[@[repr(C)] @[packed] struct Packed { c:u8, n:i32 }
 const BAD=comptime { let p=Packed{ c:0u8, n:1 }; let view=&p.n; *view };]] "unaligned packed field")
 reject([[struct Item { n:i32 }

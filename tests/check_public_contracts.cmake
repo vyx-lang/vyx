@@ -14,7 +14,7 @@ impl Metric for Counter { fn measure(&self) -> i32 { return self.n; } }
 pub interface Tag { fn tag(&self) -> i32 { return 4; } }
 trait Hidden { fn hidden(&self) -> i32; }
 impl Hidden for Counter { fn hidden(&self) -> i32 { return 0; } }
-pub class Cell<T> { pub value: T; pub fn take(own self) -> T { return self.value; } }
+pub class Cell<T> { pub value: T; pub fn take(self) -> T { return self.value; } }
 pub fn wrap<T>(v: T) -> Cell<T> { return Cell::<T>{value:v}; }
 ]])
 file(WRITE "${contracts}/facade.vyx" [[module facade;

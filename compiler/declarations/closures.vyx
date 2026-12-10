@@ -66,14 +66,26 @@ fn build_environment(layout: i32, captures: i32, drop_name: i32) -> i32 {
     }
     return env;
 }
-fn closure_literal() -> i32 {
+// Look ahead through a capture list without consuming array expressions.
+fn starts_lambda() -> bool {
+    let tokens = parser_state.tokens; var pos = parser_state.cursor + 4;
+    while (boot_vec_get(tokens, pos) != RBRACKET) {
+        let kind = boot_vec_get(tokens, pos);
+        if (kind != NAME && kind != AMP && kind != MUT && kind != COMMA) { return false; }
+        pos = pos + 4;
+    }
+    return boot_vec_get(tokens, pos + 4) == LPAREN;
+}
+fn closure_literal(expected: i32) -> i32 {
     let captures = boot_vec_new(); let members = boot_vec_new(); boot_vec_push(members, RAWPTR);
     var safe_drop = 1; var sources = 0; var writes = 0; let mark = boot_vec_len(ownership_state.temp_loans);
-    if (vx_accept(LBRACKET) != 0) {
+    vx_need(LBRACKET);
+    {
         var more = vx_peek() != RBRACKET;
         while (more) {
             let ref = vx_accept(AMP); var mutable = 0;
-            if (ref != 0) { mutable = vx_accept(MUT); } else { vx_accept(OWN); }
+            if (ref != 0) { mutable = vx_accept(MUT); }
+            if (match_word("own") && field(4) == NAME) { return fail("capture by value with [name]; omit own"); }
             let name = vx_read_name(); if (find(captures, name) != 0) { return fail("duplicate closure capture"); }
             let row = storage_local(name); if (row == 0) { return fail("unknown closure capture"); }
             var value = 0;
@@ -90,18 +102,39 @@ fn closure_literal() -> i32 {
     while (more) {
         let name = vx_read_name(); if (find(captures, name) != 0) { return fail("parameter shadows closure capture"); }
         if (find(params, name) != 0) { return fail("duplicate parameter"); }
-        vx_need(COLON); let start = parser_state.cursor; let ty = TypeParser::signature(); let inner = ownership_state.parsed_pointee; boot_vec_push(patterns, annotation_pattern(start)); if (ty == VOID) { return fail("void parameter"); }
-        let p = pair(name, ty); if (borrowed_aggregate(ty)) { remember_writeback(p, inner); } boot_vec_push(p, ownership_state.parsed_lifetime); boot_vec_push(params, p);
+        var ty = 0; var inner = 0; var life = 0; var pattern = 0;
+        if (vx_accept(COLON) != 0) {
+            let start = parser_state.cursor; ty = TypeParser::signature();
+            inner = ownership_state.parsed_pointee; life = ownership_state.parsed_lifetime;
+            pattern = annotation_pattern(start);
+        } else {
+            if (!(type_id(expected).is_callable())) { return fail("lambda parameter needs a type or an expected function signature"); }
+            let formals = boot_vec_get(callable_info(expected), 2); let index = boot_vec_len(params);
+            if (index >= boot_vec_len(formals)) { return fail("function signature mismatch"); }
+            let formal = boot_vec_get(formals, index);
+            ty = boot_vec_get(formal, 1); life = boot_vec_get(formal, 2); inner = pointee_desc(formal);
+        }
+        if (ty == VOID) { return fail("void parameter"); }
+        boot_vec_push(patterns, pattern); let p = pair(name, ty);
+        if (borrowed_aggregate(ty)) { remember_writeback(p, inner); }
+        boot_vec_push(p, life); boot_vec_push(params, p);
         more = vx_accept(COMMA) != 0;
     }
-    vx_need(RPAREN); vx_need(ARROW); let result = TypeParser::signature(); let life = ownership_state.parsed_lifetime;
-    let ty = callable_type(params, result, life); let layout = tuple_type(members); let jobs = types_state.closures;
+    vx_need(RPAREN); var result = 0; var life = 0;
+    if (vx_accept(ARROW) != 0) { result = TypeParser::signature(); life = ownership_state.parsed_lifetime; }
+    elif (type_id(expected).is_callable()) {
+        let signature = callable_info(expected); result = boot_vec_get(signature, 1); life = boot_vec_get(signature, 5);
+    }
+    let layout = tuple_type(members); let jobs = types_state.closures;
     let index = boot_vec_len(jobs); let symbol = closure_symbol(index, 0); let drop_name = closure_symbol(index, 1);
     let job = pair(symbol, drop_name); boot_vec_push(job, captures); boot_vec_push(job, layout);
     boot_vec_push(job, params); boot_vec_push(job, result); boot_vec_push(job, life); boot_vec_push(job, parser_state.cursor);
     boot_vec_push(job, generics_state.type_names); boot_vec_push(job, generics_state.type_args); boot_vec_push(job, ownership_state.lifetime_names);
     boot_vec_push(job, declarations_state.method_owner); boot_vec_push(job, declarations_state.method_trait); boot_vec_push(job, protocols_state.active_trait_impl);
-    boot_vec_push(job, generics_state.fn_bounds); boot_vec_push(job, patterns); boot_vec_push(job, generics_state.receiver_parameters); boot_vec_push(jobs, job); skip_body();
+    boot_vec_push(job, generics_state.fn_bounds); boot_vec_push(job, patterns); boot_vec_push(job, generics_state.receiver_parameters); boot_vec_push(jobs, job);
+    skip_body();
+    if (result == 0) { result = infer_closure_body(job); }
+    let ty = callable_type(params, result, life);
     if (statics_state.used != 0) { if (boot_vec_len(captures) > 0) {
         let summary = effect_summary(closure_release_effect(ty));
         let edges = boot_vec_get(summary, 2); let target = effect_summary(drop_name);
@@ -131,6 +164,35 @@ fn emit_closure(job: i32) -> i32 {
         }
         vx_function_end();
     }
+    if (boot_vec_len(job) > 17) {
+        if (ir_dump != 0) { boot_vec_append(ir_dump, boot_vec_get(job, 18)); }
+        return boot_vec_append(emission_state.module_ir, boot_vec_get(job, 17));
+    }
+    return emit_closure_body(job);
+}
+
+// Check the body once in its own function frame. The queued job publishes the
+// resulting fragment alongside closures whose signatures were already known.
+fn infer_closure_body(job: i32) -> i32 {
+    let saved = CompilerSnapshot::capture(); let slots = mir_stack_slots;
+    let fragment = boot_vec_new(); emission_state.module_ir = fragment;
+    let parent_dump = ir_dump; if (parent_dump != 0) { ir_dump = boot_vec_new(); }
+    emission_state.loops = boot_vec_new(); emission_state.calls = boot_vec_new(); emission_state.branches = boot_vec_new();
+    statics_state.owner_init = 0; parser_state.block_depth = 0; parser_state.op_minimum = 0;
+    emit_closure_body(job);
+    let result = emission_state.result; let generated = emission_state; let abi = types_state.closure_abi;
+    let used_statics = statics_state.used; let closure_dump = ir_dump; ir_dump = parent_dump;
+    saved.restore(); mir_stack_slots = slots;
+    // Module helpers first referenced inside this function must still be emitted.
+    emission_state.text_helpers = generated.text_helpers; emission_state.process_args = generated.process_args;
+    emission_state.byte_helper = generated.byte_helper; emission_state.console_used = generated.console_used;
+    emission_state.upper_helper = generated.upper_helper; emission_state.interpolation_used = generated.interpolation_used;
+    emission_state.heap_abi = generated.heap_abi; emission_state.reflection_tables = generated.reflection_tables;
+    types_state.closure_abi = abi; statics_state.used = used_statics;
+    boot_vec_set(job, 5, result); boot_vec_push(job, fragment); boot_vec_push(job, closure_dump); return result;
+}
+fn emit_closure_body(job: i32) -> i32 {
+    let captures = boot_vec_get(job, 2); let layout = boot_vec_get(job, 3);
     vx_function_start(boot_vec_get(job, 0)); let params = closure_params(); boot_vec_append(params, boot_vec_get(job, 4));
     generics_state.type_names = boot_vec_get(job, 8); generics_state.type_args = boot_vec_get(job, 9);
     ownership_state.lifetime_names = boot_vec_get(job, 10); declarations_state.params = params; ownership_state.parsed_lifetime = boot_vec_get(job, 6);
@@ -149,5 +211,10 @@ fn emit_closure(job: i32) -> i32 {
         if (has_loan(ty)) { set_origin(field, guard); }
         local(boot_vec_get(c, 0), field, CAPTURE); remember_local(last(ownership_state.locals), boot_vec_get(c, 3)); i = i + 1;
     }
-    parser_state.cursor = boot_vec_get(job, 7); block(); return vx_function_end();
+    parser_state.cursor = boot_vec_get(job, 7); block();
+    if (boot_vec_get(job, 5) == 0) {
+        if (emission_state.result == 0) { emission_state.result = VOID; }
+        finish_function_signature(emission_state.module_ir, declarations_state.fn_name, emission_state.result, 0, true);
+    }
+    return vx_function_end();
 }

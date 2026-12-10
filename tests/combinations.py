@@ -180,7 +180,7 @@ def generate(seed, steps):
                 emit(f"ptr_write({name}, {expr});")
                 ty = f"*{ty}"
             elif kind == "closure":
-                emit(f"let take{i} = fn[](x: {ty}) -> {ty} {{ return x; }};")
+                emit(f"let take{i} = [](x: {ty}) -> {ty} {{ return x; }};")
                 emit(f"let {name} = take{i}({expr});")
             else:
                 emit(f"let {name} = identity({expr});")
