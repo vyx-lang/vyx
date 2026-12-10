@@ -348,6 +348,12 @@ fn main() -> i32 { let f = make(); let view = &cache; run(f); return str_len(vie
 ]] "call conflicts with borrowed static storage")
 reject([[static var a: i32 = read(); static var b: i32 = 0; fn read() -> i32 { return b; }]] "initializer accesses uninitialized static")
 reject([[struct Box { s: String } static var b: Box = Box { s: String::new() }; fn f() -> String { return b.s; }]] "cannot move out of static storage")
+reject([[struct Box { static let count: i32 = 0; } fn f() -> void { Box::count = 1; }]] "assignment requires var")
+reject([[struct Box { static let count: i32 = 0; } impl Box { static var count: i32 = 1; }]] "duplicate static member")
+reject([[struct Box { n: i32 } impl Box { static var state: String = String::new(); }
+fn f() -> String { return Box::state; }]] "cannot move out of static storage")
+reject([[struct Box<T> { n: T } impl<T> Box<T> where T: Copy { static let n: i32 = 0; }
+fn f() -> i32 { return Box<String>::n; }]] "unknown|static member")
 
 execute_process(COMMAND "${COMPILER}" "${SOURCE}/class_virtual.vyx"
                 OUTPUT_VARIABLE class_ir COMMAND_ERROR_IS_FATAL ANY)

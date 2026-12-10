@@ -104,12 +104,24 @@ pub class Catalog {
     pub static var count:i32 = seed();
 }
 pub class Bucket<T> { pub static var count:i32 = 1; }
-pub fn initialize()->i32 { Catalog::count=20; Bucket<i32>::count=20; return 2; }
+pub struct Counter<T> { pub static var count:i32 = 0; }
+impl<T> Counter<T> {
+    pub static var hits:i32 = 0;
+    static let secret:i32 = 1;
+}
+impl Counter<i32> { pub static var offset:i32 = seed(); }
+pub fn initialize()->i32 {
+    Catalog::count=10; Bucket<i32>::count=15;
+    Counter<i32>::count=10; Counter<i32>::hits=4;
+    Counter<i32>::offset = Counter<i32>::secret + 1;
+    return 1;
+}
 ]])
 file(WRITE "${contracts}/storage-client.vyx" [[module entry; use storage;
 fn main()->i32 {
     let extra=initialize();
-    let sample=Catalog::Entry {value:Catalog::count+Bucket<i32>::count};
+    let sum=Catalog::count+Bucket<i32>::count+Counter<i32>::count;
+    let sample=Catalog::Entry {value:sum+Counter<i32>::hits+Counter<i32>::offset};
     return sample.value+extra;
 }
 ]])
@@ -118,7 +130,7 @@ run("${COMPILER}" "${contracts}/storage.vyx" --emit=obj -o "${contracts}/storage
 run("${COMPILER}" "${contracts}/storage-client.vyx" --interface-root "${apis}" --emit=obj -o "${contracts}/storage-client.o")
 run("${CLANG}" "${contracts}/storage.o" "${contracts}/storage-client.o" "${RUNTIME}" -o "${contracts}/storage-app${EXE}")
 execute_process(COMMAND "${contracts}/storage-app${EXE}" RESULT_VARIABLE status OUTPUT_VARIABLE stdout)
-if(NOT status STREQUAL "42" OR NOT stdout STREQUAL "X")
+if(NOT status STREQUAL "42" OR NOT stdout STREQUAL "XX")
     message(FATAL_ERROR "Cross-module static initialization returned ${status}, printed '${stdout}'")
 endif()
 # Generate both target objects on the same host without a target linker or SDK.
@@ -142,4 +154,10 @@ execute_process(COMMAND "${COMPILER}" "${contracts}/invalid.vyx" --interface-roo
     OUTPUT_QUIET ERROR_VARIABLE err RESULT_VARIABLE status)
 if(status STREQUAL "0" OR NOT err MATCHES "class item is not visible")
     message(FATAL_ERROR "Expected private nested type to remain hidden: ${err}")
+endif()
+file(WRITE "${contracts}/invalid.vyx" "module entry; use storage; fn test()->i32 {return Counter<i32>::secret;}")
+execute_process(COMMAND "${COMPILER}" "${contracts}/invalid.vyx" --interface-root "${apis}"
+    OUTPUT_QUIET ERROR_VARIABLE err RESULT_VARIABLE status)
+if(status STREQUAL "0" OR NOT err MATCHES "static member is not visible")
+    message(FATAL_ERROR "Expected private impl static to remain hidden: ${err}")
 endif()

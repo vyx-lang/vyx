@@ -246,7 +246,7 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 
 `derive(Clone, Eq, Hashable)` 写在类型声明前。可派生的协议还包括 `Copy`、`Ord`、`Debug` 和 `Display`。派生方法使用同一套 trait 调用和 `where` 检查，按具体泛型实例判定字段资格，枚举操作只访问活动载荷。重载解析结合接收者、实参类型及约束；记录可用 `add`、`eq`、`index` 等方法定义运算符。`tests/derive.vyx` 和 `tests/overloads.vyx` 覆盖这些组合。
 
-顶层及类内的 `static let`、`static var` 具有静态存储期；泛型类的每个具体实例持有独立的静态成员。静态拥有者在替换时清理旧值，程序退出时按初始化逆序清理剩余值。`tests/statics.vyx` 通过析构输出检查顺序。`tests/temporary_drops.vyx` 检查方法临时接收者在完整表达式结束时的清理，`tests/branch_views.vyx` 检查控制流汇合时各字段的借用来源。
+顶层、`class`、`struct` 和固有 `impl` 可声明 `static let`、`static var`。关联静态成员用 `类型::名称` 访问，遵循模块可见性。泛型类型按具体类型实参持有各自的存储。关联静态成员独立于实例布局和构造。静态拥有者在替换时清理旧值，程序退出时按初始化逆序清理剩余值。`tests/statics.vyx` 和 `tests/check_public_contracts.cmake` 验收静态存储、布局、析构顺序和分离链接。`tests/temporary_drops.vyx` 检查方法临时接收者在完整表达式结束时的清理，`tests/branch_views.vyx` 检查控制流汇合时各字段的借用来源。
 ## 运算符重载
 
 在记录的 `impl` 或其 trait 实现中声明下列方法。算术和位运算的右操作数及结果类型由方法签名决定。右形参为 `&T` 时，运算符可以对 `T` 操作数自动取共享借用。普通比较方法返回 `bool`。
