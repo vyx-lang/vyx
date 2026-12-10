@@ -241,3 +241,26 @@ include("${SOURCE}/check_reflection.cmake")
 include("${SOURCE}/check_field_conversions.cmake")
 
 include("${CMAKE_CURRENT_LIST_DIR}/check_public_contracts.cmake")
+
+file(WRITE "${work}/super_base.vyx" [[module super.base;
+pub trait Base { fn read(&self) -> i32; }
+]])
+file(WRITE "${work}/super_provider.vyx" [[module super.provider;
+pub use super.base;
+pub trait Derived: Base { fn extra(&self) -> i32 { return 2; } }
+pub struct Value { pub n: i32 }
+impl Base for Value { fn read(&self) -> i32 { return self.n; } }
+impl Derived for Value {}
+]])
+file(WRITE "${work}/super_client.vyx" [[module super.client;
+use super.provider;
+fn base(x: &dyn Base) -> i32 { return x.read(); }
+fn total(x: &dyn Derived) -> i32 { return base(x) + x.extra(); }
+fn main() -> i32 { let v = Value { n: 40 }; return total(&v); }
+]])
+run("${COMPILER}" "${work}/super_base.vyx" --emit=vyi -o "${work}/distribution/super_base.vyi")
+run("${COMPILER}" "${work}/super_provider.vyx" --interface-root "${work}/distribution" --emit=vyi -o "${work}/distribution/super_provider.vyi")
+run("${COMPILER}" "${work}/super_provider.vyx" --interface-root "${work}/distribution" --emit=obj -o "${work}/super_provider.o")
+run("${COMPILER}" "${work}/super_client.vyx" --interface-root "${work}/distribution" --emit=obj -o "${work}/super_client.o")
+run("${CLANG}" "${work}/super_provider.o" "${work}/super_client.o" "${RUNTIME}" -o "${work}/super_linked${EXE}")
+check_program("${work}/super_linked${EXE}")

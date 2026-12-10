@@ -182,7 +182,7 @@ def generate(doc, module, classes, overrides, resources, header, prefix):
                     if param in inputs:
                         args.append((arg, "rawptr", "void*")); formal.append(f"{arg}: {name}")
                         actual.append(f"static_cast<{name}*>({arg})")
-                        setup.append(f"var moved{i} = own {arg}; moved{i}.live = false;")
+                        setup.append(f"var moved{i} = {arg}; moved{i}.live = false;")
                         call_args.append(f"moved{i}.handle")
                     else:
                         typ, ct, native = scalar(param)

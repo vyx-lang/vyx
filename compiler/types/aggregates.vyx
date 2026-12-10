@@ -61,7 +61,9 @@ fn plain_field_address(slot: i32, member: i32, index: i32, dynamic: i32) -> i32 
     type_text(b, value_type(slot)); append(b, "\n"); return id;
 }
 const PARTIAL_MOVES: i32 = 7;
+const TEMPORARY_PROJECTION: i32 = 500;
 fn overlaps(a: i32, b: i32) -> bool {
+    if (a == 0 || b == 0) { return true; }
     var i = 0; while (i < boot_vec_len(a)) {
         if (i == boot_vec_len(b)) { return true; }
         let x = boot_vec_get(a, i); let y = boot_vec_get(b, i);
@@ -225,7 +227,6 @@ fn projected(row: i32, slot: i32, write: i32, source: i32, pending: i32 = 0, wan
     let path = boot_vec_new(); let mark = boot_vec_len(ownership_state.temp_loans);
     if (row != 0) {
         if (boot_vec_get(row, INITIALIZED) != 1) { return fail("use of moved aggregate"); }
-        OwnershipScope::active().check_conflict(row, 0);
         OwnershipScope::active().track_loan(single_origin(row), STR);
     }
     if (row == 0) { begin_drop_tracking(slot); retain_temporary(slot, source); }
@@ -252,7 +253,12 @@ fn projected(row: i32, slot: i32, write: i32, source: i32, pending: i32 = 0, wan
         if (row != 0) { if (method_dot()) {
             boot_vec_trim(ownership_state.temp_loans, mark);
             let result = place_method(row, cell, path, wanted);
-            if (write != 0) { discard_value(result); return vx_need(SEMI); } return result;
+            if (write != 0) {
+                if (borrowed_aggregate(value_type(result)) && place_projection(value_type(result))) {
+                    return project_reference_value(result, write, 0, wanted);
+                }
+                discard_value(result); return vx_need(SEMI);
+            } return result;
         } }
         if (row != 0) { if (vx_peek() == LPAREN) {
             check_path(row, path, 0); let result = invoke(load_place(cell));
@@ -260,7 +266,10 @@ fn projected(row: i32, slot: i32, write: i32, source: i32, pending: i32 = 0, wan
             if (write != 0) { discard_value(ExpressionParser::call_suffix(result)); return vx_need(SEMI); } return result;
         } }
     }
-    if (row != 0) { check_path(row, path, write); }
+    if (row != 0) {
+        boot_vec_trim(ownership_state.temp_loans, mark);
+        check_path(row, path, write); OwnershipScope::active().check_conflict(row, write, path);
+    }
     if (write != 0) {
         if (boot_vec_get(row, 2) != VAR) { return fail("assignment requires var"); }
         boot_vec_trim(ownership_state.temp_loans, mark);
@@ -273,14 +282,13 @@ fn projected(row: i32, slot: i32, write: i32, source: i32, pending: i32 = 0, wan
         // A direct field in this plain static record keeps its address even if
         // a call on the right replaces the record. Check loans at the store.
         if (!stable) {
-            OwnershipScope::active().check_conflict(row, 1);
-            OwnershipScope::active().track_loan(single_origin(row), STR);
+            OwnershipScope::active().track_loan(project_loans(single_origin(row), path), STR);
         }
         let value = field_assignment_value(row, path, cell, conversion_or_zero(conversion)); check_type(value_type(value), ty);
         if (stable) { OwnershipScope::active().check_conflict(row, 1); }
         if (has_loan(ty)) { validate_node(ty, record_place_lifetime(value_type(slot), path), value_node(value), 0); }
         if (is_static_row(row)) { if (origin(value) != 0) { return fail("static binding requires a static borrow"); } }
-        if (has_atom(origin(value), row)) { return fail("cannot store a borrow into its own aggregate"); }
+        if (loan_overlaps(origin(value), row, 0)) { return fail("cannot store a borrow into its own aggregate"); }
         check_lifetime(origin(value), boot_vec_get(row, DEPTH)); if (has_drop(ty)) { destroy_place(cell); }
         mark_drop_flags(cell, 1);
         store_slot(cell, value); restored_path(row, path);
@@ -305,7 +313,7 @@ fn projected(row: i32, slot: i32, write: i32, source: i32, pending: i32 = 0, wan
         if (row != 0) {
             if (is_static_row(row)) { return fail("cannot move out of static storage"); }
             if (boot_vec_get(row, 2) == CAPTURE) { return fail("cannot move out of a closure capture"); }
-            OwnershipScope::active().check_conflict(row, 1);
+            OwnershipScope::active().check_conflict(row, 1, path);
             let moved = union_origins(boot_vec_get(row, PARTIAL_MOVES), single_origin(path));
             boot_vec_set(row, PARTIAL_MOVES, moved);
         }
@@ -324,66 +332,88 @@ fn borrowed_aggregate(ty: i32) -> bool {
     if (!(type_id(ty).is_view())) { return false; } if (ty < REF_BASE) { return false; }
     return type_id(referent_type(ty)).is_aggregate();
 }
-fn projection_access(row: i32, write: i32) -> i32 {
-    let ref = ref_place(boot_vec_get(row, 0), write); let source = origin(ref);
+fn projection_reference(row: i32, write: i32) -> i32 {
+    if (boot_vec_get(row, INITIALIZED) != 1) { return fail("use of moved reference"); }
+    let ty = value_type(boot_vec_get(row, 1));
+    if (write != 0 && !(type_id(ty).is_exclusive())) { return fail("write requires exclusive borrow"); }
+    return set_origin(load_local(row), boot_vec_get(row, ORIGIN));
+}
+fn projection_access(row: i32, write: i32, path: i32 = 0) -> i32 {
+    let ref = projection_reference(row, write);
+    // The expression that produced this reference already acquired its loan.
+    if (boot_vec_get(row, 2) == TEMPORARY_PROJECTION) { return ref; }
+    let source = project_loans(origin(ref), path);
     OwnershipScope::active().check_conflict(row, write);
-    let locals = ownership_state.locals; var i = 0;
+    check_temp_conflict(source, write);
+    let locals = ownership_state.locals; var i = 0; var before = true;
     while (i < boot_vec_len(locals)) {
         let other = boot_vec_get(locals, i);
-        if (other != row) { if (boot_vec_get(other, INITIALIZED) != 0) {
+        if (other == row) { before = false; }
+        elif (boot_vec_get(other, INITIALIZED) != 0) {
+            let other_value = boot_vec_get(other, 1); let other_ty = value_type(other_value);
             let other_sources = boot_vec_get(other, ORIGIN);
-            if (other_sources != 0) { if (loan_used_again(other)) {
-                var j = 0; while (j < boot_vec_len(other_sources)) {
-                    let atom = boot_vec_get(other_sources, j);
-                    if (has_atom(source, atom)) {
-                        if (write != 0) { return fail("field is borrowed"); }
-                        if (has_atom(write_origins(boot_vec_get(other, 1), other_sources), atom)) {
-                            return fail("field is exclusively borrowed");
-                        }
-                    }
+            // A reborrow is allowed to use its own storage while its older
+            // exclusive reference is suspended. That reference still checks
+            // the younger loan when it is accessed directly.
+            if (!(before && type_id(other_ty).is_exclusive()) && source != 0 && other_sources != 0 && loan_used_again(other)) {
+                let writes = write_origins(other_value, other_sources);
+                var j = 0; while (j < boot_vec_len(source)) {
+                    let atom = boot_vec_get(source, j);
+                    if (write != 0 && loan_overlaps(other_sources, loan_root(atom), loan_path(atom))) { return fail("field is borrowed"); }
+                    if (loan_overlaps(writes, loan_root(atom), loan_path(atom))) { return fail("field is exclusively borrowed"); }
                     j = j + 1;
                 }
-            } }
-        } }
+            }
+        }
         i = i + 1;
     }
     return ref;
 }
-fn borrowed_field_cell(row: i32, write: i32, path: i32, conversion: i32) -> i32 {
-    let ref = projection_access(row, write); let source = origin(ref);
+fn borrowed_field_cell(row: i32, path: i32, conversion: i32) -> i32 {
+    let ref = projection_reference(row, 0); let source = origin(ref);
+    let mark = boot_vec_len(ownership_state.temp_loans);
+    OwnershipScope::active().track_loan(source, STR);
     var cell = environment_slot(ref, referent_type(value_type(ref)));
     while (place_projection(value_type(cell))) {
         if (operator_follows(value_type(cell), parser_state.op_minimum)) { break; }
         cell = index_address(cell, path, conversion);
-        if (conversion != 0) { if (boot_vec_len(conversion) != 0) { return set_origin(cell, source); } }
+        if (conversion != 0) { if (boot_vec_len(conversion) != 0) { break; } }
     }
+    boot_vec_trim(ownership_state.temp_loans, mark);
     return set_origin(cell, source);
 }
 fn borrowed_field_value(row: i32, write: i32, pending: i32 = 0, wanted: i32 = 0) -> i32 {
-    let conversion = boot_vec_new(); let path = boot_vec_new(); let cell = borrowed_field_cell(row, 0, path, conversion); let ty = value_type(cell);
+    let conversion = boot_vec_new(); let path = boot_vec_new(); let cell = borrowed_field_cell(row, path, conversion); let ty = value_type(cell);
     if (boot_vec_len(conversion) == 0 && unary_place_ready(pending, ty)) {
         return place_method(row, cell, path, 0, boot_vec_get(pending, 0));
     }
     if (boot_vec_len(conversion) == 0) { if (method_dot() || operator_follows(ty, parser_state.op_minimum)) {
         let result = place_method(row, cell, path, wanted);
         if (write != 0) {
+            if (borrowed_aggregate(value_type(result)) && place_projection(value_type(result))) {
+                return project_reference_value(result, write, 0, wanted);
+            }
             if (assignment_token(vx_peek())) { assign_index_result(result); } else { discard_value(result); }
             return vx_need(SEMI);
         } return result;
     } }
     if (write != 0) {
-        projection_access(row, 1);
+        projection_access(row, 1, path);
         let ptr = pointer_cast(cell, pointer_type(ty)); set_origin(ptr, origin(cell));
         if (boot_vec_len(conversion) == 0 && assignment_dispatch(ty, true)) {
             place_method(row, cell, path, VOID); return vx_need(SEMI);
         }
+        let mark = boot_vec_len(ownership_state.temp_loans);
+        OwnershipScope::active().track_loan(project_loans(origin(cell), path), STR);
         let incoming = field_assignment_value(row, path, cell, conversion_or_zero(conversion));
+        boot_vec_trim(ownership_state.temp_loans, mark);
         if (has_loan(ty)) {
             let base = referent_type(value_type(boot_vec_get(row, 1)));
             validate_node(ty, record_place_lifetime(base, path), value_node(incoming), 0);
         }
         write_referent_path(ptr, incoming, referent_type(value_type(boot_vec_get(row, 1))), path); return vx_need(SEMI);
     }
+    projection_access(row, 0, path);
     if (borrowed_converter(conversion, ty)) {
         let ref = boot_vec_get(row, 1); var contents = pair(origin(cell), 0);
         if (shared_aggregate_ref(value_type(ref))) { contents = project_node(shared_target(ref), path); }
@@ -416,6 +446,13 @@ fn borrowed_field_value(row: i32, write: i32, pending: i32 = 0, wanted: i32 = 0)
     if (boot_vec_len(conversion) != 0) { return convert_field_value(boot_vec_get(conversion, 0), value); }
     return value;
 }
+fn project_reference_value(ref: i32, write: i32, pending: i32, wanted: i32) -> i32 {
+    let row = pair(0, ref);
+    boot_vec_push(row, TEMPORARY_PROJECTION); boot_vec_push(row, 1);
+    boot_vec_push(row, origin(ref)); boot_vec_push(row, TEMPORARY_DEPTH);
+    boot_vec_push(row, -1); boot_vec_push(row, 0);
+    return borrowed_field_value(row, write, pending, wanted);
+}
 fn local_projection(name: i32, write: i32, pending: i32 = 0, wanted: i32 = 0) -> i32 {
     let row = storage_local(name); if (row == 0) { return fail("unknown aggregate"); }
     let slot = boot_vec_get(row, 1); if (borrowed_aggregate(value_type(slot))) { return borrowed_field_value(row, write, pending, wanted); }
@@ -427,15 +464,18 @@ fn borrow_projection(name: i32, mutable: i32, wanted: i32) -> i32 {
     let row = storage_local(name); if (row == 0) { return fail("unknown aggregate"); }
     let raw = boot_vec_get(row, 1); var source = boot_vec_get(row, ORIGIN); var cell = raw; let path = boot_vec_new();
     if (borrowed_aggregate(value_type(raw))) {
-        cell = borrowed_field_cell(row, mutable, path, 0);
+        cell = borrowed_field_cell(row, path, 0);
+        projection_access(row, mutable, path);
+        source = project_loans(origin(cell), path);
     } else {
         if (boot_vec_get(row, INITIALIZED) != 1) { return fail("borrow of moved aggregate"); }
         if (mutable != 0) { if (boot_vec_get(row, 2) != VAR) { return fail("mutable borrow requires var"); } }
         if (mutable != 0) { boot_vec_set(ownership_state.member_origins, raw, 0); }
-        source = union_origins(static_loan(row), source); OwnershipScope::active().check_conflict(row, mutable);
+        source = union_origins(project_loans(static_loan(row), path), source);
         let mark = boot_vec_len(ownership_state.temp_loans); OwnershipScope::active().track_loan(source, STR);
         while (is_projection()) { cell = index_address(cell, path, 0); }
         check_path(row, path, 0); boot_vec_trim(ownership_state.temp_loans, mark);
+        OwnershipScope::active().check_conflict(row, mutable, path);
     }
     c_check_borrow(cell); let base = value_type(cell); let b = body(); let ref = scalar_ref(base, mutable);
     var ty = ref; var load = false;

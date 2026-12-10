@@ -39,7 +39,7 @@
 
 ## 指针、布局与堆对象
 
-`*T` 保留目标类型，可复制、比较、跨 C FFI 传递，并可经 `as rawptr` 显式转换地址。调用者负责裸指针目标的有效期。写入仍持有值的拥有型位置会先析构原值。
+`*T` 保留目标类型，可复制、比较、跨 C FFI 传递，并可经 `as rawptr` 显式转换地址。`null` 随上下文生成 `rawptr` 或 `*T` 空指针，独立使用时默认为 `rawptr`。整数字面量零也可显式转换为指针。调用者负责裸指针目标的有效期。写入仍持有值的拥有型位置会先析构原值。
 
 `sizeof::<T>()` 和 `alignof::<T>()` 以字节为单位，`bitsizeof::<T>()` 以位为单位；三者均返回 `usize`，可用于静态断言。标量 `bool` 的表示为一位，存储占一字节。聚合的存储大小含目标 ABI 所要求的填充。
 
@@ -176,6 +176,8 @@ fn read<T>(x: T) -> i32 where T: Measure { return x.measure(); }
 
 `interface` 也声明静态协议。协议支持默认方法、关联类型和关联常量。泛型约束统一写在 `where` 子句中，如 `where K: Key + Hash, V: Encode`。修改这些规则时，用两代编译器运行 records、record_fields、methods、traits 和 bounds 用例，并运行 Itanium ABI 跨语言链接测试。
 
+`trait Child: Parent + Other { ... }` 和 `interface Child: Parent + Other { ... }` 声明父协议。具体类型通过单独的 `impl` 满足各父协议，泛型实现实例化时检查该约束。`where T: Child` 可使用传递继承的方法与关联项。菱形继承共享同一声明，无法消歧的同名成员会报错。满足动态派发要求时，`&dyn Child` 可直接调用继承方法，也可转换为 `&dyn Parent`。独占借用可以保留独占权限或降为共享，权限不能反向提升。用 `tests/supertraits.vyx` 和 `tests/check_modules.cmake` 验收。
+
 `struct Vec<T>` 和 `struct Dict<K, V> where K: Key` 分别声明一个和两个独立类型参数。方法、函数和记录可在参数列表末尾声明一个类型包，如 `Ts...`。调用点可显式指定元素类型，也可从实参推导。包保留类型和顺序，允许零个元素。`where Ts: Key` 逐个检查包中的类型。
 
 ```vyx
@@ -194,7 +196,7 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 顶层及类内的 `static let`、`static var` 具有静态存储期；泛型类的每个具体实例持有独立的静态成员。静态拥有者在替换时清理旧值，程序退出时按初始化逆序清理剩余值。`tests/statics.vyx` 通过析构输出检查顺序。`tests/temporary_drops.vyx` 检查方法临时接收者在完整表达式结束时的清理，`tests/branch_views.vyx` 检查控制流汇合时各字段的借用来源。
 ## 运算符重载
 
-在记录的 `impl` 或其 trait 实现中声明下列方法。算术和位运算的右操作数及结果类型由方法签名决定。普通比较方法返回 `bool`。
+在记录的 `impl` 或其 trait 实现中声明下列方法。算术和位运算的右操作数及结果类型由方法签名决定。右形参为 `&T` 时，运算符可以对 `T` 操作数自动取共享借用。普通比较方法返回 `bool`。
 
 | 表达式 | 方法（按符号顺序） |
 | --- | --- |
