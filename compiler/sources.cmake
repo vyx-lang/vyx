@@ -68,6 +68,7 @@ set(vyx_compiler_sources
     codegen/intermediate.vyx
     codegen/constant_propagation.vyx
     codegen/emitter.vyx
+    codegen/mlir_sdk.vyx
     ownership/ownership.vyx
     ownership/lifetimes.vyx
     ownership/member_lifetimes.vyx

@@ -91,6 +91,7 @@ C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块�
 | `compiler/generics/jobs.vyx` | `vyxc.jobs` 管理单态实例缓存和延迟发射队列，新增任务按版本、协议、泛型、闭包、静态对象的顺序调度 |
 | `compiler/ownership/flow.vyx` | `vyxc.flow` 保存分支、循环和异常清理边的局部所有权事实 |
 | `compiler/codegen/ir.vyx` | `vyxc.ir` 写入 MLIR 值、基本块及分支指令 |
+| `compiler/codegen/mlir_sdk.vyx`、`runtime/mlir/sdk.c` | 宿主 MLIR C 绑定、指令构造、优化和 LLVM IR 翻译 |
 | `compiler/dci/binary.vyx` | `vyxc.dcib` 编码二进制契约标签和值 |
 | `compiler/support/vec.vyx` | 编译器私有的 i32 向量、稳定句柄表、扩容和只读视图检查 |
 | `runtime/memory.mlir` | 自举用原始存储、指针读写和字节数计算 |
@@ -532,7 +533,7 @@ Zig 生产端可在生成契约时使用 `--resource acquire=recycle` 声明分�
 
 有 Python 3.8+ 时，CTest 的 `language.combinations` 用 Stage 2 编译并运行四组随机生成的 Vyx 客户程序。每组都检查合法程序的容器状态和一处非法变更的编译诊断。用 `python tests/combinations.py --compiler build/vyxc_stage2 --cases 100 --steps 20` 扩大测试，Windows 传入对应的 exe 路径。失败目录保存两份源码、预期结果和子进程日志。使用同一版本的生成器与容器样例，指定 `--seed N --cases 1 --steps S` 可重放失败种子。用 `--generate-only` 替换 `--compiler PATH` 可单独导出测试源码。
 
-需要 oneTBB 开发包（Ubuntu 为 `libtbb-dev`，其他安装可用 `TBB_DIR` 指定 CMake 包目录）、宿主 C++17 编译器、CMake 3.20+、Ninja、Clang、MLIR 工具、llvm-ar（或 ar）和宿主链接器。回归基线为 MLIR 18。Windows 可在 x64 开发者终端构建；Ubuntu 24.04 可使用 `mlir-18-tools` 与 `clang-18`。安装在 PATH 之外时，为配置命令追加 `-DVYX_LLVM_BIN=/path/to/llvm/bin`，或分别设置 `VYX_MLIR_OPT`、`VYX_MLIR_TRANSLATE` 和 `VYX_CLANG`。
+构建需要 MLIR 18 和配套 LLVM 的开发包及工具、oneTBB 开发包、宿主 C/C++17 编译器、CMake 3.20+、Ninja、Clang、llvm-ar（或 ar）和宿主链接器。Ubuntu 24.04 可安装 `libmlir-18-dev`、`llvm-18-dev`、`libzstd-dev`、`mlir-18-tools`、`clang-18` 与 `libtbb-dev`。Windows 可在 x64 开发者终端构建。SDK 安装在独立目录时，可通过 `MLIR_DIR`、`LLVM_DIR` 和 `TBB_DIR` 指定各 CMake 包位置，`VYX_LLVM_BIN` 指定自举工具目录。
 
 日常构建按阶段清单从源码启动。从最早过渡提交自带的 MLIR 快照启动并继续构建后续母本时，在新的构建目录传入 `-DVYX_BOOTSTRAP_FROM_SNAPSHOT=ON`。CMake 将各源文件直接交给母本与后续两代编译器。已有兼容的 Vyx 编译器时，可在新的构建目录指定 `-DVYX_SEED_COMPILER=/absolute/path/to/vyxc`。
 
@@ -542,7 +543,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-`vyxc SOURCE` 将 MLIR 写入标准输出，`--emit=mlir|opt-mlir|lowered-mlir|llvm|bc|asm|obj|exe -o PATH` 选择产物。`opt-mlir` 包含 canonicalize、CSE 两个优化 pass，`lowered-mlir` 输出翻译到 LLVM IR 之前的 LLVM 方言。使用 `-O0` 至 `-O3` 控制 LLVM 优化级别。Vyx 驱动通过 MLIR SDK 工具和 Clang 完成这些步骤。平台适配层打包为 `vyx_runtime.a`，可用 `VYX_RUNTIME` 指向匹配宿主 ABI 的静态库。
+`vyxc SOURCE` 将 MLIR 写入标准输出，`--emit=mlir|opt-mlir|lowered-mlir|llvm|bc|asm|obj|exe -o PATH` 选择产物。Vyx 驱动调用宿主 `vyx_mlir` 共享库中的 MLIR C 绑定，在进程内构造字符串全局量、标量二元运算、普通调用和插值指令，运行优化和方言降低并翻译为 LLVM IR。DCI 从 MLIR 操作读取调用图。其余发射器提供的 MLIR 片段也在同一进程中解析和验证。Clang 继续负责目标机器码和链接。迁移或安装 SDK 时可用 `VYX_MLIR_LIBRARY` 指定宿主共享库，用 `VYX_RUNTIME` 指定应用运行库。冻结母本和最初的源码自举链接使用 MLIR 命令行工具。
 
 ## 自举验收与种子更新
 

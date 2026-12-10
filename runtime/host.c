@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "config.h"
+#include "mlir/sdk.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
@@ -16,6 +17,7 @@
 #include <process.h>
 #else
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -55,6 +57,96 @@ static char *as_string(int id) {
         s[i] = (char)c;
     }
     s[len] = 0; return s;
+}
+
+static VyxMlirTransform mlir_transform(void) {
+    static VyxMlirTransform transform;
+    if (transform) return transform;
+    const char *path = getenv("VYX_MLIR_LIBRARY");
+    if (!path || !*path) path = VYX_MLIR_LIBRARY;
+#ifdef _WIN32
+    DWORD length = GetFullPathNameA(path, 0, NULL, NULL);
+    if (!length) file_error(path);
+    char *absolute = resize(NULL, length, 1);
+    if (!GetFullPathNameA(path, length, absolute, NULL)) file_error(path);
+    HMODULE module = LoadLibraryExA(absolute, NULL,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (module) transform = (VyxMlirTransform)GetProcAddress(module, "vyx_mlir_transform_v1");
+    DWORD error = GetLastError();
+    free(absolute);
+    if (!transform) {
+        fprintf(stderr, "vyxc: cannot load MLIR 18 SDK binding %s (Windows error %lu)\n",
+                path, (unsigned long)error);
+        exit(1);
+    }
+#else
+    void *module = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (module) transform = (VyxMlirTransform)dlsym(module, "vyx_mlir_transform_v1");
+    if (!transform) {
+        fprintf(stderr, "vyxc: cannot load MLIR 18 SDK binding %s: %s\n", path, dlerror());
+        exit(1);
+    }
+#endif
+    return transform;
+}
+
+static void mlir_output(const char *data, size_t size, void *opaque) {
+    int output = *(int *)opaque;
+    for (size_t i = 0; i < size; ++i) boot_vec_push(output, (unsigned char)data[i]);
+}
+
+static VyxMlirBytes mlir_bytes(int vector) {
+    if (!vector) return (VyxMlirBytes){NULL, 0};
+    int size = boot_vec_len(vector);
+    char *data = resize(NULL, (size_t)size + 1, 1);
+    for (int i = 0; i < size; ++i) data[i] = (char)boot_vec_get(vector, i);
+    data[size] = 0;
+    return (VyxMlirBytes){data, (size_t)size};
+}
+
+static VyxMlirRecipe mlir_recipe(int row) {
+    VyxMlirRecipe recipe = {.name = mlir_bytes(boot_vec_get(row, 0))};
+    int attribute = boot_vec_get(row, 1);
+    if (attribute) {
+        recipe.attribute_kind = boot_vec_get(attribute, 0);
+        recipe.key = mlir_bytes(boot_vec_get(attribute, 1));
+        if (recipe.attribute_kind == VYX_MLIR_SYMBOL_ATTRIBUTE)
+            recipe.symbol = mlir_bytes(boot_vec_get(attribute, 2));
+        else recipe.integer = boot_vec_get(attribute, 2);
+    }
+    return recipe;
+}
+
+int rt_mlir_transform(int input, int pipeline, int strings, int imports, int exports, int operations, int format) {
+    VyxMlirTransform transform = mlir_transform();
+    char *passes = as_string(pipeline);
+    int count = boot_vec_len(strings);
+    VyxMlirBytes *literals = count ? resize(NULL, (size_t)count, sizeof *literals) : NULL;
+    for (int i = 0; i < count; ++i) literals[i] = mlir_bytes(boot_vec_get(strings, i));
+    int recipe_count = boot_vec_len(operations);
+    VyxMlirRecipe *recipes = recipe_count ? resize(NULL, (size_t)recipe_count, sizeof *recipes) : NULL;
+    for (int i = 0; i < recipe_count; ++i) recipes[i] = mlir_recipe(boot_vec_get(operations, i));
+    VyxMlirInput request = {
+        .source = mlir_bytes(input), .imports = mlir_bytes(imports), .exports = mlir_bytes(exports),
+        .literals = literals, .literal_count = (size_t)count,
+        .recipes = recipes, .recipe_count = (size_t)recipe_count,
+    };
+    int output = boot_vec_new();
+    int ok = transform(&request, passes, format, mlir_output, &output);
+    for (int i = 0; i < recipe_count; ++i) {
+        free((void *)recipes[i].name.data);
+        free((void *)recipes[i].key.data);
+        free((void *)recipes[i].symbol.data);
+    }
+    free(recipes);
+    for (int i = 0; i < count; ++i) free((void *)literals[i].data);
+    free(literals);
+    free(passes);
+    free((void *)request.source.data);
+    free((void *)request.imports.data);
+    free((void *)request.exports.data);
+    if (!ok) fatal("MLIR SDK rejected the generated module");
+    return output;
 }
 /* The lexer has already validated the decimal spelling. Each conversion
    rounds directly to its destination precision in the C startup locale. */

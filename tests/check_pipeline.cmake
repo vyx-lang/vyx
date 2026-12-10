@@ -13,7 +13,7 @@ file(MAKE_DIRECTORY "${dir}/tool paths")
 file(WRITE "${dir}/fail-stage.c" "int main(void) { return 7; }\n")
 set(failed_tool "${dir}/tool paths/failed-stage.exe")
 execute_process(COMMAND "${CLANG}" "${dir}/fail-stage.c" -o "${failed_tool}" COMMAND_ERROR_IS_FATAL ANY)
-foreach(tool IN ITEMS VYX_MLIR_OPT VYX_MLIR_TRANSLATE VYX_CLANG)
+foreach(tool IN ITEMS VYX_MLIR_LIBRARY VYX_CLANG)
     file(WRITE "${dir}/existing.o" "previous artifact")
     execute_process(COMMAND "${CMAKE_COMMAND}" -E env "${tool}=${failed_tool}"
         "${COMPILER}" "${SOURCE}/native.vyx" -O2 --emit=obj -o "${dir}/existing.o"
@@ -23,6 +23,13 @@ foreach(tool IN ITEMS VYX_MLIR_OPT VYX_MLIR_TRANSLATE VYX_CLANG)
         message(FATAL_ERROR "Pipeline error in ${tool}: ${status}, ${diagnostic}")
     endif()
 endforeach()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env "VYX_MLIR_OPT=${failed_tool}" "VYX_MLIR_TRANSLATE=${failed_tool}"
+    "${COMPILER}" "${SOURCE}/interpolation.vyx" -O2 --emit=exe -o "${dir}/embedded-sdk.exe"
+    COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${dir}/embedded-sdk.exe" RESULT_VARIABLE sdk_status)
+if(NOT sdk_status STREQUAL "42")
+    message(FATAL_ERROR "Embedded MLIR SDK executable returned ${sdk_status}")
+endif()
 file(WRITE "${dir}/places.vyx" [[fn bump(p:&mut i32)->i32 { *p = *p + 1; return *p; }
 fn choose(flag:bool)->i32 {
     var value = 41;

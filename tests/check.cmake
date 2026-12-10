@@ -387,7 +387,7 @@ endif()
 
 execute_process(COMMAND "${COMPILER}" "${SOURCE}/class_virtual.vyx"
                 OUTPUT_VARIABLE class_ir COMMAND_ERROR_IS_FATAL ANY)
-if(class_ir MATCHES "@_ZT(V|I|S|h|v)" OR NOT class_ir MATCHES "@__vyx_vtable_" OR NOT class_ir MATCHES "func.call_indirect")
+if(class_ir MATCHES "@_ZT(V|I|S|h|v)" OR NOT class_ir MATCHES "@__vyx_vtable_" OR NOT class_ir MATCHES "call_indirect ")
     message(FATAL_ERROR "class_virtual must use Vyx trait dispatch and ordinary record layout")
 endif()
 reject("class A { virtual fn f(&self) -> i32 { return 1; } } fn escaped() -> &'static dyn A { let a = A {}; return &a; }" "outlives|static borrow|violates declared lifetime")

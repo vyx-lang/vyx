@@ -32,6 +32,8 @@ else()
     set(math_lib -lm)
 endif()
 set(VYX_RUNTIME "${bin}/vyx_runtime.a")
+enable_language(CXX)
+include(cmake/MlirSdk.cmake)
 execute_process(COMMAND "${VYX_CLANG}" -print-target-triple OUTPUT_VARIABLE VYX_HOST_TRIPLE
     OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 find_program(VYX_LLI NAMES lli lli-18 HINTS "${VYX_LLVM_BIN}")
@@ -45,6 +47,8 @@ foreach(unit IN ITEMS host native_abi text_io vec_bridge package_host async stat
     set(runtime_flags ${repro})
     if(unit STREQUAL "package_host")
         set(extra_inputs runtime/vendor/tomlc99/toml.c runtime/vendor/tomlc99/toml.h)
+    elseif(unit STREQUAL "host")
+        set(extra_inputs runtime/mlir/sdk.h)
     elseif(unit STREQUAL "async" OR unit STREQUAL "statics")
         set(extra_inputs runtime/async.h)
     endif()
@@ -125,14 +129,15 @@ vyx_link_mlir("${compiler}" "${bin}/compiler.mlir")
 foreach(unit IN ITEMS text heap console)
     add_custom_command(OUTPUT "${bin}/${unit}${obj}"
         COMMAND "${compiler}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.vyx" --emit=obj -o "${bin}/${unit}${obj}"
-        DEPENDS "${compiler}" "runtime/${unit}.vyx" VERBATIM)
+        DEPENDS "${compiler}" vyx_mlir "runtime/${unit}.vyx" VERBATIM)
 endforeach()
 vyx_archive("${VYX_RUNTIME}" ${platform_objects} "${bin}/text${obj}" "${bin}/heap${obj}" "${bin}/console${obj}" "${bin}/text_io${obj}" "${bin}/async${obj}" "${bin}/statics${obj}")
 add_custom_target(Vyxc ALL DEPENDS "${compiler}" "${VYX_RUNTIME}")
+add_dependencies(Vyxc vyx_mlir)
 
 add_custom_command(OUTPUT "${stage2}"
     COMMAND "${compiler}" ${source} --emit=exe -o "${stage2}"
-    DEPENDS "${compiler}" ${compiler_inputs} "${VYX_RUNTIME}" VERBATIM)
+    DEPENDS "${compiler}" ${compiler_inputs} "${VYX_RUNTIME}" vyx_mlir VERBATIM)
 # Run each compiler invocation separately. Ninja on Windows otherwise combines
 # the four complete module lists into one cmd.exe command line.
 foreach(generation IN ITEMS 1 2)
@@ -150,7 +155,7 @@ foreach(generation IN ITEMS 1 2)
         set(output "${bin}/stage${generation}${extension}")
         add_custom_command(OUTPUT "${output}"
             COMMAND "${stage_compiler}" ${source} "--emit=${format}" -o "${output}"
-            DEPENDS "${stage_compiler}" ${compiler_inputs} "${VYX_RUNTIME}" VERBATIM)
+            DEPENDS "${stage_compiler}" ${compiler_inputs} "${VYX_RUNTIME}" vyx_mlir VERBATIM)
     endforeach()
 endforeach()
 add_custom_target(bootstrap
@@ -159,7 +164,6 @@ add_custom_target(bootstrap
     DEPENDS "${bin}/stage1.mlir" "${bin}/stage2.mlir" "${bin}/stage1${obj}" "${bin}/stage2${obj}" VERBATIM)
 # The SDK ships the host task arena beside both compiler stages. User
 # programs link their target runtime independently of this host library.
-enable_language(CXX)
 include(CTest)
 add_subdirectory(runtime/parallel)
 add_executable(vyx-jobs cmake/project/jobs.cpp)
