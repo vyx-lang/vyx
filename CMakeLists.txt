@@ -45,9 +45,7 @@ find_program(VYX_AR NAMES llvm-ar llvm-ar-18 ar HINTS "${VYX_LLVM_BIN}" REQUIRED
 foreach(unit IN ITEMS host native_abi vec_bridge package_host async statics)
     set(extra_inputs)
     set(runtime_flags ${repro})
-    if(unit STREQUAL "package_host")
-        set(extra_inputs runtime/vendor/tomlc99/toml.c runtime/vendor/tomlc99/toml.h)
-    elseif(unit STREQUAL "host")
+    if(unit STREQUAL "host")
         set(extra_inputs runtime/mlir/sdk.h)
     elseif(unit STREQUAL "async" OR unit STREQUAL "statics")
         set(extra_inputs runtime/async.h)
@@ -61,6 +59,10 @@ foreach(unit IN ITEMS host native_abi vec_bridge package_host async statics)
                 -c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.c" -o "${bin}/${unit}${obj}"
         DEPENDS runtime/${unit}.c "${bin}/config.h" ${extra_inputs} VERBATIM)
 endforeach()
+add_custom_command(OUTPUT "${bin}/tomlc99${obj}"
+    COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro}
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vendor/tomlc99/toml.c" -o "${bin}/tomlc99${obj}"
+    DEPENDS runtime/vendor/tomlc99/toml.c runtime/vendor/tomlc99/toml.h VERBATIM)
 add_custom_command(OUTPUT "${bin}/memory${obj}"
     COMMAND "${VYX_MLIR_OPT}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/memory.mlir"
             --convert-arith-to-llvm --convert-func-to-llvm --reconcile-unrealized-casts -o memory.lowered.mlir
@@ -74,7 +76,8 @@ function(vyx_archive output)
         COMMAND "${VYX_AR}" rcs "${output}" ${ARGN}
         DEPENDS ${ARGN} VERBATIM)
 endfunction()
-set(compiler_runtime "${bin}/memory${obj}" "${bin}/host${obj}" "${bin}/vec_bridge${obj}" "${bin}/package_host${obj}")
+set(compiler_runtime "${bin}/memory${obj}" "${bin}/host${obj}" "${bin}/vec_bridge${obj}"
+    "${bin}/package_host${obj}" "${bin}/tomlc99${obj}")
 add_custom_command(OUTPUT "${bin}/seed_native_abi${obj}"
     COMMAND "${VYX_CLANG}" -O2 -std=c11 ${repro}
             -c "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/runtime/native_abi.c" -o "${bin}/seed_native_abi${obj}"

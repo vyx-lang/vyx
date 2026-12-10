@@ -1,5 +1,4 @@
-/* TOML input, filesystem and subprocess primitives for the Vyx package resolver.
-   Parser source: cktan/tomlc99 at 62ce93ceb713dc49909d0fef1411f9d37bef83f2. */
+/* Filesystem and subprocess primitives for the Vyx package resolver. */
 #ifndef _WIN32
 #define _XOPEN_SOURCE 700
 #endif
@@ -21,7 +20,6 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #endif
-#include "vendor/tomlc99/toml.h"
 
 extern char *rt_host_string(int);
 extern int rt_host_text(const char *);
@@ -135,13 +133,6 @@ int rt_pkg_canonical(int path) {
     free(p);
     return v;
 }
-int rt_pkg_env(int key) {
-    char *s = rt_host_string(key);
-    const char *v = getenv(s);
-    int r = v && *v ? rt_host_text(v) : 0;
-    free(s);
-    return r;
-}
 int rt_pkg_capture(int args) {
     FILE *f = tmpfile();
     if (!f)
@@ -168,77 +159,3 @@ int rt_pkg_capture(int args) {
     fclose(f);
     return bytes;
 }
-
-/* The Vyx representation uses [kind, payload]. Tables contain [key,node] rows;
-   arrays contain nodes. Decoded strings are UTF-8 and integer lock fields retain
-   decimal spelling. Manifest-specific interpretation is in compiler/project. */
-static int node(int kind, int payload) {
-    int r = boot_vec_new();
-    boot_vec_push(r, kind);
-    boot_vec_push(r, payload);
-    return r;
-}
-static int convert_table(toml_table_t *);
-static int convert_array(toml_array_t *a);
-static int scalar(toml_raw_t raw) {
-    char *str = NULL;
-    int64_t num;
-    int flag;
-    if (toml_rtos(raw, &str) == 0) {
-        int v = rt_host_text(str);
-        free(str);
-        return node(1, v);
-    }
-    if (toml_rtoi(raw, &num) == 0) {
-        char buf[32];
-        snprintf(buf, sizeof buf, "%lld", (long long)num);
-        return node(4, rt_host_text(buf));
-    }
-    if (toml_rtob(raw, &flag) == 0)
-        return node(4, rt_host_text(flag ? "true" : "false"));
-    pkg_die("unsupported manifest scalar type");
-    return 0;
-}
-static int convert_array(toml_array_t *a) {
-    int values = boot_vec_new();
-    for (int i = 0; i < toml_array_nelem(a); i++) {
-        toml_table_t *t = toml_table_at(a, i);
-        toml_array_t *nested = toml_array_at(a, i);
-        int item = t        ? convert_table(t)
-                   : nested ? convert_array(nested)
-                            : scalar(toml_raw_at(a, i));
-        boot_vec_push(values, item);
-    }
-    return node(2, values);
-}
-static int convert_table(toml_table_t *t) {
-    int rows = boot_vec_new();
-    const char *key;
-    for (int i = 0; (key = toml_key_in(t, i)); i++) {
-        toml_table_t *child = toml_table_in(t, key);
-        toml_array_t *a = toml_array_in(t, key);
-        int val = child ? convert_table(child) : a ? convert_array(a) : scalar(toml_raw_in(t, key));
-        boot_vec_push(rows, node(rt_host_text(key), val));
-    }
-    return node(3, rows);
-}
-int rt_pkg_manifest(int path) {
-    char *p = rt_host_string(path);
-    FILE *f = fopen(p, "rb");
-    if (!f) {
-        perror(p);
-        exit(1);
-    }
-    char err[256];
-    toml_table_t *t = toml_parse_file(f, err, sizeof err);
-    fclose(f);
-    if (!t) {
-        fprintf(stderr, "%s: %s\n", p, err);
-        exit(1);
-    }
-    free(p);
-    int value = convert_table(t);
-    toml_free(t);
-    return value;
-}
-#include "vendor/tomlc99/toml.c"

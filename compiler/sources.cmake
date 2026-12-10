@@ -89,6 +89,7 @@ set(vyx_compiler_sources
     driver/interactive.vyx
     driver/web.vyx
     project/manifest.vyx
+    project/toml.vyx
     project/semver.vyx
     project/registry.vyx
 )
