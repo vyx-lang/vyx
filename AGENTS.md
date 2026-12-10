@@ -60,7 +60,11 @@ export "C" {
 }
 ```
 
-C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块使用 `pub` 控制。导出签名使用具体类型，支持整型、浮点数、对应 C `_Bool` 的 `bool`、裸指针和 `cfn`，结果也可为 `void`。共享记录可以通过指针传递。每个 C 导出名在链接范围内须唯一。Windows 目标的对象文件携带 DLL 导出指令。用 `tests/check_abi.cmake` 验收独立 C 和 Vyx 调用，用 `tests/project_build.py` 验收动态库加载。
+C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块使用 `pub` 控制。导出签名使用具体类型，支持整型、浮点数、对应 C `_Bool` 的 `bool`、裸指针和 `cfn`，结果也可为 `void`。每个 C 导出名在链接范围内须唯一。Windows 目标的对象文件携带 DLL 导出指令。
+
+`extern "C"` 和 `export "C"` 支持按值传入和返回 `@[repr(C)]` 结构体。按值结构体须含有字段，字段可使用 C 对应的标量、裸指针、C 函数指针、有正长度的定长数组及其他 `repr(C)` 结构体。记录须可平凡析构，字段不得持有 Vyx 所有者或借用。含按值结构体的签名也支持以 `bool` 对应 C `_Bool` 参数和结果。
+
+按值调用的 Vyx 侧桥接由 MLIR 生成，目标 Clang 校验字段布局并决定 C 侧寄存器、栈参数与隐藏返回指针。`--emit=lowered-mlir` 保留桥接及其 C 源，`--emit=llvm` 输出已合并目标 ABI 的完整 LLVM IR。用 `tests/check_abi.cmake` 链接独立编译的 C 对象验证双向调用，用 `tests/project_build.py` 验收动态库加载。
 
 ## 源码入口
 

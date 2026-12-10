@@ -51,8 +51,13 @@ post-build = ["post.vyx"]
         "extra.c": "int extra_cpp(void); int extra(void) { return extra_cpp(); }",
         "answer.cpp": '#include <string>\nextern "C" int extra_cpp() { return int(std::string("ok").size()); }',
         "plugin.vyx": ('module plugin; pub fn id(a:i32)->i32 {return a;} '
-                       'export "C" { fn vyx_plugin_answer(value:i32)->i32 {return id(value)+2;} }'),
-        "export.c": "#ifdef _WIN32\n__declspec(dllexport)\n#endif\nint exported(void) { return 1; }",
+                       '@[repr(C)] struct Answer { left:i32, right:i32 } '
+                       'extern "C" { fn native_answer(value:Answer)->Answer; } '
+                       'export "C" { fn vyx_plugin_answer(value:i32)->i32 {return id(value)+2;} '
+                       'fn vyx_plugin_record(value:Answer)->Answer {return native_answer(value);} }'),
+        "export.c": ("#ifdef _WIN32\n__declspec(dllexport)\n#endif\nint exported(void) { return 1; }\n"
+                     "typedef struct { int left, right; } Answer;\n"
+                     "Answer native_answer(Answer value) { value.right += 2; return value; }\n"),
         "foreign.vyx": "module foreign; pub fn width()->usize {return sizeof::<usize>();}",
         "pre.vyx": 'extern "C" {fn putchar(c:i32)->i32;} fn main()->i32 {putchar(80);putchar(10);return 0;}',
         "post.vyx": 'extern "C" {fn putchar(c:i32)->i32;} fn main()->i32 {putchar(81);putchar(10);return 0;}',
@@ -82,6 +87,14 @@ post-build = ["post.vyx"]
     library.vyx_plugin_answer.argtypes = [ctypes.c_int32]
     library.vyx_plugin_answer.restype = ctypes.c_int32
     assert library.vyx_plugin_answer(40) == 42
+
+    class Answer(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_int32), ("right", ctypes.c_int32)]
+
+    library.vyx_plugin_record.argtypes = [Answer]
+    library.vyx_plugin_record.restype = Answer
+    pair = library.vyx_plugin_record(Answer(20, 20))
+    assert (pair.left, pair.right) == (20, 22)
     # Free the Windows loader reference before the temporary project is removed.
     if os.name == "nt":
         import _ctypes

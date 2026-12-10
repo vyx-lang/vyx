@@ -334,7 +334,7 @@ if(BUILD_TESTING)
     add_test(NAME bootstrap.vec COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${compiler}"
         "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}" "-DEXE=${exe}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_vec.cmake")
     add_test(NAME language.itanium COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
-        "-DCLANG=${VYX_CLANG}" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests" "-DEXE=${exe}"
+        "-DCLANG=${VYX_CLANG}" "-DRUNTIME=${VYX_RUNTIME}" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests" "-DEXE=${exe}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_abi.cmake")
     foreach(vyx_stage IN ITEMS compiler stage2)
         add_test(NAME language.modules.${vyx_stage} COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${${vyx_stage}}"

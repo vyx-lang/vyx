@@ -58,6 +58,14 @@ reject([[export fn clash(x: i32) -> i32 { return x; }
 export fn clash(x: u32) -> u32 { return x; }]] "duplicate C export symbol")
 reject([[module conflict; export fn clash() -> i32 { return 0; }
 extern "C" { fn clash() -> i32; }]] "C export conflicts with existing native linkage")
+reject([[struct Plain { n: i32 } extern "C" { fn f(x: Plain) -> void; }]] "require a concrete repr\\(C\\) struct")
+reject([[@[packed(1)] struct Packed { n: i32 } export fn f(x: Packed) -> Packed { return x; }]] "require a concrete repr\\(C\\) struct")
+reject([[@[repr(C)] struct Owner { data: String }
+export fn f(x: Owner) -> Owner { return x; }]] "require trivial fields")
+reject([[@[repr(C)] struct Resource { n: i32 }
+extern "C" { fn f(x: Resource) -> void; } impl Resource { fn drop(&mut self) -> void {} }]] "require trivial fields")
+reject([[struct Inner { n: i32 } @[repr(C)] struct Outer { inner: Inner }
+extern "C" { fn f() -> Outer; }]] "require a concrete repr\\(C\\) struct")
 
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env "VYX_RUNTIME=missing-runtime-for-string-test"
                 "${COMPILER}" "${SOURCE}/ownership.vyx" --emit=exe -o "${exe}"

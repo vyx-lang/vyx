@@ -37,3 +37,23 @@ execute_process(COMMAND "${work}/c_vyx${EXE}" RESULT_VARIABLE status)
 if(NOT status STREQUAL "42")
     message(FATAL_ERROR "Vyx caller of an exported definition returned ${status}, expected 42")
 endif()
+
+execute_process(COMMAND "${CLANG}" -O2 -c "${SOURCE}/c_values.c" -o "${work}/native_values.o"
+    COMMAND_ERROR_IS_FATAL ANY)
+foreach(level IN ITEMS 0 2)
+    if(level EQUAL 0)
+        execute_process(COMMAND "${COMPILER}" "${SOURCE}/c_values.vyx" --emit=obj -o "${work}/vyx_values.o"
+            COMMAND_ERROR_IS_FATAL ANY)
+    else()
+        execute_process(COMMAND "${COMPILER}" "${SOURCE}/c_values.vyx" "-O${level}" --emit=llvm -o "${work}/vyx_values.ll"
+            COMMAND_ERROR_IS_FATAL ANY)
+        execute_process(COMMAND "${CLANG}" -O2 -c -x ir "${work}/vyx_values.ll" -o "${work}/vyx_values.o"
+            COMMAND_ERROR_IS_FATAL ANY)
+    endif()
+    execute_process(COMMAND "${CLANG}" "${work}/native_values.o" "${work}/vyx_values.o" "${RUNTIME}" -o "${work}/c_values${EXE}"
+        COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${work}/c_values${EXE}" RESULT_VARIABLE status)
+    if(NOT status STREQUAL "42")
+        message(FATAL_ERROR "C/Vyx by-value record interoperability at -O${level} returned ${status}, expected 42")
+    endif()
+endforeach()

@@ -53,6 +53,7 @@ set(vyx_compiler_sources
     generics/packs.vyx
     codegen/abi.vyx
     codegen/c_exports.vyx
+    codegen/c_values.vyx
     types/c_layout.vyx
     types/layout.vyx
     types/pointers.vyx
@@ -75,6 +76,7 @@ set(vyx_compiler_sources
     dci/open.vyx
     dci/contracts.vyx
     driver/driver.vyx
+    driver/c_abi.vyx
     driver/cuda_bundle.vyx
     driver/ptx_link.vyx
     driver/cpp.vyx
