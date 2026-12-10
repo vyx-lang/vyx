@@ -165,7 +165,7 @@ install(TARGETS vyx-jobs)
 add_dependencies(bootstrap vyx-jobs)
 add_dependencies(Vyxc vyx-jobs)
 set_target_properties(vyx_parallel PROPERTIES
-    LIBRARY_OUTPUT_DIRECTORY "${bin}" RUNTIME_OUTPUT_DIRECTORY "${bin}")
+    ARCHIVE_OUTPUT_DIRECTORY "${bin}" LIBRARY_OUTPUT_DIRECTORY "${bin}" RUNTIME_OUTPUT_DIRECTORY "${bin}")
 add_dependencies(Vyxc vyx_parallel)
 add_dependencies(bootstrap vyx_parallel)
 if(TARGET vyx_parallel_test)

@@ -151,6 +151,29 @@ Android 项目沿用 `std:tasks` 和同线程调度语义。`runtime/android/con
 
 将 `VYX_CLANG` 设为 NDK 自带的 `toolchains/llvm/prebuilt/<host>/bin/clang`（Windows 为 `clang.exe`），再运行 `vyxc build --triplet aarch64-linux-android24` 即可构建 ARM64、最低 API 24 的目标。项目构建会为可执行文件和共享库编译并链接同 ABI 的应用运行库，显式配置的 `platforms.<triplet>.runtime` 优先生效。运行 `python tests/android_async.py --compiler <vyxc> --ndk <NDK目录> --serial <adb设备号>` 可验证四个 ABI 的链接，并在指定设备上执行它支持的 ABI。
 
+## SDK 并行作业
+
+项目在 `[dependencies]` 声明 `parallel = "std:sync"`，把 `"parallel"` 加入目标的 `deps`，源码导入 `use std.sync;`。
+
+```vyx
+use std.sync;
+
+fn run_pair(first: fn<'static>() -> void, second: fn<'static>() -> void) -> Result<(), JobError> {
+    var graph = JobGraph::new();
+    let a = graph.add(first);
+    let b = graph.add(second);
+    graph.depends_on(b, a);
+    let running = graph.submit(2)?;
+    return running.wait();
+}
+```
+
+`submit(workers)` 消费作业图并提交给 oneTBB，`workers` 限制单图同时执行的作业数。`run(workers)` 提交并等待结果。后继在所有前置作业成功后才能启动。环、重复依赖、跨图令牌和无效并发数在执行前报告。用 `add_fallible` 添加返回 `Result<(), i32>` 的作业。首个报告失败的作业及其原始错误码经 `JobError::Failed` 返回，尚未开始的工作可被取消。
+
+`JobRun.wait()` 消费句柄。句柄提前析构时也会等待作业图完成，然后在释放句柄的线程清理所有捕获，包括跳过的作业。作业接受拥有型捕获和静态借用。共享可变状态须通过依赖关系或同步原语隔离访问，线程绑定的 `std.tasks` 句柄须在创建线程使用。
+
+项目构建将目标 ABI 的并行运行库与配套依赖放到应用产物目录。交叉构建可从 SDK 的 `lib/<triplet>` 查找目标库，或用 `platforms.<triplet>.parallel_runtime` 指定目标安装前缀。用目标工具链和目标 oneTBB 配置 `runtime/parallel` 的独立 CMake 项目即可生成该前缀。用 `parallel.dag` 和 `build.stdlib` 验证并发上限、执行顺序、取消、析构和 SDK 链接。
+
 ## 程序参数与输出
 
 进入 Vyx 的 `main` 后，任一函数可调用 `getArgs() -> (i32, **u8)`。元组的 `.0` 是含程序名的参数数量，`.1` 指向宿主提供的参数表。每个参数以零字节结尾，最后一个参数之后还有一个空指针。程序可在运行期间读取这块存储，释放由宿主管理。静态初始化器运行时入口尚未接收参数。

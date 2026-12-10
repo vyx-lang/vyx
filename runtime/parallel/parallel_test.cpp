@@ -1,4 +1,5 @@
 #include "parallel.h"
+#include <oneapi/tbb/global_control.h>
 #include <oneapi/tbb/info.h>
 
 #include <algorithm>
@@ -42,6 +43,32 @@ bool check(bool value, const char* label) {
     if (!value) std::fprintf(stderr, "oneTBB DAG check failed: %s\n", label);
     return value;
 }
+
+bool runs_before_wait() {
+    using oneapi::tbb::global_control;
+    global_control single_worker(global_control::max_allowed_parallelism, 1);
+    std::atomic<int> completed{0};
+    int from = 0, to = 1;
+    void* run = nullptr;
+    auto work = [](int, void* context) -> int {
+        // Waiting for independent nested work also has to make progress.
+        const int status = vyx_parallel_run(1, 1, 0, nullptr, nullptr,
+            [](int, void*) -> int { return 0; }, nullptr);
+        if (status) return 9;
+        ++*static_cast<std::atomic<int>*>(context);
+        return 0;
+    };
+    if (!check(vyx_parallel_submit(1, 2, 1, &from, &to, work, &completed, &run) == 0,
+               "submit")) return false;
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (completed < 2 && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool ran = completed == 2;
+    const int first = vyx_parallel_wait(run);
+    const int repeated = vyx_parallel_wait(run);
+    vyx_parallel_release(run);
+    return check(ran && first == 0 && repeated == first, "background progress and repeatable wait");
+}
 }
 
 int main() {
@@ -74,5 +101,5 @@ int main() {
         !check(vyx_parallel_run(1, 1, 0, nullptr, nullptr,
               [](int, void*) -> int { throw 1; }, nullptr) == -2, "exception boundary") ||
         !check(vyx_parallel_run(1, 0, 0, nullptr, nullptr, nullptr, nullptr) == 0, "empty")) return 1;
-    return 0;
+    return runs_before_wait() ? 0 : 1;
 }

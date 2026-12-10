@@ -20,6 +20,7 @@ collections = "std:collections"
 reflection = { sdk = "std:std", version = "0.1.0" }
 io_sdk = "std:io"
 delegates = "std:delegate"
+parallel = "std:sync"
 """
     env = dict(os.environ)
     env.pop("VYX_STDLIB", None)
@@ -33,15 +34,20 @@ delegates = "std:delegate"
 
     targets = {"tasks": ["scheduler"], "vec": ["collections"], "dict": ["collections"], "reflect": ["reflection"],
                "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"],
-               "delegate": ["delegates"]}
+               "delegate": ["delegates"], "jobs": ["parallel"]}
     for target, deps in targets.items():
         file = f"stdlib_{target}.vyx"
         shutil.copyfile(tests / file, root / file)
-        config += f'\n[targets.{target}]\nsources = ["{file}"]\ndeps = {json.dumps(deps)}\n'
+        inputs = [file]
+        if target == "jobs":
+            shutil.copyfile(tests / "stdlib_jobs.c", root / "stdlib_jobs.c")
+            inputs.append("stdlib_jobs.c")
+        config += f'\n[targets.{target}]\nsources = {json.dumps(inputs)}\ndeps = {json.dumps(deps)}\n'
     manifest = root / "Vyx.toml"
     manifest.write_text(config, encoding="utf-8")
     graph = json.loads(run("metadata"))
-    assert {edge["sdk"] for edge in graph["edges"]} == {"std:collections", "std:delegate", "std:io", "std:std", "std:tasks"}
+    assert {edge["sdk"] for edge in graph["edges"]} == {
+        "std:collections", "std:delegate", "std:io", "std:std", "std:sync", "std:tasks"}
     lock = (root / "Vyx.lock").read_bytes()
     assert str(tests.parent).encode() not in lock
     # A moved SDK can consume the same lockfile.
@@ -56,6 +62,15 @@ delegates = "std:delegate"
             process = subprocess.run([executable, "测试参数"], cwd=root, env=env,
                                      text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             assert (process.returncode, process.stdout) == (42, "std.io\n"), process
+        elif target == "jobs":
+            receipt = root / "jobs-artifact.txt"
+            run("build", "--target", target, "--locked", "--artifact-file", receipt)
+            executable = Path(receipt.read_text(encoding="utf-8").strip())
+            product = root / "moved job application"
+            shutil.copytree(executable.parent, product)
+            assert any(product.glob("*vyx_parallel.*"))
+            result = subprocess.run([product / executable.name], cwd=product, env=env, timeout=20)
+            assert result.returncode == 42, result
         else:
             run("run", "--target", target, "--locked", status=42)
     assert lock == (root / "Vyx.lock").read_bytes()
@@ -71,6 +86,18 @@ delegates = "std:delegate"
     ):
         invalid.write_text("module invalid; use std.delegate; " + body, encoding="utf-8")
         error = run(invalid, *callback_sources, "--emit=mlir", status=1)
+        assert diagnostic in error, error
+    job_sources = [*callback_sources, "--module-source", relocated / "sync" / "jobs.vyx"]
+    for body, diagnostic in (
+        ("fn bad() -> void { var g = JobGraph::new(); var n = 0; "
+         "g.add([&mut n](){ *n = 1; }); }", "static borrow"),
+        ("fn bad(f: fn() -> Result<(),i32>) -> void { var g = JobGraph::new(); "
+         "g.add_fallible(f); }", "static borrow"),
+        ("fn bad(g: JobGraph) -> void { g.submit(1); g.run(1); }", "moved"),
+        ("fn bad(h: JobRun) -> void { h.wait(); h.wait(); }", "moved"),
+    ):
+        invalid.write_text("module invalid; use std.sync; " + body, encoding="utf-8")
+        error = run(invalid, *job_sources, "--emit=mlir", status=1)
         assert diagnostic in error, error
     # Public element references must keep the vector borrowed across growth.
     invalid = root / "borrow.vyx"

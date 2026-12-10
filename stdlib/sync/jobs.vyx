@@ -1,0 +1,104 @@
+module std.sync;
+use std.collections;
+use std.delegate;
+
+extern "C" {
+    fn vyx_parallel_graph_id() -> u64;
+    fn vyx_parallel_submit(workers: i32, count: i32, edges: i32, predecessors: *i32,
+        successors: *i32, callback: cfn(i32, rawptr) -> i32, data: rawptr, handle: *rawptr) -> i32;
+    fn vyx_parallel_wait(handle: rawptr) -> i32;
+    fn vyx_parallel_release(handle: rawptr) -> void;
+}
+
+derive(Eq, Copy)
+pub struct JobId { graph: u64, index: usize }
+pub struct JobFailure { pub job: JobId, pub code: i32 }
+pub enum JobError { InvalidWorkers, InvalidGraph, Runtime, Failed(JobFailure) }
+
+struct JobEntry { target: *Delegate<Result<(), i32>>, error: i32 }
+impl JobEntry {
+    fn execute(&self) -> Result<(), i32> {
+        let work = ptr_borrow(self.target, self);
+        return work.call();
+    }
+    fn drop(&mut self) -> void { delete(self.target); }
+}
+
+fn failed(entry: &mut JobEntry, index: i32, code: i32) -> i32 {
+    entry.error = code;
+    return index + 1;
+}
+
+// Each node writes its own slot once. oneTBB joins the workers before the
+// owner reads a result or drops any of the delegates.
+fn executeJob(index: i32, context: rawptr) -> i32 {
+    var slot = ptr_offset(context as *JobEntry, index as usize);
+    let entry = ptr_borrow_mut(slot, &mut slot);
+    let outcome = entry.execute();
+    return match outcome { case Ok(_) => 0, case Err(code) => failed(entry, index, code) };
+}
+
+pub struct JobRun { graph: u64, handle: rawptr, entries: Vec<JobEntry> }
+impl JobRun {
+    pub fn wait(self) -> Result<(), JobError> {
+        let status = vyx_parallel_wait(self.handle);
+        if (status == 0) { return Ok(()); }
+        if (status < 0) { return Err(JobError::Runtime); }
+        let index = (status - 1) as usize;
+        let job = JobId { graph: self.graph, index: index };
+        return Err(JobError::Failed(JobFailure { job: job, code: self.entries.at(index).error }));
+    }
+    fn drop(&mut self) -> void { vyx_parallel_release(self.handle); }
+}
+
+pub struct JobGraph {
+    id: u64, entries: Vec<JobEntry>, predecessors: Vec<i32>, successors: Vec<i32>, invalid: bool
+}
+
+impl JobGraph {
+    pub fn new() -> Self {
+        return Self { id: vyx_parallel_graph_id(), entries: Vec<JobEntry>::new(),
+            predecessors: Vec<i32>::new(), successors: Vec<i32>::new(), invalid: false };
+    }
+    pub fn add_fallible(&mut self, work: fn<'static>() -> Result<(), i32>) -> JobId {
+        let id = JobId { graph: self.id, index: self.entries.len() };
+        let target = new(Delegate<Result<(), i32>>::bind(work));
+        self.entries.push(JobEntry { target: target, error: 0 });
+        return id;
+    }
+    pub fn add(&mut self, work: fn<'static>() -> void) -> JobId {
+        return self.add_fallible([work]() { work(); return Ok(()); });
+    }
+    pub fn depends_on(&mut self, job: JobId, prerequisite: JobId) -> void {
+        if (job.graph != self.id || prerequisite.graph != self.id) { self.invalid = true; return; }
+        self.predecessors.push(prerequisite.index as i32);
+        self.successors.push(job.index as i32);
+    }
+    pub fn submit(self, workers: i32) -> Result<JobRun, JobError> {
+        if (workers <= 0) { return Err(JobError::InvalidWorkers); }
+        let count = self.entries.len();
+        let edges = self.predecessors.len();
+        if (self.invalid || count > 2147483647usize || edges > 2147483647usize) {
+            return Err(JobError::InvalidGraph);
+        }
+        var data: rawptr = null;
+        var from: *i32 = null;
+        var to: *i32 = null;
+        var entries = self.entries;
+        if (count != 0) { data = ptr_from_ref(entries.at_mut(0)) as rawptr; }
+        if (edges != 0) {
+            from = ptr_from_ref(self.predecessors.at(0));
+            to = ptr_from_ref(self.successors.at(0));
+        }
+        var handle: rawptr = null;
+        let status = vyx_parallel_submit(workers, count as i32, edges as i32, from, to,
+            executeJob, data, ptr_from_ref(&mut handle));
+        if (status == -1) { return Err(JobError::InvalidGraph); }
+        if (status != 0) { return Err(JobError::Runtime); }
+        return Ok(JobRun { graph: self.id, handle: handle, entries: entries });
+    }
+    pub fn run(self, workers: i32) -> Result<(), JobError> {
+        let running = self.submit(workers)?;
+        return running.wait();
+    }
+}

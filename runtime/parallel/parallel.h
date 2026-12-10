@@ -1,5 +1,6 @@
 #ifndef VYX_PARALLEL_H
 #define VYX_PARALLEL_H
+#include <stdint.h>
 
 #ifdef _WIN32
 # ifdef VYX_PARALLEL_BUILD
@@ -34,6 +35,17 @@ typedef int (*vyx_parallel_callback)(int task, void *context);
 VYX_PARALLEL_API int vyx_parallel_run(int workers, int count, int edges,
                                       const int *predecessors, const int *successors,
                                       vyx_parallel_callback callback, void *context);
+
+/* submit copies the edges and queues work before returning. On success the
+   caller keeps context live through wait or release. A failed submission
+   leaves *handle null and drains any work already started. Waiting is
+   repeatable by one owner; release joins and destroys the handle. */
+VYX_PARALLEL_API int vyx_parallel_submit(int workers, int count, int edges,
+                                         const int *predecessors, const int *successors,
+                                         vyx_parallel_callback callback, void *context, void **handle);
+VYX_PARALLEL_API int vyx_parallel_wait(void *handle);
+VYX_PARALLEL_API void vyx_parallel_release(void *handle);
+VYX_PARALLEL_API uint64_t vyx_parallel_graph_id(void);
 
 #ifdef __cplusplus
 }
