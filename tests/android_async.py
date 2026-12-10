@@ -39,6 +39,11 @@ def verify(compiler, ndk, serial, root):
     clang = ndk / "toolchains" / "llvm" / "prebuilt" / host / "bin" / ("clang.exe" if os.name == "nt" else "clang")
     env = dict(os.environ, VYX_CLANG=str(clang.resolve(strict=True)), VYX_STDLIB=str(TESTS.parent / "stdlib"))
     shutil.copyfile(TESTS / "stdlib_tasks.vyx", root / "suite.vyx")
+    (root / "native-probe.c").write_text(
+        (TESTS / "async_runtime.c").read_text(encoding="utf-8").replace(
+            '#include "../runtime/async.h"',
+            '#include "' + (TESTS.parent / "runtime" / "async.h").as_posix() + '"'),
+        encoding="utf-8")
     (root / "provider.vyx").write_text("""module android.provider; use std.tasks;
 pub async fn delayedValue(n: i32) -> i32 { await delay(1); return n + 1; }
 """, encoding="utf-8")
@@ -66,6 +71,9 @@ sources = ["suite.vyx"]
 deps = ["scheduler"]
 [targets.streams]
 sources = ["streams.vyx"]
+[targets.native-probe]
+sources = ["native-probe.c"]
+libs = ["m"]
 """, encoding="utf-8")
 
     device_abis = set()
@@ -79,7 +87,7 @@ sources = ["streams.vyx"]
     receipt = root / "artifact.txt"
     for abi, (target, machine) in TARGETS.items():
         products = {}
-        for name in ("client", "suite"):
+        for name in ("client", "suite", "native-probe"):
             subprocess.run([compiler, "build", "--target", name, "--triplet", target, "--artifact-file", receipt],
                            check=True, env=env, cwd=root)
             products[name] = Path(receipt.read_text().strip())
@@ -90,13 +98,8 @@ sources = ["streams.vyx"]
             if header[:4] != b"\x7fELF" or int.from_bytes(header[18:20], "little") != machine:
                 raise AssertionError(f"Wrong ELF architecture in {file} for {target}")
 
-        probe = root / ("context-" + abi)
-        runtime = TESTS.parent / "runtime"
-        subprocess.run([clang, "--target=" + target, "-O2", "-Wall", "-Wextra", "-Werror",
-                        runtime / "async.c", runtime / "android/context.S", TESTS / "async_runtime.c",
-                        "-lm", "-o", probe], check=True)
         if abi in device_abis:
-            run_on_device(adb, probe, 0)
+            run_on_device(adb, products["native-probe"], 0)
             run_on_device(adb, products["suite"], 42)
             run_on_device(adb, products["client"], 42, [provider])
 

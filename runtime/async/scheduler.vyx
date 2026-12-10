@@ -1,0 +1,341 @@
+module vyx.runtime.native;
+
+extern "C" {
+    fn calloc(count: usize, bytes: usize) -> rawptr;
+    fn free(memory: rawptr) -> void;
+    fn fputc(byte: i32, stream: rawptr) -> i32;
+    fn rt_stderr_stream() -> rawptr;
+}
+
+struct Executor {
+    frame: NativeFrame,
+    current: *ScheduledTask,
+    first: *ScheduledTask,
+    last: *ScheduledTask,
+    timers: *ScheduledTask,
+    handles: usize,
+}
+
+struct ScheduledTask {
+    executor: *Executor,
+    frame: NativeFrame,
+    entry: rawptr,
+    userdata: rawptr,
+    next: *ScheduledTask,
+    waiting_for: *ScheduledTask,
+    first_waiter: *ScheduledTask,
+    last_waiter: *ScheduledTask,
+    deadline: u64,
+    started: bool,
+    done: bool,
+}
+
+static var executor_slot: usize = 0;
+
+fn task_error_text(stream: rawptr, text: &str) -> void {
+    var index = 0;
+    while (index < str_len(text)) {
+        fputc(str_byte(text, index), stream);
+        index = index + 1;
+    }
+}
+
+fn task_error(message: &str) -> void {
+    let stream = rt_stderr_stream();
+    task_error_text(stream, "Vyx async: ");
+    task_error_text(stream, message);
+    fputc(10, stream);
+    abort();
+}
+
+fn task_memory(bytes: usize) -> rawptr {
+    let memory = calloc(1, bytes);
+    if (ptr_is_null(memory)) { task_error("cannot allocate scheduler storage"); }
+    return memory;
+}
+
+fn native_view<T>(handle: &mut *T) -> &mut T {
+    let address = *handle;
+    return ptr_borrow_mut(address, handle);
+}
+
+fn local_executor() -> *Executor {
+    let key = ptr_atomic_load(ptr_from_ref(&executor_slot));
+    if (key == 0) { return null; }
+    return read_tls(key - 1) as *Executor;
+}
+
+fn new_event() -> *ScheduledTask {
+    var executor = local_executor();
+    if (ptr_is_null(executor)) {
+        executor = task_memory(sizeof::<Executor>()) as *Executor;
+        write_tls(get_tls_key(ptr_from_ref(&mut executor_slot)), executor as rawptr);
+    }
+    var task = task_memory(sizeof::<ScheduledTask>()) as *ScheduledTask;
+    let view = native_view(&mut task);
+    view.executor = executor;
+    let state = native_view(&mut executor);
+    state.handles = state.handles + 1;
+    return task;
+}
+
+fn checked_task(handle: rawptr) -> *ScheduledTask {
+    let task = handle as *ScheduledTask;
+    let state = local_executor();
+    if (ptr_is_null(task) || ptr_is_null(state) || (*task).executor != state) {
+        task_error("invalid or foreign task handle");
+    }
+    return task;
+}
+
+fn set_next(task: *ScheduledTask, next: *ScheduledTask) -> void {
+    var handle = task;
+    let view = native_view(&mut handle);
+    view.next = next;
+}
+
+fn set_waiting_for(task: *ScheduledTask, target: *ScheduledTask) -> void {
+    var handle = task;
+    let view = native_view(&mut handle);
+    view.waiting_for = target;
+}
+
+fn enqueue(executor: *Executor, task: *ScheduledTask) -> void {
+    set_next(task, null);
+    var handle = executor;
+    let state = native_view(&mut handle);
+    if (ptr_is_null(state.last)) { state.first = task; }
+    else { set_next(state.last, task); }
+    state.last = task;
+}
+
+fn pop_ready(executor: *Executor) -> *ScheduledTask {
+    var handle = executor;
+    let state = native_view(&mut handle);
+    let task = state.first;
+    state.first = (*task).next;
+    if (ptr_is_null(state.first)) { state.last = null; }
+    set_next(task, null);
+    return task;
+}
+
+fn finish(task: *ScheduledTask) -> void {
+    var handle = task;
+    let event = native_view(&mut handle);
+    event.done = true;
+    while (!ptr_is_null(event.first_waiter)) {
+        let waiter = event.first_waiter;
+        event.first_waiter = (*waiter).next;
+        set_waiting_for(waiter, null);
+        enqueue(event.executor, waiter);
+    }
+    event.last_waiter = null;
+}
+
+fn task_frame(task: *ScheduledTask) -> *NativeFrame {
+    var handle = task;
+    let view = native_view(&mut handle);
+    return ptr_from_ref(&mut view.frame);
+}
+
+fn root_frame(executor: *Executor) -> *NativeFrame {
+    var handle = executor;
+    let view = native_view(&mut handle);
+    return ptr_from_ref(&mut view.frame);
+}
+
+fn suspend_task(task: *ScheduledTask) -> void {
+    suspend_frame(task_frame(task), root_frame((*task).executor));
+}
+
+fn enter_task() -> void {
+    let task = (*local_executor()).current;
+    let address = (*task).entry;
+    let entry = ptr_read((ptr_from_ref(&address) as rawptr) as *cfn(rawptr) -> void);
+    entry((*task).userdata);
+    finish(task);
+    suspend_task(task);
+    task_error("completed task resumed");
+}
+
+fn start_task(task: *ScheduledTask) -> void {
+    start_frame(task_frame(task));
+    var handle = task;
+    let view = native_view(&mut handle);
+    view.started = true;
+}
+
+fn set_current(executor: *Executor, task: *ScheduledTask) -> void {
+    var handle = executor;
+    let state = native_view(&mut handle);
+    state.current = task;
+}
+
+fn run_one(executor: *Executor) -> void {
+    let task = pop_ready(executor);
+    if (!((*task).started)) { start_task(task); }
+    set_current(executor, task);
+    resume_frame(root_frame(executor), task_frame(task));
+    set_current(executor, null);
+    if ((*task).done) { dispose_frame(task_frame(task)); }
+}
+
+fn wait_in_task(current: *ScheduledTask, target: *ScheduledTask) -> void {
+    var dependency = target;
+    while (!ptr_is_null(dependency)) {
+        if (dependency == current) { task_error("cyclic task wait"); }
+        dependency = (*dependency).waiting_for;
+    }
+    set_waiting_for(current, target);
+    var handle = target;
+    let view = native_view(&mut handle);
+    if (ptr_is_null(view.last_waiter)) { view.first_waiter = current; }
+    else { set_next(view.last_waiter, current); }
+    view.last_waiter = current;
+}
+
+fn wake_timers(executor: *Executor) -> void {
+    if (ptr_is_null((*executor).timers)) { return; }
+    let now = monotonic_us();
+    var handle = executor;
+    let state = native_view(&mut handle);
+    while (!ptr_is_null(state.timers) && (*state.timers).deadline <= now) {
+        let task = state.timers;
+        state.timers = (*task).next;
+        enqueue(executor, task);
+    }
+}
+
+fn sleep_until(deadline: u64) -> void {
+    let now = monotonic_us();
+    if (deadline <= now) { return; }
+    let duration = deadline - now;
+    let day = 86400000000u64;
+    platform_sleep_us(if (duration > day) { day } else { duration });
+}
+
+fn queue_timer(executor: *Executor, current: *ScheduledTask, deadline: u64) -> void {
+    var task_handle = current;
+    let task = native_view(&mut task_handle);
+    task.deadline = deadline;
+    var handle = executor;
+    let state = native_view(&mut handle);
+    var next = state.timers;
+    var previous: *ScheduledTask = null;
+    while (!ptr_is_null(next) && (*next).deadline <= deadline) {
+        previous = next;
+        next = (*next).next;
+    }
+    task.next = next;
+    if (ptr_is_null(previous)) { state.timers = current; }
+    else { set_next(previous, current); }
+}
+
+fn wait_task(task: *ScheduledTask) -> void {
+    if ((*task).done) { return; }
+    let executor = (*task).executor;
+    let current = (*executor).current;
+    if (!ptr_is_null(current)) {
+        wait_in_task(current, task);
+        suspend_task(current);
+        return;
+    }
+    let root = root_frame(executor);
+    enter_root(root);
+    while (!((*task).done)) {
+        wake_timers(executor);
+        if (!ptr_is_null((*executor).first)) { run_one(executor); }
+        elif (!ptr_is_null((*executor).timers)) { sleep_until((*(*executor).timers).deadline); }
+        else { task_error("no task can make progress"); }
+    }
+    leave_root(root);
+}
+
+fn release_task(task: *ScheduledTask) -> void {
+    wait_task(task);
+    var executor = (*task).executor;
+    free(task as rawptr);
+    let state = native_view(&mut executor);
+    state.handles = state.handles - 1;
+    if (state.handles == 0) {
+        write_tls(get_tls_key(ptr_from_ref(&mut executor_slot)), null);
+        free(executor as rawptr);
+    }
+}
+
+fn yield_ready_task() -> void {
+    let executor = local_executor();
+    if (ptr_is_null(executor)) { return; }
+    let current = (*executor).current;
+    wake_timers(executor);
+    if (!ptr_is_null(current)) {
+        enqueue(executor, current);
+        suspend_task(current);
+    } elif (!ptr_is_null((*executor).first)) {
+        let root = root_frame(executor);
+        enter_root(root);
+        run_one(executor);
+        leave_root(root);
+    }
+}
+
+fn wait_delay(milliseconds: u64) -> void {
+    if (milliseconds == 0) { yield_ready_task(); return; }
+    let now = monotonic_us();
+    let limit = 0u64 - 1u64;
+    let until = if (milliseconds > (limit - now) / 1000) { limit } else { now + milliseconds * 1000 };
+    let executor = local_executor();
+    if (ptr_is_null(executor)) {
+        while (monotonic_us() < until) { sleep_until(until); }
+        return;
+    }
+    let current = (*executor).current;
+    if (!ptr_is_null(current)) {
+        queue_timer(executor, current, until);
+        suspend_task(current);
+        return;
+    }
+    let root = root_frame(executor);
+    enter_root(root);
+    while (monotonic_us() < until) {
+        wake_timers(executor);
+        let timer = (*executor).timers;
+        if (!ptr_is_null((*executor).first)) { run_one(executor); }
+        elif (!ptr_is_null(timer) && (*timer).deadline < until) { sleep_until((*timer).deadline); }
+        else { sleep_until(until); }
+    }
+    leave_root(root);
+}
+
+export "C" {
+    fn vyx_async_current() -> rawptr {
+        let executor = local_executor();
+        if (ptr_is_null(executor)) { return null; }
+        return (*executor).current as rawptr;
+    }
+
+    fn vyx_async_event() -> rawptr { return new_event() as rawptr; }
+
+    fn vyx_async_signal(handle: rawptr) -> void {
+        let task = checked_task(handle);
+        if (!ptr_is_null((*task).entry) || (*task).done) { task_error("invalid promise completion"); }
+        finish(task);
+    }
+
+    fn vyx_async_spawn(entry: rawptr, userdata: rawptr) -> rawptr {
+        if (ptr_is_null(entry)) { task_error("missing task entry"); }
+        var task = new_event();
+        let view = native_view(&mut task);
+        view.entry = entry;
+        view.userdata = userdata;
+        let executor = view.executor;
+        enqueue(executor, task);
+        return task as rawptr;
+    }
+
+    fn vyx_async_ready(handle: rawptr) -> i32 { return (*checked_task(handle)).done as i32; }
+    fn vyx_async_wait(handle: rawptr) -> void { wait_task(checked_task(handle)); }
+    fn vyx_async_release(handle: rawptr) -> void { release_task(checked_task(handle)); }
+    fn vyx_async_yield() -> void { yield_ready_task(); }
+    fn vyx_async_sleep(milliseconds: u64) -> void { wait_delay(milliseconds); }
+}

@@ -102,6 +102,7 @@ C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块�
 | `compiler/declarations/statics.vyx`、`compiler/declarations/local_statics.vyx`、`compiler/declarations/wasm_statics.vyx`、`runtime/statics.vyx` | 静态存储、初始化与析构，以及函数局部静态量的并发初始化 |
 | `compiler/types/atomics.vyx` | 类型化裸指针的原子读、写和比较交换 |
 | `runtime/tls.vyx` | 系统 TLS 键及进程内唯一的线程身份 |
+| `runtime/async/scheduler.vyx`、`runtime/async/` | 同线程任务调度、定时器、等待队列及本机上下文 |
 | `compiler/declarations/classes/` | 将类、组合基类、嵌套声明及虚方法映射到记录和 trait |
 | `compiler/traits/derive/` | 按聚合字段生成 trait 方法及对应运算 |
 | `compiler/evaluation/` | 编译期求值、常量声明、模式匹配和循环 |
@@ -155,7 +156,7 @@ C 回调类型写作 `cfn(i32) -> i32`，存储大小和对齐与目标平台指
 
 项目在 `[dependencies]` 中声明 `scheduler = "std:tasks"`，在目标的 `deps` 中加入 `"scheduler"`，源码导入 `use std.tasks;`。`async fn f(...) -> T` 在调用时排入当前线程的就绪队列，并交付拥有型 `Task<T>`。普通入口和异步任务都可用 `await f(...)` 取得结果。无返回值的任务交付空元组。丢弃任务句柄会等待任务结束并清理结果，因此其析构也可能运行其他已就绪任务。
 
-Windows 使用 Fiber，Linux 使用带保护页的 `ucontext` 栈。挂起时任务保留局部对象与其借用。传入新任务的拥有型参数按值移动，借用参数须有静态寿命。调度器在创建任务的线程上运行。同步阻塞调用会阻塞该线程。`yieldNow()` 主动让出执行，`await delay(ms)` 等待单调时钟定时器。
+Vyx 调度器维护就绪队列、等待者和定时器。Windows 直接调用 Fiber API，Linux 直接调用 `ucontext` 和 `mmap`，目标头文件提供 ABI 大小和偏移。挂起时任务保留局部对象与其借用。传入新任务的拥有型参数按值移动，借用参数须有静态寿命。调度器在创建任务的线程上运行。同步阻塞调用会阻塞该线程。`yieldNow()` 主动让出执行，`await delay(ms)` 等待单调时钟定时器。
 
 `promise::<T>()` 返回一对各自只能消费一次的 `(Promise<T>, Future<T>)`。`resolve(value)` 发布结果并唤醒等待者，`await future` 返回 `Some(value)`。生产端提前析构时返回 `None`。运行时队列和唤醒用 `tests/async_runtime.c` 验收，发布接口、嵌套等待、借用、移动和析构用 `tests/stdlib_tasks.vyx` 和 `tests/stdlib.py` 验收。
 

@@ -2,6 +2,11 @@
 #include <assert.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 #ifdef __ANDROID__
 #include <fenv.h>
 #include <pthread.h>
@@ -58,6 +63,18 @@ static void observer(void *context) {
 
 static void increment(void *context) { ++*(int *)context; }
 
+#ifdef _WIN32
+static void check_existing_fiber(void) {
+    void *root = ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
+    assert(root);
+    int result = 0;
+    void *work = vyx_async_spawn(increment, &result);
+    vyx_async_release(work);
+    assert(result == 1 && IsThreadAFiber() && GetCurrentFiber() == root);
+    assert(ConvertFiberToThread());
+}
+#endif
+
 static void wait_indirect(void *context) { vyx_async_wait(*(void **)context); }
 
 int main(int argc, char **argv) {
@@ -70,6 +87,9 @@ int main(int argc, char **argv) {
     }
 #ifdef __ANDROID__
     check_android_context();
+#endif
+#ifdef _WIN32
+    check_existing_fiber();
 #endif
     int result = 0;
     target = vyx_async_spawn(parent, &result);
