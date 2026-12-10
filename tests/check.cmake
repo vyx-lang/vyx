@@ -49,6 +49,15 @@ reject("extern \"C\" { fn f() -> i32 { return 0; } }" "expected")
 reject("extern \"C\" { fn f() -> i32; fn f(x: i32) -> i32; }" "duplicate declaration")
 reject("extern \"C\" { fn f() -> i32;" "expected")
 reject("extern \"C\" { let x: i32 = 1; }" "expected")
+reject([[export "Rust" { fn f() -> i32 { return 0; } }]] "expected C export ABI")
+reject([[export "C" { fn f() -> i32; }]] "expected \\{")
+reject([[export fn identity<T>(x: T) -> T { return x; }]] "C exports require closed signatures")
+reject([[export fn bad() -> String { return String::new(); }]] "unsupported C export result")
+reject([[export fn bad(x: &i32) -> i32 { return *x; }]] "unsupported C export parameter")
+reject([[export fn clash(x: i32) -> i32 { return x; }
+export fn clash(x: u32) -> u32 { return x; }]] "duplicate C export symbol")
+reject([[module conflict; export fn clash() -> i32 { return 0; }
+extern "C" { fn clash() -> i32; }]] "C export conflicts with existing native linkage")
 
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env "VYX_RUNTIME=missing-runtime-for-string-test"
                 "${COMPILER}" "${SOURCE}/ownership.vyx" --emit=exe -o "${exe}"

@@ -50,7 +50,8 @@ post-build = ["post.vyx"]
         "parts/b.vyx": "module util; fn part()->i32 {return 38;}",
         "extra.c": "int extra_cpp(void); int extra(void) { return extra_cpp(); }",
         "answer.cpp": '#include <string>\nextern "C" int extra_cpp() { return int(std::string("ok").size()); }',
-        "plugin.vyx": "module plugin; pub fn id(a:i32)->i32 {return a;}",
+        "plugin.vyx": ('module plugin; pub fn id(a:i32)->i32 {return a;} '
+                       'export "C" { fn vyx_plugin_answer(value:i32)->i32 {return id(value)+2;} }'),
         "export.c": "#ifdef _WIN32\n__declspec(dllexport)\n#endif\nint exported(void) { return 1; }",
         "foreign.vyx": "module foreign; pub fn width()->usize {return sizeof::<usize>();}",
         "pre.vyx": 'extern "C" {fn putchar(c:i32)->i32;} fn main()->i32 {putchar(80);putchar(10);return 0;}',
@@ -78,6 +79,9 @@ post-build = ["post.vyx"]
     import ctypes
     library = ctypes.CDLL((root / "plugin.txt").read_text().strip())
     assert library.exported() == 1
+    library.vyx_plugin_answer.argtypes = [ctypes.c_int32]
+    library.vyx_plugin_answer.restype = ctypes.c_int32
+    assert library.vyx_plugin_answer(40) == 42
     # Free the Windows loader reference before the temporary project is removed.
     if os.name == "nt":
         import _ctypes

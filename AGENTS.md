@@ -51,6 +51,17 @@ Vyx 的 `class` 是 `struct`、`impl` 与 trait 的语法糖。基类按书写�
 
 Vyx 原生符号在所有平台统一使用 Itanium 编码。自由函数编码参数类型，泛型实例还编码类型实参及模板签名，例如 `combine(i32, i32)` 为 `_Z7combineii`，`identity::<i32>(T) -> T` 为 `_Z8identityIiET_S0_`。类型别名展开，借用寿命在符号中擦除。`String`、元组、闭包等 Vyx 特有类型使用厂商扩展类型编码。可调用值以代码地址和环境地址表示。`extern "C"` 与 `main` 使用平台 C 符号，目标机决定字长、对齐、寄存器传参与对象格式。Windows 上的 C++ 调用方测试使用 Clang 的 Windows GNU 目标产生 Itanium 符号。
 
+`export "C"` 定义 C ABI 入口。块内可定义多个函数，也可用 `export fn` 导出单个函数。
+
+```vyx
+export "C" {
+    fn vyx_add(a: i32, b: i32) -> i32 { return a + b; }
+    fn vyx_store(out: *i32, value: i32) -> void { *out = value; }
+}
+```
+
+C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块使用 `pub` 控制。导出签名使用具体类型，支持整型、浮点数、对应 C `_Bool` 的 `bool`、裸指针和 `cfn`，结果也可为 `void`。共享记录可以通过指针传递。每个 C 导出名在链接范围内须唯一。Windows 目标的对象文件携带 DLL 导出指令。用 `tests/check_abi.cmake` 验收独立 C 和 Vyx 调用，用 `tests/project_build.py` 验收动态库加载。
+
 ## 源码入口
 
 新增编译器源码时，按职责放入下列目录，并将相对路径加入 `compiler/sources.cmake`。`vyx_compiler_sources` 列出共同声明 `module vyxc.core;` 的源文件；`vyx_import_sources` 列出通过 `--module-source` 注册的模块文件。调用方用 `use` 导入所需模块。Vyx 模块名由源码中的 `module` 声明决定。

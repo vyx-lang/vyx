@@ -52,6 +52,7 @@ set(vyx_compiler_sources
     generics/bounds.vyx
     generics/packs.vyx
     codegen/abi.vyx
+    codegen/c_exports.vyx
     types/c_layout.vyx
     types/layout.vyx
     types/pointers.vyx
