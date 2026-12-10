@@ -19,6 +19,7 @@ scheduler = "std:tasks"
 collections = "std:collections"
 reflection = { sdk = "std:std", version = "0.1.0" }
 io_sdk = "std:io"
+delegates = "std:delegate"
 """
     env = dict(os.environ)
     env.pop("VYX_STDLIB", None)
@@ -31,7 +32,8 @@ io_sdk = "std:io"
         return result.stdout
 
     targets = {"tasks": ["scheduler"], "vec": ["collections"], "dict": ["collections"], "reflect": ["reflection"],
-               "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"]}
+               "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"],
+               "delegate": ["delegates"]}
     for target, deps in targets.items():
         file = f"stdlib_{target}.vyx"
         shutil.copyfile(tests / file, root / file)
@@ -39,7 +41,7 @@ io_sdk = "std:io"
     manifest = root / "Vyx.toml"
     manifest.write_text(config, encoding="utf-8")
     graph = json.loads(run("metadata"))
-    assert {edge["sdk"] for edge in graph["edges"]} == {"std:collections", "std:io", "std:std", "std:tasks"}
+    assert {edge["sdk"] for edge in graph["edges"]} == {"std:collections", "std:delegate", "std:io", "std:std", "std:tasks"}
     lock = (root / "Vyx.lock").read_bytes()
     assert str(tests.parent).encode() not in lock
     # A moved SDK can consume the same lockfile.
@@ -57,6 +59,19 @@ io_sdk = "std:io"
         else:
             run("run", "--target", target, "--locked", status=42)
     assert lock == (root / "Vyx.lock").read_bytes()
+    callback_sources = [arg for pkg in ("delegate", "collections")
+                        for path in sorted((relocated / pkg).glob("*.vyx"))
+                        for arg in ("--module-source", str(path))]
+    invalid = root / "invalid_callback.vyx"
+    for body, diagnostic in (
+        ("fn bad() -> Delegate<i32> { let n = 1; return Delegate<i32>::bind([&n](){ *n; }); }", "borrow"),
+        ("fn bad() -> void { let n = 1; var e = Event<>::new(); e.subscribe([&n](){ *n; }); }", "static borrow"),
+        ("fn bad() -> i32 { let d = Delegate<i32>::bind([](){ 1; }); let other = d; return d(); }", "moved"),
+        ("fn bad() -> void { var e = Event<String>::new(); e.emit(String::from(\"x\")); }", "required trait"),
+    ):
+        invalid.write_text("module invalid; use std.delegate; " + body, encoding="utf-8")
+        error = run(invalid, *callback_sources, "--emit=mlir", status=1)
+        assert diagnostic in error, error
     # Public element references must keep the vector borrowed across growth.
     invalid = root / "borrow.vyx"
     sources = [arg for path in sorted((relocated / "collections").glob("*.vyx"))
