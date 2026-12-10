@@ -76,6 +76,8 @@ C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块�
 
 可在 `extern "C"` 块中导入带固定形参的变参函数，例如 `fn snprintf(dst: rawptr, size: usize, format: *u8, ...) -> i32;`。尾部实参按 C 默认规则提升，`f32` 转为 `f64`，`bool` 与小于 `i32` 的整数转为 `i32`。`extern_data::<T>("symbol")` 返回所链接 C 数据符号的 `*T`，由调用方保证 `T` 与符号的布局一致并遵守访问规则。`tests/c_direct.c` 验证独立 C 对象与 Vyx 的变参调用和数据访问。
 
+`extern "system"` 用于以系统约定导入固定签名的函数。32 位 Windows x86 通过 `stdcall` 直接调用，支持整字宽标量、浮点数和裸指针。其他目标采用目标 C 调用约定。运行库用它直接调用 Windows TLS API，并通过 POSIX pthread 接口适配 Unix TLS。
+
 ## 源码入口
 
 新增编译器源码时，按职责放入下列目录，并将相对路径加入 `compiler/sources.cmake`。`vyx_compiler_sources` 列出共同声明 `module vyxc.core;` 的源文件；`vyx_import_sources` 列出通过 `--module-source` 注册的模块文件。调用方用 `use` 导入所需模块。Vyx 模块名由源码中的 `module` 声明决定。
@@ -99,6 +101,7 @@ C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块�
 | `compiler/declarations/records.vyx`、`compiler/declarations/methods.vyx`、`compiler/traits/traits.vyx`、`compiler/generics/bounds.vyx` | 命名记录、方法解析、协议实现与泛型约束检查 |
 | `compiler/declarations/statics.vyx`、`compiler/declarations/local_statics.vyx`、`compiler/declarations/wasm_statics.vyx`、`runtime/statics.vyx` | 静态存储、初始化与析构，以及函数局部静态量的并发初始化 |
 | `compiler/types/atomics.vyx` | 类型化裸指针的原子读、写和比较交换 |
+| `runtime/tls.vyx` | 系统 TLS 键及进程内唯一的线程身份 |
 | `compiler/declarations/classes/` | 将类、组合基类、嵌套声明及虚方法映射到记录和 trait |
 | `compiler/traits/derive/` | 按聚合字段生成 trait 方法及对应运算 |
 | `compiler/evaluation/` | 编译期求值、常量声明、模式匹配和循环 |

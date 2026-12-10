@@ -42,7 +42,7 @@ if(NOT VYX_LLI)
 endif()
 configure_file(runtime/config.h.in config.h @ONLY)
 find_program(VYX_AR NAMES llvm-ar llvm-ar-18 ar HINTS "${VYX_LLVM_BIN}" REQUIRED)
-foreach(unit IN ITEMS host native_abi package_host async)
+foreach(unit IN ITEMS host package_host async)
     set(extra_inputs)
     set(runtime_flags ${repro})
     if(unit STREQUAL "host")
@@ -52,7 +52,7 @@ foreach(unit IN ITEMS host native_abi package_host async)
     elseif(unit STREQUAL "async")
         set(extra_inputs runtime/async.h)
     endif()
-    if((unit STREQUAL "async" OR unit STREQUAL "native_abi") AND NOT CMAKE_HOST_WIN32)
+    if(unit STREQUAL "async" AND NOT CMAKE_HOST_WIN32)
         list(APPEND runtime_flags -fPIC)
     endif()
     add_custom_command(OUTPUT "${bin}/${unit}${obj}"
@@ -133,12 +133,12 @@ add_custom_command(OUTPUT "${bin}/compiler.mlir"
     COMMAND "${seed}" ${source} --emit=mlir -o "${bin}/compiler.mlir"
     DEPENDS ${seed_target} "${seed}" ${compiler_inputs} VERBATIM)
 vyx_link_mlir("${compiler}" "${bin}/compiler.mlir")
-set(app_runtime "${bin}/native_abi${obj}" "${bin}/async${obj}")
+set(app_runtime "${bin}/async${obj}")
 set(app_flags ${repro})
 if(NOT CMAKE_HOST_WIN32)
     list(APPEND app_flags -fPIC)
 endif()
-foreach(unit IN ITEMS text heap console streams panic statics)
+foreach(unit IN ITEMS text heap console streams panic statics tls)
     add_custom_command(OUTPUT "${bin}/${unit}${obj}"
         COMMAND "${compiler}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.vyx" --emit=llvm -o "${bin}/${unit}.ll"
         COMMAND "${VYX_CLANG}" ${app_flags} -Wno-override-module -O2 -c "${bin}/${unit}.ll" -o "${bin}/${unit}${obj}"

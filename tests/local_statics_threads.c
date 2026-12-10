@@ -16,9 +16,11 @@ static void pause_tick(void) {
 #endif
 
 extern int32_t vyx_read_static(void);
+extern uint64_t rt_local_thread_id(void);
 enum { workers = 8 };
 static atomic_int entered, initializations;
 static int32_t values[workers];
+static uint64_t thread_ids[workers];
 
 int32_t static_seed(void) {
     int attempt = atomic_fetch_add(&initializations, 1);
@@ -31,9 +33,12 @@ static DWORD WINAPI read_shared(void *context) {
 #else
 static void *read_shared(void *context) {
 #endif
+    int32_t *result = context;
+    const uint64_t id = rt_local_thread_id();
     atomic_fetch_add(&entered, 1);
     while (atomic_load(&entered) < workers) pause_tick();
-    *(int32_t *)context = vyx_read_static();
+    *result = vyx_read_static();
+    if (id == rt_local_thread_id()) thread_ids[result - values] = id;
     return 0;
 }
 
@@ -57,6 +62,9 @@ int main(void) {
     for (int i = 0; i < workers; ++i) {
         if (values[i] == -1) ++failures;
         else if (values[i] != 42) return 3;
+        if (!thread_ids[i] || thread_ids[i] == rt_local_thread_id()) return 5;
+        for (int j = 0; j < i; ++j)
+            if (thread_ids[i] == thread_ids[j]) return 6;
     }
     if (failures != 1 || vyx_read_static() != 42 || atomic_load(&initializations) != 2) return 4;
     return 42;
