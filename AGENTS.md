@@ -526,6 +526,8 @@ Vyx 源文件用 `use std.collections;` 和 `use std.reflect;` 导入模块。SD
 
 项目在 `[dependencies]` 中声明 `io = "std:io"`，把 `"io"` 加入目标的 `deps`，源码用 `use std.io;` 导入。错误以 `Result<T, IoError>` 返回，`kind` 给出分类，`code` 保留原生错误码。`File`、`Directory` 和 `Process` 移动其句柄并在析构时回收。写入方可用 `File.close()` 取得关闭错误，标准流包装借用宿主的流。
 
+`File` 的分块读写、逐字节读取、刷新和关闭由 Vyx 直接调用目标 libc。流操作发生错误时读取当前线程的 `errno`，并使用与路径操作相同的原生错误映射。
+
 `read_file` 和 `write_file` 使用 `Vec<u8>`。`read_text` 验证 UTF-8，`write_text` 保留内嵌零字节。`File` 支持分块读取、逐行读取、写入、追加、刷新和定位。逐行读取保留行尾的换行符，到达末尾时返回 `Ok(None)`。`Path` 提供按目标平台解析的路径拼接、父路径、文件名、扩展名和绝对路径判定。目录操作支持枚举、创建、删除和重命名。`metadata` 返回文件类别和大小。`args` 包含程序名，环境变量缺失时 `get_env` 返回 `Ok(None)`。Windows 的路径、环境变量和参数使用宽字符系统接口。
 
 `Process::spawn(program, &arguments)` 将参数逐个传给子进程，调用方可用 `try_wait`、`wait` 或 `await wait_async(process)` 取得退出状态。进程对象析构时回收子进程，仍在运行时会等待。`read_file_async`、`write_file_async`、`read_text_async` 和 `write_text_async` 使用 `std.tasks` 等待系统 I/O 完成，任务拥有路径与缓冲区直到完成。Windows 使用重叠 I/O，Android 使用内核 AIO，其他原生 POSIX 目标使用 POSIX AIO。用 `tests/stdlib_io.vyx` 和 `build.stdlib` 验收分离编译、Unicode 路径、二进制与异步文件、环境变量和子进程参数。

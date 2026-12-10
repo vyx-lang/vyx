@@ -133,38 +133,7 @@ FILE *vxio_open(const void *path, int32_t mode, IoError *error) {
     return file;
 }
 
-FILE *vxio_standard(int32_t stream) {
-    switch (stream) { case 0: return stdin; case 1: return stdout; default: return stderr; }
-}
-
-size_t vxio_read(FILE *file, unsigned char *bytes, size_t count, IoError *error) {
-    clearerr(file);
-    size_t result = fread(bytes, 1, count, file);
-    if (ferror(file)) vxio_errno(error, errno);
-    return result;
-}
-
-int32_t vxio_get_byte(FILE *file, IoError *error) {
-    errno = 0;
-    int byte = fgetc(file);
-    if (byte == EOF && ferror(file)) vxio_errno(error, errno);
-    return byte == EOF ? -1 : byte;
-}
-
-size_t vxio_write(FILE *file, const unsigned char *data, size_t count, IoError *error) {
-    clearerr(file);
-    size_t result = fwrite(data, 1, count, file);
-    if (ferror(file)) vxio_errno(error, errno);
-    return result;
-}
-
-void vxio_flush(FILE *file, IoError *error) {
-    if (fflush(file) != 0) vxio_errno(error, errno);
-}
-
-void vxio_close(FILE *file, IoError *error) {
-    if (fclose(file) != 0) vxio_errno(error, errno);
-}
+int *vxio_errno_address(void) { return &errno; }
 
 uint64_t vxio_seek(FILE *file, int64_t offset, int32_t from, IoError *error) {
     static const int base[] = {SEEK_SET, SEEK_CUR, SEEK_END};
