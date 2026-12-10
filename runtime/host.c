@@ -30,6 +30,7 @@ extern int boot_vec_new(void);
 extern int boot_vec_len(int);
 extern int boot_vec_get(int, int);
 extern int boot_vec_push(int, int);
+extern const int32_t *boot_vec_data(int);
 static void fatal(const char *why) { fprintf(stderr, "vyxc: %s\n", why); exit(1); }
 static void file_error(const char *path) { perror(path); exit(1); }
 static void *resize(void *p, size_t count, size_t size) {
@@ -71,7 +72,7 @@ static VyxMlirTransform mlir_transform(void) {
     if (!GetFullPathNameA(path, length, absolute, NULL)) file_error(path);
     HMODULE module = LoadLibraryExA(absolute, NULL,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    if (module) transform = (VyxMlirTransform)GetProcAddress(module, "vyx_mlir_transform_v1");
+    if (module) transform = (VyxMlirTransform)GetProcAddress(module, "vyx_mlir_transform_v2");
     DWORD error = GetLastError();
     free(absolute);
     if (!transform) {
@@ -81,7 +82,7 @@ static VyxMlirTransform mlir_transform(void) {
     }
 #else
     void *module = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (module) transform = (VyxMlirTransform)dlsym(module, "vyx_mlir_transform_v1");
+    if (module) transform = (VyxMlirTransform)dlsym(module, "vyx_mlir_transform_v2");
     if (!transform) {
         fprintf(stderr, "vyxc: cannot load MLIR 18 SDK binding %s: %s\n", path, dlerror());
         exit(1);
@@ -104,45 +105,21 @@ static VyxMlirBytes mlir_bytes(int vector) {
     return (VyxMlirBytes){data, (size_t)size};
 }
 
-static VyxMlirRecipe mlir_recipe(int row) {
-    VyxMlirRecipe recipe = {.name = mlir_bytes(boot_vec_get(row, 0))};
-    int attribute = boot_vec_get(row, 1);
-    if (attribute) {
-        recipe.attribute_kind = boot_vec_get(attribute, 0);
-        recipe.key = mlir_bytes(boot_vec_get(attribute, 1));
-        if (recipe.attribute_kind == VYX_MLIR_SYMBOL_ATTRIBUTE)
-            recipe.symbol = mlir_bytes(boot_vec_get(attribute, 2));
-        else recipe.integer = boot_vec_get(attribute, 2);
-    }
-    return recipe;
+static VyxMlirWords mlir_words(int vector) {
+    return (VyxMlirWords){boot_vec_data(vector), (size_t)boot_vec_len(vector)};
 }
 
-int rt_mlir_transform(int input, int pipeline, int strings, int imports, int exports, int operations, int format) {
+int rt_mlir_transform(int operations, int pipeline, int imports, int exports, int adapters, int format) {
     VyxMlirTransform transform = mlir_transform();
     char *passes = as_string(pipeline);
-    int count = boot_vec_len(strings);
-    VyxMlirBytes *literals = count ? resize(NULL, (size_t)count, sizeof *literals) : NULL;
-    for (int i = 0; i < count; ++i) literals[i] = mlir_bytes(boot_vec_get(strings, i));
-    int recipe_count = boot_vec_len(operations);
-    VyxMlirRecipe *recipes = recipe_count ? resize(NULL, (size_t)recipe_count, sizeof *recipes) : NULL;
-    for (int i = 0; i < recipe_count; ++i) recipes[i] = mlir_recipe(boot_vec_get(operations, i));
     VyxMlirInput request = {
-        .source = mlir_bytes(input), .imports = mlir_bytes(imports), .exports = mlir_bytes(exports),
-        .literals = literals, .literal_count = (size_t)count,
-        .recipes = recipes, .recipe_count = (size_t)recipe_count,
+        .operations = operations, .read = mlir_words, .adapters = mlir_bytes(adapters),
+        .imports = mlir_bytes(imports), .exports = mlir_bytes(exports),
     };
     int output = boot_vec_new();
     int ok = transform(&request, passes, format, mlir_output, &output);
-    for (int i = 0; i < recipe_count; ++i) {
-        free((void *)recipes[i].name.data);
-        free((void *)recipes[i].key.data);
-        free((void *)recipes[i].symbol.data);
-    }
-    free(recipes);
-    for (int i = 0; i < count; ++i) free((void *)literals[i].data);
-    free(literals);
     free(passes);
-    free((void *)request.source.data);
+    free((void *)request.adapters.data);
     free((void *)request.imports.data);
     free((void *)request.exports.data);
     if (!ok) fatal("MLIR SDK rejected the generated module");

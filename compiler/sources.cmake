@@ -97,7 +97,6 @@ set(vyx_import_sources
     generics/jobs.vyx
     driver/index.vyx
     types/identity.vyx
-    codegen/ir.vyx
     frontend/tokens.vyx
     ownership/flow.vyx
     dci/binary.vyx

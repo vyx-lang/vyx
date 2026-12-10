@@ -90,8 +90,7 @@ C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块�
 | `compiler/driver/index.vyx` | `vyxc.modules` 按模块名和 token 区间查找编译单元，并将位置映射到源文件字节偏移 |
 | `compiler/generics/jobs.vyx` | `vyxc.jobs` 管理单态实例缓存和延迟发射队列，新增任务按版本、协议、泛型、闭包、静态对象的顺序调度 |
 | `compiler/ownership/flow.vyx` | `vyxc.flow` 保存分支、循环和异常清理边的局部所有权事实 |
-| `compiler/codegen/ir.vyx` | `vyxc.ir` 写入 MLIR 值、基本块及分支指令 |
-| `compiler/codegen/mlir_sdk.vyx`、`runtime/mlir/sdk.c` | 宿主 MLIR C 绑定、指令构造、优化和 LLVM IR 翻译 |
+| `compiler/codegen/mlir_sdk.vyx`、`runtime/mlir/builder.c`、`runtime/mlir/sdk.c` | MIR 操作记录、MLIR C API 构造、优化和 LLVM IR 翻译 |
 | `compiler/dci/binary.vyx` | `vyxc.dcib` 编码二进制契约标签和值 |
 | `compiler/support/vec.vyx` | 编译器私有的 i32 向量、稳定句柄表、扩容和只读视图检查 |
 | `runtime/memory.mlir` | 自举用原始存储、指针读写和字节数计算 |
@@ -543,7 +542,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-`vyxc SOURCE` 将 MLIR 写入标准输出，`--emit=mlir|opt-mlir|lowered-mlir|llvm|bc|asm|obj|exe -o PATH` 选择产物。Vyx 驱动调用宿主 `vyx_mlir` 共享库中的 MLIR C 绑定，在进程内构造字符串全局量、标量二元运算、普通调用和插值指令，运行优化和方言降低并翻译为 LLVM IR。DCI 从 MLIR 操作读取调用图。其余发射器提供的 MLIR 片段也在同一进程中解析和验证。Clang 继续负责目标机器码和链接。迁移或安装 SDK 时可用 `VYX_MLIR_LIBRARY` 指定宿主共享库，用 `VYX_RUNTIME` 指定应用运行库。冻结母本和最初的源码自举链接使用 MLIR 命令行工具。
+`vyxc SOURCE` 将 MLIR 写入标准输出，`--emit=mlir|opt-mlir|lowered-mlir|llvm|bc|asm|obj|exe -o PATH` 选择产物。Vyx 将类型、属性、SSA 值和基本块交给宿主 `vyx_mlir` 共享库，由 MLIR C API 创建模块、运行优化和方言降低，再翻译为 LLVM IR。DCI 从模块中的调用操作读取调用图。外部 DCI 工具生成的 ABI 适配器仍通过 MLIR 文本格式导入。Clang 负责目标机器码和链接。迁移或安装 SDK 时可用 `VYX_MLIR_LIBRARY` 指定宿主共享库，用 `VYX_RUNTIME` 指定应用运行库。冻结母本和最初的源码自举链接使用 MLIR 命令行工具。
 
 ## 自举验收与种子更新
 

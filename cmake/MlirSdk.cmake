@@ -9,7 +9,7 @@ if(NOT LLVM_VERSION_MAJOR EQUAL 18)
     message(FATAL_ERROR "Vyxc requires the MLIR 18 SDK. Set MLIR_DIR to its CMake package directory.")
 endif()
 
-add_library(vyx_mlir SHARED runtime/mlir/sdk.c)
+add_library(vyx_mlir SHARED runtime/mlir/builder.c runtime/mlir/sdk.c)
 target_include_directories(vyx_mlir SYSTEM PRIVATE ${MLIR_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
 target_link_libraries(vyx_mlir PRIVATE MLIRCAPIIR MLIRCAPILLVM MLIRCAPIRegisterEverything MLIRCAPITarget)
 if(TARGET LLVM)
