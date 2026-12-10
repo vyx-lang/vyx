@@ -9,6 +9,20 @@ if(MODE STREQUAL "webgpu")
     if(BROWSER)
         execute_process(COMMAND "${NODE}" "${SOURCE}/browser.mjs" "${BROWSER}" "${out}" COMMAND_ERROR_IS_FATAL ANY)
     endif()
+elseif(MODE STREQUAL "local_statics")
+    set(target wasm32-unknown-unknown)
+    foreach(level IN ITEMS 0 2)
+        set(out "${WORK}/local-statics-O${level}")
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E env
+            "VYX_TARGET_TRIPLE=${target}" "VYX_TARGET_LAYOUT=32,4,1,2,4,8,4,8,0"
+            "${COMPILER}" "${SOURCE}/local_statics.vyx" "--mir-opt=${level}" --emit=llvm -o "${out}.ll"
+            COMMAND_ERROR_IS_FATAL ANY)
+        execute_process(COMMAND "${CLANG}" "--target=${target}" "-O${level}" -Wno-override-module
+            -c "${out}.ll" -o "${out}.o" COMMAND_ERROR_IS_FATAL ANY)
+        execute_process(COMMAND "${WASM_LD}" --no-entry --export=__wasm_call_ctors --export=bump --export=init_count
+            --export=try_init --export=retry_count --export=recurse "${out}.o" -o "${out}.wasm" COMMAND_ERROR_IS_FATAL ANY)
+        execute_process(COMMAND "${NODE}" "${SOURCE}/probe.mjs" local_statics "${out}.wasm" COMMAND_ERROR_IS_FATAL ANY)
+    endforeach()
 else()
     set(out "${WORK}/command.wasm")
     foreach(body IN ITEMS "fn main() -> i32 { return 42; }" "fn main(argc: i32, argv: rawptr) -> i32 { return argc + 40; }")

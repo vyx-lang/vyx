@@ -250,6 +250,9 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 顶层、`class`、`struct` 和固有 `impl` 可声明 `static let`、`static var`。关联静态成员用 `类型::名称` 访问，遵循模块可见性。泛型类型按具体类型实参持有各自的存储。关联静态成员独立于实例布局和构造。静态拥有者在替换时清理旧值，程序退出时按初始化逆序清理剩余值。`tests/statics.vyx` 和 `tests/check_public_contracts.cmake` 验收静态存储、布局、析构顺序和分离链接。`tests/temporary_drops.vyx` 检查方法临时接收者在完整表达式结束时的清理，`tests/branch_views.vyx` 检查控制流汇合时各字段的借用来源。
 
 函数体内也可使用 `static let`、`static var`，例如 `static var calls = 0;`。名称遵循声明处的块作用域。执行首次到达声明时才计算初值，可以使用当次调用的形参和局部值。泛型函数按单态实例共享相同声明的存储。并发进入时等待当前初始化完成，协程等待时让出执行。初始化通过 `?` 或异常提前离开后，下一次到达可以重试。初始化期间递归进入同一声明会报告错误。静态存储只保留静态借用，成功初始化的拥有型值参与退出时析构。对已初始化的可变值进行跨线程读写时，使用同步原语。用 `tests/local_statics.vyx`、`tests/local_statics_threads.c` 和 `tests/stdlib_tasks.vyx` 验收。
+
+裸 Wasm 的非共享内存模块将局部静态量与初始化守卫保存在模块实例中。`?` 传播失败时复位守卫，初始化期间递归进入时触发 Wasm 陷阱。`build.web.local_statics` 用 Node 执行 O0 和 O2 模块，验证首次初始化、值复用、失败后重试和递归诊断。
+
 ## 运算符重载
 
 在记录的 `impl` 或其 trait 实现中声明下列方法。算术和位运算的右操作数及结果类型由方法签名决定。右形参为 `&T` 时，运算符可以对 `T` 操作数自动取共享借用。普通比较方法返回 `bool`。
