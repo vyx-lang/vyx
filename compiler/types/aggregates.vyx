@@ -70,6 +70,14 @@ fn overlaps(a: i32, b: i32) -> bool {
     }
     return true;
 }
+fn path_initialized(row: i32, path: i32) -> bool {
+    let moved = boot_vec_get(row, PARTIAL_MOVES); if (moved == 0) { return true; } var i = 0;
+    while (i < boot_vec_len(moved)) {
+        if (overlaps(boot_vec_get(moved, i), path)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
 fn check_path(row: i32, path: i32, write: i32) -> i32 {
     let moved = boot_vec_get(row, PARTIAL_MOVES); if (moved == 0) { return 0; }
     var i = 0;
@@ -105,6 +113,25 @@ fn is_projection() -> bool {
         if (field(8) == LPAREN) { return false; } return field(8) != COLON;
     }
     if (vx_peek() == TUPLE_INDEX) { return true; } return vx_peek() == LBRACKET; }
+fn has_call_field(ty: i32, name: i32) -> bool {
+    let info = record_info(ty);
+    if (find(boot_vec_get(info, 3), name) != 0 || find(boot_vec_get(info, 5), name) != 0) { return true; }
+    var i = 0;
+    while (i < class_base_count(ty)) {
+        if (has_call_field(member_kind(ty, i), name)) { return true; } i = i + 1;
+    }
+    return false;
+}
+fn field_call_ahead(ty: i32) -> bool {
+    if (vx_peek() != 46 || field(4) != NAME) { return false; }
+    if (field(8) != LPAREN && (field(8) != COLON || field(16) != LT)) { return false; }
+    var owner = ty; if (borrowed_aggregate(ty)) { owner = referent_type(ty); }
+    if (!(type_id(owner).is_record())) { return false; }
+    let name = field(5);
+    if (!has_call_field(owner, name)) { return false; }
+    return lookup_method(owner, name) == 0;
+}
+fn place_projection(ty: i32) -> bool { return is_projection() || field_call_ahead(ty); }
 fn constant_index() -> bool {
     let tokens = parser_state.tokens; var pos = parser_state.cursor;
     while (pos < boot_vec_len(tokens)) {
@@ -157,7 +184,44 @@ fn index_address(slot: i32, path: i32, conversion: i32) -> i32 {
     append(body(), "    \"llvm.intr.trap\"() : () -> ()\n"); mir_unreachable(); label(ok);
     boot_vec_push(path, -1); return field_address(slot, member, cast_value(n, I32), 1);
 }
-fn projected(row: i32, slot: i32, write: i32, source: i32) -> i32 {
+fn assignment_rhs(op: i32, ty: i32, prior: i32) -> i32 {
+    let rhs = expression_with_type(1, ty); if (op == ASSIGN) { return rhs; }
+    return vx_binary(compound_operation(op), prior, rhs);
+}
+fn assign_referent(address: i32) -> i32 {
+    let ty = referent_type(value_type(address));
+    if (assignment_dispatch(ty, true)) {
+        let recv = start_method(ty, VOID, -1, true);
+        return finish_method(method_address(address, recv, origin(address)));
+    }
+    let op = vx_take(); var prior = 0; if (op != ASSIGN) { prior = read_referent(address); }
+    return write_referent(address, assignment_rhs(op, ty, prior));
+}
+fn field_assignment_value(row: i32, path: i32, cell: i32, hooks: i32) -> i32 {
+    let op = vx_take(); let ty = value_type(cell);
+    if (op == ASSIGN) { return field_initializer(hooks, ty); }
+    if (hooks == 0) { return assignment_rhs(op, ty, load_place(cell)); }
+    let reader = boot_vec_get(hooks, 0); let writer = boot_vec_get(hooks, 1);
+    let historical = converter_input(writer);
+    if (!(type_id(historical).is_integer()) && !(type_id(historical).is_float())) {
+        return fail("compound assignment on a converted field requires a numeric historical value");
+    }
+    var prior = 0;
+    if (borrowed_converter(hooks, ty)) {
+        let source = union_origins(static_loan(row), boot_vec_get(row, ORIGIN));
+        prior = read_converted_borrow(hooks, cell, source, row_field_node(row, path));
+    } else {
+        if (has_drop(ty) || has_exclusive(ty)) { return fail("compound assignment requires a borrowing migration reader for an owned field"); }
+        let physical = load_place(cell); assign_node(physical, row_field_node(row, path));
+        prior = convert_field_value(reader, physical);
+    }
+    return convert_field_value(writer, assignment_rhs(op, historical, prior));
+}
+fn assign_index_result(result: i32) -> i32 {
+    if (!(type_id(value_type(result)).is_exclusive())) { return fail("index assignment requires an exclusive reference result"); }
+    return assign_referent(result);
+}
+fn projected(row: i32, slot: i32, write: i32, source: i32, pending: i32 = 0, wanted: i32 = 0) -> i32 {
     let path = boot_vec_new(); let mark = boot_vec_len(ownership_state.temp_loans);
     if (row != 0) {
         if (boot_vec_get(row, INITIALIZED) != 1) { return fail("use of moved aggregate"); }
@@ -165,26 +229,29 @@ fn projected(row: i32, slot: i32, write: i32, source: i32) -> i32 {
         OwnershipScope::active().track_loan(single_origin(row), STR);
     }
     if (row == 0) { begin_drop_tracking(slot); retain_temporary(slot, source); }
-    let conversion = boot_vec_new(); var cell = slot; var project = is_projection();
+    let conversion = boot_vec_new(); var cell = slot; var project = place_projection(value_type(cell));
     while (project) {
         if (operator_follows(value_type(cell), parser_state.op_minimum)) { project = false; }
-        else { cell = index_address(cell, path, conversion); project = is_projection(); if (boot_vec_len(conversion) != 0) { project = false; } }
+        else { cell = index_address(cell, path, conversion); project = place_projection(value_type(cell)); if (boot_vec_len(conversion) != 0) { project = false; } }
     }
     let ty = value_type(cell);
     if (boot_vec_len(conversion) == 0) {
+        if (row != 0 && unary_place_ready(pending, ty)) {
+            boot_vec_trim(ownership_state.temp_loans, mark);
+            return place_method(row, cell, path, 0, boot_vec_get(pending, 0));
+        }
         if (operator_follows(ty, parser_state.op_minimum)) { if (row != 0) {
-            boot_vec_trim(ownership_state.temp_loans, mark); let result = place_method(row, cell, path, 0);
+            boot_vec_trim(ownership_state.temp_loans, mark); let result = place_method(row, cell, path, wanted);
             if (write != 0) {
-                if (vx_accept(ASSIGN) != 0) {
-                    if (!(type_id(value_type(result)).is_exclusive())) { return fail("index assignment requires an exclusive reference result"); }
-                    let incoming = expression_with_type(1, referent_type(value_type(result))); write_referent(result, incoming);
+                if (assignment_token(vx_peek())) {
+                    assign_index_result(result);
                 } else { discard_value(result); }
                 return vx_need(SEMI);
             } return result;
         } }
         if (row != 0) { if (method_dot()) {
             boot_vec_trim(ownership_state.temp_loans, mark);
-            let result = place_method(row, cell, path, 0);
+            let result = place_method(row, cell, path, wanted);
             if (write != 0) { discard_value(result); return vx_need(SEMI); } return result;
         } }
         if (row != 0) { if (vx_peek() == LPAREN) {
@@ -197,6 +264,10 @@ fn projected(row: i32, slot: i32, write: i32, source: i32) -> i32 {
     if (write != 0) {
         if (boot_vec_get(row, 2) != VAR) { return fail("assignment requires var"); }
         boot_vec_trim(ownership_state.temp_loans, mark);
+        if (boot_vec_len(conversion) == 0 && assignment_dispatch(ty, path_initialized(row, path))) {
+            place_method(row, cell, path, VOID); return vx_need(SEMI);
+        }
+        if (vx_peek() != ASSIGN) { check_path(row, path, 0); }
         let stable = is_static_row(row) && (type_id(value_type(slot)).is_record())
             && boot_vec_len(path) == 1 && !has_loan(value_type(slot)) && !has_drop(value_type(slot));
         // A direct field in this plain static record keeps its address even if
@@ -205,7 +276,7 @@ fn projected(row: i32, slot: i32, write: i32, source: i32) -> i32 {
             OwnershipScope::active().check_conflict(row, 1);
             OwnershipScope::active().track_loan(single_origin(row), STR);
         }
-        vx_need(ASSIGN); let value = field_initializer(conversion_or_zero(conversion), ty); check_type(value_type(value), ty);
+        let value = field_assignment_value(row, path, cell, conversion_or_zero(conversion)); check_type(value_type(value), ty);
         if (stable) { OwnershipScope::active().check_conflict(row, 1); }
         if (has_loan(ty)) { validate_node(ty, record_place_lifetime(value_type(slot), path), value_node(value), 0); }
         if (is_static_row(row)) { if (origin(value) != 0) { return fail("static binding requires a static borrow"); } }
@@ -281,22 +352,32 @@ fn projection_access(row: i32, write: i32) -> i32 {
 fn borrowed_field_cell(row: i32, write: i32, path: i32, conversion: i32) -> i32 {
     let ref = projection_access(row, write); let source = origin(ref);
     var cell = environment_slot(ref, referent_type(value_type(ref)));
-    while (is_projection()) {
+    while (place_projection(value_type(cell))) {
+        if (operator_follows(value_type(cell), parser_state.op_minimum)) { break; }
         cell = index_address(cell, path, conversion);
         if (conversion != 0) { if (boot_vec_len(conversion) != 0) { return set_origin(cell, source); } }
     }
     return set_origin(cell, source);
 }
-fn borrowed_field_value(row: i32, write: i32) -> i32 {
+fn borrowed_field_value(row: i32, write: i32, pending: i32 = 0, wanted: i32 = 0) -> i32 {
     let conversion = boot_vec_new(); let path = boot_vec_new(); let cell = borrowed_field_cell(row, 0, path, conversion); let ty = value_type(cell);
-    if (boot_vec_len(conversion) == 0) { if (method_dot()) {
-        let result = place_method(row, cell, path, 0);
-        if (write != 0) { discard_value(result); return vx_need(SEMI); } return result;
+    if (boot_vec_len(conversion) == 0 && unary_place_ready(pending, ty)) {
+        return place_method(row, cell, path, 0, boot_vec_get(pending, 0));
+    }
+    if (boot_vec_len(conversion) == 0) { if (method_dot() || operator_follows(ty, parser_state.op_minimum)) {
+        let result = place_method(row, cell, path, wanted);
+        if (write != 0) {
+            if (assignment_token(vx_peek())) { assign_index_result(result); } else { discard_value(result); }
+            return vx_need(SEMI);
+        } return result;
     } }
     if (write != 0) {
         projection_access(row, 1);
         let ptr = pointer_cast(cell, pointer_type(ty)); set_origin(ptr, origin(cell));
-        vx_need(ASSIGN); let incoming = field_initializer(conversion_or_zero(conversion), ty);
+        if (boot_vec_len(conversion) == 0 && assignment_dispatch(ty, true)) {
+            place_method(row, cell, path, VOID); return vx_need(SEMI);
+        }
+        let incoming = field_assignment_value(row, path, cell, conversion_or_zero(conversion));
         if (has_loan(ty)) {
             let base = referent_type(value_type(boot_vec_get(row, 1)));
             validate_node(ty, record_place_lifetime(base, path), value_node(incoming), 0);
@@ -308,8 +389,11 @@ fn borrowed_field_value(row: i32, write: i32) -> i32 {
         if (shared_aggregate_ref(value_type(ref))) { contents = project_node(shared_target(ref), path); }
         return read_converted_borrow(conversion, cell, origin(cell), contents);
     }
-    if (has_drop(ty)) { return fail("cannot move owner out of a borrowed field"); }
-    if (has_exclusive(ty)) { return fail("cannot move exclusive reference out of a borrowed field"); }
+    let calling = vx_peek() == LPAREN && type_id(ty).is_callable() && boot_vec_len(conversion) == 0;
+    if (!calling) {
+        if (has_drop(ty)) { return fail("cannot move owner out of a borrowed field"); }
+        if (has_exclusive(ty)) { return fail("cannot move exclusive reference out of a borrowed field"); }
+    }
     let result = load_place(cell);
     if (has_loan(ty)) {
         let base = referent_type(value_type(boot_vec_get(row, 1)));
@@ -322,15 +406,21 @@ fn borrowed_field_value(row: i32, write: i32) -> i32 {
             track_value_loans(result, origin(result));
         }
     }
+    if (calling) {
+        let mark = boot_vec_len(ownership_state.temp_loans);
+        OwnershipScope::active().track_loan(origin(cell), STR);
+        let called = invoke(result); boot_vec_trim(ownership_state.temp_loans, mark);
+        track_value_loans(called, origin(called)); return called;
+    }
     let value = set_pattern(result, projected_pattern(local_pattern(row), path));
     if (boot_vec_len(conversion) != 0) { return convert_field_value(boot_vec_get(conversion, 0), value); }
     return value;
 }
-fn local_projection(name: i32, write: i32) -> i32 {
+fn local_projection(name: i32, write: i32, pending: i32 = 0, wanted: i32 = 0) -> i32 {
     let row = storage_local(name); if (row == 0) { return fail("unknown aggregate"); }
-    let slot = boot_vec_get(row, 1); if (borrowed_aggregate(value_type(slot))) { return borrowed_field_value(row, write); }
+    let slot = boot_vec_get(row, 1); if (borrowed_aggregate(value_type(slot))) { return borrowed_field_value(row, write, pending, wanted); }
     if (!(type_id(value_type(slot)).is_aggregate())) { return fail("expected an aggregate"); }
-    return projected(row, slot, write, boot_vec_get(row, ORIGIN));
+    return projected(row, slot, write, boot_vec_get(row, ORIGIN), pending, wanted);
 }
 
 fn borrow_projection(name: i32, mutable: i32, wanted: i32) -> i32 {

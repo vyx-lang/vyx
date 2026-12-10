@@ -22,13 +22,13 @@ fn write_size(n: i32) -> Buffer {
 }
 ]])
 file(WRITE "${dir}/client.vyx" [[use model;
-fn update(p: &mut Score, n: i32) -> void { p.old = n; }
+fn update(p: &mut Score, n: i32) -> void { p.old = n - 1; p.old += 1; }
 fn read(p: &Score) -> i32 { return p.old; }
 fn main() -> i32 {
     var p = Score { old: 1 };
     if (p.doubled != 2i64) { return 1; }
     p.old = 3; let next = p.old + 17; update(&mut p, next);
-    var t = Text { size: 2 }; t.size = 4;
+    var t = Text { size: 2 }; t.size *= 2;
     if (t.size != 4 || t.size != 4) { return 2; }
     getType(p).field("old").write(&mut p, 20);
     let n = 17; let m = Meter { view: &n }; let v = m.view;
