@@ -62,6 +62,7 @@ set(vyx_compiler_sources
     types/c_layout.vyx
     types/layout.vyx
     types/pointers.vyx
+    types/atomics.vyx
     codegen/heap.vyx
     types/aliases.vyx
     evaluation/loops.vyx

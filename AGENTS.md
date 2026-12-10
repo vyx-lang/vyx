@@ -97,7 +97,8 @@ C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块�
 | `compiler/support/vec.vyx` | 编译器私有的 i32 向量、稳定句柄表、扩容和只读视图检查 |
 | `runtime/memory.mlir` | 自举用原始存储、指针读写和字节数计算 |
 | `compiler/declarations/records.vyx`、`compiler/declarations/methods.vyx`、`compiler/traits/traits.vyx`、`compiler/generics/bounds.vyx` | 命名记录、方法解析、协议实现与泛型约束检查 |
-| `compiler/declarations/statics.vyx`、`compiler/declarations/local_statics.vyx`、`compiler/declarations/wasm_statics.vyx`、`runtime/statics.c` | 静态存储、初始化与析构，以及函数局部静态量的并发初始化 |
+| `compiler/declarations/statics.vyx`、`compiler/declarations/local_statics.vyx`、`compiler/declarations/wasm_statics.vyx`、`runtime/statics.vyx` | 静态存储、初始化与析构，以及函数局部静态量的并发初始化 |
+| `compiler/types/atomics.vyx` | 类型化裸指针的原子读、写和比较交换 |
 | `compiler/declarations/classes/` | 将类、组合基类、嵌套声明及虚方法映射到记录和 trait |
 | `compiler/traits/derive/` | 按聚合字段生成 trait 方法及对应运算 |
 | `compiler/evaluation/` | 编译期求值、常量声明、模式匹配和循环 |
@@ -533,6 +534,8 @@ Vyx 源文件用 `use std.collections;` 和 `use std.reflect;` 导入模块。SD
 `Process::spawn(program, &arguments)` 将参数逐个传给子进程，调用方可用 `try_wait`、`wait` 或 `await wait_async(process)` 取得退出状态。进程对象析构时回收子进程，仍在运行时会等待。`read_file_async`、`write_file_async`、`read_text_async` 和 `write_text_async` 使用 `std.tasks` 等待系统 I/O 完成，任务拥有路径与缓冲区直到完成。Windows 使用重叠 I/O，Android 使用内核 AIO，其他原生 POSIX 目标使用 POSIX AIO。用 `tests/stdlib_io.vyx` 和 `build.stdlib` 验收分离编译、Unicode 路径、二进制与异步文件、环境变量和子进程参数。
 
 `ptr_borrow(p, owner)` 和 `ptr_borrow_mut(p, owner)` 用于容器内部把裸存储投影为借用。调用者须保证指针对齐、已初始化、落在拥有者管理的存储中，且所给权限符合实际别名关系。编译器用拥有者的引用跟踪结果的寿命与独占性。
+
+`ptr_atomic_load(p)`、`ptr_atomic_store(p, value)` 和 `ptr_atomic_compare_exchange(p, expected, desired)` 接受指向 32 位或 64 位整数的裸指针，以顺序一致的原子操作访问。比较交换返回写入是否成功。调用方保证地址在访问期间有效，并按整数的字节宽度对齐。原生函数局部 `static` 的守卫使用这些操作，初始化失败后允许再次尝试。用 `tests/local_statics_threads.c` 验证多个线程争用、失败后重试和结果复用。
 
 ## 构建和验证
 

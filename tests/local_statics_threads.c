@@ -21,9 +21,9 @@ static atomic_int entered, initializations;
 static int32_t values[workers];
 
 int32_t static_seed(void) {
-    atomic_fetch_add(&initializations, 1);
+    int attempt = atomic_fetch_add(&initializations, 1);
     for (int i = 0; i < 20; ++i) pause_tick();
-    return 40;
+    return attempt == 0 ? -1 : 40;
 }
 
 #ifdef _WIN32
@@ -53,8 +53,11 @@ int main(void) {
     for (int i = 0; i < workers; ++i)
         if (pthread_join(threads[i], 0)) return 2;
 #endif
-    if (atomic_load(&initializations) != 1) return 3;
-    for (int i = 0; i < workers; ++i)
-        if (values[i] != 42) return 4;
+    int failures = 0;
+    for (int i = 0; i < workers; ++i) {
+        if (values[i] == -1) ++failures;
+        else if (values[i] != 42) return 3;
+    }
+    if (failures != 1 || vyx_read_static() != 42 || atomic_load(&initializations) != 2) return 4;
     return 42;
 }

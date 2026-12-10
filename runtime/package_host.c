@@ -2,6 +2,7 @@
 #ifndef _WIN32
 #define _XOPEN_SOURCE 700
 #endif
+#include "boot_vec.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +24,7 @@
 
 extern char *rt_host_string(int);
 extern int rt_host_text(const char *);
-extern int boot_vec_new(void), boot_vec_push(int, int), rt_run_status(int);
+extern int rt_run_status(int);
 static void pkg_die(const char *s) {
     fprintf(stderr, "vyxc: %s\n", s);
     exit(1);

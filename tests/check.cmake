@@ -43,6 +43,7 @@ reject("fn f(n: i32) -> i32 { if (n == 0) { return 1; } }" "missing return")
 reject("fn f() -> i32 { return missing(); }" "unknown function")
 reject("fn f(x: i32) -> i32 { return f(); }" "wrong argument count")
 reject([[fn f(a: i32, ...) -> i32 { return a; }]] "C varargs are only allowed in extern C declarations")
+reject([[fn f(p: *u16) -> u16 { return ptr_atomic_load(p); }]] "atomic storage requires a pointer to a 32-bit or 64-bit integer")
 reject([[extern "C" { fn f(...) -> i32; }]] "requires a fixed parameter")
 reject([[extern "C" { fn f(a: i32, ...) -> i32; }
     fn main() -> i32 { return f(0, String::new()); }]] "unsupported variadic C argument")

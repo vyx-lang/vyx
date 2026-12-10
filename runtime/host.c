@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "config.h"
+#include "boot_vec.h"
 #include "mlir/sdk.h"
 #include <errno.h>
 #include <limits.h>
@@ -24,11 +25,6 @@
 extern char **environ;
 #endif
 
-extern int boot_vec_new(void);
-extern int boot_vec_len(int);
-extern int boot_vec_get(int, int);
-extern int boot_vec_push(int, int);
-extern const int32_t *boot_vec_data(int);
 static void fatal(const char *why) { fprintf(stderr, "vyxc: %s\n", why); exit(1); }
 static void file_error(const char *path) { perror(path); exit(1); }
 static void *resize(void *p, size_t count, size_t size) {

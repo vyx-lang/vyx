@@ -99,6 +99,7 @@ post-build = ["post.vyx"]
     assert (pair.left, pair.right) == (20, 22)
     # Free the Windows loader reference before the temporary project is removed.
     if os.name == "nt":
+        assert not hasattr(library, "__vyx_static_enter")
         import _ctypes
         _ctypes.FreeLibrary(library._handle)
     run("build", "--target", "one", "--triplet", "aarch64-unknown-linux-gnu", "--artifact-file", "obj.txt")
