@@ -342,12 +342,14 @@ function(vyx_device_target name output_name kind)
         set(filename "${output_name}.wasm")
     endif()
     set(output "${CMAKE_BINARY_DIR}/out/${filename}")
+    set(library_files ${arg_LIBRARIES})
+    list(FILTER library_files EXCLUDE REGEX "^-l")
     add_custom_command(OUTPUT "${output}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/out"
         COMMAND "${CMAKE_COMMAND}" -E rm -f "${output}.tmp"
         COMMAND ${arg_COMMAND_PREFIX} "${output}.tmp" ${objects} ${archives} ${arg_LIBRARIES}
         COMMAND "${CMAKE_COMMAND}" -E rename "${output}.tmp" "${output}"
-        DEPENDS ${objects} ${archives} ${arg_LIBRARIES} ${arg_TOOLS} VERBATIM)
+        DEPENDS ${objects} ${archives} ${library_files} ${arg_TOOLS} VERBATIM)
     set(products "${output}")
     if(kind STREQUAL "nvptx" AND arg_BUNDLE_COMPILER)
         set(runtime_header "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/cuda/vyx_cuda.h")

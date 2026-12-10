@@ -314,6 +314,10 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu_targets.py" "${stage2}")
             set_tests_properties(build.cpu_targets PROPERTIES FIXTURES_REQUIRED bootstrapped
                 ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
+            add_test(NAME build.system_profiles COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_systems.py" --compiler "${stage2}"
+                --clang "${VYX_CLANG}" --ar "${VYX_AR}" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}")
+            set_tests_properties(build.system_profiles PROPERTIES FIXTURES_REQUIRED bootstrapped)
             add_test(NAME build.module_graph COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/module_build.py" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}"
                 --helper "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VyxModules.cmake" --compiler "${stage2}"

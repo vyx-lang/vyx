@@ -398,7 +398,7 @@ pre-build = ["scripts/generate.vyx"]
 post-build = ["scripts/check.vyx"]
 ```
 
-`sources` 可以列出 Vyx、C、C++ 文件或通配符。清单中的顺序决定同名模块各部分的顺序，每个通配符内部按路径排序。Vyx 源文件声明逻辑模块名，`use` 解析导入，跨目标导入通过 `deps` 声明。项目也可通过 `project.schemas` 注册属性 schema，通过目标的 `libraries` 和 `link_args` 提供原生库路径与链接器参数。
+`sources` 可以列出 Vyx、C、C++ 文件或通配符。清单中的顺序决定同名模块各部分的顺序，每个通配符内部按路径排序。Vyx 源文件声明逻辑模块名，`use` 解析导入，跨目标导入通过 `deps` 声明。项目也可通过 `project.schemas` 注册属性 schema。
 
 | 目标 kind | 构建产物 |
 | --- | --- |
@@ -457,11 +457,44 @@ post-build = ["verify", "build/finish.vyx"]
 
 脚本按 `pre-build → pre-configure → post-configure → pre-compile → post-compile → pre-link → post-link → post-build` 执行。同一阶段可列多个脚本，按数组顺序串行执行；失败会结束当前构建。增量构建也运行已声明的阶段。为多个架构一起构建时，每个架构分别经历各阶段。在 `pre-configure` 或更早阶段生成参与模块扫描的源码。`post-link` 和 `post-build` 可读取 JSON 对象 `VYX_ARTIFACTS`。所有脚本均在所属包目录运行，可读取 `VYX_BUILD_PHASE`、`VYX_PROJECT_NAME`、`VYX_PROJECT_VERSION` 和 `VYX_PROJECT_METADATA`。
 
-简单的单文件钩子可以直接写文件路径。需要模块导入、静态库、动态库或原生链接参数时，用 `[scripts.名称]` 声明普通宿主程序的源文件、`deps`、`libraries` 和 `link_args`，也可用 `target` 复用已有可执行目标。多文件 Vyx 脚本使用普通项目模块声明。脚本可使用普通包和构建依赖，交叉编译时其可执行文件和库仍按宿主 ABI 构建。
+简单的单文件钩子可以直接写文件路径。需要模块导入、静态库、动态库或原生链接参数时，用 `[scripts.名称]` 声明普通宿主程序的源文件、`deps`、`libs` 和 `link_args`，也可用 `target` 复用已有可执行目标。多文件 Vyx 脚本使用普通项目模块声明。脚本可使用普通包和构建依赖，交叉编译时按宿主 ABI 选择脚本的系统配置。
 
 `vyxc build --target app -j8 --artifact-file product.txt` 选择目标、限制并行编译数并写出产物绝对路径。`vyxc run --target app -- arg1 arg2` 运行宿主可执行目标，保留程序退出状态。`--manifest` 可指定其他清单路径。每次构建按声明顺序在项目目录编译并运行 Vyx hook，前置 hook 可生成源文件，后置 hook 在所选产物构建成功后运行。hook 可读取 `VYX_PROJECT_ROOT`、`VYX_BUILD_DIR`、`VYX_BUILD_TRIPLET`、`VYX_BUILD_TARGETS`；单目标后置 hook 还可读取 `VYX_ARTIFACT`。
 
-使用 `--triplet aarch64-unknown-linux-gnu` 选择目标 ABI，`--target-cpu` 和 `--sysroot` 指定 CPU 和目标 SDK。也可在 `[platforms."aarch64-unknown-linux-gnu"]` 中填写 `cpu`、`sysroot`、`runtime`、`libraries` 和 `link_args`。Clang 探测目标指针宽度、标量对齐和实际三元组。需要 Vyx 运行库的交叉链接须提供目标 ABI 对应的运行库。目标架构与工具链设置隔离在 `.vyx/build/` 下。
+### 原生库与系统配置
+
+```toml
+[project]
+name = "desktop"
+default = "app"
+
+[targets.app]
+sources = ["src/main.vyx"]
+
+[targets.app.systems.windows]
+sources = ["src/window_win32.vyx"]
+libs = ["user32", "./vendor/windows/graphics.lib"]
+
+[targets.app.systems.linux]
+sources = ["src/window_linux.vyx"]
+
+[systems.linux]
+libs = ["dl"]
+
+[systems.android]
+libs = ["log"]
+
+[platforms."aarch64-linux-android24"]
+sysroot = "sdk/android/sysroot"
+```
+
+`libs` 可写在 `[project]`、目标、脚本及其适用的系统配置中。每项可以是链接器库名，例如 `user32`，也可以是含目录分隔符的相对路径或绝对路径。清单同目录的库用 `./` 开头。库文件路径相对于声明它的包的清单目录，并参与增量链接检查。原有的 `libraries` 按文件路径处理，`link_args` 接受链接器参数。静态库和预构建目标的链接要求会传给使用它们的目标。WebAssembly 可用库名及 `link_args` 中的搜索路径，NVPTX 使用 bitcode 或归档的文件路径。
+
+`[systems.名称]` 与 `[platforms."三元组"]` 支持 `libs`、`libraries`、`link_args`、`cpu`、`sysroot`、`runtime` 和 `parallel_runtime`。构建图使用入口包的工具链设置。列表按作用域追加，精确三元组的标量设置优先于系统段，命令行的 `--target-cpu` 和 `--sysroot` 优先级最高。依赖包的库和链接参数随所属目标生效。
+
+`[targets.名称.systems.系统]` 与 `[scripts.名称.systems.系统]` 可以追加 `sources`、`deps`、`libs`、`libraries` 和 `link_args`。预构建目标的系统段可指定 `artifact` 并追加 `interfaces`。系统名取自目标三元组，例如 `windows`、`linux`、`android`、`macos` 和裸 `wasm`。带 Android API 号的三元组选择 `android`，带 Darwin 版本号的三元组选择 `macos`。钩子通过 `VYX_BUILD_SYSTEM` 读取当前构建产物的系统。
+
+使用 `--triplet aarch64-unknown-linux-gnu` 选择目标 ABI。Clang 探测目标指针宽度、标量对齐和实际三元组。需要 Vyx 运行库的交叉链接须提供目标 ABI 对应的运行库。目标架构与工具链设置隔离在 `.vyx/build/` 下。用 `build.system_profiles` 验收库名、库路径、系统选择和交叉编译钩子。
 
 项目模块接口、Vyx 对象、C 和 C++ 翻译单元均通过 `runtime/parallel/` 的 oneTBB 任务图调度。`-j` 限制单次构建的并发回调数。每个 Vyx 编译任务使用独立编译器进程；接口内容不变时保留时间戳，依赖它的消费者可复用已有对象。CMake 和 Ninja 负责最终的归档和链接。开发 Vyx 线程库时继续采用 oneTBB 后端；宿主构建器与目标程序分别使用适合各自 ABI 的库。
 
