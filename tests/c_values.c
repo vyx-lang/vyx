@@ -26,6 +26,8 @@ void c_sink(Pair value, int32_t *out) { *out = value.left + value.right; }
 Pair c_origin(void) { return (Pair){20, 22}; }
 Envelope c_envelope(Envelope value) { ++value.tail; return value; }
 
+typedef Pair (*PairCallback)(Pair, int8_t);
+PairCallback vyx_bound_c_pair(void);
 Pair vyx_pair(Pair, int8_t);
 bool vyx_flags(Flags, bool);
 Point vyx_point(Point);
@@ -50,6 +52,7 @@ int main(void) {
     int32_t out = 0;
     vyx_sink(p, &out);
     if (a.left != 20 || out != 42 || p.left != 20 || p.right != 22) return 1;
+    if (vyx_bound_c_pair() != c_pair) return 9;
     if (!vyx_flags(flags, true) || vyx_flags(flags, false)) return 8;
     if (point.x != 1.25 || point.y != 2.5) return 2;
     if (batch.id != 12 || batch.scale != 3.25 || batch.samples[2] != 11 || batch.pair.left != 20) return 3;

@@ -92,7 +92,8 @@ C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块�
 | `compiler/evaluation/` | 编译期求值、常量声明、模式匹配和循环 |
 | `compiler/types/arrays.vyx`、`compiler/types/tuples.vyx`、`compiler/types/aggregates.vyx`、`compiler/ownership/member_lifetimes.vyx` | 聚合布局、投影、部分移动和成员借用来源 |
 | `compiler/types/aliases.vyx`、`compiler/types/callables.vyx`、`compiler/declarations/closures.vyx` | 类型别名、函数值、闭包环境的构造和析构 |
-| `compiler/codegen/abi.vyx`、`tests/check_abi.cmake` | Itanium 符号编码及独立 C++ 对象链接测试 |
+| `compiler/codegen/abi.vyx`、`tests/check_abi.cmake` | Itanium 符号编码及独立 C、C++ 对象链接测试 |
+| `compiler/codegen/c_values.vyx`、`compiler/codegen/c_callbacks.vyx` | C 按值结构体布局和 `cfn` 双向调用桥接 |
 | `compiler/types/pointers.vyx`、`compiler/types/layout.vyx`、`compiler/codegen/heap.vyx`、`runtime/heap.vyx` | 类型指针、目标布局查询、堆对象与默认分配器 |
 | `compiler/ownership/lifetimes.vyx` | 函数签名中的生命周期、返回来源集合及调用点替换 |
 | `compiler/generics/generics.vyx` | 函数模板、类型推导、单态实例缓存及按需发射 |
@@ -125,6 +126,8 @@ extern "C" {
 共享记录使用 @[repr(C)]，成员依声明顺序布局。@[packed] 将成员对齐上限设为 1 字节，@[packed(N)] 设为 N，@[align(N)] 提高记录整体的最低对齐。N 为二的幂。压紧字段可以按值读写，形成类型化借用需要字段满足自然对齐。tests/abi.cpp 和 tests/abi.vyx 验收独立编译的布局、对齐和字段写回。
 
 C 回调类型写作 `cfn(i32) -> i32`，存储大小和对齐与目标平台指针一致。具名函数可按期望签名绑定为回调，C 函数可接受和返回回调。复制该值只复制代码地址。回调参数和结果支持整数、浮点数、原生指针和 C 回调，返回类型也可为 `void`。带捕获的闭包需要环境，使用 Vyx 的 `fn` 类型。
+
+`cfn(Pair) -> Pair` 可按值接收和返回 `@[repr(C)]` 结构体，使用与 C 导入、导出相同的布局和字段规则。含按值结构体的回调签名也可使用对应 C `_Bool` 的 `bool`。绑定 `extern "C"` 函数取得原始 C 地址。绑定具名 Vyx 函数生成目标 C ABI 入口，同一编译单元中的绑定复用该入口。用 `tests/c_callbacks.c` 与 `tests/c_callbacks.vyx` 链接验证两个方向。
 
 外部函数可使用整型、浮点和原生指针参数或结果，也支持 `void` 结果和调用期间有效的 `&str` 参数。本机目标的指针宽度决定 `usize` 和 `isize` 的 MLIR 位宽。当前 Vyx 字符串引用指向一个包含四字节本机长度和随后 UTF-8 字节的对象。C 函数读取时须遵循此布局和借用期。这是 Vyx 自身的 ABI。
 
