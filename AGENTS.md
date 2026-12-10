@@ -118,7 +118,7 @@ C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块�
 | `compiler/types/text.vyx` | UTF-8 校验、字面量表示、字符串操作和分配代码生成 |
 | `compiler/ownership/ownership.vyx` | 所有者初始化状态、借用来源、控制流检查、自动析构 |
 | `compiler/support/session.vyx` | 各阶段的具名状态与嵌套检查的 `CompilerSnapshot`；快照保留共享声明表的句柄 |
-| `compiler/support/runtime.vyx`、`runtime/host.c`、`runtime/panic.vyx`、`runtime/streams.vyx` | 文件、进程、诊断输出及标准流 |
+| `compiler/support/runtime.vyx`、`runtime/host/`、`runtime/panic.vyx`、`runtime/streams.vyx` | 文件、进程、SDK 加载、诊断输出及标准流 |
 | `compiler/project/toml.vyx`、`runtime/vendor/tomlc99/` | 项目配置、锁文件和目标参数的 TOML 解码 |
 | `bootstrap/seed.mlir` | Vyx 编译器生成的整机 MLIR 快照，用于可选快速构建 |
 | `tests/native.vyx`、`tests/check.cmake` | 原生执行、C ABI 实参顺序及错误诊断回归 |
@@ -203,7 +203,7 @@ fn run_pair(first: fn<'static>() -> void, second: fn<'static>() -> void) -> Resu
 
 `print(text)` 接受 UTF-8 字面量、字符串视图和 `String`，按长度写入标准输出，保留内嵌零字节。需要换行时在文本中写 `\n`。原生测试位于 `tests/console.py` 和 `tests/check_process_args.cmake`。
 
-`runtime/console.vyx` 实现输出，`runtime/streams.vyx` 通过目标 C ABI 获取标准流，`runtime/panic.vyx` 提供诊断和闭包内存管理。Stage 1 用 `bootstrap/runtime/` 中的兼容入口链接，随后编译应用运行库的 Vyx 源码。发布版编译器由 Stage 2 生成。编译器直接调用 libc 打开文件、读取环境和转换浮点文本，并用 `compiler/support/vec.vyx` 分块读写字节。`runtime/host.c` 适配进程启动、目录枚举和原子文件发布。
+`runtime/console.vyx` 实现输出，`runtime/streams.vyx` 通过目标 C ABI 获取标准流，`runtime/panic.vyx` 提供诊断和闭包内存管理。Stage 1 用 `bootstrap/runtime/` 中的兼容入口链接，随后编译应用运行库的 Vyx 源码。发布版编译器由 Stage 2 生成。`runtime/host/` 直接绑定系统文件、进程、文件锁和动态加载接口，用 `compiler/support/vec.vyx` 分块读写字节。宿主头文件提供结构偏移与标志值，供构建期生成 Vyx 常量。
 
 ## 可选值与类型化错误
 

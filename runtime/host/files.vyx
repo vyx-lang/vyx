@@ -1,0 +1,163 @@
+module vyxc.host;
+use vyxc.buffers;
+
+extern "C" {
+    fn fopen(path: *u8, mode: *u8) -> rawptr;
+    fn fread(buffer: *u8, size: usize, count: usize, stream: rawptr) -> usize;
+    fn fwrite(buffer: *u8, size: usize, count: usize, stream: rawptr) -> usize;
+    fn remove(path: *u8) -> i32;
+    fn strlen(text: *u8) -> usize;
+    fn atexit(callback: cfn() -> void) -> i32;
+}
+
+fn host_bytes(pointer: *u8, count: usize) -> i32 {
+    if (count > 2147483647usize) { return rt_panic("vyxc: byte sequence too large"); }
+    let output = boot_vec_new();
+    var index = 0usize;
+    while (index < count) {
+        boot_vec_push(output, ptr_read(ptr_offset(pointer, index)) as i32);
+        index = index + 1;
+    }
+    return output;
+}
+
+fn host_text(pointer: *u8) -> i32 { return host_bytes(pointer, strlen(pointer)); }
+
+fn open_file(path: *u8, writing: bool) -> rawptr {
+    let mode = boot_vec_c_string(text_bytes(if (writing) { "wb" } else { "rb" }));
+    let stream = fopen(path, mode.data);
+    if (ptr_is_null(stream)) { file_error(path); }
+    return stream;
+}
+
+fn host_path_child(parent: i32, name: i32) -> i32 {
+    let result = boot_vec_new();
+    boot_vec_append(result, parent);
+    append(result, "/");
+    boot_vec_append(result, name);
+    return result;
+}
+
+fn host_path_is_interface(path: i32) -> bool {
+    let length = boot_vec_len(path);
+    if (length < 4) { return false; }
+    return boot_vec_get(path, length - 4) == 46 && boot_vec_get(path, length - 3) == 118
+        && boot_vec_get(path, length - 2) == 121 && boot_vec_get(path, length - 1) == 105;
+}
+
+fn copy_file(source: i32, destination: i32) -> i32 {
+    let from = boot_vec_c_string(source);
+    let to = boot_vec_c_string(destination);
+    let input = open_file(from.data, false);
+    let output = open_file(to.data, true);
+    let chunk_size = 65536usize;
+    let buffer = HostBuffer::allocate(chunk_size);
+    var count = fread(buffer.data, 1, chunk_size, input);
+    while (count != 0) {
+        if (fwrite(buffer.data, 1, count, output) != count) { file_error(to.data); }
+        count = fread(buffer.data, 1, chunk_size, input);
+    }
+    if (ferror(input) != 0) { file_error(from.data); }
+    if (fclose(output) != 0) { file_error(to.data); }
+    copy_permissions(input, to.data);
+    fclose(input);
+    return 0;
+}
+
+fn publish_file(path: i32, data: i32) -> i32 {
+    let target = boot_vec_c_string(path);
+    let temporary = publish_temp(path);
+    let name = temporary.name.data;
+    let stream = temporary.stream;
+    var success = false;
+    if (!ptr_is_null(stream)) {
+        success = boot_vec_write_stream(stream, data);
+        if (fclose(stream) != 0) { success = false; }
+    }
+    if (success) { success = publish_replace(name, target.data); }
+    if (!success) {
+        let code = ptr_read(host_errno());
+        remove(name);
+        ptr_write(host_errno(), code);
+        file_error(target.data);
+    }
+    return 0;
+}
+
+struct PublishTemp { name: HostBuffer, stream: rawptr }
+static var temporary_paths: i32 = 0;
+
+fn clean_temporary_files() -> void {
+    var index = boot_vec_len(temporary_paths);
+    while (index > 0) {
+        index = index - 1;
+        let name = boot_vec_c_string(boot_vec_get(temporary_paths, index));
+        remove(name.data);
+    }
+}
+
+fn register_temporary_file() -> i32 {
+    if (temporary_paths == 0) {
+        temporary_paths = boot_vec_new();
+        if (atexit(clean_temporary_files) != 0) { return rt_panic("vyxc: cannot register temporary file cleanup"); }
+    }
+    let path = create_temp();
+    boot_vec_push(temporary_paths, path);
+    return path;
+}
+
+fn package_mkdir(path: i32) -> i32 {
+    let name = boot_vec_c_string(path);
+    if (!make_directories(name.data)) { file_error(name.data); }
+    return 0;
+}
+
+fn make_directories(path: *u8) -> bool {
+    let existing = file_kind(path);
+    if (existing == 2) { return true; }
+    if (existing != 0) {
+        ptr_write(host_errno(), HOST_ENOTDIR as i32);
+        return false;
+    }
+    let length = strlen(path);
+    var index = length;
+    while (index > 1 && !host_separator(ptr_read(ptr_offset(path, index - 1)))) { index = index - 1; }
+    if (index > 1) {
+        let split = ptr_offset(path, index - 1);
+        let saved = ptr_read(split);
+        ptr_write(split, 0u8);
+        let ready = make_directories(path);
+        ptr_write(split, saved);
+        if (!ready) { return false; }
+    }
+    if (make_directory(path) == 0) { return true; }
+    return ptr_read(host_errno()) == HOST_EEXIST as i32 && file_kind(path) == 2;
+}
+
+export "C" {
+    fn rt_pkg_mkdir(path: i32) -> i32 { return package_mkdir(path); }
+    fn rt_pkg_exists(path: i32) -> i32 {
+        let name = boot_vec_c_string(path);
+        return file_kind(name.data);
+    }
+    fn rt_pkg_canonical(path: i32) -> i32 {
+        let name = boot_vec_c_string(path);
+        let resolved = canonical_path(name.data);
+        if (ptr_is_null(resolved)) { file_error(name.data); }
+        let owner = HostBuffer { data: resolved };
+        return host_text(owner.data);
+    }
+    fn rt_atomic_write(path: i32, data: i32) -> i32 { return publish_file(path, data); }
+    fn rt_same_path(a: i32, b: i32) -> i32 {
+        let first = boot_vec_c_string(a);
+        let second = boot_vec_c_string(b);
+        return same_native_path(first.data, second.data) as i32;
+    }
+    fn rt_copy(source: i32, destination: i32) -> i32 { return copy_file(source, destination); }
+    fn rt_temp() -> i32 { return register_temporary_file(); }
+    fn rt_interface_files(directory: i32) -> i32 {
+        let files = boot_vec_new();
+        collect_interfaces(directory, files);
+        return files;
+    }
+}

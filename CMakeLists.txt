@@ -45,16 +45,13 @@ configure_file(runtime/config.h.in config.h @ONLY)
 find_program(VYX_AR NAMES llvm-ar llvm-ar-18 ar HINTS "${VYX_LLVM_BIN}" REQUIRED)
 foreach(unit IN ITEMS host package_host)
     set(extra_inputs)
-    set(runtime_flags ${repro})
     if(unit STREQUAL "host")
-        set(extra_inputs runtime/boot_vec.h runtime/mlir/sdk.h)
-    elseif(unit STREQUAL "package_host")
-        set(extra_inputs runtime/boot_vec.h)
+        set(extra_inputs runtime/mlir/sdk.h)
     endif()
-    add_custom_command(OUTPUT "${bin}/${unit}${obj}"
-        COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${runtime_flags} "-I${bin}"
-                -c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.c" -o "${bin}/${unit}${obj}"
-        DEPENDS runtime/${unit}.c "${bin}/config.h" ${extra_inputs} VERBATIM)
+    add_custom_command(OUTPUT "${bin}/seed_${unit}${obj}"
+        COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro} "-I${bin}" "-I${CMAKE_CURRENT_SOURCE_DIR}/runtime"
+                -c "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/runtime/${unit}.c" -o "${bin}/seed_${unit}${obj}"
+        DEPENDS bootstrap/runtime/${unit}.c bootstrap/runtime/boot_vec.h "${bin}/config.h" ${extra_inputs} VERBATIM)
 endforeach()
 add_custom_command(OUTPUT "${bin}/tomlc99${obj}"
     COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro}
@@ -73,12 +70,13 @@ function(vyx_archive output)
         COMMAND "${VYX_AR}" rcs "${output}" ${ARGN}
         DEPENDS ${ARGN} VERBATIM)
 endfunction()
-set(compiler_runtime "${bin}/memory${obj}" "${bin}/host${obj}" "${bin}/package_host${obj}" "${bin}/tomlc99${obj}")
+set(compiler_runtime "${bin}/memory${obj}" "${bin}/tomlc99${obj}")
 add_custom_command(OUTPUT "${bin}/seed_native_abi${obj}"
     COMMAND "${VYX_CLANG}" -O2 -std=c11 ${repro}
             -c "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/runtime/native_abi.c" -o "${bin}/seed_native_abi${obj}"
     DEPENDS bootstrap/runtime/native_abi.c VERBATIM)
-vyx_archive("${bootstrap_runtime}" ${compiler_runtime} "${bin}/seed_panic${obj}" "${bin}/seed_native_abi${obj}")
+vyx_archive("${bootstrap_runtime}" ${compiler_runtime} "${bin}/seed_panic${obj}" "${bin}/seed_native_abi${obj}"
+    "${bin}/seed_host${obj}" "${bin}/seed_package_host${obj}")
 
 # Both initial seeds use the same lowering passes and platform runtime.
 function(vyx_link_mlir program input)
@@ -132,13 +130,36 @@ vyx_link_mlir("${compiler}" "${bin}/compiler.mlir")
 set(app_flags ${repro})
 if(CMAKE_HOST_WIN32)
     set(async_platform windows)
+    set(host_platform windows)
+    set(VYX_HOST_PYTHON python)
 elseif(VYX_HOST_TRIPLE MATCHES "android")
     set(async_platform android)
+    set(host_platform posix)
+    set(VYX_HOST_PYTHON python3)
     list(APPEND app_flags -fPIC)
 else()
     set(async_platform posix)
+    set(host_platform posix)
+    set(VYX_HOST_PYTHON python3)
     list(APPEND app_flags -fPIC)
 endif()
+configure_file(runtime/host/config.vyx.in host-config.vyx @ONLY)
+add_custom_command(OUTPUT "${bin}/host-layout.vyx" BYPRODUCTS "${bin}/host-layout.ll"
+    COMMAND "${VYX_CLANG}" -std=c11 -S -emit-llvm "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/layout.c" -o "${bin}/host-layout.ll"
+    COMMAND "${CMAKE_COMMAND}" "-DINPUT=${bin}/host-layout.ll" "-DOUTPUT=${bin}/host-layout.vyx" "-DMODULE=vyxc.host"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateNativeLayout.cmake"
+    DEPENDS runtime/host/layout.c cmake/GenerateNativeLayout.cmake "${VYX_CLANG}" VERBATIM)
+add_custom_command(OUTPUT "${bin}/host-buffers.vyi"
+    COMMAND "${compiler}" "${CMAKE_CURRENT_SOURCE_DIR}/compiler/support/vec.vyx" --emit=vyi -o "${bin}/host-buffers.vyi"
+    DEPENDS "${compiler}" compiler/support/vec.vyx VERBATIM)
+set(host_sources runtime/host/process.vyx runtime/host/files.vyx runtime/host/settings.vyx runtime/host/mlir.vyx
+    "runtime/host/process_${host_platform}.vyx" "runtime/host/files_${host_platform}.vyx")
+list(TRANSFORM host_sources PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+list(APPEND host_sources "${bin}/host-config.vyx" "${bin}/host-layout.vyx")
+add_custom_command(OUTPUT "${bin}/host${obj}" BYPRODUCTS "${bin}/host.ll"
+    COMMAND "${compiler}" ${host_sources} --interface "${bin}/host-buffers.vyi" --emit=llvm -o "${bin}/host.ll"
+    COMMAND "${VYX_CLANG}" ${app_flags} -Wno-override-module -O2 -c "${bin}/host.ll" -o "${bin}/host${obj}"
+    DEPENDS "${compiler}" vyx_mlir "${bin}/host-buffers.vyi" ${host_sources} VERBATIM)
 vyx_build_async(app_runtime "${compiler}" "${VYX_CLANG}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime"
     "${bin}/async${obj}" "${async_platform}" FLAGS ${app_flags} DEPENDS vyx_mlir)
 foreach(unit IN ITEMS text heap console streams panic statics)
@@ -148,7 +169,7 @@ foreach(unit IN ITEMS text heap console streams panic statics)
         DEPENDS "${compiler}" vyx_mlir "runtime/${unit}.vyx" VERBATIM)
     list(APPEND app_runtime "${bin}/${unit}${obj}")
 endforeach()
-vyx_archive("${VYX_RUNTIME}" ${compiler_runtime} ${app_runtime})
+vyx_archive("${VYX_RUNTIME}" ${compiler_runtime} "${bin}/host${obj}" ${app_runtime})
 add_custom_target(Vyxc ALL DEPENDS "${compiler}" "${VYX_RUNTIME}")
 add_dependencies(Vyxc vyx_mlir)
 
