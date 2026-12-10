@@ -211,6 +211,8 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 
 声明初始化和重新初始化已经移出的绑定使用普通所有权转移。已初始化的记录可以通过 `assign` 自定义覆盖操作。复合赋值只求值一次左侧位置和右操作数。内建整数移位将位移量按左操作数位宽取模，有符号数右移补符号位。
 
+显式比较运算符方法优先。缺少 `ne` 时，`a != b` 对 `a.eq(b)` 的布尔结果取反。没有相应的排序方法或 `Ord::cmp` 回退时，若接收者与形参使用同一值类型或同一共享引用类型，`a > b` 可以调用 `b.lt(a)`，`<` 与 `>`、`<=` 与 `>=` 均可这样反向调用。操作数依旧先左后右各求值一次。用 `tests/operator_comparison.vyx` 验收原生与编译期行为。
+
 ## 自动派生
 
 支持 `#[derive(Debug, Clone, Copy)]` 属性形式，也可以在顶层的记录、类或枚举前写 `derive(Clone, Copy, Eq, Ord, Hashable, Debug, Display)`，可按需选择其中几项。方法分别为 `clone() -> Self`、`eq(other: &Self) -> bool`、`cmp(other: &Self) -> i32`、`hash() -> u64`、`debug() -> String` 和 `display() -> String`，均共享借用接收者。标记协议 `Copy` 按具体字段、独占借用与析构责任判定，泛型实例逐个检查。浮点字段支持克隆与格式化，含浮点的类型需要显式定义相等、全序及哈希策略。

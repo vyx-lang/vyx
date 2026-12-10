@@ -469,6 +469,11 @@ reject("fn f()->void { let n = 1; n += 1; }" "assignment requires var")
 run_example(operator_bits)
 reject([[fn f(x: f32) -> f32 { x | x }]] "bitwise operator requires integer")
 reject([[static_assert((1.5 << 1.5) == 3.0);]] "bitwise operator requires integer")
+run_example(operator_comparison)
+reject([[struct S {} impl S { fn lt(&self, other: i32) -> bool { false } }
+fn f(s: S) -> bool { s > 1 }]] "reversed comparison requires matching")
+reject([[struct S {} impl S { fn eq(&self, other: i32) -> i32 { 0 } }
+fn f(s: S) -> bool { s != 1 }]] "expected i1")
 run_example(operator_call)
 reject("struct S {} impl S { fn call(&mut self) -> i32 { 1 } } fn f()->i32 { let s=S{}; s() }" "mutable")
 reject("struct S { t:String } impl S { fn call(self)->i32 { 0 } } fn f()->i32 { let s=S{t:String::new()}; s(); s() }" "moved")
