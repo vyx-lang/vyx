@@ -187,6 +187,8 @@ fn forward<Ts...>(xs: Ts...) -> i32 { return sum::<Ts...>(xs...); }
 
 值参数包可以用 `xs[0]` 等常量下标选取单个参数。下标从零开始，越界在实例化时诊断。每个位置保留实际类型和普通参数的复制、移动与借用规则。`xs.len()` 返回编译期已知的 `usize`，空包长度为零。`for item in xs` 按顺序为每个元素展开循环体，`item` 每次使用对应参数的具体类型。循环入口按值接收参数包，提前退出时析构尚未迭代的拥有型值。用 `tests/pack_access.vyx` 验收原生与编译期行为。
 
+类型包支持同样的常量下标。`fn first<Ts...>(xs: Ts...) -> Ts[0] { return xs[0]; }` 在实例化时选择返回类型并检查下标。类型下标也可使用整数常量参数，例如 `Ts[N + 1]`。返回借用沿用所选参数的来源。依赖类型下标的 Itanium 符号以 `Dy` 编码类型包和下标表达式。用 `tests/pack_types.vyx` 验收。
+
 `&dyn Measure` 和 `&mut dyn Measure` 是借用的协议对象，分别持有数据地址和实现表地址。对同一个形参调用方法时，运行期根据传入的实现表选择目标。接收者的可变性和返回借用的寿命仍由编译器检查。用于动态派发的方法须有借用接收者，并且擦除实现类型后仍有确定的签名。实现位于 `compiler/traits/dynamic.vyx`，参数包处理位于 `compiler/generics/packs.vyx`。使用 `tests/dynamic.vyx`、`tests/packs.vyx` 和 `tests/type_generics.vyx` 验收。
 
 底层改动须用普通 Vyx 客户代码验证。`tests/container_foundation.vyx` 用 `Vec<T>` 搬迁已初始化元素，用 `Dict<K, V>` 处理哈希碰撞、重建桶以及替换拥有型值。`tests/destructors.vyx` 按运行时计数检查提前返回、部分移动、覆盖、数组与堆对象的析构。原生执行应返回 42。
