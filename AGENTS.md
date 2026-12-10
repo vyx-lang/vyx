@@ -100,7 +100,7 @@ C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块�
 | `runtime/memory.mlir` | 自举用原始存储、指针读写和字节数计算 |
 | `compiler/declarations/records.vyx`、`compiler/declarations/methods.vyx`、`compiler/traits/traits.vyx`、`compiler/generics/bounds.vyx` | 命名记录、方法解析、协议实现与泛型约束检查 |
 | `compiler/declarations/statics.vyx`、`compiler/declarations/local_statics.vyx`、`compiler/declarations/wasm_statics.vyx`、`runtime/statics.vyx` | 静态存储、初始化与析构，以及函数局部静态量的并发初始化 |
-| `compiler/types/atomics.vyx` | 类型化裸指针的原子读、写和比较交换 |
+| `compiler/types/atomics.vyx` | 类型化裸指针的原子读写、交换、比较交换和取旧值加法 |
 | `runtime/tls.vyx` | 系统 TLS 键及进程内唯一的线程身份 |
 | `runtime/async/scheduler.vyx`、`runtime/async/` | 同线程任务调度、定时器、等待队列及本机上下文 |
 | `compiler/declarations/classes/` | 将类、组合基类、嵌套声明及虚方法映射到记录和 trait |
