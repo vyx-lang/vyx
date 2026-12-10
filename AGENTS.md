@@ -74,6 +74,8 @@ C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块�
 
 按值调用的 Vyx 侧桥接由 MLIR 生成，目标 Clang 校验字段布局并决定 C 侧寄存器、栈参数与隐藏返回指针。`--emit=lowered-mlir` 保留桥接及其 C 源，`--emit=llvm` 输出已合并目标 ABI 的完整 LLVM IR。用 `tests/check_abi.cmake` 链接独立编译的 C 对象验证双向调用，用 `tests/project_build.py` 验收动态库加载。
 
+可在 `extern "C"` 块中导入带固定形参的变参函数，例如 `fn snprintf(dst: rawptr, size: usize, format: *u8, ...) -> i32;`。尾部实参按 C 默认规则提升，`f32` 转为 `f64`，`bool` 与小于 `i32` 的整数转为 `i32`。`extern_data::<T>("symbol")` 返回所链接 C 数据符号的 `*T`，由调用方保证 `T` 与符号的布局一致并遵守访问规则。`tests/c_direct.c` 验证独立 C 对象与 Vyx 的变参调用和数据访问。
+
 ## 源码入口
 
 新增编译器源码时，按职责放入下列目录，并将相对路径加入 `compiler/sources.cmake`。`vyx_compiler_sources` 列出共同声明 `module vyxc.core;` 的源文件；`vyx_import_sources` 列出通过 `--module-source` 注册的模块文件。调用方用 `use` 导入所需模块。Vyx 模块名由源码中的 `module` 声明决定。
@@ -111,7 +113,7 @@ C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块�
 | `compiler/types/text.vyx` | UTF-8 校验、字面量表示、字符串操作和分配代码生成 |
 | `compiler/ownership/ownership.vyx` | 所有者初始化状态、借用来源、控制流检查、自动析构 |
 | `compiler/support/session.vyx` | 各阶段的具名状态与嵌套检查的 `CompilerSnapshot`；快照保留共享声明表的句柄 |
-| `compiler/support/runtime.vyx`、`runtime/host.c`、`runtime/panic.vyx` | 文件、进程及诊断输出 |
+| `compiler/support/runtime.vyx`、`runtime/host.c`、`runtime/panic.vyx`、`runtime/streams.vyx` | 文件、进程、诊断输出及标准流 |
 | `bootstrap/seed.mlir` | Vyx 编译器生成的整机 MLIR 快照，用于可选快速构建 |
 | `tests/native.vyx`、`tests/check.cmake` | 原生执行、C ABI 实参顺序及错误诊断回归 |
 
@@ -195,7 +197,7 @@ fn run_pair(first: fn<'static>() -> void, second: fn<'static>() -> void) -> Resu
 
 `print(text)` 接受 UTF-8 字面量、字符串视图和 `String`，按长度写入标准输出，保留内嵌零字节。需要换行时在文本中写 `\n`。原生测试位于 `tests/console.py` 和 `tests/check_process_args.cmake`。
 
-`runtime/console.vyx` 实现输出，`runtime/panic.vyx` 由自举母本编译，提供诊断和闭包内存管理。`runtime/native_abi.c` 提供标准流、旧的 C 符号和母本所需的析构回调桥。编译器使用 `compiler/support/vec.vyx` 分块读写字节；进程启动、管道、目录枚举和原子文件发布仍由 `runtime/host.c` 适配。
+`runtime/console.vyx` 实现输出，`runtime/streams.vyx` 通过目标 C ABI 获取标准流，`runtime/panic.vyx` 提供诊断和闭包内存管理。Stage 1 用 `bootstrap/runtime/` 中的兼容入口链接，随后编译应用运行库的 Vyx 源码。发布版编译器由 Stage 2 生成。编译器使用 `compiler/support/vec.vyx` 分块读写字节，`runtime/host.c` 适配进程启动、目录枚举和原子文件发布。
 
 ## 可选值与类型化错误
 

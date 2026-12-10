@@ -42,7 +42,7 @@ if(NOT VYX_LLI)
 endif()
 configure_file(runtime/config.h.in config.h @ONLY)
 find_program(VYX_AR NAMES llvm-ar llvm-ar-18 ar HINTS "${VYX_LLVM_BIN}" REQUIRED)
-foreach(unit IN ITEMS host native_abi text_io vec_bridge package_host async statics)
+foreach(unit IN ITEMS host native_abi vec_bridge package_host async statics)
     set(extra_inputs)
     set(runtime_flags ${repro})
     if(unit STREQUAL "package_host")
@@ -74,8 +74,12 @@ function(vyx_archive output)
         COMMAND "${VYX_AR}" rcs "${output}" ${ARGN}
         DEPENDS ${ARGN} VERBATIM)
 endfunction()
-set(platform_objects "${bin}/memory${obj}" "${bin}/panic${obj}" "${bin}/native_abi${obj}" "${bin}/host${obj}" "${bin}/vec_bridge${obj}" "${bin}/package_host${obj}")
-vyx_archive("${bootstrap_runtime}" ${platform_objects})
+set(compiler_runtime "${bin}/memory${obj}" "${bin}/host${obj}" "${bin}/vec_bridge${obj}" "${bin}/package_host${obj}")
+add_custom_command(OUTPUT "${bin}/seed_native_abi${obj}"
+    COMMAND "${VYX_CLANG}" -O2 -std=c11 ${repro}
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/runtime/native_abi.c" -o "${bin}/seed_native_abi${obj}"
+    DEPENDS bootstrap/runtime/native_abi.c VERBATIM)
+vyx_archive("${bootstrap_runtime}" ${compiler_runtime} "${bin}/seed_panic${obj}" "${bin}/seed_native_abi${obj}")
 
 # Both initial seeds use the same lowering passes and platform runtime.
 function(vyx_link_mlir program input)
@@ -116,9 +120,9 @@ endif()
 
 # The bootstrap archive is needed to link the first current compiler.
 # Compile its panic and allocation routines with the pinned mother.
-add_custom_command(OUTPUT "${bin}/panic${obj}"
-    COMMAND "${seed}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/panic.vyx" --emit=obj -o "${bin}/panic${obj}"
-    DEPENDS ${seed_target} "${seed}" runtime/panic.vyx VERBATIM)
+add_custom_command(OUTPUT "${bin}/seed_panic${obj}"
+    COMMAND "${seed}" "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/runtime/panic.vyx" --emit=obj -o "${bin}/seed_panic${obj}"
+    DEPENDS ${seed_target} "${seed}" bootstrap/runtime/panic.vyx VERBATIM)
 
 set(compiler "${bin}/vyxc${exe}")
 set(stage2 "${bin}/vyxc_stage2${exe}")
@@ -126,12 +130,19 @@ add_custom_command(OUTPUT "${bin}/compiler.mlir"
     COMMAND "${seed}" ${source} --emit=mlir -o "${bin}/compiler.mlir"
     DEPENDS ${seed_target} "${seed}" ${compiler_inputs} VERBATIM)
 vyx_link_mlir("${compiler}" "${bin}/compiler.mlir")
-foreach(unit IN ITEMS text heap console)
+set(app_runtime "${bin}/native_abi${obj}" "${bin}/async${obj}" "${bin}/statics${obj}")
+set(app_flags ${repro})
+if(NOT CMAKE_HOST_WIN32)
+    list(APPEND app_flags -fPIC)
+endif()
+foreach(unit IN ITEMS text heap console streams panic)
     add_custom_command(OUTPUT "${bin}/${unit}${obj}"
-        COMMAND "${compiler}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.vyx" --emit=obj -o "${bin}/${unit}${obj}"
+        COMMAND "${compiler}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.vyx" --emit=llvm -o "${bin}/${unit}.ll"
+        COMMAND "${VYX_CLANG}" ${app_flags} -Wno-override-module -O2 -c "${bin}/${unit}.ll" -o "${bin}/${unit}${obj}"
         DEPENDS "${compiler}" vyx_mlir "runtime/${unit}.vyx" VERBATIM)
+    list(APPEND app_runtime "${bin}/${unit}${obj}")
 endforeach()
-vyx_archive("${VYX_RUNTIME}" ${platform_objects} "${bin}/text${obj}" "${bin}/heap${obj}" "${bin}/console${obj}" "${bin}/text_io${obj}" "${bin}/async${obj}" "${bin}/statics${obj}")
+vyx_archive("${VYX_RUNTIME}" ${compiler_runtime} ${app_runtime})
 add_custom_target(Vyxc ALL DEPENDS "${compiler}" "${VYX_RUNTIME}")
 add_dependencies(Vyxc vyx_mlir)
 

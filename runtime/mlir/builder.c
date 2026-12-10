@@ -10,7 +10,7 @@
 #include <string.h>
 
 // The record layout is shared with compiler/codegen/mlir_sdk.vyx.
-enum { TYPE_ARRAY = 1, TYPE_STRUCT, TYPE_PACKED, TYPE_VECTOR, TYPE_FUNC, TYPE_LLVM_FUNC };
+enum { TYPE_ARRAY = 1, TYPE_STRUCT, TYPE_PACKED, TYPE_VECTOR, TYPE_FUNC, TYPE_LLVM_FUNC, TYPE_LLVM_VARARG };
 enum { TYPE_PTR = -100, TYPE_PTR_MARKER = -101, TYPE_INDEX = -102, TYPE_F32 = -103, TYPE_F64 = -104 };
 enum { ATTR_SYMBOL = 1, ATTR_STRING, ATTR_I64, ATTR_INT, ATTR_FLOAT, ATTR_TYPE,
        ATTR_I32_ARRAY, ATTR_I64_ARRAY, ATTR_UNIT, ATTR_BOOL, ATTR_ENUM, ATTR_SYMBOLS,
@@ -83,7 +83,7 @@ static MlirType compound_type(Builder *builder, const int32_t *record) {
         if (record[2]) output = type(builder, record[2]);
         result = mlirFunctionTypeGet(context, (intptr_t)fields.count, items, record[2] != 0, &output);
     } else {
-        result = mlirLLVMFunctionTypeGet(type(builder, record[2]), (intptr_t)fields.count, items, false);
+        result = mlirLLVMFunctionTypeGet(type(builder, record[2]), (intptr_t)fields.count, items, record[0] == TYPE_LLVM_VARARG);
     }
     if (items != local) free(items);
     return result;

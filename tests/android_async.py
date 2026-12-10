@@ -45,6 +45,9 @@ pub async fn delayedValue(n: i32) -> i32 { await delay(1); return n + 1; }
     (root / "client.vyx").write_text("""module android.client; use std.tasks; use android.provider;
 fn main() -> i32 { return await delayedValue(41); }
 """, encoding="utf-8")
+    (root / "streams.vyx").write_text('module android.streams;\n'
+                                    'fn main() -> i32 { print("legacy android streams\\n"); return 42; }\n',
+                                    encoding="utf-8")
     (root / "Vyx.toml").write_text("""[project]
 name = "android_client"
 default = "client"
@@ -61,6 +64,8 @@ deps = ["scheduler"]
 [targets.suite]
 sources = ["suite.vyx"]
 deps = ["scheduler"]
+[targets.streams]
+sources = ["streams.vyx"]
 """, encoding="utf-8")
 
     device_abis = set()
@@ -71,8 +76,8 @@ deps = ["scheduler"]
         if not device_abis.intersection(TARGETS):
             raise ValueError(f"No compatible ABI on {serial}: {device_abis}")
 
+    receipt = root / "artifact.txt"
     for abi, (target, machine) in TARGETS.items():
-        receipt = root / "artifact.txt"
         products = {}
         for name in ("client", "suite"):
             subprocess.run([compiler, "build", "--target", name, "--triplet", target, "--artifact-file", receipt],
@@ -94,6 +99,13 @@ deps = ["scheduler"]
             run_on_device(adb, probe, 0)
             run_on_device(adb, products["suite"], 42)
             run_on_device(adb, products["client"], 42, [provider])
+
+    for abi in ("armeabi-v7a", "arm64-v8a"):
+        target = TARGETS[abi][0][:-2] + "21"
+        subprocess.run([compiler, "build", "--target", "streams", "--triplet", target, "--artifact-file", receipt],
+                       check=True, env=env, cwd=root)
+        if abi in device_abis:
+            run_on_device(adb, Path(receipt.read_text().strip()), 42)
 
 
 if __name__ == "__main__":

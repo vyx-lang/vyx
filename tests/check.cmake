@@ -42,6 +42,15 @@ reject("fn f() -> i32 { if (1) { return 1; } return 0; }" "expected i1")
 reject("fn f(n: i32) -> i32 { if (n == 0) { return 1; } }" "missing return")
 reject("fn f() -> i32 { return missing(); }" "unknown function")
 reject("fn f(x: i32) -> i32 { return f(); }" "wrong argument count")
+reject([[fn f(a: i32, ...) -> i32 { return a; }]] "C varargs are only allowed in extern C declarations")
+reject([[extern "C" { fn f(...) -> i32; }]] "requires a fixed parameter")
+reject([[extern "C" { fn f(a: i32, ...) -> i32; }
+    fn main() -> i32 { return f(0, String::new()); }]] "unsupported variadic C argument")
+reject([[fn main() -> i32 {
+    extern_data::<i32>("external_value");
+    extern_data::<i64>("external_value");
+    return 0;
+}]] "conflicting types for C data symbol")
 reject("fn f() -> i32 { /* unclosed" "unterminated comment")
 
 reject("extern \"C\" fn f() -> i32;" "expected")

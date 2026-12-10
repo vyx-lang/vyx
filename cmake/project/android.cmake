@@ -14,15 +14,22 @@ function(vyx_android_runtime target)
         COMMAND "${translate}" --mlir-to-llvmir "${out}/memory.mlir" -o "${out}/memory.ll"
         COMMAND "${clang}" ${object_flags} -O2 -Wno-override-module -c "${out}/memory.ll" -o "${out}/memory.o"
         DEPENDS "${src}/memory.mlir" "${clang}" "${opt}" "${translate}" VERBATIM)
-    foreach(unit panic text heap console)
+    foreach(unit panic streams text heap console)
         set(object "${out}/${unit}.o")
+        set(source "${src}/${unit}.vyx")
+        if(unit STREQUAL "streams" AND t MATCHES "android(eabi)?[0-9]+$")
+            string(REGEX MATCH "[0-9]+$" api "${t}")
+            if(api LESS 23)
+                set(source "${src}/android/streams.vyx")
+            endif()
+        endif()
         add_custom_command(OUTPUT "${object}"
             COMMAND "${CMAKE_COMMAND}" -E env ${frontend_env} "${compiler}"
-                    "${src}/${unit}.vyx" --emit=llvm -o "${out}/${unit}.ll"
+                    "${source}" --emit=llvm -o "${out}/${unit}.ll"
             COMMAND "${clang}" ${object_flags} -O2 -Wno-override-module -c "${out}/${unit}.ll" -o "${object}"
-            DEPENDS "${src}/${unit}.vyx" "${compiler}" "${clang}" "${opt}" "${translate}" VERBATIM)
+            DEPENDS "${source}" "${compiler}" "${clang}" "${opt}" "${translate}" VERBATIM)
         list(APPEND objects "${object}")
     endforeach()
-    add_library("${target}" STATIC "${src}/async.c" "${src}/native_abi.c" "${src}/statics.c" "${src}/text_io.c" ${objects})
+    add_library("${target}" STATIC "${src}/async.c" "${src}/native_abi.c" "${src}/statics.c" ${objects})
     target_compile_options("${target}" PRIVATE ${object_flags} -O2)
 endfunction()

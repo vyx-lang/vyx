@@ -38,7 +38,7 @@ if(NOT status STREQUAL "42")
     message(FATAL_ERROR "Vyx caller of an exported definition returned ${status}, expected 42")
 endif()
 
-foreach(fixture IN ITEMS c_values c_callbacks c_userdata local_statics_threads)
+foreach(fixture IN ITEMS c_values c_callbacks c_userdata c_direct local_statics_threads)
     set(thread_flags)
     if(fixture STREQUAL "local_statics_threads" AND NOT CMAKE_HOST_WIN32)
         set(thread_flags -pthread)
