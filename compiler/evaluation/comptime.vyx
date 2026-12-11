@@ -6,6 +6,13 @@ use vyxc.buffers;
 // constant initializers. Each call owns a lexical environment and shares its
 // evaluation budget with recursion and nested loops.
 
+derive(Copy)
+struct CtFunctionGroup { positions: i32, entries: i32 }
+
+fn ct_function_group_address(id: i32) -> *CtFunctionGroup {
+    return Buffers::record::<CtFunctionGroup>(id, CompilerRecordKind::CtFunctionGroup);
+}
+
 fn ct_index() -> i32 {
     let fns = Buffers::create(); evaluation_state.functions = fns;
     var depth = 0; var export_block = false;
@@ -23,8 +30,12 @@ fn ct_index() -> i32 {
             let pos = parser_state.cursor; let ns = module_namespace(pos); let key = Buffers::create();
             if (ns != 0) { Buffers::append(key, ns); append(key, ":"); } Buffers::append(key, field(1));
             var group = find(fns, key);
-            if (group == 0) { group = pair(key, Buffers::create()); Buffers::push(fns, group); }
-            Buffers::push(Buffers::get(group, 1), pos + 4);
+            if (group == 0) {
+                group = Buffers::new_record(CtFunctionGroup { positions: Buffers::create(), entries: 0 },
+                    CompilerRecordKind::CtFunctionGroup, key);
+                Buffers::push(fns, group);
+            }
+            Buffers::push(ptr_read(ct_function_group_address(group)).positions, pos + 4);
         } } } }
     }
     parser_state.cursor = 0; return 0;
@@ -87,14 +98,15 @@ fn ct_call_group(spelling: i32, allow_missing: bool = false) -> i32 {
         if (allow_missing) { return 0; }
         return fail("comptime requires an available Vyx function body");
     }
-    if (Buffers::len(group) == 2) {
-        let entries = Buffers::create(); let positions = Buffers::get(group, 1); var i = 0;
-        while (i < Buffers::len(positions)) {
-            Buffers::push(entries, ct_signature(key, Buffers::get(positions, i))); i = i + 1;
-        }
-        Buffers::push(group, entries);
+    var address = ct_function_group_address(group);
+    let info = ptr_read(address);
+    if (info.entries != 0) { return info.entries; }
+    let entries = Buffers::create(); var i = 0;
+    while (i < Buffers::len(info.positions)) {
+        Buffers::push(entries, ct_signature(key, Buffers::get(info.positions, i))); i = i + 1;
     }
-    return Buffers::get(group, 2);
+    let resolved = ptr_borrow_mut(address, &mut address); resolved.entries = entries;
+    return entries;
 }
 
 // Build the same parameter and constraint rows used by ordinary overload resolution.
@@ -110,9 +122,7 @@ fn ct_signature(key: i32, pos: i32) -> i32 {
         if (vx_accept(COMMA) == 0) { break; }
     }
     vx_need(RPAREN); vx_need(ARROW); let result = TypeParser::signature(); let life = ownership_state.parsed_lifetime; read_bounds();
-    let entry = pair(key, parser_state.cursor); Buffers::push(entry, declarations_state.params);
-    Buffers::push(entry, generics_state.type_names); Buffers::push(entry, generics_state.fn_bounds);
-    Buffers::push(entry, life); Buffers::push(entry, result); Buffers::push(entry, ownership_state.lifetime_names);
+    let entry = save_overload_signature(key, declarations_state.params, result, lifetime: life);
     let steps = evaluation_state.steps; saved.restore(); evaluation_state.steps = steps; return entry;
 }
 fn ct_argument_slot(params: i32, used: i32, name: i32) -> i32 {
@@ -132,9 +142,7 @@ fn ct_argument_slot(params: i32, used: i32, name: i32) -> i32 {
 fn ct_pack_count(name: i32) -> i32 {
     if (evaluation_state.locals != 0) {
         let row = find(evaluation_state.locals, name);
-        if (row != 0 && Buffers::len(row) == 5 && Buffers::get(row, 4) == ELLIPSIS) {
-            return Buffers::get(row, 3);
-        }
+        if (row != 0) { return ct_binding(row).pack_count; }
     }
     return -1;
 }
@@ -151,7 +159,7 @@ fn ct_pack(name: i32) -> i32 {
     let result = Buffers::create(); var i = 0;
     while (i < count) {
         let binding = find(evaluation_state.locals, pack_member_name(name, i));
-        let value = Buffers::get(binding, 1);
+        let value = ct_binding(binding).value;
         if (evaluation_state.skip == 0) {
             ct_live_value(value); ct_loan_access(binding, 0, ct_move_type(Buffers::get(value, 0)), 0);
         }
@@ -195,28 +203,32 @@ fn ct_infer_argument(params: i32, slot: i32, value: i32, args: i32, tail: i32) -
 fn ct_call(spelling: i32, wanted: i32) -> i32 {
     ct_enter(); return ct_invoke(ct_call_group(spelling), wanted, 0);
 }
+fn ct_overload_selection(id: i32) -> OverloadSelection {
+    return ptr_read(Buffers::record::<OverloadSelection>(id, CompilerRecordKind::OverloadSelection));
+}
+
 fn ct_receiver_cost(plan: i32, receiver: i32) -> i32 {
-    var actual = Buffers::get(plan, 3); var formal = actual;
-    let receiver_kind = Buffers::get(plan, 2);
+    var actual = ct_method(plan).owner; var formal = actual;
+    let receiver_kind = ct_method(plan).receiver_mode;
     if (receiver_kind != CONSUMING_RECEIVER) {
         var exclusive = 0; if (receiver_kind == MUT) { exclusive = 1; }
         formal = scalar_ref(actual, exclusive);
     }
-    var mode = 1; if (Buffers::get(receiver, 2) == VAR) { mode = 2; }
-    if (Buffers::len(receiver) > 4) { actual = scalar_ref(actual, mode - 1); }
+    var mode = 1; if (ct_receiver_info(receiver).mode == VAR) { mode = 2; }
+    if (ct_receiver_info(receiver).borrowed) { actual = scalar_ref(actual, mode - 1); }
     return overload_receiver_cost(formal, actual, mode);
 }
 fn ct_invoke(entries: i32, wanted: i32, receiver: i32, unary: bool = false, infix: i32 = 0, reverse: bool = false, first: i32 = 0, probe: bool = false) -> i32 {
     let parenthesized = !unary && infix == 0;
     var uniform = 0;
-    if (first != 0 && Buffers::len(first) > 5) { uniform = Buffers::get(first, 5); }
+    if (first != 0) { uniform = ct_leading_info(first).uniform; }
     let head = Buffers::get(entries, 0); var one = head; var selected = 0;
     if (uniform != 0 && Buffers::len(entries) > 1 && !probe) {
-        selected = ct_probe_uniform(entries, wanted, first); one = Buffers::get(selected, 0);
+        selected = ct_probe_uniform(entries, wanted, first); one = ct_overload_selection(selected).signature;
     }
-    var explicit = 0; if (parenthesized) { explicit = read_call_type_args(Buffers::get(head, 3), entries, 0); }
-    if (first != 0 && Buffers::get(first, 1) >= 0 && vx_peek() != LPAREN) { return pipeline_call_required(); }
-    let params = Buffers::get(one, 2); let used = Buffers::create();
+    var explicit = 0; if (parenthesized) { explicit = read_call_type_args(overload_signature(head).type_names, entries, 0); }
+    if (first != 0 && ct_leading_info(first).end >= 0 && vx_peek() != LPAREN) { return pipeline_call_required(); }
+    let params = overload_signature(one).params; let used = Buffers::create();
     let held = ct_loan_mark();
     let origins = Buffers::create(); let values = Buffers::create(); let actuals = Buffers::create(); if (parenthesized) { vx_need(LPAREN); }
     var close = RPAREN; if (infix == LBRACKET) { close = RBRACKET; }
@@ -225,20 +237,20 @@ fn ct_invoke(entries: i32, wanted: i32, receiver: i32, unary: bool = false, infi
     var args = Buffers::create(); let tail = Buffers::create(); let bounds_table = generics_state.argument_bounds;
     let bound_mark = Buffers::len(bounds_table);
     if (single) {
-        if (receiver != 0 && Buffers::len(receiver) > 3 && evaluation_state.skip == 0) {
-            let plan = Buffers::get(one, 8); let mode = Buffers::get(plan, 2);
+        if (receiver != 0 && ct_receiver_info(receiver).place != 0 && evaluation_state.skip == 0) {
+            let plan = overload_signature(one).method_plan; let mode = ct_method(plan).receiver_mode;
             if (mode != CONSUMING_RECEIVER) {
-                let parent = Buffers::get(receiver, 3);
-                let place = pair(Buffers::get(parent, 0), Buffers::get(parent, 1)); Buffers::push(place, parent);
-                Buffers::set(receiver, 3, place);
+                let parent = ct_receiver_info(receiver).place;
+                let place = ct_reborrow_place(parent);
+                ct_set_receiver_place(receiver, place);
                 var exclusive = 0; if (mode == MUT) { exclusive = 1; }
-                ct_loan_hold(pair(scalar_ref(Buffers::get(plan, 3), exclusive), place));
+                ct_loan_hold(pair(scalar_ref(ct_method(plan).owner, exclusive), place));
             }
         }
-        if (selected != 0) { args = Buffers::get(selected, 1); }
-        else { args = type_argument_slots(Buffers::get(one, 3), explicit); }
-        if (Buffers::len(Buffers::get(one, 4)) != 0) { Buffers::push(bounds_table, pair(args, Buffers::get(one, 4))); }
-        let result = Buffers::get(one, 6);
+        if (selected != 0) { args = ct_overload_selection(selected).types; }
+        else { args = type_argument_slots(overload_signature(one).type_names, explicit); }
+        if (Buffers::len(overload_signature(one).bounds) != 0) { Buffers::push(bounds_table, pair(args, overload_signature(one).bounds)); }
+        let result = overload_signature(one).result;
         if (context != 0 && substitute_type(result, args) == 0) { infer_type(result, context, args); }
     }
     var minimum = 1; if (infix != 0) { minimum = operator_argument_minimum(infix); }
@@ -246,10 +258,10 @@ fn ct_invoke(entries: i32, wanted: i32, receiver: i32, unary: bool = false, infi
     while (!unary && (leading || vx_peek() != close)) {
         let resume = parser_state.cursor; var end = -1; var supplied = 0;
         if (leading) {
-            end = Buffers::get(first, 1); supplied = Buffers::get(first, 2);
-            if (end >= 0) { parser_state.cursor = Buffers::get(first, 0); }
+            end = ct_leading_info(first).end; supplied = ct_leading_info(first).value;
+            if (end >= 0) { parser_state.cursor = ct_leading_info(first).start; }
             if (probe) {
-                Buffers::push(actuals, ufcs_actual(Buffers::get(supplied, 0), Buffers::get(uniform, 3) != 0));
+                Buffers::push(actuals, ufcs_actual(Buffers::get(supplied, 0), ct_uniform_receiver(uniform).writable));
                 leading = false; continue;
             }
         }
@@ -262,7 +274,7 @@ fn ct_invoke(entries: i32, wanted: i32, receiver: i32, unary: bool = false, infi
             while (j < Buffers::len(elements)) {
                 let v = Buffers::get(elements, j);
                 if (single) { ct_infer_argument(params, ct_argument_slot(params, used, 0), v, args, tail); }
-                let actual = pair(0, Buffers::get(v, 0)); Buffers::push(actual, 0);
+                let actual = new_overload_argument(0, Buffers::get(v, 0));
                 ct_loan_hold(v); Buffers::push(origins, 0); Buffers::push(values, v); Buffers::push(actuals, actual); j = j + 1;
             }
             if (vx_accept(COMMA) == 0) { break; } continue;
@@ -289,10 +301,9 @@ fn ct_invoke(entries: i32, wanted: i32, receiver: i32, unary: bool = false, infi
         }
         parser_state.cursor = start;
         var origin = 0;
-        if (leading) { origin = Buffers::get(first, 3); }
         if (supplied == 0 && vx_peek() == NAME && evaluation_state.locals != 0) {
             let local = find(evaluation_state.locals, ct_pack_place(vx_read_name()));
-            if ((vx_peek() == COMMA || vx_peek() == close || parser_state.cursor == end) && local != 0 && type_id(Buffers::get(Buffers::get(local, 1), 0)).is_exclusive()) {
+            if ((vx_peek() == COMMA || vx_peek() == close || parser_state.cursor == end) && local != 0 && type_id(Buffers::get(ct_binding(local).value, 0)).is_exclusive()) {
                 origin = local;
             }
             parser_state.cursor = start;
@@ -315,7 +326,7 @@ fn ct_invoke(entries: i32, wanted: i32, receiver: i32, unary: bool = false, infi
         } elif (infix != 0 && auto_shared_operand(hint)) {
             v = ct_operator_argument(hint, minimum);
         } elif (origin == 0) {
-            if (end >= 0) { v = ct_pipe_source(Buffers::get(first, 4), hint); }
+            if (end >= 0) { v = ct_pipe_source(ct_leading_info(first).stages, hint); }
             else { v = typed_const_expr(minimum, hint); }
         } else {
             v = ct_operand(hint, true);
@@ -323,9 +334,8 @@ fn ct_invoke(entries: i32, wanted: i32, receiver: i32, unary: bool = false, infi
         }
         Buffers::push(origins, origin);
         if (single) { ct_infer_argument(params, slot, v, args, tail); }
-        let actual = pair(name, Buffers::get(v, 0));
-        Buffers::push(actual, if (origin != 0) { 3 } else { literal });
-        if (literal == 1) { Buffers::push(actual, digits); Buffers::push(actual, neg); }
+        let kind = if (origin != 0) { 3 } else { literal };
+        let actual = new_overload_argument(name, Buffers::get(v, 0), kind, digits, neg);
         ct_loan_hold(v); Buffers::push(values, v); Buffers::push(actuals, actual);
         if (leading) {
             if (end >= 0) { finish_pipeline_input(end, resume); }
@@ -344,109 +354,109 @@ fn ct_invoke(entries: i32, wanted: i32, receiver: i32, unary: bool = false, infi
         if (value_pack(params) >= 0) {
             let packed = tuple_type(tail);
             if (Buffers::last(args) != 0 && Buffers::last(args) != packed) { return fail("wrong argument count for pack"); }
-            Buffers::set(args, pack_index(Buffers::get(one, 3)), packed);
+            Buffers::set(args, pack_index(overload_signature(one).type_names), packed);
         }
         if (has_atom(args, 0)) { return fail("cannot infer type argument"); }
-        validate_const_args(Buffers::get(one, 3), args);
-        if (!bounds_satisfied(Buffers::get(one, 4), args)) { return fail("type argument does not implement required trait"); }
+        validate_const_args(overload_signature(one).type_names, args);
+        if (!bounds_satisfied(overload_signature(one).bounds, args)) { return fail("type argument does not implement required trait"); }
     } else {
         chosen = overload_choice(entries, actuals, explicit, 0, 0, context, args, receiver);
-        if (probe) { ct_loan_release(held); return pair(chosen, args); }
-        if (Buffers::len(Buffers::get(chosen, 4)) != 0) { Buffers::push(bounds_table, pair(args, Buffers::get(chosen, 4))); }
+        if (probe) { ct_loan_release(held); return Buffers::new_record(OverloadSelection { signature: chosen, types: args }, CompilerRecordKind::OverloadSelection); }
+        if (Buffers::len(overload_signature(chosen).bounds) != 0) { Buffers::push(bounds_table, pair(args, overload_signature(chosen).bounds)); }
     }
-    if (infix != 0 && Buffers::len(Buffers::get(chosen, 2)) != 1) { return fail("binary operator requires one argument"); }
-    if (assignment_token(infix) && receiver != 0 && Buffers::get(Buffers::get(chosen, 8), 2) != MUT) { return fail("assignment operator requires &mut self"); }
-    if (unary && Buffers::len(Buffers::get(chosen, 2)) != 0) { return fail("unary operator requires only a receiver"); }
+    if (infix != 0 && Buffers::len(overload_signature(chosen).params) != 1) { return fail("binary operator requires one argument"); }
+    if (assignment_token(infix) && receiver != 0 && ct_method(overload_signature(chosen).method_plan).receiver_mode != MUT) { return fail("assignment operator requires &mut self"); }
+    if (unary && Buffers::len(overload_signature(chosen).params) != 0) { return fail("unary operator requires only a receiver"); }
     let saved = CompilerSnapshot::capture();
     declarations_state.method_owner = 0; protocols_state.active_trait_impl = 0; evaluation_state.impl_names = 0;
-    generics_state.type_names = Buffers::get(chosen, 3); generics_state.type_args = args;
-    generics_state.fn_bounds = Buffers::get(chosen, 4); ownership_state.lifetime_names = Buffers::get(chosen, 7);
-    let formals = Buffers::get(chosen, 2); let result_ty = substitute_type(Buffers::get(chosen, 6), args);
+    generics_state.type_names = overload_signature(chosen).type_names; generics_state.type_args = args;
+    generics_state.fn_bounds = overload_signature(chosen).bounds; ownership_state.lifetime_names = overload_signature(chosen).lifetime_names;
+    let formals = overload_signature(chosen).params; let result_ty = substitute_type(overload_signature(chosen).result, args);
     if (result_ty != VOID) { ct_value_type(result_ty); }
     let env = Buffers::create(); var i = 0;
     while (i < Buffers::len(formals)) {
         let p = parameter_info(Buffers::get(formals, i)); var n = p.name;
         // Dynamic calls bind argument names and defaults from the protocol;
         // the implementation body uses its own parameter spellings.
-        if (Buffers::len(chosen) > 9) { n = parameter_info(Buffers::get(Buffers::get(chosen, 9), i)).name; }
+        if (overload_signature(chosen).body_params != 0) { n = parameter_info(Buffers::get(overload_signature(chosen).body_params, i)).name; }
         if (packed_position(formals, i)) {
             let members = tuple_info(Buffers::last(args)); var j = 0;
             while (j < Buffers::len(members)) {
-                let row = pair(pack_member_name(n, j), 0); Buffers::push(row, LET);
-                Buffers::push(row, ct_value_type(pack_parameter_type(formals, Buffers::get(members, j))));
+                let ty = ct_value_type(pack_parameter_type(formals, Buffers::get(members, j)));
+                let row = new_ct_binding(pack_member_name(n, j), 0, LET, ty);
                 Buffers::push(env, row); j = j + 1;
             }
         } else {
             let fallback = p.default_value;
-            let row = pair(n, fallback); Buffers::push(row, LET); Buffers::push(row, ct_value_type(substitute_type(p.ty, args))); Buffers::push(env, row);
+            let row = new_ct_binding(n, fallback, LET, ct_value_type(substitute_type(p.ty, args)));
+            Buffers::push(env, row);
         }
         i = i + 1;
     }
     Buffers::truncate(used, 0); i = 0;
     while (i < Buffers::len(values)) {
-        let a = Buffers::get(actuals, i); let slot = ct_argument_slot(formals, used, Buffers::get(a, 0));
-        let row = Buffers::get(env, slot); let ty = Buffers::get(row, 3); var v = Buffers::get(values, i);
-        let kind = Buffers::get(a, 2);
+        let a = Buffers::get(actuals, i); let slot = ct_argument_slot(formals, used, overload_argument(a).name);
+        let row = Buffers::get(env, slot); let ty = ct_binding(row).ty; var v = Buffers::get(values, i);
+        let kind = overload_argument(a).kind;
         if (Buffers::get(v, 0) != ty && (kind == 1 || kind == 2)) { v = cast_constant(v, ty); }
         let origin = Buffers::get(origins, i);
         if (origin != 0) {
             var parameter = slot; if (packed_position(formals, slot)) { parameter = value_pack(formals); }
             if (ct_call_loan_escapes(chosen, args, result_ty, parameter)) {
-                ct_loan_access(origin, 0, true, 0); ct_take_resource(origin, 0, Buffers::get(origin, 1));
+                ct_loan_access(origin, 0, true, 0); ct_take_resource(origin, 0, ct_binding(origin).value);
             }
             v = ct_parameter_reborrow(v, ty);
         }
-        v = ct_dyn_coerce(v, ty); check_type(Buffers::get(v, 0), ty); Buffers::set(row, 1, v); i = i + 1;
+        v = ct_dyn_coerce(v, ty); check_type(Buffers::get(v, 0), ty); ct_set_binding_value(row, v); i = i + 1;
     }
     let spread = value_pack(formals);
     if (spread >= 0) {
         let count = Buffers::len(env) - spread;
-        let row = pair(parameter_info(Buffers::last(formals)).name, ct_zero(VOID)); Buffers::push(row, LET);
-        Buffers::push(row, count); Buffers::push(row, ELLIPSIS); Buffers::push(env, row);
+        let row = new_ct_binding(parameter_info(Buffers::last(formals)).name, ct_zero(VOID), LET, pack_count: count);
+        Buffers::push(env, row);
     }
     var self_row = 0;
     if (receiver != 0) {
-        let plan = Buffers::get(chosen, 8); declarations_state.method_owner = Buffers::get(plan, 3);
-        protocols_state.active_trait_impl = Buffers::get(plan, 4);
-        evaluation_state.impl_names = Buffers::get(plan, 5); evaluation_state.impl_args = Buffers::get(plan, 6);
+        let plan = overload_signature(chosen).method_plan; declarations_state.method_owner = ct_method(plan).owner;
+        protocols_state.active_trait_impl = ct_method(plan).implementation;
+        evaluation_state.impl_names = ct_method(plan).type_names; evaluation_state.impl_args = ct_method(plan).types;
         var mode = LET;
-        if (Buffers::get(plan, 2) == MUT) {
-            if (Buffers::get(receiver, 2) != VAR) { return fail("mutable receiver requires var"); }
+        if (ct_method(plan).receiver_mode == MUT) {
+            if (ct_receiver_info(receiver).mode != VAR) { return fail("mutable receiver requires var"); }
             mode = VAR;
         }
-        var self_value = Buffers::get(receiver, 1);
-        if (Buffers::get(plan, 2) == CONSUMING_RECEIVER && Buffers::len(receiver) > 3 && evaluation_state.skip == 0) {
-            if (Buffers::len(receiver) > 4) { return fail("cannot consume a borrowed comptime receiver"); }
-            let place = Buffers::get(receiver, 3);
-            ct_loan_access(Buffers::get(place, 0), Buffers::get(place, 1), true, 0);
+        var self_value = ct_receiver_info(receiver).value;
+        if (ct_method(plan).receiver_mode == CONSUMING_RECEIVER && ct_receiver_info(receiver).place != 0 && evaluation_state.skip == 0) {
+            if (ct_receiver_info(receiver).borrowed) { return fail("cannot consume a borrowed comptime receiver"); }
+            let place = ct_receiver_info(receiver).place;
+            ct_loan_access(ct_place(place).binding, ct_place(place).path, true, 0);
             self_value = ct_place_read(place);
-            ct_take_resource(Buffers::get(place, 0), Buffers::get(place, 1), self_value);
+            ct_take_resource(ct_place(place).binding, ct_place(place).path, self_value);
         }
-        if (Buffers::len(receiver) > 3 && Buffers::get(plan, 2) != CONSUMING_RECEIVER) {
-            let place = Buffers::get(receiver, 3);
+        if (ct_receiver_info(receiver).place != 0 && ct_method(plan).receiver_mode != CONSUMING_RECEIVER) {
+            let place = ct_receiver_info(receiver).place;
             var exclusive = 0; if (mode == VAR) { exclusive = 1; }
-            ct_loan_borrow(Buffers::get(place, 0), Buffers::get(place, 1), exclusive != 0, place);
-            self_value = pair(scalar_ref(Buffers::get(plan, 3), exclusive), place);
+            ct_loan_borrow(ct_place(place).binding, ct_place(place).path, exclusive != 0, place);
+            self_value = pair(scalar_ref(ct_method(plan).owner, exclusive), place);
         }
         if (reverse) {
-            let argument = Buffers::get(env, 0);
-            var self_type = Buffers::get(plan, 3);
-            if (Buffers::get(plan, 2) != CONSUMING_RECEIVER) {
+            let argument = Buffers::get(env, 0); let binding = ct_binding(argument);
+            var self_type = ct_method(plan).owner;
+            if (ct_method(plan).receiver_mode != CONSUMING_RECEIVER) {
                 var mutable = 0; if (mode == VAR) { mutable = 1; }
                 self_type = scalar_ref(self_type, mutable);
             }
-            check_reversed_comparison(self_type, Buffers::get(argument, 3));
+            check_reversed_comparison(self_type, binding.ty);
             if (evaluation_state.skip == 0) {
-                let rhs = Buffers::get(argument, 1);
-                Buffers::set(argument, 1, self_value); self_value = rhs;
+                ct_set_binding_value(argument, self_value); self_value = binding.value;
             }
         }
-        self_row = pair(text_bytes("self"), self_value);
-        Buffers::push(self_row, mode); Buffers::push(env, self_row);
+        self_row = new_ct_binding(text_bytes("self"), self_value, mode);
+        Buffers::push(env, self_row);
     }
-    evaluation_state.loan_callers = pair(evaluation_state.locals, evaluation_state.loan_callers);
+    ct_push_loan_caller();
     evaluation_state.loan_scope = 0; ct_loan_release(held);
-    parser_state.cursor = Buffers::get(chosen, 1); evaluation_state.locals = env;
+    parser_state.cursor = overload_signature(chosen).token; evaluation_state.locals = env;
     if (evaluation_state.skip == 0 && vx_peek() != LBRACE) { return fail("comptime requires an available Vyx function body"); }
     var result = ct_zero(result_ty);
     if (evaluation_state.skip == 0) {
@@ -460,7 +470,7 @@ fn ct_invoke(entries: i32, wanted: i32, receiver: i32, unary: bool = false, infi
     ct_loan_leave(env, 0, result);
     if (self_row != 0) {
         Buffers::pop(env);
-        if (Buffers::get(Buffers::get(chosen, 8), 2) == CONSUMING_RECEIVER) { ct_drop_value(Buffers::get(self_row, 1)); }
+        if (ct_method(overload_signature(chosen).method_plan).receiver_mode == CONSUMING_RECEIVER) { ct_drop_value(ct_binding(self_row).value); }
     }
     if (spread >= 0) { Buffers::pop(env); }
     ct_drop_locals(env, 0);
@@ -491,34 +501,42 @@ fn ct_skip_test() -> i32 {
 // A statement returns zero on fallthrough, a positive value on return, or
 // the negated handle of its target loop on break/continue. Each call starts
 // with an empty loop chain, so a jump cannot escape a function or expression.
+derive(Copy)
+struct CtLoop { label_name: i32, parent: i32, resumes: bool }
+
+fn ct_loop_address(id: i32) -> *CtLoop { return Buffers::record::<CtLoop>(id, CompilerRecordKind::CtLoop); }
+
+fn ct_loop_info(id: i32) -> CtLoop { return ptr_read(ct_loop_address(id)); }
+
 fn ct_transfer(loop: i32, again: bool) -> i32 {
     vx_take(); var name = 0;
     if (vx_accept(39) != 0 || vx_peek() == NAME) { name = vx_read_name(); }
     vx_need(SEMI);
     var frame = loop;
     while (frame != 0) {
-        let label_name = Buffers::get(frame, 0);
+        let label_name = ct_loop_info(frame).label_name;
         if (name == 0 || (label_name != 0 && Buffers::equal(label_name, name) != 0)) {
-            var step = 0; if (again) { step = 1; } Buffers::set(frame, 2, step);
+            var address = ct_loop_address(frame); let target = ptr_borrow_mut(address, &mut address);
+            target.resumes = again;
             return -frame;
         }
-        frame = Buffers::get(frame, 1);
+        frame = ct_loop_info(frame).parent;
     }
     return fail("loop control requires an enclosing loop with matching label");
 }
 fn ct_continues(result: i32, frame: i32) -> bool {
-    return result == -frame && Buffers::get(frame, 2) != 0;
+    return result == -frame && ct_loop_info(frame).resumes;
 }
 fn ct_loop(wanted: i32, outer: i32, name: i32) -> i32 {
     if (name != 0) {
         var parent = outer;
         while (parent != 0) {
-            let prior = Buffers::get(parent, 0);
+            let prior = ct_loop_info(parent).label_name;
             if (prior != 0 && Buffers::equal(prior, name) != 0) { return fail("duplicate active loop label"); }
-            parent = Buffers::get(parent, 1);
+            parent = ct_loop_info(parent).parent;
         }
     }
-    let frame = pair(name, outer); Buffers::push(frame, 0);
+    let frame = Buffers::new_record(CtLoop { label_name: name, parent: outer, resumes: false }, CompilerRecordKind::CtLoop);
     var result = 0;
     if (vx_accept(WHILE) != 0) {
         let test = parser_state.cursor;
@@ -584,7 +602,7 @@ fn ct_foreach(wanted: i32, frame: i32) -> i32 {
     let source = typed_const_expr(1, 0, true);
     let previous = evaluation_state.iteration_loans;
     if (has_loan(Buffers::get(source, 0))) {
-        evaluation_state.iteration_loans = pair(source, previous);
+        evaluation_state.iteration_loans = new_ct_loan_entry(source, previous);
     }
     let result = ct_foreach_source(pattern, source, wanted, frame);
     evaluation_state.iteration_loans = previous; return result;
@@ -633,13 +651,13 @@ fn ct_foreach_pack(pattern: i32, items: i32, wanted: i32, frame: i32) -> i32 {
     if (Buffers::len(items) == 0) { return skip_body(); }
     let env = evaluation_state.locals; let mark = Buffers::len(env); let hidden = Buffers::create(); var i = 0;
     while (i < Buffers::len(items)) {
-        let row = pair(hidden, Buffers::get(items, i)); Buffers::push(row, LET); Buffers::push(env, row); i = i + 1;
+        let row = new_ct_binding(hidden, Buffers::get(items, i), LET); Buffers::push(env, row); i = i + 1;
     }
     let start = parser_state.cursor; var outcome = 0; i = 0;
     while (i < Buffers::len(items)) {
         ct_step(); parser_state.cursor = start;
         let row = Buffers::get(env, mark + i);
-        let value = ct_take_resource(row, 0, Buffers::get(row, 1));
+        let value = ct_take_resource(row, 0, ct_binding(row).value);
         let result = ct_iteration_body(pattern, value, wanted, frame);
         if (result != 0 && !ct_continues(result, frame)) { outcome = result; break; }
         i = i + 1;
@@ -665,7 +683,7 @@ fn ct_assignment_ahead() -> bool {
 }
 fn ct_assignment() -> i32 {
     let row = find(evaluation_state.locals, ct_pack_place(vx_read_name())); if (row == 0) { return fail("unknown comptime binding"); }
-    let projected = ct_project_place(row, 1, false); let ty = Buffers::get(projected, 0); let place = Buffers::get(projected, 1);
+    let projected = ct_project_place(row, 1, false); let ty = ct_projected_place(projected).ty; let place = ct_projected_place(projected).place;
     return ct_assign_place(ty, place, vx_take());
 }
 fn ct_assign_place(ty: i32, place: i32, op: i32) -> i32 {
@@ -685,7 +703,7 @@ fn ct_assign_place(ty: i32, place: i32, op: i32) -> i32 {
     if (type_id(ty).is_record() && (op != ASSIGN || ct_initialized(previous))) {
         let entries = Buffers::create();
         if (ct_iteration_method(ty, assignment_method_name(op), entries) != 0) {
-            let receiver = pair(0, previous); Buffers::push(receiver, VAR); Buffers::push(receiver, place);
+            let receiver = new_ct_receiver(previous, VAR, place);
             ct_enter(); let result = ct_invoke(entries, VOID, receiver, false, op);
             check_type(Buffers::get(result, 0), VOID); return 0;
         }
@@ -795,7 +813,7 @@ fn ct_bind_typed_pattern(pattern: i32, ty: i32, value: i32, kind: i32, mark: i32
     }
     let env = evaluation_state.locals; var i = mark;
     while (i < Buffers::len(env)) {
-        if (Buffers::equal(pattern, Buffers::get(Buffers::get(env, i), 0)) != 0) { return fail("duplicate comptime binding"); } i = i + 1;
+        if (Buffers::equal(pattern, ct_binding(Buffers::get(env, i)).name) != 0) { return fail("duplicate comptime binding"); } i = i + 1;
     }
-    let row = pair(pattern, value); Buffers::push(row, kind); return Buffers::push(env, row);
+    let row = new_ct_binding(pattern, value, kind); return Buffers::push(env, row);
 }
