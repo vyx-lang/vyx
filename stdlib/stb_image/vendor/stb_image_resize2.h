@@ -10524,7 +10524,9 @@ static void STBIR__CODER_NAME( stbir__encode_uint8_linear_scaled )( void * outpu
     stbir__simdf_madd( e0, STBIR__CONSTF(STBIR_simd_point5), STBIR__CONSTF(STBIR_max_uint8_as_float), e0 );
     stbir__encode_simdf4_unflip( e0 );
     stbir__simdf_pack_to_8bytes( i0, e0, e0 );  // only use first 4
-    *(int*)(output-4) = stbir__simdi_to_int( i0 );
+    // Packed pixel rows do not necessarily begin at an int-aligned address.
+    int pixels = stbir__simdi_to_int( i0 );
+    STBIR_MEMCPY( output-4, &pixels, sizeof(pixels) );
     output += 4;
     encode += 4;
   }
@@ -10780,7 +10782,8 @@ static void STBIR__CODER_NAME( stbir__encode_uint8_linear )( void * outputp, ptr
     stbir__simdf_add( e0, STBIR__CONSTF(STBIR_simd_point5), e0 );
     stbir__encode_simdf4_unflip( e0 );
     stbir__simdf_pack_to_8bytes( i0, e0, e0 );  // only use first 4
-    *(int*)(output-4) = stbir__simdi_to_int( i0 );
+    int pixels = stbir__simdi_to_int( i0 );
+    STBIR_MEMCPY( output-4, &pixels, sizeof(pixels) );
     output += 4;
     encode += 4;
   }
