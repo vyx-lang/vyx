@@ -147,6 +147,90 @@ pub fn same<T>(value:T) -> T {value}
         run(args.clang, "client.o", "bridge.a", *libs, "-o", "rust.exe")
         run(str(root / "rust.exe"), expected=42)
 
+    contract_file.with_suffix(".saved").rename(contract_file)
+    verify_portable(args, root, run, write, compiler, triple)
+
+
+def verify_portable(args, root, run, write, compiler, triple):
+    write("portable_api.vyx", '''module wire;
+@[dcib_import("layouts.dcib")]
+extern "dci" {
+    public bridge.Cell<T> { pub value:T, pub fn copied(&self)->T; }
+    @[dci_open("bridge.identity")] pub fn identity<T>(value:T)->T;
+    @[dci_open("bridge.replace")] pub fn replace<T>(out:&mut T, value:T)->void;
+    @[dci_open("bridge.cell")] pub fn cell<T>(value:T)->Cell<T>;
+    @[dci_open("bridge.first")] pub fn first<T, Tail...>(value:T, rest:Tail...)->T;
+    @[dci_open("bridge.arity")] pub fn arity<Ts...>(values:Ts...)->i32;
+}
+''')
+    fields = '''module caller; use wire;
+@[repr(C)] struct Header { private tag:u8, valid:bool, payload:i32 }
+@[repr(C)] @[packed(2)] struct Packet { lead:i16, header:Header, words:[u16; 3] }
+@[repr(C)] @[align(16)] struct Wide { words:[i32; 2], tail:isize }
+fn main()->i32 {
+    let header = Header { tag: 7, valid: true, payload: 27 };
+    let packet = Packet { lead: -2, header: header, words: [3, 11, 5] };
+    let copy = identity(packet);
+    if (copy.lead != -2 || !copy.header.valid || copy.header.tag != 7 || copy.words[1] != 11) { return 1; }
+    let wide = identity(Wide { words: [5, 7], tail: 9 });
+    if (wide.words[0] + wide.tail as i32 != 14) { return 2; }
+    var state = Header { tag: 0, valid: false, payload: 0 };
+    replace(&mut state, cell(header).copied());
+    if (state.payload != 27 || !state.valid || identity(254u8) != 254u8) { return 3; }
+    PACKS
+    return state.payload + copy.words[1] as i32 + 4;
+}'''
+    pack_calls = ("if (arity() != 0 || arity(state, 3u8, copy) != 3) { return 5; }\n"
+                  "    if (first(copy, state, true).header.tag != 7) { return 6; }")
+    write("portable.vyx", fields.replace("PACKS", pack_calls))
+    write("portable.hpp", '''namespace bridge {
+template<class T> T identity(T x) { return x; }
+template<class T> void replace(T& out, T x) { out = x; }
+template<class T> struct Cell { T value; T copied() const { return value; } };
+template<class T> Cell<T> cell(T x) { return {x}; }
+template<class T, class... Tail> T first(T x, Tail...) { return x; }
+template<class... T> int arity(T...) { return sizeof...(T); }
+}''')
+    args_vyx = ["--module-source", "portable_api.vyx"]
+    run(compiler, "portable.vyx", *args_vyx, "--emit=dci-requests", "-o", "portable.requests")
+    run(compiler, "portable.vyx", *args_vyx, "--emit=obj", "-o", "portable.o")
+    requests = (root / "portable.requests").read_text(encoding="utf8").splitlines()
+    records = [line.split("\t") for line in requests if line.startswith("record\t")]
+    assert len(records) == 3 and any("array:3:u16" in row[4] for row in records), requests
+    arities = sorted(len(row.split("\t")[2].split(",")) if row.split("\t")[2] else 0
+                     for row in requests if row.startswith("bridge.arity\t"))
+    assert arities == [0, 3], requests
+    cpp = ["--lang", "cpp", "--compiler", args.clang, "--provider", "portable.hpp",
+           "--target", triple, "-o", "portable-provider.o"]
+    run(*DCI_TOOL, "close-functions", "--requests", "portable.requests", *cpp)
+    run(args.clang, "--driver-mode=g++", "portable.o", "portable-provider.o", "-o", "portable-cpp.exe")
+    run(str(root / "portable-cpp.exe"), expected=42)
+    wrong = list(records[0]); wrong[2] = str(int(wrong[2]) + 1)
+    write("bad-layout.requests", "\n".join("\t".join(wrong) if row == "\t".join(records[0]) else row for row in requests))
+    assert "static assertion failed" in run(*DCI_TOOL, "close-functions", "--requests", "bad-layout.requests", *cpp, expected=2).stderr
+    write("unstable.vyx", "module caller; use wire; struct Bad { n: i32 } fn bad(x: Bad)->Bad { return identity(x); }")
+    assert "repr(C)" in run(compiler, "unstable.vyx", *args_vyx, "--emit=obj", "-o", "bad.o", expected=1).stderr
+    if not args.rustc:
+        return
+    write("portable.vyx", fields.replace("PACKS", ""))
+    write("portable.rs", '''pub mod bridge {
+pub fn identity<T>(x: T) -> T { x }
+pub fn replace<T>(out: &mut T, x: T) { *out = x; }
+#[repr(C)] #[derive(Copy, Clone)] pub struct Cell<T> { pub value: T }
+impl<T: Copy> Cell<T> { pub fn copied(&self) -> T { self.value } }
+pub fn cell<T>(value: T) -> Cell<T> { Cell { value } }
+}''')
+    run(compiler, "portable.vyx", *args_vyx, "--emit=dci-requests", "-o", "portable-rust.requests")
+    run(compiler, "portable.vyx", *args_vyx, "--emit=obj", "-o", "portable.o")
+    target = next(s.removeprefix("host: ") for s in run(args.rustc, "-vV").stdout.splitlines() if s.startswith("host: "))
+    result = run(*DCI_TOOL, "close-functions", "--requests", "portable-rust.requests", "--lang", "rust",
+                 "--compiler", args.rustc, "--provider", "portable.rs", "--target", target, "-o", "portable-provider.a")
+    libs = shlex.split(next(line.partition("native-static-libs: ")[2] for line in result.stderr.splitlines() if "native-static-libs: " in line))
+    if "msvc" in target:
+        libs = [arg for lib in libs for arg in ("-Xlinker", lib)]
+    run(args.clang, "portable.o", "portable-provider.a", *libs, "-o", "portable-rust.exe")
+    run(str(root / "portable-rust.exe"), expected=42)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

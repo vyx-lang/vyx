@@ -6,10 +6,17 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+if __package__:
+    from .stub_backend import ConsumerRecord, render_consumer_records
+else:
+    from stub_backend import ConsumerRecord, render_consumer_records
 
 CPP_TYPES = {
+    "bool": "bool", "i8": "__INT8_TYPE__", "u8": "__UINT8_TYPE__",
+    "i16": "__INT16_TYPE__", "u16": "__UINT16_TYPE__",
     "i32": "__INT32_TYPE__", "u32": "__UINT32_TYPE__",
     "i64": "__INT64_TYPE__", "u64": "__UINT64_TYPE__",
+    "isize": "__INTPTR_TYPE__", "usize": "__UINTPTR_TYPE__", "rawptr": "void*",
     "f32": "float", "f64": "double", "void": "void",
 }
 IDENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
@@ -27,6 +34,32 @@ def scalar(name):
     return name in CPP_TYPES and name != "void"
 
 
+def storage_parts(ty):
+    """Return outer array dimensions and the underlying ABI type."""
+    dimensions = []
+    while ty.startswith("array:"):
+        _, size, ty = ty.split(":", 2)
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", size) or int(size) > 2**31 - 1:
+            raise ValueError("invalid open DCI array length")
+        dimensions.append(int(size))
+    return dimensions, ty
+
+
+def field_type(ty):
+    _, element = storage_parts(ty)
+    return scalar(element) or record_value(element)
+
+
+def storage_type(ty, layouts, *, cpp):
+    dimensions, element = storage_parts(ty)
+    result = value_type(element, layouts, cpp=cpp)
+    if cpp:
+        return result + "".join(f"[{size}]" for size in dimensions)
+    for size in reversed(dimensions):
+        result = f"[{result}; {size}]"
+    return result
+
+
 @dataclass(frozen=True)
 class Layout:
     key: str
@@ -35,10 +68,21 @@ class Layout:
     size: int
     alignment: int
     fields: tuple
+    packing: int = 0
+    minimum_alignment: int = 1
 
     @classmethod
     def parse(cls, columns):
-        _, key, path, args, size, align, fields = columns
+        if columns[0] == "record":
+            _, alias, size, align, fields, *options = columns
+            path, args = "", ""
+            if not alias.startswith("VyxRecord_"):
+                raise ValueError("invalid consumer-defined record name")
+            key = alias.removeprefix("VyxRecord_")
+            pack, minimum = (0, 1) if not options else map(int, options)
+        else:
+            _, key, path, args, size, align, fields = columns
+            pack, minimum = 0, 1
         args = tuple(args.split(",")) if args else ()
         parsed = []
         for entry in fields.split(",") if fields else ():
@@ -46,18 +90,34 @@ class Layout:
             spelling, _, offset = remainder.rpartition(":")
             parsed.append((name, spelling, offset))
         fields = tuple(parsed)
-        if (not re.fullmatch(r"[A-Za-z0-9_]+", key) or not valid_path(path)
+        if (not re.fullmatch(r"[A-Za-z0-9_]+", key) or (path and not valid_path(path))
+                or (not path and not fields) or (columns[0] == "@layout" and not path)
+                or pack < 0 or pack & (pack - 1) or minimum < 1 or minimum & (minimum - 1)
                 or not all(scalar(t) or record_value(t) for t in args) or not size.isdecimal() or not align.isdecimal()
-                or any(not IDENT.fullmatch(name) or not (scalar(ty) or record_value(ty))
+                or any(not IDENT.fullmatch(name) or not field_type(ty)
                        or not offset.isascii() or not offset.isdecimal() for name, ty, offset in fields)):
             raise ValueError("invalid open DCI record request")
-        return cls(key, path, args, int(size), int(align), fields)
+        return cls(key, path, args, int(size), int(align), fields, pack, minimum)
 
     @property
     def alias(self):
         return "VyxRecord_" + self.key
 
+    def consumer_source(self, layouts, *, cpp):
+        aliases, fields = [], []
+        for index, (name, ty, offset) in enumerate(self.fields):
+            spelled = storage_type(ty, layouts, cpp=cpp)
+            if cpp and ty.startswith("array:"):
+                alias = f"{self.alias}_field_{index}"
+                aliases.append(f"using {alias} = {spelled};\n")
+                spelled = alias
+            fields.append((name, spelled, int(offset)))
+        record = ConsumerRecord(self.alias, self.size, self.alignment, tuple(fields), self.packing, self.minimum_alignment)
+        return "".join(aliases) + render_consumer_records("cpp" if cpp else "rust", (record,), ())
+
     def cpp(self, layouts):
+        if not self.path:
+            return self.consumer_source(layouts, cpp=True)
         record = self.alias
         instance = self.path.replace(".", "::")
         if self.args:
@@ -67,7 +127,7 @@ class Layout:
                  f"static_assert(sizeof({record}) == {self.size} && alignof({record}) == {self.alignment});"]
         for name, ty, offset in self.fields:
             lines += [f"static_assert(__builtin_offsetof({record}, {name}) == {offset});",
-                      f"static_assert(__is_same(decltype({record}::{name}), {value_type(ty, layouts, cpp=True)}));"]
+                      f"static_assert(__is_same(decltype({record}::{name}), {storage_type(ty, layouts, cpp=True)}));"]
         if self.fields:
             names = ", ".join("v" + str(i) for i in range(len(self.fields)))
             lines.append(f"static void check_{record}({record}& x) {{ auto& [{names}] = x; }}")
@@ -76,6 +136,8 @@ class Layout:
         return "\n".join(lines) + "\n"
 
     def rust(self, layouts):
+        if not self.path:
+            return self.consumer_source(layouts, cpp=False)
         record = self.alias
         path = "producer::" + self.path.replace(".", "::")
         instance = path
@@ -91,7 +153,7 @@ class Layout:
                   f"    let {path} {{ {pattern} }} = *x;", "    fn copyable<T: Copy>() {}",
                   f"    copyable::<{record}>();"]
         for name, ty, _ in self.fields:
-            lines.append(f"    let _: *const {value_type(ty, layouts, cpp=False)} = &raw const x.{name};")
+            lines.append(f"    let _: *const {storage_type(ty, layouts, cpp=False)} = &raw const x.{name};")
         return "\n".join([*lines, "}"]) + "\n"
 
 
@@ -124,7 +186,8 @@ def read_requests(files):
     for path in files:
         for number, line in enumerate(Path(path).read_text(encoding="utf8").splitlines(), 1):
             columns = line.split("\t")
-            if columns[0] == "@layout" and len(columns) == 7:
+            if ((columns[0] == "@layout" and len(columns) == 7)
+                    or (columns[0] == "record" and len(columns) in {5, 7})):
                 item = Layout.parse(columns)
                 table, key = layouts, item.key
             elif len(columns) in {5, 6}:
@@ -136,7 +199,7 @@ def read_requests(files):
                 raise ValueError(f"conflicting open DCI bindings for {key}")
     graph = TopologicalSorter()
     for key, layout in sorted(layouts.items()):
-        types = (*layout.args, *(field[1] for field in layout.fields))
+        types = (*layout.args, *(storage_parts(field[1])[1] for field in layout.fields))
         dependencies = [t[4:] for t in types if record_value(t)]
         for dependency in dependencies:
             if dependency not in layouts:
@@ -155,7 +218,7 @@ def value_type(ty, layouts, *, cpp):
         if layout is None:
             raise ValueError(f"missing layout for {ty}")
         return layout.alias
-    return CPP_TYPES[ty] if cpp else ("()" if ty == "void" else ty)
+    return CPP_TYPES[ty] if cpp else {"void": "()", "rawptr": "*mut core::ffi::c_void"}.get(ty, ty)
 
 
 def param_info(params, layouts, *, cpp):
@@ -166,12 +229,13 @@ def param_info(params, layouts, *, cpp):
             mutable = ty.startswith("&mut:")
             key = ty[5:] if mutable else ty[1:]
             owner = layouts.get(key)
-            if owner is None:
+            if owner is None and not scalar(key):
                 raise ValueError(f"missing layout for borrowed record {key}")
+            base = owner.alias if owner is not None else value_type(key, layouts, cpp=cpp)
             if cpp:
-                spelling = owner.alias + ("&" if mutable else " const&")
+                spelling = base + ("&" if mutable else " const&")
             else:
-                spelling = ("&mut " if mutable else "&") + owner.alias
+                spelling = ("&mut " if mutable else "&") + base
         else:
             spelling = value_type(ty, layouts, cpp=cpp)
         spellings.append(spelling)
@@ -180,7 +244,7 @@ def param_info(params, layouts, *, cpp):
 
 
 def bridge_symbol(req):
-    if any(record_value(t) for t in (*req.params, req.result)):
+    if any(record_value(t) or t in {"bool", "i8", "u8", "i16", "u16"} for t in (*req.params, req.result)):
         return "__vyx_dci_bridge" + req.symbol
     return req.symbol
 

@@ -81,6 +81,12 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 
 `extern "system"` 用于以系统约定导入固定签名的函数。32 位 Windows x86 通过 `stdcall` 直接调用，支持整字宽标量、浮点数和裸指针。其他目标采用目标 C 调用约定。运行库用它直接调用 Windows TLS API，并通过 POSIX pthread 接口适配 Unix TLS。
 
+## DCI 开放泛型
+
+`vyxc --emit=dci-requests` 输出调用点的闭合参数、结果、原生符号和使用到的记录布局。C++ 形参包按顺序展开，零元素包也可实例化。消费方定义的 `@[repr(C)]` 结构体可以作为类型实参，可按值传递、返回并作为其他泛型记录的字段。字段可包含定宽标量、`isize`、`usize`、`rawptr`、定长数组和符合相同约束的内嵌记录。记录须可平凡析构且无借用；借用传参要求载荷的内存表示可以直接共享。
+
+`tools/dci` 的 `close-functions` 交给独立的生产端编译器物化实例。生产端复核记录的尺寸、对齐和字段偏移。原生对象参与普通链接，程序运行时直接调用编译好的入口。`tests/dci_open_functions.py` 验收 C++ 类型包、C++ 和 Rust 的布局及双向传值。
+
 ## 源码入口
 
 新增编译器源码时，按职责放入下列目录，并将相对路径加入 `compiler/sources.cmake`。`vyx_compiler_sources` 列出共同声明 `module vyxc.core;` 的源文件；`vyx_import_sources` 列出通过 `--module-source` 注册的模块文件。调用方用 `use` 导入所需模块。Vyx 模块名由源码中的 `module` 声明决定。

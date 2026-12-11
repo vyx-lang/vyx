@@ -170,6 +170,8 @@ class ConsumerRecord:
     size: int
     align: int
     fields: tuple[tuple[str, str, int], ...]
+    packing: int = 0
+    minimum_alignment: int = 1
 
 
 @dataclass(frozen=True)
@@ -322,11 +324,16 @@ def render_consumer_records(language: str, records: Sequence[ConsumerRecord],
         lines.append("#include <cstddef>")
         lines.append("")
         for record in records:
-            lines.append(f"struct {record.name} {{")
+            if record.packing:
+                lines.append(f"#pragma pack(push, {record.packing})")
+            aligned = f"alignas({record.minimum_alignment}) " if record.minimum_alignment > 1 else ""
+            lines.append(f"struct {aligned}{record.name} {{")
             for field, type_text, _offset in record.fields:
                 lines.append(f"    {_spell_type_name(type_text, primitives)} "
                              f"{_producer_ident(field, language)};")
             lines.append("};")
+            if record.packing:
+                lines.append("#pragma pack(pop)")
             lines.append("")
             lines.append(f'static_assert(sizeof({record.name}) == {record.size}, '
                          f'"DCI: consumer-derived size for {record.name}");')
@@ -347,7 +354,11 @@ def render_consumer_records(language: str, records: Sequence[ConsumerRecord],
         return "\n".join(lines) + "\n"
 
     for record in records:
-        lines.append("#[repr(C)]")
+        if record.packing and record.minimum_alignment > 1:
+            raise ValueError("Rust cannot reproduce a C record with both packing and explicit alignment")
+        option = f", packed({record.packing})" if record.packing else (
+            f", align({record.minimum_alignment})" if record.minimum_alignment > 1 else "")
+        lines.append(f"#[repr(C{option})]")
         lines.append("#[derive(Clone, Copy)]")
         lines.append("#[allow(dead_code, non_camel_case_types)]")
         lines.append(f"pub struct {record.name} {{")
