@@ -422,6 +422,8 @@ register_command(CommandPlugin(
         sub.add_argument("contract"), sub.add_argument("--header", required=True),
         sub.add_argument("--class", dest="classes", action="append", required=True),
         sub.add_argument("--override", action="append", default=[], metavar="CLASS.METHOD=CALLBACK"),
+        sub.add_argument("--virtual", dest="virtuals", action="append", default=[], metavar="CLASS.METHOD",
+                         help="generate a typed Vyx override for a measured virtual method"),
         sub.add_argument("--resource", action="append", default=[], metavar="CLASS=RELEASE"),
         sub.add_argument("--compiler", required=True), sub.add_argument("--module", required=True),
         sub.add_argument("--output-dir", required=True)),
@@ -429,7 +431,10 @@ register_command(CommandPlugin(
 ))
 
 def command_rust_trait_stub(args):
-    from rust_trait_stub import build
+    try:
+        from .rust_trait_stub import build
+    except ImportError:
+        from rust_trait_stub import build
     try:
         return build(args, load_validated_contract(Path(args.contract)))
     except (KeyError, OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:

@@ -10,11 +10,13 @@ if __package__:
     from . import dcib, dci_validate
     from .cpp_toolchains import canonical_target, target_info
     from .converter import VYX_RESERVED
+    from .stub_callbacks import CallbackMethod, callback_trait
 else:
     import dcib
     import dci_validate
     from cpp_toolchains import canonical_target, target_info
     from converter import VYX_RESERVED
+    from stub_callbacks import CallbackMethod, callback_trait
 
 # Use the producer's spelled C++ type for overload resolution, and a fixed
 # width C ABI for the bridge. Only lossless scalar conversions are admitted.
@@ -42,11 +44,20 @@ def scalar(value):
     return name, SCALARS[name], native
 
 
-def generate(doc, module, classes, overrides, resources, header, prefix):
+def generate(doc, module, classes, overrides, virtuals, resources, header, prefix):
     layouts = {row["type_name"]: row for row in doc["exports"]["layouts"]}
     symbols = doc["exports"]["symbols"]
     cpp = ['#include <cstdint>', '#include <cstdlib>', '#include <new>',
            '#include <type_traits>', '#include ' + json.dumps(header.as_posix())]
+    if virtuals:
+        cpp += ["#include <atomic>",
+                   f"""struct {prefix}_lock {{
+    std::atomic_flag& active;
+    explicit {prefix}_lock(std::atomic_flag& flag) noexcept : active(flag) {{
+        if (active.test_and_set(std::memory_order_acquire)) std::abort();
+    }}
+    ~{prefix}_lock() {{ active.clear(std::memory_order_release); }}
+}};"""]
     imports, api = [], []
     index = 0
 
@@ -98,7 +109,9 @@ def generate(doc, module, classes, overrides, resources, header, prefix):
                 if base["visibility"] == "public" and base["type_name"] not in ancestors:
                     ancestors.append(base["type_name"])
         methods = set()
-        constructors, callbacks = [], []
+        constructors, callbacks, typed_callbacks = [], [], []
+        context = f"{prefix}_{name}_context"
+        native_callbacks = []
         for owner in ancestors:
             for s in symbols:
                 if s.get("owner") != owner or s["visibility"] != "public":
@@ -129,21 +142,49 @@ def generate(doc, module, classes, overrides, resources, header, prefix):
                 api.append(f"pub fn {method}(" + ", ".join(params) + f") -> {ret} {{ " +
                            ("" if ret == "void" else "return ") + call + "; }")
                 key = f"{name}.{method}"
-                if key in overrides:
+                if key in overrides or key in virtuals:
                     if key in used or not s.get("is_virtual") or s.get("is_final") or layout["traits"].get("final"):
                         raise ValueError(f"ambiguous or non-overridable {key}")
                     used.add(key)
-                    callback = overrides[key]
-                    cpp.append(f'extern "C" {cret} {callback}(' + ", ".join(t[1] for t in types) + ") noexcept;")
-                    callbacks.append(f"{native_ret} {method}(" + ", ".join(f"{t[2]} a{i}" for i,t in enumerate(types)) +
-                                     f") {receiver}noexcept override {{ return {callback}(" +
-                                     ", ".join(a for a,_,_ in args) + "); }")
+                    signature = (f"{native_ret} {method}(" + ", ".join(f"{t[2]} a{i}" for i, t in enumerate(types)) +
+                                 f") {receiver}noexcept override")
+                    values = [a for a,_,_ in args]
+                    if key in overrides:
+                        callback = overrides[key]
+                        cpp.append(f'extern "C" {cret} {callback}(' + ", ".join(t[1] for t in types) + ") noexcept;")
+                        callbacks.append(f"{signature} {{ return {callback}({', '.join(values)}); }}")
+                    else:
+                        member = CallbackMethod(method, tuple(t[0] for t in types), ret, not receiver)
+                        typed_callbacks.append(member)
+                        callback_type = f"{context}_{member.field}"
+                        native_params = ", ".join(["void*", *(t[1] for t in types)])
+                        cpp.append(f'extern "C" {{ using {callback_type} = {cret}(*)({native_params}); }}')
+                        native_callbacks.append(f"{signature} {{ {prefix}_lock lock(active); "
+                                                f"return callbacks.{member.field}({', '.join(['callbacks.state', *values])}); }}")
         api.append("}")
         subclass = f"{prefix}_{name}"
-        if callbacks:
+        if callbacks or typed_callbacks:
             cpp.append(f"static_assert(std::has_virtual_destructor_v<{name}>);")
+        if callbacks:
             cpp.append(f"struct {subclass} final : {name} {{ using {name}::{name}; " +
                        " ".join(callbacks) + " };")
+        typed_subclass = f"{subclass}_typed"
+        typed_factories = 0
+        if typed_callbacks:
+            trait = name + "Overrides"
+            api.extend(callback_trait(trait, typed_callbacks, context))
+            release_type = f"{context}_release"
+            cpp.append(f'extern "C" {{ using {release_type} = void(*)(void*); }}')
+            callback_fields = " ".join(f"{context}_{m.field} {m.field};" for m in typed_callbacks)
+            cpp += [f"struct {context} {{ void* state; {release_type} release; {callback_fields} }};",
+                    f"""struct {typed_subclass} final : {name} {{
+    using {name}::{name};
+    {context} callbacks{{}};
+    mutable std::atomic_flag active = ATOMIC_FLAG_INIT;
+    ~{typed_subclass}() noexcept override {{ if (callbacks.release) callbacks.release(callbacks.state); }}
+    {" ".join(native_callbacks)}
+}};"""]
+            api.append(f"fn {context}_drop<T>(state: rawptr) -> void {{ delete(state as *T); }}")
         for s in constructors:
             if s["control_flow"].get("unwind") != "no_unwind" or s["abi"].get("variadic"):
                 continue
@@ -158,6 +199,33 @@ def generate(doc, module, classes, overrides, resources, header, prefix):
                              f"return static_cast<{name}*>(new {target}({actuals}));")
                 api.append(f"pub fn {factory}{name}(" + ", ".join(f"{a}: {t}" for a,t,_ in args) +
                            f") -> {name} {{ return {name} {{ handle: {sym}(" + ", ".join(a for a,_,_ in args) + "), live: true }; }")
+            if typed_callbacks:
+                typed_factories += 1
+                context_args = [("state", "rawptr", "void*"), ("release", "cfn(rawptr) -> void", release_type)]
+                context_args += [(m.field, m.callback_type, f"{context}_{m.field}") for m in typed_callbacks]
+                callbacks_init = ", ".join(arg for arg, _, _ in context_args)
+                sym = bridge(context_args + args, "rawptr",
+                             f"static_assert(noexcept({typed_subclass}({actuals}))); "
+                             f"auto* p = new (std::nothrow) {typed_subclass}({actuals}); "
+                             f"if (p) p->callbacks = {{{callbacks_init}}}; "
+                             f"return static_cast<{name}*>(p);")
+                # The concrete helper is published as a Vyx declaration so
+                # a separate client can instantiate the generic owner factory.
+                helper = f"{sym}_create"
+                parameters = ", ".join(f"{arg}: {ty}" for arg, ty, _ in context_args + args)
+                native_args = ", ".join(arg for arg, _, _ in context_args + args)
+                api.append(f"fn {helper}({parameters}) -> rawptr {{ return {sym}({native_args}); }}")
+                formal = ", ".join(["state: T", *(f"{arg}: {ty}" for arg, ty, _ in args)])
+                callbacks_value = ", ".join(["address as rawptr", f"{context}_drop::<T>",
+                                            *(m.entry(context) for m in typed_callbacks), *(a for a, _, _ in args)])
+                api.append(f"""pub fn override_{name}_with<T>({formal}) -> Option<{name}> where T: {trait} {{
+    let address = new(state);
+    let handle = {helper}({callbacks_value});
+    if (ptr_is_null(handle)) {{ delete(address); return None; }}
+    return Some({name} {{ handle: handle, live: true }});
+}}""")
+        if typed_callbacks and not typed_factories:
+            raise ValueError(f"{name} needs an accessible noexcept constructor for typed overrides")
         if release:
             # Every admitted producer and consumer is in this contract and
             # uses its release domain. No allocator is guessed from T*.
@@ -199,8 +267,9 @@ def generate(doc, module, classes, overrides, resources, header, prefix):
                 else:
                     setup.append(("" if ret == "void" else "return ") + call + ";")
                 api.append(f"pub fn {spelling}(" + ", ".join(formal) + f") -> {ret} {{ " + " ".join(setup) + " }")
-    if set(overrides) != used:
-        raise ValueError(f"unresolved overrides: {sorted(set(overrides)-used)}")
+    selected = set(overrides) | virtuals
+    if selected != used:
+        raise ValueError(f"unresolved overrides: {sorted(selected-used)}")
     return ("\n".join(cpp) + "\n", f'module {module};\nextern "C" {{\n' +
             "\n".join(imports) + "\n}\n" + "\n".join(api) + "\n")
 
@@ -234,15 +303,18 @@ def build(args):
         if not sep or key in overrides:
             raise ValueError("expected unique Class.method=callback")
         overrides[key] = identifier(callback)
+    virtuals = set(args.virtuals)
+    if len(virtuals) != len(args.virtuals) or virtuals & overrides.keys():
+        raise ValueError("expected unique, disjoint --virtual and --override methods")
     resources = {}
     for pair in args.resource:
         key, sep, release = pair.partition("=")
         if not sep or key not in args.classes or key in resources:
             raise ValueError("expected unique selected Class=release")
         resources[key] = identifier(release)
-    config = json.dumps([args.module, args.classes, sorted(overrides.items()), sorted(resources.items())]).encode()
+    config = json.dumps([args.module, args.classes, sorted(overrides.items()), sorted(virtuals), sorted(resources.items())]).encode()
     prefix = "vyxdci_" + hashlib.sha256(blob + config).hexdigest()[:24]
-    cpp, vyx = generate(doc,args.module,args.classes,overrides,resources,header,prefix)
+    cpp, vyx = generate(doc, args.module, args.classes, overrides, virtuals, resources, header, prefix)
     directory = Path(args.output_dir).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     stem = args.module

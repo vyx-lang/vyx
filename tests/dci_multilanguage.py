@@ -112,6 +112,11 @@ export fn releases() i32 { return count; }
             write("main.vyx", """module client; use cpp_api; use rust_api; use zig_api; use borrow_api; use actions;
 fn scale(context: rawptr, x: i32) -> i32 { return *(context as *i32) * x; }
 fn finish(context: rawptr, x: i32) -> i32 { return *(context as *i32) + x; }
+class Stateful : Transform {
+    total: i32;
+    override fn apply(&self, input: i32) -> i32 { return self.total * input; }
+    override fn finish(&mut self, input: i32) -> i32 { self.total += input; return self.total; }
+}
 fn take_resource(x: i32) -> i32 {
     return match acquire(x) { case Some(item) => *(item.as_raw() as *i32), case None => 0, };
 }
@@ -121,6 +126,11 @@ fn main() -> i32 {
     let base = 7;
     let cb = TransformCallbacks { context: ptr_from_ref(&base) as rawptr, on_apply: scale, on_finish: finish };
     if (dispatch(&cb, 5) != 42) { return 3; }
+    var state = Stateful { total: 7 };
+    var other = Stateful { total: 5 };
+    if (dispatch_with(&mut state, 5) != 42 || state.total != 42 ||
+        dispatch_with(&mut other, 3) != 20 || other.total != 20 ||
+        dispatch_with(&mut state, 1) != 84 || state.total != 84) { return 6; }
     var data: [u8; 3] = [0, 255, 1];
     let empty: [u8; 0] = [];
     if (byte_sum(&data) != 256 || byte_sum(&empty) != 0) { return 1; }
