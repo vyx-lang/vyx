@@ -377,7 +377,9 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 用 `vyxc file.vyx --emit=hir` 查看重载或泛型调用最终选择的符号、实参值、借用与所有权操作。用 `--emit=mir` 查看所属基本块、字段与索引投影、解引用、清理和控制流终结指令。两种输出都沿用实际编译入口的名字解析和所有权检查。
 
 每个具体函数在发射时建立自己的 MIR 基本块，验证终结指令及跳转目标后写入 MLIR 并释放块缓冲区。
-`--mir-opt=0` 保留初始控制流。正级别在 MIR 的可执行边上传播 `i32` 和 `bool` 常量，同一局部存储在各条可达路径取得相同常量时可以折叠后续读取。取过地址的存储保守处理。MIR 折叠已知条件、跳过仅含无条件跳转的中转块，随后剔除不可达块。条件求值产生的调用仍会执行。原生降低前还会运行 MLIR 优化。`--llvm-opt=0..3` 独立设置 Clang 后端优化级别。用 `driver.pipeline` 对照关闭和开启优化时的控制流和程序行为。
+`--mir-opt=0` 保留初始控制流。正级别在 MIR 的可执行边上传播 `i32` 和 `bool` 常量，同一局部存储在各条可达路径取得相同常量时可以折叠后续读取。取过地址的存储保守处理。MIR 折叠已知条件、跳过仅含无条件跳转的中转块，随后剔除不可达块。条件求值产生的调用仍会执行。原生降低前还会运行 MLIR 优化。`--llvm-opt=0..3` 独立选择 LLVM 优化级别，正级别由 `vyxc` 通过 LLVM C API 运行对应流水线。新版 Clang 合并的 ABI IR 若使用 LLVM 18 无法读取的语法，由配套的 Clang 完成优化。用 `driver.pipeline` 对照各阶段产物和程序行为。
+
+`vyxc opt input.ll --passes 'function(mem2reg,instcombine)' --emit=bc -o optimized.bc` 直接运行 LLVM SDK 流水线。输入也可为 bitcode，输出可选 `--emit=llvm`。用 `-O0` 至 `-O3` 选择预设流水线，省略时为 `-O2`。优化验证输入和结果，成功后交付产物。
 
 MLIR 18 的通用 `mem2reg` 在含大量栈槽和基本块的函数上可能耗时很长。任一函数的两者数量乘积超过一百万时，该编译单元跳过 MLIR 的通用栈槽提升，继续执行 MIR 优化、MLIR 常量传播、规范化及公共子表达式消除。可用 `python tests/combinations.py --compiler <vyxc> --seed 20261210 --cases 1 --steps 30 --mir-opt=2 --llvm-opt=0 --timeout 300` 重放大函数回归。
 

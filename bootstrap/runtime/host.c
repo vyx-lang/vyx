@@ -44,6 +44,9 @@ int rt_target_triple(void) {
     const char *target = getenv("VYX_TARGET_TRIPLE");
     return string(target && *target ? target : VYX_HOST_TRIPLE);
 }
+int rt_host_llvm_profile(int layout) {
+    return string(layout ? VYX_HOST_LLVM_LAYOUT : VYX_HOST_TRIPLE);
+}
 static char *as_string(int id) {
     int len = boot_vec_len(id); char *s = resize(NULL, (size_t)len + 1, 1);
     for (int i = 0; i < len; ++i) {
@@ -54,11 +57,10 @@ static char *as_string(int id) {
     s[len] = 0; return s;
 }
 
-static VyxMlirTransform mlir_transform(void) {
-    static VyxMlirTransform transform;
-    if (transform) return transform;
+static void *mlir_symbol(const char *default_path, const char *symbol) {
     const char *path = getenv("VYX_MLIR_LIBRARY");
-    if (!path || !*path) path = VYX_MLIR_LIBRARY;
+    if (!path || !*path) path = default_path;
+    void *entry = NULL;
 #ifdef _WIN32
     DWORD length = GetFullPathNameA(path, 0, NULL, NULL);
     if (!length) file_error(path);
@@ -66,22 +68,28 @@ static VyxMlirTransform mlir_transform(void) {
     if (!GetFullPathNameA(path, length, absolute, NULL)) file_error(path);
     HMODULE module = LoadLibraryExA(absolute, NULL,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    if (module) transform = (VyxMlirTransform)GetProcAddress(module, "vyx_mlir_transform_v2");
+    if (module) entry = (void *)GetProcAddress(module, symbol);
     DWORD error = GetLastError();
     free(absolute);
-    if (!transform) {
+    if (!entry) {
         fprintf(stderr, "vyxc: cannot load MLIR 18 SDK binding %s (Windows error %lu)\n",
                 path, (unsigned long)error);
         exit(1);
     }
 #else
     void *module = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (module) transform = (VyxMlirTransform)dlsym(module, "vyx_mlir_transform_v2");
-    if (!transform) {
+    if (module) entry = dlsym(module, symbol);
+    if (!entry) {
         fprintf(stderr, "vyxc: cannot load MLIR 18 SDK binding %s: %s\n", path, dlerror());
         exit(1);
     }
 #endif
+    return entry;
+}
+
+static VyxMlirTransform mlir_transform(void) {
+    static VyxMlirTransform transform;
+    if (!transform) transform = (VyxMlirTransform)mlir_symbol(VYX_MLIR_LIBRARY, "vyx_mlir_transform_v2");
     return transform;
 }
 
@@ -118,6 +126,22 @@ int rt_mlir_transform(int operations, int pipeline, int imports, int exports, in
     free((void *)request.exports.data);
     if (!ok) fatal("MLIR SDK rejected the generated module");
     return output;
+}
+
+int rt_llvm_optimize(int input, int output, int passes, int triple, int layout, int flags) {
+    static VyxLlvmOptimize optimize;
+    if (!optimize) optimize = (VyxLlvmOptimize)mlir_symbol(VYX_OPT_LIBRARY, "vyx_llvm_optimize_v1");
+    char *source = as_string(input), *target = as_string(output), *pipeline = as_string(passes);
+    char *target_triple = triple ? as_string(triple) : NULL;
+    char *data_layout = layout ? as_string(layout) : NULL;
+    int result = optimize(source, target, pipeline, target_triple ? target_triple : "",
+                          data_layout ? data_layout : "", flags & 1, flags & 2);
+    free(source);
+    free(target);
+    free(pipeline);
+    free(target_triple);
+    free(data_layout);
+    return result;
 }
 char *rt_host_string(int id) { return as_string(id); }
 int rt_host_text(const char *s) { return string(s); }

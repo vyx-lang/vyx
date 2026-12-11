@@ -32,6 +32,8 @@ enum { VYX_MLIR_TEXT, VYX_MLIR_LLVM_IR, VYX_MLIR_CALL_GRAPH };
 
 typedef int (*VyxMlirTransform)(const VyxMlirInput *input, const char *passes,
                                int format, VyxMlirWrite write, void *user);
+typedef int (*VyxLlvmOptimize)(const char *input, const char *output, const char *passes,
+                              const char *triple, const char *layout, int bitcode, int quiet_parse);
 
 VYX_MLIR_EXPORT int vyx_mlir_transform_v2(const VyxMlirInput *input,
                                          const char *passes, int format,

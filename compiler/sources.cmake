@@ -83,6 +83,7 @@ set(vyx_compiler_sources
     dci/open.vyx
     dci/contracts.vyx
     driver/driver.vyx
+    driver/opt.vyx
     driver/c_abi.vyx
     driver/cuda_bundle.vyx
     driver/ptx_link.vyx

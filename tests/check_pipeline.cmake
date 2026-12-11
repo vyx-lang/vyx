@@ -30,6 +30,32 @@ execute_process(COMMAND "${dir}/embedded-sdk.exe" RESULT_VARIABLE sdk_status)
 if(NOT sdk_status STREQUAL "42")
     message(FATAL_ERROR "Embedded MLIR SDK executable returned ${sdk_status}")
 endif()
+file(WRITE "${dir}/unoptimized.ll" [[define i32 @answer() {
+  %slot = alloca i32
+  store i32 40, ptr %slot
+  %value = load i32, ptr %slot
+  %result = add i32 %value, 2
+  ret i32 %result
+}
+]])
+set(embedded_opt "${CMAKE_COMMAND}" -E env "VYX_CLANG=${failed_tool}" "VYX_MLIR_OPT=${failed_tool}" "${COMPILER}" opt)
+execute_process(COMMAND ${embedded_opt} "${dir}/unoptimized.ll" --passes "function(mem2reg,instcombine)"
+    --emit=bc -o "${dir}/optimized.bc" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND ${embedded_opt} "${dir}/optimized.bc" -O0 --emit=llvm -o "${dir}/optimized.ll"
+    COMMAND_ERROR_IS_FATAL ANY)
+file(READ "${dir}/optimized.ll" optimized)
+if(NOT optimized MATCHES "ret i32 42" OR optimized MATCHES "alloca i32")
+    message(FATAL_ERROR "The LLVM SDK did not optimize and round-trip bitcode: ${optimized}")
+endif()
+execute_process(COMMAND ${embedded_opt} "${dir}/unoptimized.ll" --passes vyx-invalid-pass -o "${dir}/optimized.ll"
+    RESULT_VARIABLE opt_status ERROR_VARIABLE opt_error)
+file(READ "${dir}/optimized.ll" prior_opt)
+if(NOT opt_status STREQUAL "1" OR NOT opt_error MATCHES "vyx-invalid-pass" OR NOT prior_opt STREQUAL optimized)
+    message(FATAL_ERROR "Failed LLVM optimization damaged output: ${opt_status}, ${opt_error}")
+endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env "VYX_CLANG=${failed_tool}"
+    "${COMPILER}" "${SOURCE}/native.vyx" --llvm-opt=2 --emit=llvm -o "${dir}/in-process.ll"
+    COMMAND_ERROR_IS_FATAL ANY)
 file(WRITE "${dir}/places.vyx" [[fn bump(p:&mut i32)->i32 { *p = *p + 1; return *p; }
 fn choose(flag:bool)->i32 {
     var value = 41;
