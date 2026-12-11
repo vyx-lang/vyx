@@ -29,8 +29,9 @@ impl Item { @[discard("legacy method")] pub fn obsolete(&self) -> i32 {return 1;
                 return run("client.vyx",option,provider,expected=expected)
             assert not probe("return alias(true);").stderr
             msg = probe("return alias(42);").stderr
-            assert "client.vyx:1:" in msg and msg.count("warning:")==1 and "call new_func" in msg, msg
-            assert "blocked legacy API" in probe("return blocked();",1).stderr
+            assert "client.vyx:1:" in msg and msg.count("warning[W0501]:")==1 and "call new_func" in msg, msg
+            blocked = probe("return blocked();",1).stderr
+            assert "error[E0501]:" in blocked and "blocked legacy API" in blocked, blocked
             msg = probe("return identity(42);").stderr
             assert msg.count("generic legacy")==1, msg
             msg = probe("var x=Item{old:40,current:1}; x.old=41; return x.old+x.obsolete();").stderr
@@ -43,7 +44,7 @@ impl T for N { fn legacy(&self)->i32 {return self.n;} }
 fn call(x:&dyn T)->i32 {return x.legacy();}
 fn main()->i32 {let n=N{n:21}; return call(&n)+n.legacy();}""", encoding="utf8")
         diagnostics = run("dispatch.vyx").stderr
-        assert diagnostics.count("info:") == 2 and diagnostics.count("trait member") == 2, diagnostics
+        assert diagnostics.count("info[I0501]:") == 2 and diagnostics.count("trait member") == 2, diagnostics
         for attr, expected in (('logLevel=warn', 'logLevel'), ('logLevel=error,logLevel=warning','duplicate'),
                                ('"one",desc="two"','duplicate')):
             (root/"invalid.vyx").write_text(f"@[discard({attr})] fn old()->i32 {{return 0;}}", encoding="utf8")

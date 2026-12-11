@@ -56,15 +56,18 @@ def verify(compiler, root):
     filename = "type error.vyx"
     write(filename, "fn f() -> i32 {\r\n\tlet value: i32 = true;\r\n\treturn value;\r\n}\r\n")
     plain = run(filename)
-    assert plain.startswith(b"type error.vyx:2:19: error[VYX0301]: expected i32, found bool\n"), plain
+    assert plain.startswith(b"type error.vyx:2:19: error[E0301]: expected i32, found bool\n"), plain
     assert b"2 | \tlet value: i32 = true;\n" in plain and b"^\nhelp: " in plain, plain
     assert not ANSI.search(plain), plain
     forced = run("--color=always", filename)
-    assert b"\x1b[1;31merror[VYX0301]\x1b[0m" in forced and b"\x1b[1;32mhelp\x1b[0m" in forced, forced
+    assert b"\x1b[1;31merror[E0301]\x1b[0m" in forced and b"\x1b[1;32mhelp\x1b[0m" in forced, forced
     assert ANSI.sub(b"", forced) == plain, forced
     assert run(filename, config=dict(env, VYX_COLOR="always")) == forced
     assert run("--color=never", filename, config=dict(env, VYX_COLOR="always")) == plain
-    assert b"--color expects auto, always or never" in run("--color=rainbow", filename)
+    invalid_option = run("--color=rainbow", filename)
+    assert b"vyxc: error[E0001]: --color expects auto, always or never" in invalid_option, invalid_option
+    missing_file = run("absent.vyx")
+    assert missing_file.startswith(b"absent.vyx: error[E0003]: "), missing_file
     if os.name == "posix":
         command = [compiler, filename]
         assert ANSI.search(terminal_stderr(command, root, env))
@@ -74,24 +77,24 @@ def verify(compiler, root):
 
     write("syntax.vyx", "fn f() -> i32 {\n    return 1\n}\n")
     syntax = run("syntax.vyx")
-    assert b"syntax.vyx:3:1: error[VYX0101]: expected ;, found }" in syntax, syntax
+    assert b"syntax.vyx:3:1: error[E0101]: expected ;, found }" in syntax, syntax
     assert b"help: terminate the preceding declaration or statement with ';'" in syntax, syntax
     write("syntax.vyx", "fn f() -> i32 {\n    return 1;\n}\n")
     assert not run("syntax.vyx", status=0)
 
     write("lex.vyx", "// header\n  /* unclosed\n")
     lex = run("lex.vyx")
-    assert b"lex.vyx:2:3: error[VYX0100]: unterminated comment" in lex, lex
+    assert b"lex.vyx:2:3: error[E0100]: unterminated comment" in lex, lex
     assert b"help: close the block comment with '*/'" in lex, lex
 
     write("names.vyx", "fn f() -> i32 {\n    return missing();\n}\n")
     names = run("names.vyx")
-    assert b"names.vyx:2:12: error[VYX0203]: unknown function 'missing'" in names, names
+    assert b"names.vyx:2:12: error[E0203]: unknown function 'missing'" in names, names
     assert b"import the module that declares the function" in names, names
 
     write("assign.vyx", "fn f() -> i32 {\n    let value = 1;\n    value = 42;\n    return value;\n}\n")
     assign = run("assign.vyx")
-    assert b"assign.vyx:3:5: error[VYX0401]: assignment requires var 'value'" in assign, assign
+    assert b"assign.vyx:3:5: error[E0401]: assignment requires var 'value'" in assign, assign
     assert b"assign.vyx:2:9: note: binding declared here" in assign, assign
     assert b"help: declare this binding with `var`" in assign, assign
     write("assign.vyx", "fn f() -> i32 { var value = 1; value = 42; return value; }\n")
@@ -99,32 +102,34 @@ def verify(compiler, root):
 
     write("move.vyx", "fn f(x: String) -> String {\n    let moved = x;\n    return x;\n}\n")
     move = run("move.vyx")
-    assert b"move.vyx:3:12: error[VYX0402]: use of moved or possibly moved value 'x'" in move, move
+    assert b"move.vyx:3:12: error[E0402]: use of moved or possibly moved value 'x'" in move, move
     assert b"note: binding declared here" in move and b"help: borrow before transferring ownership" in move, move
 
     before = 'fn f() -> i32 { let text = "中文"; return '
     write("unicode.vyx", before + "false; }\n")
     unicode_error = run("unicode.vyx").decode("utf-8")
-    assert unicode_error.startswith(f"unicode.vyx:1:{len(before.encode('utf-8')) + 1}: error[VYX0301]"), unicode_error
+    assert unicode_error.startswith(f"unicode.vyx:1:{len(before.encode('utf-8')) + 1}: error[E0301]"), unicode_error
     assert "    | " + " " * (len(before) + 2) + "^" in unicode_error, unicode_error
 
     write("main part.vyx", "module split;\nfn main() -> i32 { return other(); }\n")
     write("other part.vyx", "module split;\n\nfn other() -> i32 {\n    return false;\n}\n")
     merged = run("main part.vyx", "other part.vyx")
-    assert b"other part.vyx:4:12: error[VYX0301]: expected i32, found bool" in merged, merged
+    assert b"other part.vyx:4:12: error[E0301]: expected i32, found bool" in merged, merged
     assert b"4 |     return false;" in merged, merged
 
     write("async.vyx", "use std.tasks;\nasync fn f(x: i32) -> i32 {\n    return false;\n}\n")
     tasks = Path(__file__).resolve().parents[1] / "stdlib" / "tasks" / "tasks.vyx"
     asynchronous = run("async.vyx", "--module-source", tasks)
-    assert b"async.vyx:3:12: error[VYX0301]: expected i32, found bool" in asynchronous, asynchronous
+    assert b"async.vyx:3:12: error[E0301]: expected i32, found bool" in asynchronous, asynchronous
     assert b"3 |     return false;" in asynchronous, asynchronous
 
-    write("legacy.vyx", '@[discard("use the new entry point")] fn old() -> i32 { return 0; }\n'
-          'fn f() -> i32 { return old(); }\n')
-    warning = run("--color=always", "legacy.vyx", status=0)
-    assert b"legacy.vyx:2:" in warning and b"\x1b[1;33mwarning\x1b[0m" in warning, warning
-    assert b"use the new entry point" in warning, warning
+    for level, code, color, status in (("info", "I0501", 36, 0), ("warning", "W0501", 33, 0), ("error", "E0501", 31, 1)):
+        write("legacy.vyx", f'@[discard(logLevel={level},"use the new entry point")] '
+              'fn old() -> i32 { return 0; }\nfn f() -> i32 { return old(); }\n')
+        diagnostic = run("--color=always", "legacy.vyx", status=status)
+        assert b"legacy.vyx:2:" in diagnostic, diagnostic
+        assert f"\x1b[1;{color}m{level}[{code}]\x1b[0m".encode() in diagnostic, diagnostic
+        assert b"use the new entry point" in diagnostic, diagnostic
 
 
 if __name__ == "__main__":

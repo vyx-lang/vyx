@@ -174,7 +174,7 @@ fn invalid(v: &mut Vec<{element}>) -> i32 {{
     body = "async fn invalid() -> i32 { return await 123; }"
     invalid.write_text("module invalid; use std.tasks;\n" + body, encoding="utf-8")
     error = run(invalid, "--module-source", task_source, "--emit=mlir", status=1)
-    assert f":2:{body.index(';') + 1}: error: await requires" in error, error
+    assert f":2:{body.index(';') + 1}: error[E0002]: await requires" in error, error
     manifest.write_text(config.replace('sdk = "std:std"', 'sdk = "std:std", path = "."'), encoding="utf-8")
     assert "dependency source" in run("metadata", status=1)
     manifest.write_text(config.replace("std:collections", "std:missing"), encoding="utf-8")

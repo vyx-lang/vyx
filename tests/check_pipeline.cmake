@@ -22,6 +22,9 @@ foreach(tool IN ITEMS VYX_MLIR_LIBRARY VYX_CLANG)
     if(NOT status STREQUAL "1" OR NOT diagnostic MATCHES "vyxc:" OR NOT existing STREQUAL "previous artifact")
         message(FATAL_ERROR "Pipeline error in ${tool}: ${status}, ${diagnostic}")
     endif()
+    if(tool STREQUAL "VYX_CLANG" AND NOT diagnostic MATCHES "error\\[E0004\\].*exited with status 7")
+        message(FATAL_ERROR "Expected a coded tool diagnostic: ${diagnostic}")
+    endif()
 endforeach()
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env "VYX_MLIR_OPT=${failed_tool}" "VYX_MLIR_TRANSLATE=${failed_tool}"
     "${COMPILER}" "${SOURCE}/interpolation.vyx" -O2 --emit=exe -o "${dir}/embedded-sdk.exe"

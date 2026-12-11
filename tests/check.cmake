@@ -25,14 +25,14 @@ reject([[fn f() -> i32 {
     let x = 1;
     let x = 2;
     return x;
-}]] [[invalid.vyx:3:9: error\[VYX0201\]: duplicate local 'x'.*invalid.vyx:2:9: note: previous declaration]])
-reject("fn f(x:i32,x:i32)->i32{return x;}" [[invalid.vyx:1:12: error\[VYX0201\]: duplicate parameter]])
-reject("fn f()->i32{return 1}" [[error\[VYX0101\]: expected ;]])
+}]] [[invalid.vyx:3:9: error\[E0201\]: duplicate local 'x'.*invalid.vyx:2:9: note: previous declaration]])
+reject("fn f(x:i32,x:i32)->i32{return x;}" [[invalid.vyx:1:12: error\[E0201\]: duplicate parameter]])
+reject("fn f()->i32{return 1}" [[error\[E0101\]: expected ;]])
 file(WRITE "${work}/first.vyx" "module checks;\nfn helper() -> i32 { return 1; }\n")
 file(WRITE "${work}/second.vyx" "module checks;\n\nfn helper() -> i32 { return 2; }\n")
 execute_process(COMMAND "${COMPILER}" "${work}/first.vyx" "${work}/second.vyx"
     RESULT_VARIABLE status ERROR_VARIABLE diagnostic)
-if(NOT status STREQUAL "1" OR NOT diagnostic MATCHES "second.vyx:3:[0-9]+: error\\[VYX0202\\]"
+if(NOT status STREQUAL "1" OR NOT diagnostic MATCHES "second.vyx:3:[0-9]+: error\\[E0202\\]"
    OR NOT diagnostic MATCHES "first.vyx:2:[0-9]+: note: previous declaration"
    OR NOT diagnostic MATCHES "help: give the overload distinct parameters")
     message(FATAL_ERROR "Unexpected cross-file overload diagnostic: ${diagnostic}")
