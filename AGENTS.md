@@ -181,6 +181,8 @@ C 回调类型写作 `cfn(i32) -> i32`，存储大小和对齐与目标平台指
 
 枚举用只有一个键的对象保存变体名。单元变体的值是空对象，位置载荷是数组，具名载荷是对象。例如 `{"Idle":{}}`、`{"Pair":[1,2]}` 和 `{"Move":{"x":1}}`。两种格式都用 `{"None":{}}` 和 `{"Some":值}` 区分选项，因此嵌套选项可完整往返。TOML 顶层须为表。用 `tests/stdlib_serde_derive.vyx` 和 `build.stdlib` 验证手写输入、跨格式往返、跨模块派生及错误分类。
 
+`@[serde(rename = "wire_name")]` 更改具名字段或枚举变体在两种格式中的名称。`@[serde(default)]` 在缺少字段时调用 `std.serde.Default::default()`，`@[serde(default = expression)]` 使用声明作用域内的 Vyx 表达式。`skip` 省略输出并忽略输入中的字段，反序列化时用显式默认表达式或字段类型的 `Default` 初始化。位置载荷的跳过字段不占数组位置，末尾带默认值的字段允许省略。多项配置用逗号分隔，也接受 `#[serde(...)]`。
+
 ## 原生异步任务
 
 项目在 `[dependencies]` 中声明 `scheduler = "std:tasks"`，在目标的 `deps` 中加入 `"scheduler"`，源码导入 `use std.tasks;`。`async fn f(...) -> T` 在调用时排入当前线程的就绪队列，并交付拥有型 `Task<T>`。普通入口和异步任务都可用 `await f(...)` 取得结果。无返回值的任务交付空元组。丢弃任务句柄会等待任务结束并清理结果，因此其析构也可能运行其他已就绪任务。

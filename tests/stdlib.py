@@ -51,7 +51,7 @@ serde_sdk = "std:serde"
             inputs.append(native)
         config += f'\n[targets.{target}]\nsources = {json.dumps(inputs)}\ndeps = {json.dumps(deps)}\n'
     shutil.copyfile(tests / "stdlib_serde_model.vyx", root / "stdlib_serde_model.vyx")
-    config += '\n[targets.serde_model]\nkind = "static"\nsources = ["stdlib_serde_model.vyx"]\ndeps = ["serde_sdk"]\n'
+    config += '\n[targets.serde_model]\nkind = "static"\nsources = ["stdlib_serde_model.vyx"]\ndeps = ["serde_sdk", "collections"]\n'
     config += '\n[targets.pointer_affinity]\nsources = ["pointer_affinity.vyx"]\ndeps = ["core", "parallel"]\n'
     manifest = root / "Vyx.toml"
     manifest.write_text(config, encoding="utf-8")
@@ -96,6 +96,17 @@ serde_sdk = "std:serde"
                               f"#[derive({protocol})]\n{definition}\n", encoding="utf-8")
         error = run(serde_case, "--interface-root", serde_interfaces, "--emit=mir", status=1)
         assert "serde_diagnostic.vyx:3:" in error and f"must implement {protocol}" in error, error
+    for definition, diagnostic in (
+        ('struct Bad { @[serde(rename="b")] a: i32, b: i32 }', "duplicate serde wire name"),
+        ('enum Bad { @[serde(rename="B")] A, B }', "duplicate serde wire name"),
+        ('enum Bad { @[serde(default)] A }', "serde variants only accept rename"),
+        ('struct Bad { @[serde(skip)] a: Opaque }', "serde field must implement Default"),
+        ('struct Bad { @[serde(rename="a", rename="b")] a: i32 }', "duplicate serde rename"),
+    ):
+        serde_case.write_text("module invalid; use std.serde;\nstruct Opaque { n: i32 }\n"
+                              f"#[derive(Serialize, Deserialize)] {definition}\n", encoding="utf-8")
+        error = run(serde_case, "--interface-root", serde_interfaces, "--emit=mir", status=1)
+        assert diagnostic in error, error
     serde_case.write_text("module shadow; use std.serde;\n"
                           "struct Result { local: i32 }\n"
                           "#[derive(Serialize, Deserialize)] struct Model { value: i32 }\n"
