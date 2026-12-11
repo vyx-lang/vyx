@@ -1846,6 +1846,14 @@ class TypeSystem:
                 binding = getattr(self, "view_bindings", {}).get(value.spelling)
                 if binding:
                     result["binding_name"] = binding
+            elif value.kind == "pointer":
+                if target.kind == "opaque" and target.name == "c_void":
+                    result["pointee"] = {"name": "void", "kind": "primitive", "reference": "value"}
+                    result.update(name="void", kind="primitive")
+                else:
+                    pointee = self.type_json(target)
+                    result["pointee"] = pointee
+                    result["name"] = pointee["name"]
         elif value.kind == "array" and value.element is not None:
             result["length"] = value.length
             result["element"] = self.type_json(value.element)
@@ -4084,6 +4092,10 @@ def build_contract(root: Path, crate: ParsedCrate, crate_name: str, rustc: str,
                 "visibility": "public" if field_decl.public else "private",
                 "is_readonly": False,
             })
+        if not record.representation:
+            # Default Rust layout may reorder fields. The contract describes
+            # storage order, while the names retain the source field identities.
+            emitted_fields.sort(key=lambda field: field["offset"])
         contract_key = path if path in lifecycle_contracts else record.instance_of
         declared_contract = lifecycle_contracts.get(contract_key) if contract_key else None
         if declared_contract is not None:

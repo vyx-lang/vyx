@@ -612,6 +612,8 @@ CSV 通过 `csv_decode(text, delimiter)` 与 `csv_encode(&table, delimiter)` 读
 
 Rust 的 trait 调用可用 `python tools/dci/dci.py rust-trait-stub api.dcib --producer lib.rs --function dispatch --module callbacks --output-dir bridge` 生成 Vyx 模块和静态桥接库。对于一个接收 `&dyn Trait` 或 `&mut dyn Trait` 的生产者函数，模块生成带 `context` 和逐方法 `cfn` 字段的回调记录。rustc 为转发到这些回调的具体类型生成真正的 trait 实现，借用在本次生产者调用内有效。方法参数和返回可用 32/64 位整数与浮点数，方法也可返回 `void`。
 
+通过 Converter 导入的 Rust 记录可在 Vyx 中定义固有 `impl` 和 trait `impl`。默认 Rust 布局按 rustc 实测的字段偏移声明。布局及析构由 DCI 契约固定。用 `language.dci_rust_impl` 验证 Rust 和 Vyx 分离编译、字段访问、扩展方法及动态派发。
+
 Rust 生产者可用 `python tools/dci/dci.py adapter --language rust lib.rs --emit-views --native-lib-out producer.a -o api.dcib` 导出切片桥接库。Adapter 量测原生视图的布局，并在 `native_entry` 中记录静态库导出的 C ABI 签名及参数的借用或复制关系。Converter 生成接收 `&[u8; N]` 或 `&mut [u8; N]` 的 Vyx 函数，长度从实参推导。Vyxc 核对桥接签名、参数映射和借用方式。用 `rustc --print=native-static-libs --crate-type=staticlib` 查询最终链接所需的宿主库。底层 `ptr_from_ref(ref)` 得到指向有尺寸对象的裸指针，调用者负责裸指针的有效期和别名规则。
 
 `export "dci" { ... }` 发布块内已闭合的自由函数。函数可以在块内定义，也可在块内声明签名并引用同模块中的定义。`@[dci_export("native_sum")]` 指定契约名称和对应的原生入口。省略属性时，契约使用函数名，链接使用 Vyx 的 Itanium 符号。`vyxc provider.vyx --emit=dcib -o api.dcib` 原生生成 DCIB v1，目标信息由负责对象发射的 Clang 提供。对同一源码使用 `--emit=obj` 得到配套对象。导出检查具体调用和析构路径，外部调用、递归或间接派发会使当前无展开证明失败。
@@ -629,6 +631,8 @@ Adapter、独立校验器和 Converter 通过 `python tools/dci/dci.py` 运行�
 `python tools/dci/dci.py class-stub api.dcib --header api.hpp --class Counter --compiler clang++ --module native.model --output-dir build/bridge` 生成拥有型 Vyx 记录、构造入口和生产端桥接对象。最终链接使用配套的 C++ 工具链、桥接对象和生产端实现。虚方法调用及基类接收者调整由生产端 C++ ABI 执行。`--override Counter.read=my_read` 绑定签名匹配的原生回调符号。对于标明所有权移交的指针，`--resource Chunk=recycle` 指定契约中的消费函数。返回空指针得到 `MaybeChunk::None`，返回对象可移动、可传回原生消费者，仍然拥有它的作用域负责释放。验收见 `tests/dci_classes.py`。
 
 同一入口根据 C++ 契约生成 Vyx 运算符方法。例如一元 `operator+` 映射为 `pos`，二元 `operator+` 映射为 `add`，`operator+=` 映射为 `add_assign`。非成员运算符绑定到第一个操作数的拥有型记录。按值返回的对象由其 Vyx 包装记录析构。借出标量引用的运算符需在生产端契约标明 `"return":"borrow","borrow_from":"receiver"`，生成的引用受接收者的借用期约束。用 `tests/dci_operators.py` 验证分离编译、原生重载选择、借用及释放。
+
+只有可变下标或解引用重载时，生成读、写方法并要求独占接收者。C++ 特有运算用 `post_increment`、`logical_and`、`compare_three_way` 等显式方法。标准三路比较保留 `CppOrdering::Unordered`，同时补齐缺少的关系运算。
 
 跨 Vyx 帧传播原生 C++ 异常时，Windows x86-64 选用 `--dci-unwind dci.eh.msvc-cxx.v1`，Linux x86-64 选用 `--dci-unwind dci.eh.itanium-cxx.v1`。参与模块在生成对象、契约与接口时使用相同的选项。Vyx 在展开边上清理已构造的局部值和临时值，再继续传播原异常。通过 `tests/dci_unwind.py` 验证原生捕获、逆序析构、间接调用与接口参与检查。
 

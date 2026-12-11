@@ -31,9 +31,9 @@ from typing import Any, Iterator, Sequence
 try:
     from . import dcib
     from . import cpp_toolchains
-    from .cpp_operators import FREE_DECLARATION, operator_name
+    from .cpp_operators import FREE_DECLARATION, ORDERING_TYPES, operator_name
 except ImportError:
-    from cpp_operators import FREE_DECLARATION, operator_name
+    from cpp_operators import FREE_DECLARATION, ORDERING_TYPES, operator_name
 
     _DCIB_SPEC = importlib.util.spec_from_file_location(
         "vyx_dci_dcib", Path(__file__).with_name("dcib.py")
@@ -1510,7 +1510,8 @@ def discover_free_function_names(headers: list[str]) -> list[str]:
             # Clang checks which candidates are free functions in the project headers.
             operator = FREE_DECLARATION.search(line)
             if operator and (not class_scopes or re.search(r"\bfriend\b", line[:operator.start()])):
-                name = "operator" + operator[1]
+                token = operator[1]
+                name = "operator" + (" " if token[0].isalpha() else "") + token
                 prefix = "::".join(ns for ns, _ in namespaces)
                 candidate = f"{prefix}::{name}" if prefix else name
                 if candidate not in seen:
@@ -2559,7 +2560,7 @@ def ast_symbols(
                     if child.get("kind") == "AccessSpecDecl":
                         access = child.get("access") or access
                         continue
-                    if child.get("kind") in ("CXXConstructorDecl", "CXXDestructorDecl", "CXXMethodDecl"):
+                    if child.get("kind") in ("CXXConstructorDecl", "CXXDestructorDecl", "CXXMethodDecl", "CXXConversionDecl"):
                         sym = symbol_from_method(owner, child, access)
                         if sym is None:
                             continue
@@ -6860,7 +6861,15 @@ def main(argv: list[str]) -> int:
             extra,
             Path(td),
         )
-        measured_record_names = unique_names(record_names + measured_instance_names)
+        ordering_types = []
+        if any(re.search(r"\boperator\s*<=>\s*\(", line)
+               for header in project_headers for line in iter_discovery_code_lines(Path(header))):
+            ordering_types = filter_sizeofable_record_names(
+                extractor.executable, args.std, target, include_text, list(ORDERING_TYPES), extra, Path(td)
+            )
+        # Ordering categories are needed for return lowering, separate from the
+        # selected public C++ classes and their exported methods.
+        measured_record_names = unique_names(record_names + measured_instance_names + ordering_types)
         text = include_text
         for idx, name in enumerate(measured_record_names):
             # The alias and its specialization must be visible in the SAME

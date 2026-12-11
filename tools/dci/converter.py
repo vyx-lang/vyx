@@ -13,9 +13,9 @@ from pathlib import Path
 import re
 
 if __package__:
-    from .cpp_operators import operator_name
+    from .cpp_operators import ORDERING_TYPES, operator_name
 else:
-    from cpp_operators import operator_name
+    from cpp_operators import ORDERING_TYPES, operator_name
 
 class ConversionError(ValueError):
     pass
@@ -55,13 +55,14 @@ def record_alignment(layout, layouts, width, active=()):
     """Find Vyx layout attributes that spell the measured field placement."""
     name = layout["type_name"]
     fields = layout.get("fields")
-    if (name in active or not IDENT.fullmatch(name) or not layout.get("is_pod")
+    if (name in active or name in VYX_RESERVED or not IDENT.fullmatch(name) or not layout.get("is_pod")
             or not layout.get("is_trivially_destructible") or layout.get("has_vtable")
             or layout.get("bases") or not fields):
         raise ConversionError("unsupported by-value record representation")
     dimensions = []
     for field in fields:
-        if (not IDENT.fullmatch(field["name"]) or field.get("visibility", "public") != "public"
+        if (not IDENT.fullmatch(field["name"]) or field["name"] in VYX_RESERVED
+                or field.get("visibility", "public") != "public"
                 or field.get("bitfield") or field.get("is_readonly") or field["type"].get("pointee_const")):
             raise ConversionError("unsupported by-value record field")
         dimensions.append(field_dimensions(field["type"], layouts, width, (*active, name)))
@@ -138,7 +139,7 @@ def available_type(ty, owners):
     if inner.get("kind") == "function":
         signature = inner["signature"]
         return all(available_type(p, owners) for p in signature["params"]) and available_type(signature["return"], owners)
-    if inner.get("kind") == "class" and inner.get("name") not in owners:
+    if inner.get("kind") in {"class", "record"} and inner.get("name") not in owners:
         return False
     return bool(re.fullmatch(r"[A-Za-z_][\w.*&, <>():-]*", shape.lstrip("*& "))) and "..." not in shape
 
@@ -336,10 +337,22 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
     contract = path_literal(contract)
     headers = [path_literal(header) for header in headers]
     exports = consumer_exports(document)
+    exports["layouts"] = [layout for layout in exports["layouts"]
+                          if layout.get("producer_path", "").replace(".", "::") not in ORDERING_TYPES]
     layouts = {s["type_name"]: s for s in exports["layouts"]
                if re.fullmatch(r"[A-Za-z_]\w*", s["type_name"])}
-    rejected = [{"selector": s["type_name"], "reason": "consumer import generator requires a global C++ class name"}
+    rejected = [{"selector": s["type_name"], "reason": "native type has no representable Vyx name"}
                 for s in exports["layouts"] if s["type_name"] not in layouts]
+    width = document["target"]["pointer_width"]
+    rust_records = {}
+    for name, layout in list(layouts.items()):
+        if "rust" not in layout:
+            continue
+        try:
+            rust_records[name] = record_alignment(layout, layouts, width)
+        except (ValueError, KeyError) as error:
+            rejected.append({"selector": layout.get("producer_path", name), "reason": str(error)})
+            del layouts[name]
     # A class must not advertise an inheritance edge to an omitted declaration.
     # Close this before admitting signatures containing those class identities.
     while True:
@@ -359,6 +372,9 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
             rejected.append({"selector": s["name"], "reason": "method owner has no representable consumer declaration"})
             continue
         if s["visibility"] != "public" and not (s["visibility"] == "protected" and s.get("is_virtual")):
+            continue
+        if owner in rust_records:
+            rejected.append({"selector": s["name"], "reason": "native Rust member requires a producer binding"})
             continue
         name = s.get("member_name") or s["name"]
         if document.get("source", {}).get("language") == "cpp" and operator_name(name):
@@ -391,12 +407,13 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
     for name, layout in layouts.items():
         if by_owner[name] or name in VYX_RESERVED:
             continue
-        try:
-            pack, alignment = record_alignment(layout, layouts, document["target"]["pointer_width"])
-        except (ValueError, KeyError):
-            continue
-        if any(field["name"] in VYX_RESERVED for field in layout["fields"]):
-            continue
+        options = rust_records.get(name)
+        if options is None:
+            try:
+                options = record_alignment(layout, layouts, width)
+            except (ValueError, KeyError):
+                continue
+        pack, alignment = options
         fields = ", ".join("pub " + f["name"] + ": " + type_shape(f["type"]) for f in layout["fields"])
         if "producer_path" in layout:
             out.append(f"    @[dci_open({json.dumps(layout['producer_path'])})]")

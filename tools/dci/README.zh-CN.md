@@ -154,7 +154,8 @@ vyx-dci class-stub contracts/Api.dcib --header include/Api.hpp --class math::Num
 按值返回的 C++ 对象交给 Vyx 包装记录析构。赋值运算修改原生左值，Vyx
 的方法返回 `void`。若原生赋值返回引用，仍需在契约中声明其返回所有权。
 借出标量引用的 `operator[]` 和 `operator*` 可用下面的契约标注把寿命绑定到
-接收者。对可变引用，生成的 Vyx 方法要求独占借用。
+接收者。只有可变重载时，读、写都会调用该重载并要求独占借用。
+C++23 静态下标和静态调用也使用 `a[i]` 和 `a(...)`。
 
 ```cpp
 /* dci-ownership
@@ -162,8 +163,22 @@ vyx-dci class-stub contracts/Api.dcib --header include/Api.hpp --class math::Num
 dci-ownership-end */
 ```
 
-普通 `convert` 会提示运算符使用 `class-stub`。Vyx 的逻辑运算仍按短路规则求值。
-生成器会报告当前 Vyx 语法无法映射的 C++ 运算符，例如自增、自减和三路比较。
+普通 `convert` 会提示运算符使用 `class-stub`。C++ 特有写法通过显式方法调用。
+
+| C++ 操作 | Vyx 方法 |
+| --- | --- |
+| 前置及后置 `++`、`--` | `pre_increment()`、`post_increment()`、`pre_decrement()`、`post_decrement()` |
+| `&&`、`\|\|`、逗号 | `logical_and(other)`、`logical_or(other)`、`comma(other)` |
+| `<=>` | `compare_three_way(other)`，并为缺少原生重载的关系运算生成方法 |
+| 显式类型转换 | `to_bool()`、`to_i32()` 等 |
+| `operator&`、`operator->`、`operator->*` | `address_of()`、`arrow()`、`member_pointer(other)` |
+| C++23 多参数下标、`operator co_await` | `index_at(...)`、`index_at_mut(...)`、`await_operand()` |
+
+按值的后置更新返回原值。前置更新返回原生类引用时，生成的方法执行更新并返回
+`void`。标准 C++ 三路比较返回 `CppOrdering`，保留 `Unordered`。
+`logical_and` 和 `logical_or` 调用 C++ 重载，调用前会求值两个操作数。
+Vyx 的 `&&` 和 `\|\|` 仍按短路规则求值。裸指针沿用 Vyx 的调用者寿命规则，
+成员指针形参需要生产端提供可以验证的载体。
 
 标量/null 默认参数是原始签名上的声明事实。Converter 生成可支持的 Vyx 默认参数，
 Consumer 在调用处补齐参数，仍直接调用原生符号。内置常量表达式和枚举常量交由
@@ -312,6 +327,12 @@ Adapter 复放 Cargo 实际选择的依赖图、build-script 环境和原生产�
 Adapter 使用选定的 rustc 探测布局和 ABI lowering。已有路径包括 C/system 边界，
 以及实测的 Rust 原生表示、引用、胖指针与 trait 派发。这些事实属于该生产端环境，
 不代表跨 rustc 版本稳定的 ABI。生产端环境改变后，应重新生成契约与匹配产物。
+
+`convert` 将字段公开且可平凡析构的可表示 Rust struct 生成 Vyx 的 DCI 记录。
+默认 Rust 布局按 rustc 实测的字段偏移声明，`#[repr(C)]` 布局沿用其字段顺序。
+导入记录后可在另一个 Vyx 模块写 `impl Reading { ... }`，或写
+`impl Rank for Reading { ... }` 实现 Vyx trait。扩展可通过 `.vyi` 分离编译，
+实例布局及析构仍由导入契约定义。
 
 未闭合泛型定义不能作为具体 ABI 实体导出。带数据的枚举、缺少生命周期证据的 `Drop` 类型，
 以及 Adapter 无法验证的签名仍可能被拒绝。开放泛型请求走下面的构建期路径。

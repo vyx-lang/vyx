@@ -174,7 +174,9 @@ An object returned by value is owned and destroyed by its Vyx wrapper.
 Assignment methods update the native left operand and return `void`. Describe
 the source ownership in the contract when the C++ assignment returns a reference.
 A borrowed scalar result such as `operator[]` or `operator*` can carry the
-following producer guarantee. A mutable result requires an exclusive receiver.
+following producer guarantee. If the mutable overload is the only one, both
+reads and writes use it with an exclusive receiver.
+C++23 static subscripts and calls also use `a[i]` and `a(...)`.
 
 ```cpp
 /* dci-ownership
@@ -182,10 +184,18 @@ following producer guarantee. A mutable result requires an exclusive receiver.
 dci-ownership-end */
 ```
 
-Plain `convert` reports operators as candidates for `class-stub`. The Stub
-reports C++ operators without corresponding Vyx methods, such as increment,
-decrement and three-way comparison. Vyx logical operators retain short-circuit
-evaluation.
+Plain `convert` directs operator bindings to `class-stub`. C++-specific
+forms use explicit methods. For example, `pre_increment()` and
+`post_increment()` invoke the two increment overloads. `logical_and`,
+`logical_or`, `comma`, `address_of`, `arrow`, `member_pointer`, and
+`await_operand` invoke their native operators. Conversion methods use names
+such as `to_bool()`, and C++23 subscripts with multiple arguments use
+`index_at` or `index_at_mut`. Calls to `logical_and` and `logical_or`
+evaluate both operands. Vyx logical operators retain short-circuit evaluation.
+
+`compare_three_way` preserves standard C++ comparison categories as
+`CppOrdering`, including `Unordered`. Relational operators use synthesized
+methods when the corresponding native overload is absent.
 
 Scalar/null default arguments are declaration facts on the original signature.
 The Converter emits supported defaults in Vyx; the Consumer supplies them at
@@ -370,6 +380,13 @@ representations, references, fat pointers, and trait dispatch. These facts
 belong to that producer environment; they do not establish a stable ABI across
 rustc versions. Regenerate the contract and matching artifacts when the producer
 environment changes.
+
+The Converter generates DCI records for representable Rust structs with public
+fields and trivial destruction. It follows measured field offsets for default
+Rust layout. A Vyx module can add inherent methods with `impl Reading { ... }`
+or implement a Vyx trait with `impl Rank for Reading { ... }`. These extensions
+work across `.vyi` interfaces. The imported contract governs layout and
+destruction.
 
 Unclosed generic definitions are not concrete ABI exports. Data-carrying enums,
 missing lifecycle evidence for `Drop`, and signatures the Adapter cannot verify
