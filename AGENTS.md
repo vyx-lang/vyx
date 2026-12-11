@@ -102,8 +102,8 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | `compiler/ir/`、`compiler/codegen/lower.vyx` | MIR 函数和模块、基本块验证与优化、向 MLIR 代码生成传递已验证的函数体 |
 | `compiler/codegen/mlir_sdk.vyx`、`runtime/mlir/` | 目标操作描述、通过 MLIR C API 构造与优化、LLVM IR 翻译 |
 | `compiler/dci/`、`runtime/mlir/unwind.vyx` | DCIB 编解码、签名核对、布局及调用约定验证和原生异常清理 |
-| `compiler/support/vec.vyx` | 编译器私有的 i32 向量、稳定句柄表、扩容和只读视图检查 |
-| `runtime/memory.mlir` | 自举用原始存储、指针读写和字节数计算 |
+| `compiler/support/buffers.vyx`、`stdlib/collections/vec.vyx` | 编译器缓冲区的稳定句柄和具名元数据表，连续存储及扩容由标准库 `Vec<T>` 提供 |
+| `runtime/memory.mlir` | 文本存储访问和标量位转换 |
 | `compiler/declarations/records.vyx`、`compiler/declarations/methods.vyx`、`compiler/traits/traits.vyx`、`compiler/generics/bounds.vyx` | 命名记录、方法解析、协议实现与泛型约束检查 |
 | `compiler/declarations/statics.vyx`、`compiler/declarations/local_statics.vyx`、`compiler/declarations/wasm_statics.vyx`、`runtime/statics.vyx` | 静态存储、初始化与析构，以及函数局部静态量的并发初始化 |
 | `compiler/types/atomics.vyx` | 类型化裸指针的原子读写、交换、比较交换和取旧值加法 |
@@ -130,7 +130,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | `bootstrap/seed.mlir` | Vyx 编译器生成的整机 MLIR 快照，用于可选快速构建 |
 | `tests/native.vyx`、`tests/check.cmake` | 原生执行、C ABI 实参顺序及错误诊断回归 |
 
-自举 Vec 通过 C ABI 直接调用 libc 的 `realloc`、`memmove` 和 `memcmp`。句柄和缓冲区由一次编译进程持有，随进程退出释放。`boot_vec_*` 属于编译器私有接口。使用字符串的普通程序可以直接链接宿主 libc。
+编译器和宿主共用 `Buffers`。它用 `Vec<i32>` 存储连续的字和字节值，保留稳定的 `i32` 句柄、只读标记以及 MLIR SDK 回调所需的连续地址。表或缓冲区扩容后可继续用同一编号访问。原始地址只在对应缓冲区下一次修改前有效。`CompilerTable<T>` 用 `Vec<T>` 保存有名字的记录字段，供数组类型、记录实例、泛型实例和 MIR 函数查询。自举构建将标准库集合和缓冲区模块编译进宿主库，项目模式用 `std:collections` 依赖解析同一份源码。
 
 ## 编译诊断
 
@@ -224,7 +224,7 @@ fn run_pair(first: fn<'static>() -> void, second: fn<'static>() -> void) -> Resu
 
 `print(text)` 接受 UTF-8 字面量、字符串视图和 `String`，按长度写入标准输出，保留内嵌零字节。需要换行时在文本中写 `\n`。原生测试位于 `tests/console.py` 和 `tests/check_process_args.cmake`。
 
-`runtime/console.vyx` 实现输出，`runtime/streams.vyx` 通过目标 C ABI 获取标准流，`runtime/panic.vyx` 提供诊断和闭包内存管理。当前两代编译器共用由母本编译的 Vyx 运行库。发布版编译器由 Stage 2 生成。`runtime/host/` 直接绑定系统文件、进程、文件锁和动态加载接口，用 `compiler/support/vec.vyx` 分块读写字节。宿主头文件提供结构偏移与标志值，供构建期生成 Vyx 常量。
+`runtime/console.vyx` 实现输出，`runtime/streams.vyx` 通过目标 C ABI 获取标准流，`runtime/panic.vyx` 提供诊断和闭包内存管理。当前两代编译器共用由母本编译的 Vyx 运行库。发布版编译器由 Stage 2 生成。`runtime/host/` 直接绑定系统文件、进程、文件锁和动态加载接口，用 `Buffers` 分块读写字节。宿主头文件提供结构偏移与标志值，供构建期生成 Vyx 常量。
 
 ## 可选值与类型化错误
 
@@ -550,7 +550,7 @@ deps = ["collections", "reflect"]
 
 Vyx 源文件用 `use std.collections;` 和 `use std.reflect;` 导入模块。SDK 包随编译器分发；`VYX_STDLIB` 可指定包含两个包目录的安装位置。锁文件记录 SDK 身份、目标和版本，移动 SDK 后仍可用 `--locked` 构建。
 
-`Vec<T>` 使用连续存储。通过 `push`、`pop`、`remove` 转移元素，`try_reserve` 报告扩容失败，`at` 和 `at_mut` 返回受容器生命周期约束的引用，越界终止。对 `Copy` 元素，`get` 返回 `Option<T>`。`Dict<K,V>` 要求 `K: Eq + Hashable`；相等键必须产生相同的哈希。插入等价键保留原键并返回旧值，`get`、`get_mut` 返回可选借用，`remove` 移出值。两种容器均支持消费式 `for in`，提前退出会析构剩余元素。
+`Vec<T>` 使用连续存储。普通空向量在首次写入时分配，扩容时优先使用同一分配器的 `realloc`，并保持高对齐元素的对齐。通过 `push`、`pop`、`remove` 转移元素，`try_reserve` 报告扩容失败，原内容和容量仍可用。`truncate` 与 `clear` 释放移出的元素并保留容量，`reset` 归还普通元素的存储。`at` 和 `at_mut` 返回受容器生命周期约束的引用，越界终止。`as_ptr` 和 `as_mut_ptr` 供原生接口使用，调用者负责遵守指针有效期及读写权限。对 `Copy` 元素，`get` 返回 `Option<T>`，`resize`、`extend_from`、`extend_range` 和 `extend_from_within` 支持批量更新。`Dict<K,V>` 要求 `K: Eq + Hashable`，相等键必须产生相同的哈希。插入等价键保留原键并返回旧值，`get`、`get_mut` 返回可选借用，`remove` 移出值。两种容器均支持消费式 `for in`，提前退出会析构剩余元素。
 
 `fields::<T>()` 和 `methods::<T>()` 枚举已登记且对世界可见的成员；可用运行时字符串调用 `find`，用 `borrowField::<T,V>(&object, name)` 按类型取得字段共享引用，或用方法 ID 和 `getType(object).bind(id, &object)` 创建具有明确签名的函数值。元数据由编译器在编译期生成，名称查询和遍历位于 Vyx 标准库。反射 ID 用于当前构建与具体类型。用 `build.stdlib` 验收 SDK 重定位、锁文件、分离编译和容器与反射的联合使用。
 

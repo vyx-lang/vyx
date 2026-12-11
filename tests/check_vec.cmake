@@ -2,7 +2,8 @@ set(work "${CMAKE_CURRENT_BINARY_DIR}/test-output/vec")
 file(MAKE_DIRECTORY "${work}")
 
 set(program "${work}/test${EXE}")
-execute_process(COMMAND "${COMPILER}" "${ROOT}/tests/vec.vyx" --module-source "${ROOT}/compiler/support/vec.vyx" --emit=exe -o "${program}"
+execute_process(COMMAND "${COMPILER}" "${ROOT}/tests/vec.vyx" --interface "${BUFFERS}" --interface "${COLLECTIONS}"
+    --link-obj "${RUNTIME}" --emit=exe -o "${program}"
                 COMMAND_ERROR_IS_FATAL ANY)
 function(check expected message)
     execute_process(COMMAND "${program}" ${ARGN} RESULT_VARIABLE status
@@ -14,6 +15,7 @@ function(check expected message)
 endfunction()
 check(42 "")
 check(1 "buffer index out of range" x)
-check(1 "invalid bootstrap vector" x x)
+check(1 "invalid buffer handle" x x)
 check(1 "invalid buffer length" x x x)
 check(1 "cannot modify literal bytes" x x x x)
+check(1 "invalid buffer range" x x x x x)

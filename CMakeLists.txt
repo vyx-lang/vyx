@@ -123,17 +123,36 @@ add_custom_command(OUTPUT "${bin}/host-layout.vyx" BYPRODUCTS "${bin}/host-layou
     COMMAND "${CMAKE_COMMAND}" "-DINPUT=${bin}/host-layout.ll" "-DOUTPUT=${bin}/host-layout.vyx" "-DMODULE=vyxc.host"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateNativeLayout.cmake"
     DEPENDS runtime/host/layout.c cmake/GenerateNativeLayout.cmake "${VYX_CLANG}" VERBATIM)
-add_custom_command(OUTPUT "${bin}/host-buffers.vyi"
-    COMMAND ${seed_command} "${CMAKE_CURRENT_SOURCE_DIR}/compiler/support/vec.vyx" --emit=vyi -o "${bin}/host-buffers.vyi"
-    DEPENDS ${seed_inputs} compiler/support/vec.vyx VERBATIM)
+set(collection_sources stdlib/collections/vec.vyx stdlib/collections/access.vyx stdlib/collections/dict.vyx)
+list(TRANSFORM collection_sources PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+set(collection_interface "${bin}/host-collections.vyi")
+set(buffer_source "${CMAKE_CURRENT_SOURCE_DIR}/compiler/${vyx_buffer_source}")
+set(buffer_interface "${bin}/host-buffers.vyi")
+set(buffer_interfaces --interface "${collection_interface}" --interface "${buffer_interface}")
+add_custom_command(OUTPUT "${collection_interface}"
+    COMMAND ${seed_command} ${collection_sources} --emit=vyi -o "${collection_interface}"
+    DEPENDS ${seed_inputs} ${collection_sources} VERBATIM)
+add_custom_command(OUTPUT "${bin}/host-collections${obj}" BYPRODUCTS "${bin}/host-collections.ll"
+    COMMAND ${seed_command} ${collection_sources} --emit=llvm -o "${bin}/host-collections.ll"
+    COMMAND "${VYX_CLANG}" ${app_flags} -Wno-override-module -O2 -c "${bin}/host-collections.ll" -o "${bin}/host-collections${obj}"
+    DEPENDS ${seed_inputs} ${collection_sources} VERBATIM)
+add_custom_command(OUTPUT "${buffer_interface}"
+    COMMAND ${seed_command} "${buffer_source}" --interface "${collection_interface}" --emit=vyi -o "${buffer_interface}"
+    DEPENDS ${seed_inputs} "${buffer_source}" "${collection_interface}" VERBATIM)
+add_custom_command(OUTPUT "${bin}/buffers${obj}" BYPRODUCTS "${bin}/buffers.ll"
+    COMMAND ${seed_command} "${buffer_source}" --interface "${collection_interface}" --emit=llvm -o "${bin}/buffers.ll"
+    COMMAND "${VYX_CLANG}" ${app_flags} -Wno-override-module -O2 -c "${bin}/buffers.ll" -o "${bin}/buffers${obj}"
+    DEPENDS ${seed_inputs} "${buffer_source}" "${collection_interface}" VERBATIM)
+list(APPEND source ${buffer_interfaces})
+list(APPEND compiler_inputs "${buffer_interface}" "${collection_interface}")
 set(host_sources runtime/host/process.vyx runtime/host/files.vyx runtime/host/settings.vyx runtime/host/mlir.vyx
     "runtime/host/process_${host_platform}.vyx" "runtime/host/files_${host_platform}.vyx")
 list(TRANSFORM host_sources PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 list(APPEND host_sources "${bin}/host-config.vyx" "${bin}/host-layout.vyx")
 add_custom_command(OUTPUT "${bin}/host${obj}" BYPRODUCTS "${bin}/host.ll"
-    COMMAND ${seed_command} ${host_sources} --interface "${bin}/host-buffers.vyi" --emit=llvm -o "${bin}/host.ll"
+    COMMAND ${seed_command} ${host_sources} ${buffer_interfaces} --emit=llvm -o "${bin}/host.ll"
     COMMAND "${VYX_CLANG}" ${app_flags} -Wno-override-module -O2 -c "${bin}/host.ll" -o "${bin}/host${obj}"
-    DEPENDS ${seed_inputs} "${bin}/host-buffers.vyi" ${host_sources} VERBATIM)
+    DEPENDS ${seed_inputs} "${buffer_interface}" "${collection_interface}" ${host_sources} VERBATIM)
 vyx_build_async(app_runtime "${seed}" "${VYX_CLANG}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime"
     "${bin}/async${obj}" "${async_platform}" FLAGS ${app_flags}
     ENVIRONMENT ${seed_environment} DEPENDS ${seed_target})
@@ -144,7 +163,7 @@ foreach(unit IN ITEMS text heap console streams panic statics)
         DEPENDS ${seed_inputs} "runtime/${unit}.vyx" VERBATIM)
     list(APPEND app_runtime "${bin}/${unit}${obj}")
 endforeach()
-vyx_archive("${VYX_RUNTIME}" ${compiler_runtime} "${bin}/host${obj}" ${app_runtime})
+vyx_archive("${VYX_RUNTIME}" ${compiler_runtime} "${bin}/host${obj}" "${bin}/buffers${obj}" "${bin}/host-collections${obj}" ${app_runtime})
 add_custom_target(vyx_mlir_runtime DEPENDS "${VYX_RUNTIME}")
 add_custom_command(OUTPUT "${compiler}"
     COMMAND "${CMAKE_COMMAND}" -E env ${seed_environment} "VYX_RUNTIME=${VYX_RUNTIME}"
@@ -371,7 +390,8 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME bootstrap.fixed_point COMMAND "${CMAKE_COMMAND}" --build "${bin}" --target bootstrap)
     add_test(NAME bootstrap.vec COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${compiler}"
-        "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}" "-DEXE=${exe}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_vec.cmake")
+        "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}" "-DEXE=${exe}" "-DBUFFERS=${buffer_interface}"
+        "-DCOLLECTIONS=${collection_interface}" "-DRUNTIME=${VYX_RUNTIME}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_vec.cmake")
     add_test(NAME language.itanium COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
         "-DCLANG=${VYX_CLANG}" "-DRUNTIME=${VYX_RUNTIME}" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests" "-DEXE=${exe}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_abi.cmake")

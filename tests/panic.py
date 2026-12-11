@@ -1,4 +1,4 @@
-"""Link a C caller against the Vyx runtime and check the bootstrap ABI."""
+"""Link a C caller against the Vyx panic and closure ABI."""
 import os
 from pathlib import Path
 import subprocess
@@ -11,7 +11,6 @@ CALLER = r"""
 #include <stddef.h>
 #include <string.h>
 
-extern size_t rt_mem_size(int, int);
 extern int rt_panic(const void *);
 extern void *__vyx_env_alloc(size_t);
 extern void __vyx_env_release(void *);
@@ -26,13 +25,6 @@ int main(int argc, char **argv) {
             {4, {'A', 0, 0xce, 0xbb}};
         return rt_panic(&view);
     }
-    if (argc > 1) {
-        rt_mem_size(-1, 1);
-        return 2;
-    }
-    if (rt_mem_size(5, 1) != 5 * sizeof(void *) ||
-        rt_mem_size(3, 0) != 3 * sizeof(int32_t) || rt_mem_size(0, 0) != 0)
-        return 3;
     void (*destroy)(void *) = drop;
     expected = __vyx_env_alloc(sizeof destroy);
     memcpy(expected, &destroy, sizeof destroy);
@@ -55,7 +47,6 @@ def main():
         for args, code, stderr in (
             ([], 0, b""),
             (["panic"], 1, b"A\x00\xce\xbb" + newline),
-            (["negative"], 1, b"bootstrap allocation size overflow" + newline),
         ):
             proc = subprocess.run([binary, *args], capture_output=True)
             assert (proc.returncode, proc.stderr) == (code, stderr), proc

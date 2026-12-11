@@ -110,8 +110,9 @@ set(vyx_compiler_sources
     project/registry.vyx
 )
 
+set(vyx_buffer_source support/buffers.vyx)
+
 set(vyx_import_sources
-    support/vec.vyx
     generics/jobs.vyx
     driver/index.vyx
     types/identity.vyx

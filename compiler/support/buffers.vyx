@@ -1,0 +1,275 @@
+module vyxc.buffers;
+use std.collections;
+
+extern "C" {
+    fn fread(dst: rawptr, size: usize, count: usize, stream: rawptr) -> usize;
+    fn fwrite(src: rawptr, size: usize, count: usize, stream: rawptr) -> usize;
+    fn malloc(bytes: usize) -> rawptr;
+    fn free(address: rawptr) -> void;
+    fn memcmp(a: rawptr, b: rawptr, bytes: usize) -> i32;
+    fn rt_panic(reason: &str) -> i32;
+}
+
+struct BufferEntry { words: Vec<i32>, frozen: bool }
+static var buffer_entries: *Vec<BufferEntry> = null;
+
+// Typed compiler tables share storage across speculative state snapshots.
+// The compilation owns the table for the lifetime of its symbol and type IDs.
+pub struct CompilerTable<T> where T: Copy { pub storage: *Vec<T> }
+impl<T> CompilerTable<T> where T: Copy {
+    pub fn new() -> Self { return Self { storage: new(Vec<T>::new()) }; }
+
+    pub fn len(&self) -> i32 {
+        let storage = self.storage; let entries = ptr_borrow(storage, &storage);
+        return entries.len() as i32;
+    }
+
+    pub fn get(&self, index: i32) -> T {
+        let storage = self.storage; let entries = ptr_borrow(storage, &storage);
+        let offset = Buffers::index(index, entries.len());
+        return ptr_read(ptr_offset(entries.as_ptr(), offset));
+    }
+
+    pub fn set(&self, index: i32, value: T) -> void {
+        var storage = self.storage; let entries = ptr_borrow_mut(storage, &mut storage);
+        let offset = Buffers::index(index, entries.len());
+        ptr_write(ptr_offset(entries.as_mut_ptr(), offset), value);
+    }
+
+    pub fn push(&self, value: T) -> void {
+        var storage = self.storage; let entries = ptr_borrow_mut(storage, &mut storage);
+        Buffers::grown_length(entries.len(), 1);
+        entries.push(value);
+    }
+}
+
+// The compiler and its host share process-local IDs. Each ID keeps referring
+// to the same entry after the table or that entry's Vec grows.
+pub struct Buffers {}
+impl Buffers {
+    pub fn create() -> i32 {
+        if (ptr_is_null(buffer_entries)) { buffer_entries = new(Vec<BufferEntry>::with_capacity(16)); }
+        var root = buffer_entries;
+        let entries = ptr_borrow_mut(root, &mut root);
+        let index = entries.len();
+        if (index == 2147483647usize) { return rt_panic("too many compiler buffers"); }
+        entries.push(BufferEntry { words: Vec<i32>::new(), frozen: false });
+        return (index + 1) as i32;
+    }
+
+    fn entry(id: i32) -> *BufferEntry {
+        let root = buffer_entries;
+        if (id <= 0 || ptr_is_null(root)) { rt_panic("invalid buffer handle"); }
+        let entries = ptr_borrow(root, &root);
+        if (id as usize > entries.len()) { rt_panic("invalid buffer handle"); }
+        return ptr_offset(entries.as_ptr(), (id - 1) as usize);
+    }
+
+    fn check_mutable(frozen: bool) -> void {
+        if (frozen) { rt_panic("cannot modify literal bytes"); }
+    }
+
+    fn index(index: i32, length: usize) -> usize {
+        if (index < 0 || index as usize >= length) { rt_panic("buffer index out of range"); }
+        return index as usize;
+    }
+
+    fn grown_length(length: usize, additional: usize) -> usize {
+        if (additional > 2147483647usize - length) { rt_panic("buffer too large"); }
+        return length + additional;
+    }
+
+    pub fn len(id: i32) -> i32 {
+        let address = Self::entry(id); let entry = ptr_borrow(address, &address);
+        return entry.words.len() as i32;
+    }
+
+    pub fn get(id: i32, index: i32) -> i32 {
+        let address = Self::entry(id); let entry = ptr_borrow(address, &address);
+        let offset = Self::index(index, entry.words.len());
+        return ptr_read(ptr_offset(entry.words.as_ptr(), offset));
+    }
+
+    pub fn set(id: i32, index: i32, value: i32) -> i32 {
+        var address = Self::entry(id); let entry = ptr_borrow_mut(address, &mut address);
+        Self::check_mutable(entry.frozen);
+        let offset = Self::index(index, entry.words.len());
+        ptr_write(ptr_offset(entry.words.as_mut_ptr(), offset), value);
+        return 0;
+    }
+
+    pub fn push(id: i32, value: i32) -> i32 {
+        var address = Self::entry(id); let entry = ptr_borrow_mut(address, &mut address);
+        Self::check_mutable(entry.frozen); Self::grown_length(entry.words.len(), 1);
+        entry.words.push(value);
+        return 0;
+    }
+
+    pub fn truncate(id: i32, length: i32) -> i32 {
+        var address = Self::entry(id); let entry = ptr_borrow_mut(address, &mut address);
+        Self::check_mutable(entry.frozen);
+        if (length < 0 || length as usize > entry.words.len()) { return rt_panic("invalid buffer length"); }
+        entry.words.truncate(length as usize);
+        return 0;
+    }
+
+    pub fn append(dst: i32, src: i32) -> i32 {
+        return Self::append_range(dst, src, 0, Self::len(src));
+    }
+
+    pub fn append_range(dst: i32, src: i32, first: i32, end: i32) -> i32 {
+        var target_address = Self::entry(dst); let source_address = Self::entry(src);
+        let target = ptr_borrow_mut(target_address, &mut target_address);
+        Self::check_mutable(target.frozen);
+        if (first < 0 || end < first) { return rt_panic("invalid buffer range"); }
+        Self::grown_length(target.words.len(), (end - first) as usize);
+        if (dst == src) {
+            if (end as usize > target.words.len()) { return rt_panic("invalid buffer range"); }
+            target.words.extend_from_within(first as usize, end as usize);
+        } else {
+            let source = ptr_borrow(source_address, &source_address);
+            if (end as usize > source.words.len()) { return rt_panic("invalid buffer range"); }
+            target.words.extend_range(&source.words, first as usize, end as usize);
+        }
+        return 0;
+    }
+
+    pub fn equal(a: i32, b: i32) -> i32 {
+        let x_address = Self::entry(a); let y_address = Self::entry(b);
+        let x = ptr_borrow(x_address, &x_address); let y = ptr_borrow(y_address, &y_address);
+        let count = x.words.len();
+        if (count != y.words.len()) { return 0; }
+        if (a == b || count == 0) { return 1; }
+        return (memcmp(x.words.as_ptr() as rawptr, y.words.as_ptr() as rawptr, count * sizeof::<i32>()) == 0) as i32;
+    }
+
+    pub fn freeze(id: i32) -> i32 {
+        var address = Self::entry(id); let entry = ptr_borrow_mut(address, &mut address);
+        entry.frozen = true; return 0;
+    }
+
+    pub fn release(id: i32) -> i32 {
+        var address = Self::entry(id); let entry = ptr_borrow_mut(address, &mut address);
+        Self::check_mutable(entry.frozen);
+        entry.words.reset();
+        return 0;
+    }
+
+    pub fn last(id: i32) -> i32 { return Self::get(id, Self::len(id) - 1); }
+    pub fn pop(id: i32) -> i32 {
+        let value = Self::last(id);
+        Self::truncate(id, Self::len(id) - 1);
+        return value;
+    }
+
+    // A caller can borrow these words until it mutates or releases this buffer.
+    pub fn data(id: i32) -> *i32 {
+        let address = Self::entry(id); let entry = ptr_borrow(address, &address);
+        return entry.words.as_ptr();
+    }
+
+    pub fn c_string(id: i32) -> HostBuffer {
+        let length = Self::len(id) as usize;
+        let buffer = HostBuffer::allocate(length + 1);
+        let source = Self::data(id); var i = 0usize;
+        while (i < length) {
+            let byte = ptr_read(ptr_offset(source, i)) as u8;
+            if (byte == 0u8) { rt_panic("vyxc: embedded NUL in path or argument"); }
+            ptr_write(ptr_offset(buffer.data, i), byte); i += 1;
+        }
+        ptr_write(ptr_offset(buffer.data, length), 0u8);
+        return buffer;
+    }
+
+    pub fn append_bytes(id: i32, bytes: *u8, count: usize) -> void {
+        if (count == 0) { return; }
+        var address = Self::entry(id); let entry = ptr_borrow_mut(address, &mut address);
+        Self::check_mutable(entry.frozen);
+        let length = entry.words.len();
+        entry.words.resize(Self::grown_length(length, count), 0);
+        let data = entry.words.as_mut_ptr(); var i = 0usize;
+        while (i < count) {
+            ptr_write(ptr_offset(data, length + i), ptr_read(ptr_offset(bytes, i)) as i32);
+            i += 1;
+        }
+    }
+
+    pub fn read_stream(stream: rawptr) -> i32 {
+        let result = Self::create(); let scratch = HostBuffer::allocate(8192);
+        var count = fread(scratch.data as rawptr, 1, 8192, stream);
+        while (count != 0) {
+            Self::append_bytes(result, scratch.data, count);
+            count = fread(scratch.data as rawptr, 1, 8192, stream);
+        }
+        return result;
+    }
+
+    pub fn write_stream(stream: rawptr, id: i32) -> bool {
+        let length = Self::len(id) as usize;
+        if (length == 0) { return true; }
+        let values = Self::data(id); let scratch = HostBuffer::allocate(8192);
+        var pos = 0usize;
+        while (pos < length) {
+            let count = if (length - pos < 8192) { length - pos } else { 8192usize };
+            var i = 0usize;
+            while (i < count) {
+                ptr_write(ptr_offset(scratch.data, i), ptr_read(ptr_offset(values, pos + i)) as u8); i += 1;
+            }
+            if (fwrite(scratch.data as rawptr, 1, count, stream) != count) { return false; }
+            pos += count;
+        }
+        return true;
+    }
+}
+
+pub struct HostBuffer { pub data: *u8 }
+impl HostBuffer {
+    pub fn allocate(bytes: usize) -> Self {
+        let address = malloc(bytes);
+        if (ptr_is_null(address)) { rt_panic("vyxc: out of memory"); }
+        return Self { data: address as *u8 };
+    }
+    pub fn drop(&mut self) -> void { free(self.data as rawptr); }
+}
+
+pub fn host_null() -> rawptr { return null; }
+pub fn host_is_null(address: rawptr) -> bool { return ptr_is_null(address); }
+
+pub fn append(dst: i32, text: &str) -> i32 {
+    let count = str_len(text) as usize;
+    if (count == 0) { return 0; }
+    var address = Buffers::entry(dst); let entry = ptr_borrow_mut(address, &mut address);
+    Buffers::check_mutable(entry.frozen);
+    let length = entry.words.len();
+    entry.words.resize(Buffers::grown_length(length, count), 0);
+    let data = entry.words.as_mut_ptr(); var i = 0usize;
+    while (i < count) {
+        ptr_write(ptr_offset(data, length + i), str_byte(text, i as i32)); i += 1;
+    }
+    return 0;
+}
+
+pub fn text_bytes(text: &str) -> i32 {
+    let handle = Buffers::create(); append(handle, text); Buffers::freeze(handle);
+    return handle;
+}
+pub fn equals(handle: i32, text: &str) -> bool {
+    let n = str_len(text); if (Buffers::len(handle) != n) { return false; }
+    return prefix_bytes_equal(Buffers::data(handle), text, n);
+}
+pub fn starts(handle: i32, prefix: &str) -> bool {
+    let n = str_len(prefix); if (Buffers::len(handle) < n) { return false; }
+    return prefix_bytes_equal(Buffers::data(handle), prefix, n);
+}
+fn prefix_bytes_equal(data: *i32, prefix: &str, n: i32) -> bool {
+    var i = 0; while (i < n) {
+        if (ptr_read(ptr_offset(data, i as usize)) != str_byte(prefix, i)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+pub fn push_text(dst: i32, text: &str) -> i32 { return Buffers::push(dst, text_bytes(text)); }
+pub fn number(dst: i32, n: i32) -> i32 {
+    if (n >= 10) { number(dst, n / 10); }
+    return Buffers::push(dst, 48 + n % 10);
+}
