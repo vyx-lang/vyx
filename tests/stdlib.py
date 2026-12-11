@@ -39,6 +39,7 @@ serde_sdk = "std:serde"
 
     targets = {"tasks": ["scheduler"], "vec": ["collections"], "dict": ["collections"], "reflect": ["reflection"],
                "containers": ["collections"], "algorithm": ["algorithms", "collections"],
+               "borrow_iter": ["collections", "algorithms"],
                "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"],
                "delegate": ["delegates"], "jobs": ["parallel"], "sync": ["parallel", "collections"],
                "pointer": ["core"], "regex": ["regex_sdk"], "stb_image": ["image_sdk", "collections"],
@@ -205,6 +206,38 @@ fn invalid(v: &mut Vec<{element}>) -> i32 {{
         ("fn bad(q: Queue<i32>) -> usize { for item in q { break; } return q.len(); }", "moved"),
     ):
         invalid.write_text("module borrower; use std.collections; " + body, encoding="utf-8")
+        error = run(invalid, *sources, "--emit=mlir", status=1)
+        assert diagnostic in error, error
+    for body, diagnostic in (
+        ("fn bad(v: Vec<i32>) -> void { var data = v; for x in &data { data.reserve(100); break; } }",
+         "owner is borrowed"),
+        ("fn bad(v: Vec<i32>) -> void { var data = v; for x in &mut data { data.remove(0); } }",
+         "owner is borrowed"),
+        ("fn bad(v: Vec<i32>) -> void { for x in &v { *x += 1; } }", "write requires exclusive borrow"),
+        ("fn bad(q: Queue<i32>) -> void { var queue = q; for item in &queue { queue.pop(); } }", "owner is borrowed"),
+        ("fn bad(d: Deque<i32>) -> void { var ring = d; for item in &mut ring { ring.push_front(1); } }",
+         "owner is borrowed"),
+        ("fn bad(s: Stack<i32>) -> void { var stack = s; for item in &stack { stack.clear(); } }",
+         "owner is borrowed"),
+        ("fn bad(d: Dict<i32,i32>) -> void { var map = d; for (key, value) in &mut map { *key = *value; } }",
+         "write requires exclusive borrow"),
+        ("fn bad(d: Dict<i32,i32>) -> void { for (key, value) in &d { *value += *key; } }",
+         "write requires exclusive borrow"),
+        ("fn bad(d: Dict<i32,i32>) -> void { var map = d; for (key, value) in &mut map { map.remove(key); } }",
+         "owner is borrowed"),
+        ("fn bad(s: Set<i32>) -> void { var set = s; for item in &mut set { *item = 2; } }",
+         "write requires exclusive borrow"),
+        ("fn bad(s: Set<i32>) -> void { for item in &s { *item = 2; } }", "write requires exclusive borrow"),
+        ("fn bad(s: Set<i32>) -> void { var set = s; for item in &mut set { set.insert(1); } }", "owner is borrowed"),
+        ("fn bad(v: Vec<i32>) -> i32 { var data = v; var cursor = (&mut data).iter(); "
+         "let item = cursor.next(); cursor.next(); return match item { case Some(x) => *x, case None => 0, }; }",
+         "owner is borrowed"),
+        ("fn bad(v: &Vec<i32>) -> &i32 { for item in v { return item; } return v.at(0); }",
+         "borrow outlives its owner"),
+        ("struct Pair { value: i32 } fn bad(p: &mut Pair) -> (&i32, &mut i32) "
+         "{ return (&p.value, &mut p.value); }", "owner is borrowed in this expression"),
+    ):
+        invalid.write_text("module borrower; use std.collections;\n" + body, encoding="utf-8")
         error = run(invalid, *sources, "--emit=mlir", status=1)
         assert diagnostic in error, error
     task_source = relocated / "tasks" / "tasks.vyx"

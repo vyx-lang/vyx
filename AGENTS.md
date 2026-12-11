@@ -577,7 +577,9 @@ Vyx 源文件用 `use std.collections;`、`use std.algorithm;` 和 `use std.refl
 
 `Set<T>` 要求 `T: Eq + Hashable`。插入等价键时保留原元素并返回 `false`。`get` 借用实际存储的元素，`take` 移出该元素，`remove` 交付是否移除成功。查重和移除复用哈希表。`is_subset` 与 `is_disjoint` 直接检查集合关系，产生新集合的并集、交集、差集和对称差集还要求 `Clone`。消费迭代按哈希表的遍历顺序交付元素。
 
-`std.algorithm` 的随机访问算法适用于 `Vec`、`Deque`、定长数组及实现 `RandomAccess` 的自定义类型。`sort` 原地执行堆排序，最坏时间复杂度为 O(n log n)，等价元素的相对次序可变。`sort_by` 等自定义比较版本接收返回负数、零或正数的比较函数。`lower_bound` 和 `upper_bound` 返回有序序列中等价区间的起止位置。`binary_search` 返回第一个匹配的索引，找不到时返回 `None`。`partition_point` 返回单调谓词首次为假的索引。默认比较要求元素实现 `Ord`。
+`Vec`、`Stack`、`Queue`、`Deque`、`Dict`、`Set` 支持借用迭代。`for item in &items` 交付共享引用。对线性容器，`for item in &mut items` 交付可写的独占引用。`Dict` 可用 `for (key, value) in &mut table` 读取键并修改值，共享迭代时两项皆只读。`Set` 的元素在两种借用迭代中都是只读引用。循环持有容器的借用，禁止期间扩容、插入、移除或清空，退出后可继续操作容器。迭代项的借用限于当前步。直接使用借用游标时，当前项结束使用后即可调用下一次 `next()`。
+
+`std.algorithm` 的随机访问算法适用于 `Vec`、`Deque`、定长数组及实现 `RandomAccess` 的自定义类型。`sort` 原地执行内省排序，用三路分区集中等价元素，小区间用插入排序，达到深度上限后用堆排序。已正序或逆序的输入只需线性时间。最坏时间复杂度为 O(n log n)，栈空间为 O(log n)，等价元素的相对次序可变。`sort_by` 等自定义比较版本接收返回负数、零或正数的比较函数。`lower_bound` 和 `upper_bound` 返回有序序列中等价区间的起止位置。`binary_search` 返回第一个匹配的索引，找不到时返回 `None`。`partition_point` 返回单调谓词首次为假的索引。默认比较要求元素实现 `Ord`。
 
 迭代算法接收 `Iterator`，例如 `fold(queue.iter(), 0, add)`。`fold` 使用显式初值，`reduce` 用首元素并在输入为空时返回 `None`。`find`、`position`、`all` 和 `any` 可提前结束。消费式 `map`、`filter` 和 `collect` 交付新的 `Vec`。用 `build.stdlib` 验收包解析、算法和容器的分离编译、回绕扩容、借用检查及析构。
 
