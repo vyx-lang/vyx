@@ -89,6 +89,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | --- | --- |
 | `compiler/frontend/lexer.vyx` | 带行列位置的 token、关键字、字符串和嵌套注释 |
 | `compiler/frontend/parser.vyx` | 声明块、表达式优先级、语句及两遍函数处理 |
+| `compiler/frontend/pipeline.vyx`、`compiler/evaluation/comptime_pipeline.vyx` | UFCS 和管道调用向普通实参解析交付第一个实参 |
 | `compiler/codegen/emitter.vyx` | 名称和类型检查、作用域、控制流、MLIR 发射 |
 | `compiler/driver/driver.vyx`、`compiler/driver/opt.vyx`、`compiler/driver/link.vyx` | CLI、分步编译、LLVM 优化、目标链接和产物发布 |
 | `compiler/driver/modules.vyx` | 模块声明索引、导入解析与接口读写 |
@@ -144,6 +145,8 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 函数、顶层整数常量、局部 `let` 与 `var`、递归、前向调用、算术与比较、`if/else`、`while` 和提前返回构成自举子集。函数参数和结果显式标注类型，局部绑定可从初值推导。条件要求 `bool`，调用实参从左到右求值。可变局部在函数入口分配栈槽，在声明处初始化。
 
 有返回值的函数、方法和闭包可以用末尾表达式交付结果。例如 `fn add(a: i32, b: i32) -> i32 { a + b; }` 返回两数之和，末尾分号可省略。末尾的嵌套块和条件分支沿用这一规则，每条可达的退出路径都需要给出结果。显式 `return value;` 可在前面提前退出。编译期调用和原生调用遵循相同的类型、移动、借用及清理规则。用 `tests/implicit_returns.vyx` 验收。
+
+`t.func(x)` 在没有同名实例方法或可调用字段时调用当前作用域可见的 `func(t, x)`。点号左侧按首个形参的规则复制、移动或借用。需要显式借用时，可以写 `(&t).func(x)`。`value |> f(x) |> g()` 依次调用 `f(value, x)` 和 `g`，每个实参只求值一次。管道优先级低于 `||`，可用括号把管道结果交给外层运算。两种调用都支持声明别名、泛型、重载和命名实参。管道阶段也可使用模块限定的自由函数或运行期的具名函数值。用 `tests/pipeline.vyx` 和 `tests/check_modules.cmake` 验收原生、编译期与模块分离编译。
 
 编译器使用 `i32`、`bool`、UTF-8 借用 `&str`、拥有型 `String` 和 `rawptr`。入口支持 `fn main() -> i32` 和 `fn main(argc: i32, argv: rawptr) -> i32`。原生函数集中在命名 ABI 块中，每个函数签名以分号结尾。例如
 

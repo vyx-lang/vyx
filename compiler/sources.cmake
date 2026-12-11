@@ -24,12 +24,14 @@ set(vyx_compiler_sources
     frontend/lexer.vyx
     frontend/async.vyx
     frontend/syntax.vyx
+    frontend/pipeline.vyx
     types/scalars.vyx
     types/diagnostics.vyx
     types/casts.vyx
     evaluation/constant_values.vyx
     evaluation/comptime_loans.vyx
     evaluation/comptime.vyx
+    evaluation/comptime_pipeline.vyx
     evaluation/comptime_text.vyx
     evaluation/comptime_resources.vyx
     evaluation/comptime_places.vyx

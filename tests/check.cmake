@@ -719,6 +719,21 @@ reject("struct B<const N: i32> { x: [i32; N] } fn bad(x: B<-1>) -> i32 { return 
 
 run_example(bughunt)
 run_example(supertraits)
+run_example(pipeline)
+reject([[fn bad() -> i32 { return 1 |> 2; }]] "expected a function call after")
+reject([[fn bad() -> i32 { return 1 |> uncalled; }]] "expected a function call after")
+reject([[fn bad() -> i32 { return 1.missing(); }]] "unknown method or free function")
+reject([[fn add(x: i32, y: i32) -> i32 { return x + y; }
+fn bad() -> i32 { return 1 |> add(x: 2); }]] "duplicate call argument")
+reject([[struct S { n: i32 } impl S { fn f(&self, n: i32) -> i32 { return n; } }
+fn f(s: S, flag: bool) -> i32 { return s.n; }
+fn bad() -> i32 { return S {n: 10}.f(true); }]] "expected i32, found bool")
+reject([[fn take(x: String) -> void {}
+fn bad() -> i32 { let x = String::new(); x.take(); return str_len(&x); }]] "moved")
+reject([[fn take(x: String) -> void {}
+fn bad() -> i32 { let x = String::new(); x |> take(); return str_len(&x); }]] "moved")
+reject([[fn keep(x: &str) -> &str { return x; }
+fn bad() -> &str { let x = String::new(); return &x |> keep(); }]] "outlives")
 reject([[fn f() -> i32 { return null; }]] "null requires a pointer")
 reject([[fn make() -> String { return String::new(); } fn f() -> &str { return make().as_str(); }]] "outlives")
 reject([[fn make() -> String { return String::new(); } fn f() -> i32 { let r = &make(); return str_len(r); }]] "outlives")

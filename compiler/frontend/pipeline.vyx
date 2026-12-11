@@ -1,0 +1,252 @@
+module vyxc.core;
+use vyxc.types;
+use vyxc.buffers;
+
+// The leading actual can still be a place or an unevaluated source expression.
+// Keep source tokens in place so lookup and diagnostics use their original sites.
+struct LeadingArgument {
+    value: i32,
+    row: i32,
+    cell: i32,
+    path: i32,
+    start: i32,
+    end: i32,
+    stages: i32,
+}
+
+impl LeadingArgument {
+    fn expression(start: i32, end: i32, stages: i32) -> Self {
+        return Self { value: -1, row: 0, cell: -1, path: 0, start: start, end: end, stages: stages };
+    }
+    fn operand(value: i32) -> Self {
+        return Self { value: value, row: 0, cell: -1, path: 0, start: -1, end: -1, stages: 0 };
+    }
+    fn place(row: i32, cell: i32 = -1, path: i32 = 0) -> Self {
+        return Self { value: -1, row: row, cell: cell, path: path, start: -1, end: -1, stages: 0 };
+    }
+
+    fn actual(&self) -> i32 {
+        if (self.start >= 0) {
+            if (self.stages != 0) {
+                let cached = boot_vec_get(self.stages, 2); if (cached != 0) { return cached; }
+            }
+            let resume = parser_state.cursor; parser_state.cursor = self.start;
+            let actual = overload_actual(0, 1, self.end, self.stages);
+            finish_pipeline_input(self.end, resume);
+            if (self.stages != 0) { boot_vec_set(self.stages, 2, actual); }
+            return actual;
+        }
+        var kind = self.value; var context = 0;
+        if (self.row != 0) {
+            kind = self.cell;
+            if (kind < 0) { kind = boot_vec_get(self.row, 1); context = 3; }
+        }
+        let actual = pair(0, value_type(kind)); boot_vec_push(actual, context); return actual;
+    }
+
+    fn read(&self, wanted: i32, escapes: bool, param: i32) -> i32 {
+        if (self.start >= 0) {
+            let resume = parser_state.cursor; parser_state.cursor = self.start;
+            let value = argument_value(wanted, escapes, 0, param, self.end, self.stages);
+            finish_pipeline_input(self.end, resume); return value;
+        }
+        if (self.row != 0 && self.cell < 0) { return argument_value(wanted, escapes, self.row, param); }
+        var value = self.value;
+        if (self.row != 0) {
+            let ty = value_type(boot_vec_get(self.row, 1));
+            if (borrowed_aggregate(ty)) { value = read_borrowed_field(self.row, self.cell, self.path, false); }
+            else {
+                value = consume_method_field(self.row, self.cell, self.path, value_type(self.cell));
+                if (has_loan(value_type(value))) { track_value_loans(value, origin(value)); }
+            }
+            set_pattern(value, projected_pattern(local_pattern(self.row), self.path));
+        }
+        if (type_id(wanted).is_dynamic()) { return dyn_coerce(value, wanted); }
+        return class_base_borrow(value, wanted);
+    }
+}
+
+fn pipeline_opens(k: i32) -> bool { return k == LPAREN || k == LBRACKET || k == LBRACE || k == TEXT_START; }
+fn pipeline_closes(k: i32) -> bool { return k == RPAREN || k == RBRACKET || k == RBRACE || k == TEXT_END; }
+
+// A type argument list can contain commas at the surrounding expression depth.
+fn pipeline_type_end(tokens: i32, start: i32) -> i32 {
+    var depth = 0; var angles = 1; var pos = start + 4;
+    while (pos < boot_vec_len(tokens)) {
+        let k = boot_vec_get(tokens, pos);
+        if (k == 0) { return -1; }
+        if (pipeline_opens(k)) { depth = depth + 1; }
+        if (pipeline_closes(k)) { depth = depth - 1; if (depth < 0) { return -1; } }
+        if (depth == 0) {
+            if (k == SEMI || k == PIPE || k == TEXT_PART) { return -1; }
+            if (k == LT) { angles = angles + 1; }
+            if (k == GT) { angles = angles - 1; if (angles == 0) { return pos + 4; } }
+        }
+        pos = pos + 4;
+    }
+    return -1;
+}
+
+fn pipeline_record_body(tokens: i32, pos: i32) -> bool {
+    if (pos < 4 || boot_vec_get(tokens, pos - 4) != NAME) { return false; }
+    let name = boot_vec_get(tokens, pos - 3);
+    if (equals(name, "Self") && type_id(declarations_state.method_owner).is_record()) { return true; }
+    return record_decl(name) != 0 || find(types_state.aliases, module_type_name(name)) != 0;
+}
+
+fn pipeline_boundary(start: i32, before_block: bool) -> i32 {
+    let tokens = parser_state.tokens;
+    var depth = 0; var pos = start; var matches = 0;
+    var branch = false; var record_body = -1;
+    while (pos < boot_vec_len(tokens)) {
+        let k = boot_vec_get(tokens, pos);
+        if (k == 0) { return -1; }
+        if (depth == 0) {
+            if (k == PIPE && matches == 0) { return pos; }
+            if (k == SEMI || k == COMMA || k == TEXT_PART || pipeline_closes(k) || assignment_token(k)) { return -1; }
+            var previous = 0; if (pos > start) { previous = boot_vec_get(tokens, pos - 4); }
+            if (k == NAME && previous != 46 && previous != COLON) {
+                if (annotation_word(tokens, pos, "match")) { matches = matches + 1; }
+                if (annotation_word(tokens, pos, "elif") || (annotation_word(tokens, pos, "comptime") && boot_vec_get(tokens, pos + 4) == LBRACE)) { branch = true; }
+            }
+            if (k == IF || k == ELSE) { branch = true; }
+            if (k == LBRACKET && (pos == start || precedence(previous) != 0 || annotation_word(tokens, pos - 4, "match"))) {
+                if (starts_lambda_at(pos)) { branch = true; }
+            }
+            if (k == LBRACE) {
+                // A match subject or for-in operand ends where its body starts.
+                if (!branch && pos != record_body && (matches != 0 || before_block) && !pipeline_record_body(tokens, pos)) {
+                    if (matches == 0) { return -1; }
+                    matches = matches - 1;
+                }
+                branch = false;
+            }
+            if (k == LT && pos > start) {
+                let explicit = pos >= start + 8 && previous == COLON && boot_vec_get(tokens, pos - 8) == COLON;
+                if (explicit || previous == NAME) {
+                    let end = pipeline_type_end(tokens, pos);
+                    if (end >= 0) {
+                        let next = boot_vec_get(tokens, end);
+                        let name = boot_vec_get(tokens, pos - 3);
+                        if (explicit || next == LBRACE || next == COLON || ((next == LPAREN || next == PIPE) && record_decl(name) != 0)) {
+                            if (!explicit && next == LBRACE) { record_body = end; }
+                            pos = end; continue;
+                        }
+                    }
+                }
+            }
+        }
+        if (pipeline_opens(k)) { depth = depth + 1; }
+        if (pipeline_closes(k)) { depth = depth - 1; }
+        pos = pos + 4;
+    }
+    return -1;
+}
+
+// Store preceding stages from right to left. Each stage type-checks the prefix
+// in its first parameter's context, as it would a nested direct call.
+// The last slot caches the prefix type observed by overload resolution.
+fn pipeline_stages(before_block: bool = false) -> i32 {
+    if (!has_pipeline) { return 0; }
+    var stages = 0; var pos = pipeline_boundary(parser_state.cursor, before_block);
+    while (pos >= 0) {
+        stages = pair(pos, stages); boot_vec_push(stages, 0);
+        pos = pipeline_boundary(pos + 4, before_block);
+    }
+    return stages;
+}
+
+fn finish_pipeline_input(end: i32, resume: i32) -> void {
+    if (parser_state.cursor != end) { fail("expected a complete expression before '|>'"); }
+    parser_state.cursor = resume;
+}
+
+fn pipeline_call_required() -> i32 {
+    return fail_with_help(DiagnosticCode::ExpectedToken, "expected a function call after '|>'", "write the stage as function(arguments)");
+}
+fn pipeline_stage_name() -> i32 {
+    if (vx_peek() != NAME) { return pipeline_call_required(); }
+    let name = vx_read_name();
+    if (vx_peek() != LPAREN && vx_peek() != COLON) { return pipeline_call_required(); }
+    return name;
+}
+fn native_pipe_source(stages: i32, wanted: i32) -> i32 {
+    if (stages == 0) { return ExpressionParser { expected: wanted }.logical(); }
+    return parse_pipeline(parser_state.cursor, stages, wanted);
+}
+
+fn parse_pipeline(start: i32, stages: i32, wanted: i32) -> i32 {
+    let end = boot_vec_get(stages, 0);
+    let loans = boot_vec_len(ownership_state.temp_loans);
+    let first = LeadingArgument::expression(start, end, boot_vec_get(stages, 1)); parser_state.cursor = end + 4;
+    let value = pipeline_stage(first, wanted, loans);
+    if (type_id(wanted).is_dynamic()) { return dyn_coerce(value, wanted); }
+    return class_base_borrow(value, wanted);
+}
+
+fn pipeline_stage(first: LeadingArgument, wanted: i32, loans: i32) -> i32 {
+    let name = pipeline_stage_name(); let local = storage_local(name);
+    if (local != 0) {
+        if (vx_peek() != LPAREN) { return pipeline_call_required(); }
+        return invoke_prefixed_local(local, first, loans);
+    }
+    let key = module_lookup(name);
+    let types = call_type_args(key, 0);
+    if (vx_peek() != LPAREN) { return pipeline_call_required(); }
+    if (is_text_builtin(key) || (equals(key, "print") && overload_group(key) == 0)) {
+        if (types != 0) { return fail("type arguments on ordinary function"); }
+        vx_need(LPAREN); let value = prefixed_text_call(key, first);
+        boot_vec_trim(ownership_state.temp_loans, loans); return value;
+    }
+    return prefixed_direct_call(key, types, wanted, first);
+}
+
+fn prefixed_text_call(name: i32, first: LeadingArgument) -> i32 {
+    if (equals(name, "print")) {
+        var row = first.row;
+        if (first.start >= 0) {
+            let resume = parser_state.cursor; parser_state.cursor = first.start;
+            row = bare_argument_local(false, first.end); parser_state.cursor = resume;
+        }
+        if (row != 0 && first.cell < 0 && value_type(boot_vec_get(row, 1)) == OWNER) {
+            return finish_console_print(name, borrow_owner(boot_vec_get(row, 0), 0));
+        }
+        return finish_console_print(name, first.read(STR, false, 0));
+    }
+    return finish_text_call(name, first.read(text_call_input_type(name), false, 0), true);
+}
+
+fn prefixed_direct_call(name: i32, types: i32, wanted: i32, first: LeadingArgument) -> i32 {
+    let entries = overload_group(name); var key = name;
+    if (entries != 0) {
+        if (boot_vec_len(entries) == 1) { key = boot_vec_get(boot_vec_get(entries, 0), 0); }
+        else { key = overload_choose(entries, overload_actuals(first.actual()), types, 0, 0, wanted); }
+    }
+    vx_need(LPAREN); vx_call_start(key, types, wanted, name);
+    let call = last(emission_state.calls);
+    var arg = -1;
+    if (first.start >= 0) {
+        let resume = parser_state.cursor; parser_state.cursor = first.start;
+        arg = direct_argument(0, first.end, first.stages);
+        finish_pipeline_input(first.end, resume);
+    } elif (first.row != 0 && first.cell < 0) {
+        arg = direct_argument(first.row);
+    } else {
+        arg = first.read(call_argument_type(call, 0), true, 0);
+    }
+    vx_call_arg(arg); return finish_direct_arguments();
+}
+
+fn uniform_call(first: LeadingArgument, receiver: i32, wanted: i32) -> i32 {
+    vx_need(46); let name = read_method_name(); let key = module_lookup(name);
+    if (is_text_builtin(key) || (equals(key, "print") && overload_group(key) == 0)) {
+        let mark = boot_vec_len(ownership_state.temp_loans); vx_need(LPAREN);
+        let value = prefixed_text_call(key, first); boot_vec_trim(ownership_state.temp_loans, mark); return value;
+    }
+    if (overload_group(key) == 0 && find(declarations_state.functions, key) == 0 && find(generics_state.templates, key) == 0) {
+        if (type_id(receiver).is_dynamic()) { return fail("unknown dynamic method"); }
+        return unresolved_name("unknown method or free function", name, "declare a method or import a free function that takes the receiver as its first argument");
+    }
+    let types = call_type_args(key, 0);
+    return prefixed_direct_call(key, types, wanted, first);
+}
