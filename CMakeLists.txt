@@ -29,7 +29,6 @@ if(CMAKE_HOST_WIN32)
     set(repro -mno-incremental-linker-compatible)
 else()
     set(obj .o)
-    set(math_lib -lm)
 endif()
 set(VYX_RUNTIME "${bin}/vyx_runtime.a")
 enable_language(CXX)
@@ -58,17 +57,6 @@ find_program(VYX_WASM_LD NAMES "${wasm_linker_name}" wasm-ld wasm-ld-18 HINTS "$
 if(NOT VYX_WASM_LD)
     set(VYX_WASM_LD wasm-ld)
 endif()
-configure_file(runtime/config.h.in config.h @ONLY)
-foreach(unit IN ITEMS host package_host)
-    set(extra_inputs)
-    if(unit STREQUAL "host")
-        set(extra_inputs runtime/mlir/sdk.h)
-    endif()
-    add_custom_command(OUTPUT "${bin}/seed_${unit}${obj}"
-        COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro} "-I${bin}" "-I${CMAKE_CURRENT_SOURCE_DIR}/runtime"
-                -c "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/runtime/${unit}.c" -o "${bin}/seed_${unit}${obj}"
-        DEPENDS bootstrap/runtime/${unit}.c bootstrap/runtime/boot_vec.h "${bin}/config.h" ${extra_inputs} VERBATIM)
-endforeach()
 add_custom_command(OUTPUT "${bin}/tomlc99${obj}"
     COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro}
             -c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vendor/tomlc99/toml.c" -o "${bin}/tomlc99${obj}"
@@ -79,7 +67,6 @@ add_custom_command(OUTPUT "${bin}/memory${obj}"
     COMMAND "${VYX_MLIR_TRANSLATE}" --mlir-to-llvmir memory.lowered.mlir -o memory.ll
     COMMAND "${VYX_CLANG}" -O2 -Wno-override-module ${repro} -c memory.ll -o "memory${obj}"
     DEPENDS runtime/memory.mlir VERBATIM)
-set(bootstrap_runtime "${bin}/vyx_boot_runtime.a")
 function(vyx_archive output)
     add_custom_command(OUTPUT "${output}"
         COMMAND "${CMAKE_COMMAND}" -E rm -f "${output}"
@@ -87,27 +74,6 @@ function(vyx_archive output)
         DEPENDS ${ARGN} VERBATIM)
 endfunction()
 set(compiler_runtime "${bin}/memory${obj}" "${bin}/tomlc99${obj}")
-add_custom_command(OUTPUT "${bin}/seed_native_abi${obj}"
-    COMMAND "${VYX_CLANG}" -O2 -std=c11 ${repro}
-            -c "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/runtime/native_abi.c" -o "${bin}/seed_native_abi${obj}"
-    DEPENDS bootstrap/runtime/native_abi.c VERBATIM)
-vyx_archive("${bootstrap_runtime}" ${compiler_runtime} "${bin}/seed_panic${obj}" "${bin}/seed_native_abi${obj}"
-    "${bin}/seed_host${obj}" "${bin}/seed_package_host${obj}")
-
-# Both initial seeds use the same lowering passes and platform runtime.
-function(vyx_link_mlir program input)
-    set(linkage_passes)
-    if(WIN32)
-        list(APPEND linkage_passes --llvm-add-comdats)
-    endif()
-    add_custom_command(OUTPUT "${program}"
-        COMMAND "${VYX_MLIR_OPT}" "${input}" --convert-arith-to-llvm --convert-cf-to-llvm
-                --finalize-memref-to-llvm --convert-func-to-llvm ${linkage_passes} --reconcile-unrealized-casts
-                -o "${program}.lowered.mlir"
-        COMMAND "${VYX_MLIR_TRANSLATE}" --mlir-to-llvmir "${program}.lowered.mlir" -o "${program}.ll"
-        COMMAND "${VYX_CLANG}" -Wno-override-module "${program}.ll" ${ARGN} "${bootstrap_runtime}" ${math_lib} -o "${program}"
-        DEPENDS "${input}" "${bootstrap_runtime}" ${ARGN} VERBATIM)
-endfunction()
 
 set(VYX_SEED_COMPILER "" CACHE FILEPATH "Existing Vyx compiler for the first generation")
 option(VYX_BOOTSTRAP_FROM_CPP "Build the initial seed from frozen C++ and Vyx sources" OFF)
@@ -131,18 +97,13 @@ else()
     vyx_build_lineage()
 endif()
 
-# The bootstrap archive is needed to link the first current compiler.
-# Compile its panic and allocation routines with the pinned mother.
-add_custom_command(OUTPUT "${bin}/seed_panic${obj}"
-    COMMAND "${seed}" "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/runtime/panic.vyx" --emit=obj -o "${bin}/seed_panic${obj}"
-    DEPENDS ${seed_target} "${seed}" bootstrap/runtime/panic.vyx VERBATIM)
-
 set(compiler "${bin}/vyxc${exe}")
 set(stage2 "${bin}/vyxc_stage2${exe}")
-add_custom_command(OUTPUT "${bin}/compiler.mlir"
-    COMMAND "${seed}" ${source} --emit=mlir -o "${bin}/compiler.mlir"
-    DEPENDS ${seed_target} "${seed}" ${compiler_inputs} VERBATIM)
-vyx_link_mlir("${compiler}" "${bin}/compiler.mlir")
+# The pinned compiler has native C FFI and builds this revision's runtime
+# before linking the first compiler. It uses its own SDK for those compilations.
+set(seed_environment "VYX_CLANG=${VYX_CLANG}")
+set(seed_command "${CMAKE_COMMAND}" -E env ${seed_environment} "${seed}")
+set(seed_inputs ${seed_target} "${seed}" "${VYX_CLANG}")
 set(app_flags ${repro})
 if(CMAKE_HOST_WIN32)
     set(async_platform windows)
@@ -166,29 +127,33 @@ add_custom_command(OUTPUT "${bin}/host-layout.vyx" BYPRODUCTS "${bin}/host-layou
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateNativeLayout.cmake"
     DEPENDS runtime/host/layout.c cmake/GenerateNativeLayout.cmake "${VYX_CLANG}" VERBATIM)
 add_custom_command(OUTPUT "${bin}/host-buffers.vyi"
-    COMMAND "${compiler}" "${CMAKE_CURRENT_SOURCE_DIR}/compiler/support/vec.vyx" --emit=vyi -o "${bin}/host-buffers.vyi"
-    DEPENDS "${compiler}" compiler/support/vec.vyx VERBATIM)
+    COMMAND ${seed_command} "${CMAKE_CURRENT_SOURCE_DIR}/compiler/support/vec.vyx" --emit=vyi -o "${bin}/host-buffers.vyi"
+    DEPENDS ${seed_inputs} compiler/support/vec.vyx VERBATIM)
 set(host_sources runtime/host/process.vyx runtime/host/files.vyx runtime/host/settings.vyx runtime/host/mlir.vyx
     "runtime/host/process_${host_platform}.vyx" "runtime/host/files_${host_platform}.vyx")
 list(TRANSFORM host_sources PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 list(APPEND host_sources "${bin}/host-config.vyx" "${bin}/host-layout.vyx")
 add_custom_command(OUTPUT "${bin}/host${obj}" BYPRODUCTS "${bin}/host.ll"
-    COMMAND "${compiler}" ${host_sources} --interface "${bin}/host-buffers.vyi" --emit=llvm -o "${bin}/host.ll"
+    COMMAND ${seed_command} ${host_sources} --interface "${bin}/host-buffers.vyi" --emit=llvm -o "${bin}/host.ll"
     COMMAND "${VYX_CLANG}" ${app_flags} -Wno-override-module -O2 -c "${bin}/host.ll" -o "${bin}/host${obj}"
-    DEPENDS "${compiler}" vyx_mlir_seed "${bin}/host-buffers.vyi" ${host_sources} VERBATIM)
-vyx_build_async(app_runtime "${compiler}" "${VYX_CLANG}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime"
-    "${bin}/async${obj}" "${async_platform}" FLAGS ${app_flags} DEPENDS vyx_mlir_seed)
+    DEPENDS ${seed_inputs} "${bin}/host-buffers.vyi" ${host_sources} VERBATIM)
+vyx_build_async(app_runtime "${seed}" "${VYX_CLANG}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime"
+    "${bin}/async${obj}" "${async_platform}" FLAGS ${app_flags}
+    ENVIRONMENT ${seed_environment} DEPENDS ${seed_target})
 foreach(unit IN ITEMS text heap console streams panic statics)
     add_custom_command(OUTPUT "${bin}/${unit}${obj}"
-        COMMAND "${compiler}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.vyx" --emit=llvm -o "${bin}/${unit}.ll"
+        COMMAND ${seed_command} "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.vyx" --emit=llvm -o "${bin}/${unit}.ll"
         COMMAND "${VYX_CLANG}" ${app_flags} -Wno-override-module -O2 -c "${bin}/${unit}.ll" -o "${bin}/${unit}${obj}"
-        DEPENDS "${compiler}" vyx_mlir_seed "runtime/${unit}.vyx" VERBATIM)
+        DEPENDS ${seed_inputs} "runtime/${unit}.vyx" VERBATIM)
     list(APPEND app_runtime "${bin}/${unit}${obj}")
 endforeach()
 vyx_archive("${VYX_RUNTIME}" ${compiler_runtime} "${bin}/host${obj}" ${app_runtime})
-vyx_build_mlir("${compiler}" "${VYX_RUNTIME}")
+vyx_build_mlir("${VYX_RUNTIME}")
+add_custom_command(OUTPUT "${compiler}"
+    COMMAND "${CMAKE_COMMAND}" -E env ${seed_environment} "VYX_RUNTIME=${VYX_RUNTIME}"
+        "${seed}" ${source} --emit=exe -o "${compiler}"
+    DEPENDS ${seed_inputs} ${compiler_inputs} "${VYX_RUNTIME}" vyx_mlir VERBATIM)
 add_custom_target(Vyxc ALL DEPENDS "${compiler}" "${VYX_RUNTIME}")
-add_dependencies(Vyxc vyx_mlir)
 
 add_custom_command(OUTPUT "${stage2}"
     COMMAND "${compiler}" ${source} --emit=exe -o "${stage2}"

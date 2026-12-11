@@ -12,7 +12,8 @@
 - `bootstrap/v1` 收录冻结 C++ 路径能够从源码引导的变更，清单为空。`transition/v1` 标记经这条路径验证、可作为下一阶段母本的提交。首个母本为 `4c67393d5f82c825b50b5d872ba2dc2bc7579960`。
 - `main` 独立开发，清单最后一行是当前母本，前面的行是从 C++ 开始的全部过渡提交。日常提交和功能发布均不增加自举阶段号。
 - 当变更开始需要当前母本尚不能解析的语法或语义时，先在仍兼容的线上提交并验证能处理新源码的编译器。将这个最后兼容的提交标记为下一份过渡提交，再在下一代清单末尾追加它的完整 SHA。先提交编译器能力，再提交依赖该能力的编译器源码。
-- `bootstrap/v2` 使用 `transition/v1` 为母本，保留能由它构建的维护线；`transition/v2` 标记交接点 `75cda47f98883bdb05b383ba67d908488705c47f`。随后 `main` 的清单依次记录 v1 和 v2。保留旧分支、过渡标签和祖先提交。阶段按母本兼容性递增。
+- `bootstrap/v2` 使用 `transition/v1` 为母本，`transition/v2` 标记交接点 `75cda47f98883bdb05b383ba67d908488705c47f`。
+- `bootstrap/v3` 使用 `transition/v2` 为母本，`transition/v3` 标记交接点 `ab9daeeb9cb44737c93a87ce123fd70bf1512f67`。v3 母本支持宿主和 MLIR SDK 使用的 `cfn`、`export "C"`、平台选择及按值 C ABI。它先从当前源码构建 Vyx 宿主、应用运行库和 SDK，再用这些产物构建当前两代编译器。`bootstrap/runtime/` 的旧兼容实现以 v3 过渡提交为准。保留旧分支、过渡标签和祖先提交。
 - GitHub Actions 对推送、拉取请求和手动运行执行默认构建、固定点及语言测试，随后上传带源码 SHA、母本清单和运行库的 Linux x86-64 压缩包。包内入口为 `bin/vyxc`，使用 LLVM/MLIR 18 工具。新阶段可先在开发分支验证，向主线合并同时需要更新对应清单。
 
 按[设计文档](设计文档.md)的表格顺序逐行验收。“值与类型”已验收绑定、编译期标量常量、标量、字面量与转换、原语字符串、拥有型字符串、数组与元组、类型名与函数类型、指针与布局。“声明与组合”和“所有权、借用与析构”按下表定位回归用例。新增语法或调整类型规则时，同时验收合法程序的行为与非法程序的诊断。
@@ -203,7 +204,7 @@ fn run_pair(first: fn<'static>() -> void, second: fn<'static>() -> void) -> Resu
 
 `print(text)` 接受 UTF-8 字面量、字符串视图和 `String`，按长度写入标准输出，保留内嵌零字节。需要换行时在文本中写 `\n`。原生测试位于 `tests/console.py` 和 `tests/check_process_args.cmake`。
 
-`runtime/console.vyx` 实现输出，`runtime/streams.vyx` 通过目标 C ABI 获取标准流，`runtime/panic.vyx` 提供诊断和闭包内存管理。Stage 1 用 `bootstrap/runtime/` 中的兼容入口链接，随后编译应用运行库的 Vyx 源码。发布版编译器由 Stage 2 生成。`runtime/host/` 直接绑定系统文件、进程、文件锁和动态加载接口，用 `compiler/support/vec.vyx` 分块读写字节。宿主头文件提供结构偏移与标志值，供构建期生成 Vyx 常量。
+`runtime/console.vyx` 实现输出，`runtime/streams.vyx` 通过目标 C ABI 获取标准流，`runtime/panic.vyx` 提供诊断和闭包内存管理。当前两代编译器共用由母本编译的 Vyx 运行库。发布版编译器由 Stage 2 生成。`runtime/host/` 直接绑定系统文件、进程、文件锁和动态加载接口，用 `compiler/support/vec.vyx` 分块读写字节。宿主头文件提供结构偏移与标志值，供构建期生成 Vyx 常量。
 
 ## 可选值与类型化错误
 
@@ -593,7 +594,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-`vyxc SOURCE` 将 MLIR 写入标准输出，`--emit=mlir|opt-mlir|lowered-mlir|llvm|bc|asm|obj|exe -o PATH` 选择产物。Vyx 将类型、属性、SSA 值和基本块交给宿主 `vyx_mlir` 共享库，由 MLIR C API 创建模块、运行优化和方言降低，再翻译为 LLVM IR。DCI 从模块中的调用操作读取调用图。外部 DCI 工具生成的 ABI 适配器通过 MLIR 文本格式导入。Clang 生成目标机器码，并为原生链接选用对应的 CRT 和链接器。迁移或安装 SDK 时可用 `VYX_MLIR_LIBRARY` 指定宿主共享库，用 `VYX_RUNTIME` 指定应用运行库。冻结母本和最初的源码自举链接使用 MLIR 命令行工具。
+`vyxc SOURCE` 将 MLIR 写入标准输出，`--emit=mlir|opt-mlir|lowered-mlir|llvm|bc|asm|obj|exe -o PATH` 选择产物。宿主用 Vyx FFI 加载同版 `vyx_mlir`，通过指针和 `cfn` 回调传递类型、属性、SSA 值和基本块。SDK 中的 Vyx 代码直接链接 MLIR 和 LLVM 库，通过它们的 C API 创建模块、运行优化和方言降低，再翻译为 LLVM IR。外部 API 中的按值 C 记录由编译器按目标 ABI 生成适配。DCI 从模块中的调用操作读取调用图。外部 DCI 工具生成的 ABI 适配器通过 MLIR 文本格式导入。Clang 生成目标机器码，并为原生链接选用对应的 CRT 和链接器。迁移或安装 SDK 时可用 `VYX_MLIR_LIBRARY` 指定同版宿主共享库，用 `VYX_RUNTIME` 指定应用运行库。冻结母本和 `runtime/memory.mlir` 的初始降低仍使用 MLIR 命令行工具。
 
 `vyxc link --kind exe app.o support.a -L native -l codec -o app` 将已有对象和库链接为可执行文件。`--kind` 还接受 `static`、`shared` 和 `wasm`。目标设置用 `--triplet`、`--target-cpu` 和 `--sysroot`，可用 `--link-arg` 逐项传入链接器参数。用 `--with-runtime` 链接 SDK 运行库，或用 `--runtime PATH` 指定目标版本。Windows 共享库可用 `--import-lib PATH` 同时生成导入库。`--emit=exe` 也接受 `--link-obj`、`-L`、`-l` 和 `--link-arg`。独立链接先在临时位置生成产物，成功后发布。用 `VYX_AR` 与 `VYX_WASM_LD` 选择归档器和裸 Wasm 链接器。
 
