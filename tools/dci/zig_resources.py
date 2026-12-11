@@ -1,5 +1,4 @@
 """Producer-declared ownership transfers across measured Zig C entry points."""
-from copy import deepcopy
 import re
 
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -48,63 +47,3 @@ def declare(document, pairs):
         create["return"]["lifecycle"] = {"ownership_model": "unique", "copy_semantics": "forbidden",
                                          "move_semantics": "trivial", "destruction": "release",
                                          "operations": {"release": {"symbol": destroy["link_name"]}}}
-
-
-def bind(exports, width):
-    from converter import VYX_RESERVED
-
-    symbols, wrappers = symbol_map(exports), []
-    releases = {s["link_name"]: s for s in symbols.values()}
-    occupied = {s["name"] for s in exports["symbols"]} | {l["type_name"].split(".")[-1] for l in exports["layouts"]}
-    owners = {}
-    ptr = {"name": "void", "kind": "primitive", "reference": "pointer", "nullable": True,
-           "pointee": {"name": "void", "kind": "primitive", "reference": "value"}}
-
-    def reserve(name):
-        if name in occupied or name in VYX_RESERVED or not IDENT.fullmatch(name):
-            raise ValueError(f"conflicting Zig resource binding {name}")
-        occupied.add(name)
-        return name
-
-    # First verify every relation against the original, measured signatures.
-    factories = []
-    for name, create in symbols.items():
-        result = create.get("return") or {}
-        lifecycle = result.get("lifecycle")
-        if not lifecycle:
-            continue
-        link = lifecycle["operations"]["release"]["symbol"]
-        destroy = releases.get(link)
-        check_pair(create, destroy, width)
-        if (destroy["params"][0]["ownership"] != "move" or lifecycle.get("ownership_model") != "unique"
-                or lifecycle.get("destruction") != "release"):
-            raise ValueError("invalid Zig resource lifecycle")
-        factories.append((name, create, destroy))
-    for name, create, destroy in factories:
-        release = destroy["link_name"]
-        if release not in owners:
-            owner = reserve("Owned_" + destroy["name"])
-            destroy["name"] = reserve("_dci_release_" + destroy["name"])
-            destroy["native_storage"] = ""
-            owners[release] = owner
-            destroy["params"][0].update(type=deepcopy(ptr), ownership="copy")
-            wrappers += [f"pub struct {owner} {{ handle: rawptr }}", f"impl {owner} {{",
-                         "    pub fn as_raw(&self) -> rawptr { return self.handle; }",
-                         f"    fn drop(&mut self) -> void {{ {destroy['name']}(self.handle); }}", "}"]
-        owner = owners[release]
-        nullable = create["return"]["type"].get("nullable")
-        create["name"] = reserve("_dci_create_" + name)
-        create["native_storage"] = ""
-        create["return"] = dict(create["return"], type=deepcopy(ptr), ownership="copy")
-        params = ", ".join(f"a{i}: {p['type']['name']}" for i, p in enumerate(create["params"]))
-        args = ", ".join(f"a{i}" for i in range(len(create["params"])))
-        if name in VYX_RESERVED or not IDENT.fullmatch(name):
-            raise ValueError(f"invalid Zig resource factory name {name}")
-        wrappers.append(f"pub fn {name}({params}) -> " + (f"Option<{owner}>" if nullable else owner) + " {")
-        wrappers.append(f"    let address = {create['name']}({args});")
-        value = f"{owner} {{ handle: address }}"
-        if nullable:
-            wrappers.append("    if (ptr_is_null(address)) { return None; }")
-            value = f"Some({value})"
-        wrappers.extend((f"    return {value};", "}"))
-    return wrappers

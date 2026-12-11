@@ -1,5 +1,6 @@
 """Link C++, Rust and Zig providers measured independently into a Vyx caller."""
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import shlex
@@ -7,6 +8,8 @@ import sys
 import tempfile
 
 DCI_TOOL = (sys.executable, Path(__file__).resolve().parents[1] / "tools" / "dci" / "dci.py")
+sys.path.insert(0, str(DCI_TOOL[1].parent))
+import dcib
 
 
 def main():
@@ -15,14 +18,34 @@ def main():
         parser.add_argument("--" + name, required=True)
     tools = parser.parse_args()
     vyxc = str(Path(tools.compiler).resolve())
+    env = dict(os.environ, VYX_PYTHON="missing-python", VYX_DCI_DIRECT="missing-dci-tools")
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
 
         def run(*args):
-            return subprocess.run(args, cwd=root, check=True, capture_output=True, text=True)
+            return subprocess.run(args, cwd=root, check=True, capture_output=True, text=True, env=env)
 
         def write(name, source):
             (root / name).write_text(source, encoding="utf-8")
+
+        def reject(provider, name, edit, diagnostic):
+            contract = root / (provider + ".dcib")
+            original = contract.read_bytes()
+            changed = dcib.decode(original)
+            edit(next(symbol for symbol in changed["exports"]["symbols"] if symbol["name"] == name))
+            contract.write_bytes(dcib.encode(changed))
+            try:
+                result = subprocess.run([vyxc, provider + ".vyx", "--emit=obj", "-o", "invalid.o"],
+                                        cwd=root, capture_output=True, text=True, env=env)
+                assert result.returncode == 1 and diagnostic in result.stderr, (name, result.stderr)
+            finally:
+                contract.write_bytes(original)
+
+        def change_view_lifetime(symbol):
+            symbol["params"][0]["ownership"] = "borrow"
+            for carrier in symbol["native_entry"]["params"]:
+                if carrier["source_parameter"] == 0:
+                    carrier["source_ownership"] = "borrow"
 
         triple = run(tools.clang, "-dumpmachine").stdout.strip()
         rust_target = next(line.split(": ")[1] for line in run(tools.rustc, "-vV").stdout.splitlines()
@@ -80,6 +103,10 @@ export fn releases() i32 { return count; }
             modules = ["--module-source", "api/actions.vyx"]
             for provider in ("cpp", "rust", "zig", "borrow"):
                 run(*DCI_TOOL, "validate", "--strict", provider + ".dcib")
+                contract = root / (provider + ".dcib")
+                document = dcib.decode(contract.read_bytes())
+                document["source"]["language"] = "foreign-producer"
+                contract.write_bytes(dcib.encode(document))
                 run(*DCI_TOOL, "convert", provider + ".dcib", "--module", provider + "_api", "-o", provider + ".vyx")
                 modules.extend(["--module-source", provider + ".vyx"])
             write("main.vyx", """module client; use cpp_api; use rust_api; use zig_api; use borrow_api; use actions;
@@ -102,13 +129,22 @@ fn main() -> i32 {
     return cpp_add(rust_double(zig_sum(pair)), 4);
 }""")
             run(vyxc, "main.vyx", *modules, "--emit=obj", "-o", "main.o")
+            reject("borrow", "byte_sum", lambda s: s["native_entry"]["abi"]["parameters"][0].update(size=1),
+                   "native entry ABI differs from the declaration")
+            reject("borrow", "fill", change_view_lifetime, "native entry lifecycle differs from the source operation")
+            reject("zig", "recycle", lambda s: s["params"][0].update(ownership="copy"),
+                   "resource has no compatible lifecycle operation")
+            reject("zig", "acquire", lambda s: s["return"]["type"].update(nullable=False),
+                   "storage or lifecycle plan differs from the declaration")
             run(tools.clang, "-c", "add.cpp", "-o", "cpp.o")
             run(tools.rustc, "--crate-type=lib", "-Cpanic=abort", "-Copt-level=2", "--emit=obj", "check.rs", "-o", "rust.o")
             run(tools.zig, "build-obj", "-O", "ReleaseFast", "-target", zig_target, "pair.zig", "-femit-bin=zig.o")
             run(tools.clang, "main.o", "cpp.o", "rust.o", "zig.o", "borrow.a", archive, *libs, "-o", "client.exe")
         except subprocess.CalledProcessError as error:
             raise RuntimeError(f"{error.cmd}: {error.stdout}{error.stderr}") from error
-        result = subprocess.run([root / "client.exe"], cwd=root)
+        for contract in root.glob("*.dcib"):
+            contract.unlink()
+        result = subprocess.run([root / "client.exe"], cwd=root, env=env)
         assert result.returncode == 42, result.returncode
 
 

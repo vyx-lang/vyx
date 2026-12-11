@@ -5049,6 +5049,31 @@ def constructor_abi_return(sym: Symbol, target: str) -> dict[str, Any] | None:
     return None
 
 
+def complete_object_entry(sym: Symbol, records: list[RecordLayout], abi_family: str) -> bool:
+    """Identify entries that construct or destroy the complete receiver."""
+    if sym.kind not in {"constructor", "destructor"}:
+        return False
+    record = next((item for item in records if item.type_name == sym.owner), None)
+    if record is None:
+        return False
+    parts = sym.owner.split("::")
+    if not all(re.fullmatch(r"[A-Za-z_]\w*", part, re.ASCII) for part in parts):
+        return False
+    if abi_family == "msvc":
+        owner = "@".join(reversed(parts)) + "@@"
+        if sym.kind == "constructor":
+            return sym.mangled.startswith("??0" + owner)
+        has_virtual_bases = record.vbptr_offsets or any(base.is_virtual for base in record.bases)
+        if has_virtual_bases:
+            return sym.mangled == "??_D" + owner + "QEAAXXZ"
+        return sym.mangled in {"??1" + owner + suffix for suffix in ("UEAA@XZ", "QEAA@XZ")}
+    if abi_family == "itanium":
+        prefix = "_ZN" + "".join(f"{len(part)}{part}" for part in parts)
+        return (sym.mangled.startswith(prefix + "C1E") if sym.kind == "constructor"
+                else sym.mangled == prefix + "D1Ev")
+    return False
+
+
 def symbol_json(
     sym: Symbol,
     records: list[RecordLayout] | None = None,
@@ -5057,6 +5082,7 @@ def symbol_json(
 ) -> dict[str, Any]:
     known_records = records or []
     native_cc = symbol_native_calling_convention(sym, target)
+    descriptor = target_contract(target)
     normalized_params = []
     abi_params = []
     for index, param in enumerate(sym.params):
@@ -5078,6 +5104,14 @@ def symbol_json(
         lowering["name"] = param.get("name") or f"p{index}"
         abi_params.append(lowering)
     apply_aggregate_call_frame(sym, abi_params)
+    if descriptor["architecture"] == "x86_64" and descriptor["abi_family"] in {"itanium", "msvc"}:
+        for param, lowering in zip(normalized_params, abi_params, strict=True):
+            ty = param["type"]
+            if (lowering["passing"] == "indirect" and ty.get("kind") == "class"
+                    and ty.get("reference", "value") == "value"):
+                record = record_for_dci_type(ty, known_records)
+                if record and (record.lifecycle.get("destroy") or {}).get("trivial") is False:
+                    lowering["cleanup"] = "callee" if descriptor["abi_family"] == "msvc" else "caller"
     normalized_return = None
     if sym.ret is not None:
         return_type = sym.ret.get("type")
@@ -5131,6 +5165,8 @@ def symbol_json(
             "this_adjust": sym.this_adjust,
             "ownership": "borrow" if sym.is_const else "borrow_mut",
         }
+        if complete_object_entry(sym, known_records, descriptor["abi_family"]):
+            receiver["object_scope"] = "complete"
     payload = {
         "name": sym.name,
         "owner": sym.owner,

@@ -6,6 +6,7 @@ edited definitions against the original contract at compilation time.
 from __future__ import annotations
 
 from collections import defaultdict
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -16,8 +17,83 @@ class ConversionError(ValueError):
 
 
 VYX_RESERVED = set("fn if as i8 u8 is in let var use for mut new asm i16 i32 i64 u16 u32 u64 f32 f64 true enum impl elif else case null self task fail type when bool char void false class error while match break yield async await const defer bench trait where macro isize usize struct import module export extern return public static unsafe rawptr default private newtype concept foreach continue internal override comptime protocol requires volatile interface protected static_assert".split())
+RECORD_SCALARS = {"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64"}
+IDENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 
 
+def field_dimensions(ty, layouts, width, active):
+    name = ty["name"]
+    if ty.get("reference", "value") == "value" and ty.get("kind") in {"class", "record"}:
+        nested = layouts[name]
+        record_alignment(nested, layouts, width, active)
+        return nested["size"], nested["alignment"]
+    if ty.get("kind") != "primitive" or ty.get("unsupported_reason"):
+        raise ConversionError("unsupported by-value record field type")
+    if ty.get("reference") == "pointer" and name in RECORD_SCALARS | {"void"}:
+        inner = False
+        while ty.get("reference") == "pointer":
+            if ty.get("nullable") is not True or ty.get("pointee_const") or (inner and ty.get("pointer_const")):
+                raise ConversionError("unsupported record field pointer qualifications")
+            ty = ty.get("pointee") or {}
+            if ty.get("kind") != "primitive" or ty.get("name") != name or ty.get("unsupported_reason"):
+                raise ConversionError("unsupported record field pointee")
+            inner = True
+        if ty.get("reference", "value") == "value" and "pointee" not in ty:
+            return width // 8, width // 8
+    if ty.get("reference", "value") == "value" and "pointee" not in ty and name in RECORD_SCALARS:
+        size = int(name[1:]) // 8
+        return size, size
+    raise ConversionError("unsupported by-value record field type")
+
+
+def record_alignment(layout, layouts, width, active=()):
+    """Find Vyx layout attributes that spell the measured field placement."""
+    name = layout["type_name"]
+    fields = layout.get("fields")
+    if (name in active or not IDENT.fullmatch(name) or not layout.get("is_pod")
+            or not layout.get("is_trivially_destructible") or layout.get("has_vtable")
+            or layout.get("bases") or not fields):
+        raise ConversionError("unsupported by-value record representation")
+    dimensions = []
+    for field in fields:
+        if (not IDENT.fullmatch(field["name"]) or field.get("visibility", "public") != "public"
+                or field.get("bitfield") or field.get("is_readonly") or field["type"].get("pointee_const")):
+            raise ConversionError("unsupported by-value record field")
+        dimensions.append(field_dimensions(field["type"], layouts, width, (*active, name)))
+
+    def supported(pack, alignment):
+        return (alignment > 0 and all(type(n) is int and 0 <= n <= 536870912 and n & (n - 1) == 0
+                                      for n in (pack, alignment)))
+
+    if "field_alignment_cap" in layout or "minimum_alignment" in layout:
+        pack, alignment = layout.get("field_alignment_cap", 0), layout.get("minimum_alignment", 1)
+        if not supported(pack, alignment):
+            raise ConversionError("invalid record layout options")
+        return pack, alignment
+    target = layout["alignment"]
+    if not supported(0, target):
+        raise ConversionError("invalid record layout alignment")
+    natural = max(alignment for _, alignment in dimensions)
+    caps = [0]
+    cap = 1
+    while cap < natural:
+        caps.append(cap)
+        cap *= 2
+    for pack in caps:
+        alignment = min(natural, pack) if pack else natural
+        if alignment > target:
+            continue
+        end = 0
+        for (size, field_align), field in zip(dimensions, fields):
+            field_align = min(field_align, pack) if pack else field_align
+            offset = (end + field_align - 1) & -field_align
+            if offset != field["offset"]:
+                break
+            end = offset + size
+        else:
+            if (end + target - 1) & -target == layout["size"]:
+                return pack, target if target > alignment else 1
+    raise ConversionError("DCI record layout mismatch: " + name)
 
 def type_shape(ty: dict) -> str:
     if ty is None:
@@ -106,17 +182,115 @@ def write_definition(path, source, force=False):
         stream.write(data)
 
 
+def emit_native_entries(exports):
+    declarations = {symbol["name"] for symbol in exports["symbols"]}
+    wrappers = []
+    for symbol in exports["symbols"]:
+        entry = symbol.get("native_entry")
+        if not entry:
+            continue
+        name, link = symbol["name"], entry["link_name"]
+        if (not IDENT.fullmatch(name) or name in VYX_RESERVED or not IDENT.fullmatch(link)
+                or link in VYX_RESERVED or link in declarations):
+            raise ConversionError(f"invalid or duplicate native entry binding for {name}")
+        declarations.add(link)
+        generic, args = [], []
+        carriers = entry["params"]
+        call = [None] * len(carriers)
+        for i, source in enumerate(symbol["params"]):
+            slots = {p["component"]: index for index, p in enumerate(carriers) if p["source_parameter"] == i}
+            var = f"arg{i}"
+            if slots.keys() == {"data", "length"}:
+                size = f"N{i}"
+                generic.append(f"const {size}: usize")
+                mut = "mut " if source["ownership"] == "borrow_mut" else ""
+                args.append(f"{var}: &{mut}[u8; {size}]")
+                data, length = slots["data"], slots["length"]
+                call[data] = f"ptr_from_ref({var}) as {type_shape(carriers[data]['type'])}"
+                call[length] = f"{size} as {type_shape(carriers[length]['type'])}"
+            elif slots.keys() == {"value"}:
+                slot = slots["value"]
+                args.append(f"{var}: {type_shape(carriers[slot]['type'])}")
+                call[slot] = var
+            else:
+                raise ConversionError(f"invalid native entry parameter mapping for {name}")
+        if any(arg is None for arg in call):
+            raise ConversionError(f"invalid native entry parameter mapping for {name}")
+        shape = "".join(f"@{p['source_parameter']}:{p['component']}={p['source_ownership']};" for p in carriers)
+        symbol.update(name=link, params=carriers, native_storage=shape)
+        symbol["return"] = entry["return"]
+        result = type_shape(entry["return"])
+        action = "return " if entry["return"] else ""
+        parameters = f"<{', '.join(generic)}>" if generic else ""
+        wrappers.append(f"pub fn {name}{parameters}({', '.join(args)}) -> {result} "
+                        f"{{ {action}{link}({', '.join(call)}); }}")
+    return wrappers
+
+
+def emit_resources(exports):
+    symbols = exports["symbols"]
+    by_link = {s.get("link_name"): s for s in symbols}
+    occupied = {s["name"] for s in symbols} | {re.split(r"::|\.", l["type_name"])[-1] for l in exports["layouts"]}
+    owners, wrappers = {}, []
+    pointer = {"name": "void", "kind": "primitive", "reference": "pointer", "nullable": True,
+               "pointee": {"name": "void", "kind": "primitive", "reference": "value"}}
+
+    def reserve(name):
+        if name in occupied or name in VYX_RESERVED or not IDENT.fullmatch(name):
+            raise ConversionError(f"conflicting resource binding {name}")
+        occupied.add(name)
+        return name
+
+    for factory in symbols:
+        result = factory.get("return") or {}
+        lifecycle = result.get("lifecycle") or {}
+        if lifecycle.get("destruction") != "release":
+            continue
+        release = lifecycle["operations"]["release"]["symbol"]
+        destroy = by_link.get(release)
+        if not destroy or factory is destroy or len(destroy["params"]) != 1:
+            raise ConversionError(f"missing resource release operation for {factory['name']}")
+        if release not in owners:
+            owner = reserve("Owned_" + destroy["name"])
+            destroy["name"] = reserve("_dci_release_" + destroy["name"])
+            destroy["native_storage"] = "!release;"
+            owners[release] = owner
+            destroy["params"][0].update(type=pointer, ownership="copy")
+            wrappers += [f"pub struct {owner} {{ handle: rawptr }}", f"impl {owner} {{",
+                         "    pub fn as_raw(&self) -> rawptr { return self.handle; }",
+                         f"    fn drop(&mut self) -> void {{ {destroy['name']}(self.handle); }}", "}"]
+        owner = owners[release]
+        name = factory["name"]
+        nullable = result["type"].get("nullable")
+        factory["name"] = reserve("_dci_create_" + name)
+        factory["native_storage"] = f"!{'nullable' if nullable else 'nonnull'}={release};"
+        factory["return"] = dict(result, type=pointer, ownership="copy")
+        params = ", ".join(f"a{i}: {type_shape(p['type'])}" for i, p in enumerate(factory["params"]))
+        args = ", ".join(f"a{i}" for i in range(len(factory["params"])))
+        if name in VYX_RESERVED or not IDENT.fullmatch(name):
+            raise ConversionError(f"invalid resource factory name {name}")
+        wrappers.append(f"pub fn {name}({params}) -> " + (f"Option<{owner}>" if nullable else owner) + " {")
+        wrappers.append(f"    let address = {factory['name']}({args});")
+        value = f"{owner} {{ handle: address }}"
+        if nullable:
+            wrappers.append("    if (ptr_is_null(address)) { return None; }")
+            value = f"Some({value})"
+        wrappers.extend((f"    return {value};", "}"))
+    return wrappers
+
+
 def consumer_exports(document):
-    """Give producer-qualified Rust and Zig records distinct Vyx identifiers."""
-    exports = document["exports"]
-    if document["source"]["language"] == "cpp":
-        if __package__:
-            from .vyx_native_values import bind
-        else:
-            from vyx_native_values import bind
-        return bind(document)
-    if document["source"]["language"] not in {"rust", "zig"}:
-        return exports
+    """Project native ABI and ownership facts onto complete Vyx declarations."""
+    if __package__:
+        from .vyx_native_values import bind
+    else:
+        from vyx_native_values import bind
+    original = bind(document)
+    exports = deepcopy(original) if original is document["exports"] else original
+    exports["layouts"] = [layout for layout in exports["layouts"] if not layout.get("parameter_view")]
+    wrappers = exports.setdefault("vyx_wrappers", [])
+    wrappers.extend(emit_native_entries(exports))
+    wrappers.extend(emit_resources(exports))
     qualified = {}
     occupied = {layout["type_name"] for layout in exports["layouts"]}
     occupied.update(symbol["name"] for symbol in exports["symbols"])
@@ -148,25 +322,6 @@ def consumer_exports(document):
             return result
         return value
 
-    if document["source"]["language"] == "rust":
-        if __package__:
-            from .rust_views import bind_byte_slices
-        else:
-            from rust_views import bind_byte_slices
-        # Work on a private copy before mapping producer-qualified names.
-        from copy import deepcopy
-        exports = deepcopy(exports)
-        exports["vyx_wrappers"] = bind_byte_slices(exports, document["target"]["pointer_width"])
-        exports["layouts"] = [l for l in exports["layouts"]
-                              if l.get("rust", {}).get("measured_by") != "rustc-native-borrow-view"]
-    if document["source"]["language"] == "zig":
-        if __package__:
-            from .zig_resources import bind
-        else:
-            from zig_resources import bind
-        from copy import deepcopy
-        exports = deepcopy(exports)
-        exports["vyx_wrappers"] = bind(exports, document["target"]["pointer_width"] // 8)
     return rewrite(exports)
 
 
@@ -221,10 +376,6 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
     comment = ("// Converted from a measured DCI contract; editable, checked by the Consumer."
                if editable else "// Generated DCI cache definition; regenerate through the Adapter/Converter pipeline.")
     out = [comment, f"module {module};", ""]
-    if __package__:
-        from .vyx_records import source_shape
-    else:
-        from vyx_records import source_shape
     out.append(f'@[dcib_import("{contract}")]')
     out += [f'@[cpp_include("{header}")]' for header in headers]
     out.append('extern "dci" {')
@@ -233,18 +384,18 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
         if by_owner[name] or name in VYX_RESERVED:
             continue
         try:
-            shape = source_shape({"kind": "class", "name": name}, layouts, width=document["target"]["pointer_width"])
-        except ValueError:
+            pack, alignment = record_alignment(layout, layouts, document["target"]["pointer_width"])
+        except (ValueError, KeyError):
             continue
-        if any(field in VYX_RESERVED for field, _ in shape.fields):
+        if any(field["name"] in VYX_RESERVED for field in layout["fields"]):
             continue
         fields = ", ".join("pub " + f["name"] + ": " + type_shape(f["type"]) for f in layout["fields"])
         if "producer_path" in layout:
             out.append(f"    @[dci_open({json.dumps(layout['producer_path'])})]")
-        if shape.pack:
-            out.append(f"    @[packed({shape.pack})]")
-        if shape.minimum_alignment > 1:
-            out.append(f"    @[align({shape.minimum_alignment})]")
+        if pack:
+            out.append(f"    @[packed({pack})]")
+        if alignment > 1:
+            out.append(f"    @[align({alignment})]")
         out.append(f"    public {name} {{ {fields} }}")
         records.add(name)
     def declaration(s):
@@ -277,7 +428,8 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
         if s["kind"] == "destructor":
             return f'~{s["owner"]}();'
         result = type_shape(s["return"])
-        return ("public " if s.get("owner") else "pub ") + ("static " if s.get("is_static") else "") + ("virtual " if s.get("is_virtual") else "") + f'fn {s.get("member_name") or s["name"]}({params})' + (" const" if s.get("is_const") else "") + (f" -> {result}" if result != "void" else "") + ";"
+        visibility = "public " if s.get("owner") else ("" if "native_storage" in s else "pub ")
+        return visibility + ("static " if s.get("is_static") else "") + ("virtual " if s.get("is_virtual") else "") + f'fn {s.get("member_name") or s["name"]}({params})' + (" const" if s.get("is_const") else "") + (f" -> {result}" if result != "void" else "") + ";"
     # Stable topological order also detects malformed or cyclic hierarchy facts.
     pending, done = {n: l for n, l in layouts.items() if n not in records}, set(records)
     while pending:

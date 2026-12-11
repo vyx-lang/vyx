@@ -89,7 +89,7 @@ set(vyx_compiler_sources
     dci/consumer.vyx
     dci/abi_facts.vyx
     dci/native_values.vyx
-    dci/producer_bindings.vyx
+    dci/lifecycle.vyx
     dci/bindings.vyx
     dci/open.vyx
     dci/contracts.vyx

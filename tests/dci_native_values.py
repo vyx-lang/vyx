@@ -100,6 +100,10 @@ fn main()->i32 {
 
     run(*DCI_TOOL, "adapter", "--language", "cpp", "native.hpp", "--toolchain", "clang",
         "--compiler", clang, "--extractor", clang, "--target", triple, "-o", "native.dcib")
+    contract = root / "native.dcib"
+    document = dcib.decode(contract.read_bytes())
+    document["source"]["language"] = "foreign-producer"
+    contract.write_bytes(dcib.encode(document))
     run(*DCI_TOOL, "convert", "native.dcib", "--module", "binding", "-o", "binding.vyx")
     run(compiler, "binding.vyx", "--emit=vyi", "-o", "binding.vyi")
     run(compiler, "binding.vyx", "--emit=obj", "-o", "binding.o")
@@ -110,11 +114,12 @@ fn main()->i32 {
     (root / "bad.vyx").write_text(source, encoding="utf8")
     assert "moved" in run(compiler, "bad.vyx", "--interface", "binding.vyi", expected=1).stderr
 
-    contract = root / "native.dcib"
     measured = contract.read_bytes()
-    cases = [("receiver", "unsupported destroy signature"), ("return", "unsupported native scalar result ABI")]
+    cases = [("receiver", "unsupported destroy signature"), ("return", "unsupported native scalar result ABI"),
+             ("cleanup", "storage or lifecycle plan differs from the declaration")]
     if inherited:
-        cases.append(("deleting", "DCI native value symbol missing from contract"))
+        cases.extend([("deleting", "DCI native value symbol missing from contract"),
+                      ("subobject", "lifecycle operation requires a complete receiver")])
     if hierarchy == "diamond" and os.name == "nt":
         cases.extend([("missing_flag", "hidden parameter plan"), ("wrong_flag", "hidden parameter plan")])
     for field, diagnostic in cases:
@@ -134,12 +139,19 @@ fn main()->i32 {
                 hidden.clear()
             else:
                 hidden[0]["value"] = 0
-        elif field == "receiver":
+        elif field in {"receiver", "subobject"}:
             destroy = next(s for s in symbols if s["kind"] == "destructor" and s["owner"] == "Token")
-            destroy["abi"]["receiver"]["this_adjust"] = 4
+            if field == "receiver":
+                destroy["abi"]["receiver"]["this_adjust"] = 4
+            else:
+                destroy["abi"]["receiver"]["object_scope"] = "subobject"
         else:
             reader = next(s for s in symbols if s["name"] == "read_token")
-            reader["abi"]["return"].update(passing="indirect", size=4, alignment=4)
+            if field == "cleanup":
+                plan = reader["abi"]["parameters"][0]
+                plan["cleanup"] = "caller" if plan["cleanup"] == "callee" else "callee"
+            else:
+                reader["abi"]["return"].update(passing="indirect", size=4, alignment=4)
         contract.write_bytes(dcib.encode(changed))
         result = run(compiler, "binding.vyx", "--emit=obj", "-o", "invalid.o", expected=1)
         assert diagnostic in result.stderr, (hierarchy, field, result.stderr)

@@ -572,7 +572,7 @@ Vyx 源文件用 `use std.collections;` 和 `use std.reflect;` 导入模块。SD
 
 Rust 的 trait 调用可用 `python tools/dci/dci.py rust-trait-stub api.dcib --producer lib.rs --function dispatch --module callbacks --output-dir bridge` 生成 Vyx 模块和静态桥接库。对于一个接收 `&dyn Trait` 或 `&mut dyn Trait` 的生产者函数，模块生成带 `context` 和逐方法 `cfn` 字段的回调记录。rustc 为转发到这些回调的具体类型生成真正的 trait 实现，借用在本次生产者调用内有效。方法参数和返回可用 32/64 位整数与浮点数，方法也可返回 `void`。
 
-Rust 生产者可用 `python tools/dci/dci.py adapter --language rust lib.rs --emit-views --native-lib-out producer.a -o api.dcib` 导出切片桥接库。转换后的 Vyx 函数接收 `&[u8; N]` 或 `&mut [u8; N]`，长度从实参推导。消费端检查生产者量测的指针、长度、偏移和借用方式。用 `rustc --print=native-static-libs --crate-type=staticlib` 查询最终链接所需的宿主库。底层 `ptr_from_ref(ref)` 得到指向有尺寸对象的裸指针，调用者负责裸指针的有效期和别名规则。
+Rust 生产者可用 `python tools/dci/dci.py adapter --language rust lib.rs --emit-views --native-lib-out producer.a -o api.dcib` 导出切片桥接库。Adapter 量测原生视图的布局，并在 `native_entry` 中记录静态库导出的 C ABI 签名及参数的借用或复制关系。Converter 生成接收 `&[u8; N]` 或 `&mut [u8; N]` 的 Vyx 函数，长度从实参推导。Vyxc 核对桥接签名、参数映射和借用方式。用 `rustc --print=native-static-libs --crate-type=staticlib` 查询最终链接所需的宿主库。底层 `ptr_from_ref(ref)` 得到指向有尺寸对象的裸指针，调用者负责裸指针的有效期和别名规则。
 
 `export "dci" { ... }` 发布块内已闭合的自由函数。函数可以在块内定义，也可在块内声明签名并引用同模块中的定义。`@[dci_export("native_sum")]` 指定契约名称和对应的原生入口。省略属性时，契约使用函数名，链接使用 Vyx 的 Itanium 符号。`vyxc provider.vyx --emit=dcib -o api.dcib` 原生生成 DCIB v1，目标信息由负责对象发射的 Clang 提供。对同一源码使用 `--emit=obj` 得到配套对象。导出检查具体调用和析构路径，外部调用、递归或间接派发会使当前无展开证明失败。
 
@@ -580,9 +580,11 @@ Rust 生产者可用 `python tools/dci/dci.py adapter --language rust lib.rs --e
 
 Direct 的按值记录使用全部字段公开、无析构钩子的具体记录，可包含嵌套记录，并保留 packing 与显式对齐。Vyxc 使用本机 C ABI 分类计算布局和传递方式，核对契约中的字段偏移、尺寸、对齐、寄存器和隐藏返回缓冲区。MLIR 负责生成相应调用。可用 `language.dci_records` 检查 C 与 Vyx 双向调用及接口分离编译。
 
-Windows x64 与 Linux x86-64 上，DCI Direct 可从 C++ 自由函数契约绑定带非平凡析构的完整 C++ 值对象，包括带虚表的多继承和菱形虚继承对象。复制形参借用 Vyx 拥有者，移动形参消费拥有者。复制、移动和析构使用生产者的完整对象入口。对于带虚基类的 MSVC x64 对象，构造契约的 `abi.hidden_parameters` 记录 `most_derived` 的位置、类型和值；消费旧契约若缺少此项，应使用 C++ Adapter 重新量测。原生虚调用和基类子对象的清理由 C++ 生产端执行。共享异常 ABI 时，只有完成构造的对象承担析构责任。用 `tests/dci_native_values.py` 验收分离编译、原生构造失败和被调函数抛出时的清理，用 `tests/dci_packed_records.py` 验收嵌套压紧记录。
+Windows x64 与 Linux x86-64 上，DCI Direct 可从 C++ 自由函数契约绑定带非平凡析构的完整 C++ 值对象，包括带虚表的多继承和菱形虚继承对象。复制形参借用 Vyx 拥有者，移动形参消费拥有者。C++ Adapter 提供完整对象入口、间接参数的 `cleanup` 责任和隐藏参数的实际位置、类型和值。带虚基类的 MSVC x64 对象通过隐藏参数传递 `most_derived`。原生虚调用和基类子对象的清理由 C++ 生产端执行。共享异常 ABI 时，只有完成构造的对象承担析构责任。用 `tests/dci_native_values.py` 验收分离编译、原生构造失败和被调函数抛出时的清理，用 `tests/dci_packed_records.py` 验收嵌套压紧记录。
 
-Vyxc 直接解析和生成 DCIB。Adapter、独立校验器和 Converter 通过 `python tools/dci/dci.py` 运行，使用 Python 3.10+ 和 `jsonschema>=4.18`。Converter 生成完整的 Vyx 声明，原生对象的入口由 Vyxc 按契约验证和降低。CTest 的 `language.dci_direct` 将 Python 和 DCI 工具路径指向不存在的位置，再验收原生导入、导出、跨语言链接和错误契约诊断。
+Adapter、独立校验器和 Converter 通过 `python tools/dci/dci.py` 运行，使用 Python 3.10+ 和 `jsonschema>=4.18`。Converter 根据 ABI 和生命周期事实生成完整的 Vyx 声明。Vyxc 直接解析和生成 DCIB，按相同的契约字段验证签名、存储、借用、析构和异常边界，再生成 MLIR 调用。`source.language` 记录来源。Zig 资源使用契约中的唯一所有权和释放入口，Converter 生成拥有型包装，Vyxc 核对工厂结果与消耗形参及可空性。旧版 Rust 切片和 C++ 非平凡值契约缺少新增的 ABI 事实时，用现有 Adapter 重建契约和配套产物，再用 Converter 更新声明。旧版 Zig 资源契约可直接重新转换声明。
+
+`language.dci_direct` 在 Python 和 DCI 工具路径无效的环境验收原生导入、导出和诊断。`language.dci_multilanguage` 使用原有的 C++、Rust 和 Zig Adapter 生成契约和原生库，修改来源标签后转换及编译，检查 ABI 或生命周期证据与声明发生差异时的诊断，并在移走契约后执行链接产物。
 
 `python tools/dci/dci.py class-stub api.dcib --header api.hpp --class Counter --compiler clang++ --module native.model --output-dir build/bridge` 生成拥有型 Vyx 记录、构造入口和生产端桥接对象。最终链接使用配套的 C++ 工具链、桥接对象和生产端实现。虚方法调用及基类接收者调整由生产端 C++ ABI 执行；`--override Counter.read=my_read` 绑定签名匹配的原生回调符号。对于标明所有权移交的指针，`--resource Chunk=recycle` 指定契约中的消费函数。返回空指针得到 `MaybeChunk::None`，返回对象可移动、可传回原生消费者，仍然拥有它的作用域负责释放。验收见 `tests/dci_classes.py`。
 
@@ -630,7 +632,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-`vyxc SOURCE` 将 MLIR 写入标准输出，`--emit=mlir|opt-mlir|lowered-mlir|llvm|bc|asm|obj|exe -o PATH` 选择产物。宿主用 Vyx FFI 加载同版 `vyx_mlir`，通过指针和 `cfn` 回调传递类型、属性、SSA 值和基本块。SDK 中的 Vyx 代码直接链接 MLIR 和 LLVM 库，通过它们的 C API 创建模块、运行优化和方言降低，再翻译为 LLVM IR。外部 API 中的按值 C 记录由编译器按目标 ABI 生成适配。DCI 从模块中的调用操作读取调用图。外部 DCI 工具生成的 ABI 适配器通过 MLIR 文本格式导入。Clang 生成目标机器码，并为原生链接选用对应的 CRT 和链接器。迁移或安装 SDK 时可用 `VYX_MLIR_LIBRARY` 指定同版宿主共享库，用 `VYX_RUNTIME` 指定应用运行库。冻结母本和 `runtime/memory.mlir` 的初始降低仍使用 MLIR 命令行工具。
+`vyxc SOURCE` 将 MLIR 写入标准输出，`--emit=mlir|opt-mlir|lowered-mlir|llvm|bc|asm|obj|exe -o PATH` 选择产物。宿主用 Vyx FFI 加载同版 `vyx_mlir`，通过指针和 `cfn` 回调传递类型、属性、SSA 值和基本块。SDK 中的 Vyx 代码直接链接 MLIR 和 LLVM 库，通过它们的 C API 创建模块、运行优化和方言降低，再翻译为 LLVM IR。外部 API 中的按值 C 记录由编译器按目标 ABI 生成适配。DCI 导入使用同一套 MLIR 发射接口，导出从模块中的调用操作读取调用图。Clang 生成目标机器码，并为原生链接选用对应的 CRT 和链接器。迁移或安装 SDK 时可用 `VYX_MLIR_LIBRARY` 指定同版宿主共享库，用 `VYX_RUNTIME` 指定应用运行库。冻结母本和 `runtime/memory.mlir` 的初始降低仍使用 MLIR 命令行工具。
 
 `vyxc link --kind exe app.o support.a -L native -l codec -o app` 将已有对象和库链接为可执行文件。`--kind` 还接受 `static`、`shared` 和 `wasm`。目标设置用 `--triplet`、`--target-cpu` 和 `--sysroot`，可用 `--link-arg` 逐项传入链接器参数。用 `--with-runtime` 链接 SDK 运行库，或用 `--runtime PATH` 指定目标版本。Windows 共享库可用 `--import-lib PATH` 同时生成导入库。`--emit=exe` 也接受 `--link-obj`、`-L`、`-l` 和 `--link-arg`。独立链接先在临时位置生成产物，成功后发布。用 `VYX_AR` 与 `VYX_WASM_LD` 选择归档器和裸 Wasm 链接器。
 

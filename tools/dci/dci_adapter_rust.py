@@ -54,7 +54,7 @@ if str(TOOL_DIR) not in sys.path:
 
 import dcib  # noqa: E402
 from rust_cargo import CargoContext, CargoError, CargoRustcArgs  # noqa: E402
-from rust_views import measure_slice_views  # noqa: E402
+from rust_views import byte_slice_entry, measure_slice_views  # noqa: E402
 
 
 ADAPTER_NAME = "vyx-rust-dci-adapter"
@@ -4836,6 +4836,8 @@ def native_bridge_source(crate: ParsedCrate, document: dict[str, Any]) -> str:
     retaining the measured Rust signature in the descriptor.
     """
     by_name = {"::".join(function.path): function for function in crate.functions}
+    layouts = {layout["type_name"]: layout for layout in document["exports"]["layouts"]}
+    width = document["target"]["pointer_width"]
     lines: list[str] = []
     bridge_index = 0
     for symbol in document.get("exports", {}).get("symbols", []):
@@ -4874,6 +4876,9 @@ def native_bridge_source(crate: ParsedCrate, document: dict[str, Any]) -> str:
         bridge_link = "__vyx_dci_export_" + hashlib.sha256(original_link.encode()).hexdigest()[:24]
         symbol["rust_link_name"] = original_link
         symbol["link_name"] = bridge_link
+        entry = byte_slice_entry(symbol, layouts, width)
+        if entry is not None:
+            symbol["native_entry"] = entry
         export_name = json.dumps(bridge_link)
         bridge_name = f"__vyx_dci_native_bridge_{bridge_index}"
         lines.append(

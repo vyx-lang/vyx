@@ -53,6 +53,17 @@ def load_contract(path: Path) -> Any:
         raise DciCliError(f"invalid JSON contract {path}: {exc}") from exc
 
 
+def load_validated_contract(path: Path) -> dict:
+    document = load_contract(path)
+    schema = json.loads(DEFAULT_SCHEMA.read_text(encoding="utf-8"))
+    errors = dci_validate.schema_errors(schema, document)
+    if not errors:
+        errors = dci_validate.semantic_errors(document, strict=True)
+    if errors:
+        raise ValueError("invalid measured contract:\n" + "\n".join(errors))
+    return document
+
+
 def write_json(path: Path, document: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -339,13 +350,7 @@ def command_convert(args) -> int:
         report = Path(args.report).resolve() if args.report else None
         if output == contract or report in {contract, output}:
             raise ValueError("Converter output/report must not replace the input contract or each other")
-        document = load_contract(contract)
-        schema = json.loads(DEFAULT_SCHEMA.read_text(encoding="utf-8"))
-        errors = dci_validate.schema_errors(schema, document)
-        if isinstance(document, dict):
-            errors += dci_validate.semantic_errors(document, strict=True)
-        if errors:
-            raise ValueError("invalid measured contract:\n" + "\n".join(errors))
+        document = load_validated_contract(contract)
         import os
         relative_contract = Path(os.path.relpath(contract, output.parent)).as_posix()
         source, rejected = converter.emit_import(document, args.module, relative_contract, args.header)
@@ -425,11 +430,8 @@ register_command(CommandPlugin(
 
 def command_rust_trait_stub(args):
     from rust_trait_stub import build
-    from vyx_direct import validate
     try:
-        doc = load_contract(Path(args.contract))
-        validate(doc)
-        return build(args, doc)
+        return build(args, load_validated_contract(Path(args.contract)))
     except (KeyError, OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         raise DciCliError(f"Rust trait bridge generation failed: {error}") from error
 
