@@ -31,7 +31,12 @@ set(vyx_compiler_sources
     types/scalars.vyx
     types/diagnostics.vyx
     types/casts.vyx
+    codegen/wide_numeric.vyx
+    codegen/linalg.vyx
+    codegen/data_operations.vyx
+    codegen/nvptx_data.vyx
     evaluation/constant_values.vyx
+    evaluation/integer128.vyx
     evaluation/comptime_loans.vyx
     evaluation/comptime.vyx
     evaluation/comptime_pipeline.vyx
@@ -42,6 +47,7 @@ set(vyx_compiler_sources
     evaluation/constants.vyx
     generics/dimensions.vyx
     types/arrays.vyx
+    types/shaped_data.vyx
     types/tuples.vyx
     types/aggregates.vyx
     ownership/destructors.vyx

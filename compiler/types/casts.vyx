@@ -18,6 +18,59 @@ fn operand_context(wanted: i32) -> i32 {
     } else { if (kind == 0) { return wanted; } pos = pos + 4; }
     if (tokens.at(pos).kind == AS) { return 0; } return wanted;
 }
+// Widen arguments only when every value of the source type is representable.
+fn can_widen_numeric(src: i32, dst: i32) -> bool {
+    let source = type_id(src); let target = type_id(dst);
+    if (src == dst || !source.is_numeric() || !target.is_numeric()) { return false; }
+    if (source.is_float()) { return src == F32 && dst == F64; }
+    let width = scalar_width(src);
+    if (target.is_float()) {
+        let precision = if (dst == F32) { 24 } else { 53 };
+        let significant = if (source.is_unsigned()) { width } else { width - 1 };
+        return significant <= precision;
+    }
+    let target_width = scalar_width(dst);
+    if (source.is_unsigned() == target.is_unsigned()) { return target_width >= width; }
+    return source.is_unsigned() && target_width > width;
+}
+fn numeric_argument(value: i32, dst: i32) -> i32 {
+    if (can_widen_numeric(value_type(value), dst)) { return cast_value(value, dst); }
+    return value;
+}
+fn numeric_constant_argument(value: i32, dst: i32) -> i32 {
+    if (can_widen_numeric(constant_value(value).ty, dst)) { return cast_constant(value, dst); }
+    return value;
+}
+fn signed_integer_for_width(width: i32) -> i32 {
+    if (width <= 8) { return I8; } if (width <= 16) { return I16; }
+    if (width <= 32) { return I32; } if (width <= 64) { return I64; }
+    if (width <= 128) { return I128; }
+    return fail("mixed integer types require an explicit cast to a common type");
+}
+fn numeric_binary_type(op: i32, a: i32, b: i32) -> i32 {
+    if (a == b) { return a; }
+    let left = type_id(a); let right = type_id(b);
+    if (!left.is_numeric() || !right.is_numeric()) { check_type(b, a); return a; }
+    if (left.is_float() || right.is_float()) {
+        if (bitwise_operator(op)) { return fail("bitwise operator requires integer operands"); }
+        if (a == F64 || b == F64 || scalar_width(a) > 32 || scalar_width(b) > 32) { return F64; }
+        let integer = if (a == F32) { b } else { a };
+        if (scalar_width(integer) > 24) { return F64; }
+        return F32;
+    }
+    if (op == SHL || op == SHR) { return a; }
+    let aw = scalar_width(a); let bw = scalar_width(b);
+    if (left.is_unsigned() == right.is_unsigned()) {
+        if (aw > bw) { return a; } if (bw > aw) { return b; }
+        if (a == USIZE || b == USIZE) { return USIZE; }
+        if (a == ISIZE || b == ISIZE) { return ISIZE; }
+        return a;
+    }
+    let signed = if (left.is_unsigned()) { b } else { a };
+    let unsigned = if (left.is_unsigned()) { a } else { b };
+    if (scalar_width(signed) > scalar_width(unsigned)) { return signed; }
+    return signed_integer_for_width(scalar_width(unsigned) + 1);
+}
 fn cast_allowed(src: i32, dst: i32) -> i32 {
     if (type_id(dst).is_integer()) {
         if (type_id(src).is_integer()) { return 0; } if (type_id(src).is_float()) { return 0; }
@@ -37,6 +90,8 @@ fn cast_value(value: i32, dst: i32) -> i32 {
         return pointer_cast(value, dst);
     } }
     cast_allowed(src, dst); if (src == dst) { return value; }
+    if (type_id(src).is_wide_integer() && type_id(dst).is_float()) { return wide_to_float(value, dst); }
+    if (type_id(src).is_float() && type_id(dst).is_wide_integer()) { return float_to_wide(value, dst); }
     let b = body(); var op = "";
     if (type_id(src).is_float()) {
         if (type_id(dst).is_float()) {
@@ -73,6 +128,13 @@ fn cast_float_integer(v: i32, dst: i32) -> i32 {
     let bits = rt_bits64(f);
     let exp = rt_u64_low(bits / 4503599627370496) - 1023;
     if (exp < 0) { return checked_integer(dst, 0, 0); }
+    if (type_id(dst).is_wide_integer()) {
+        let limit = int128_limit(dst, sign);
+        if (exp >= 128) { return checked_int128(dst, limit, sign); }
+        let significand = Int128::from_low(bits % 4503599627370496 + 4503599627370496);
+        let shifted = if (exp >= 52) { significand.shift_left(exp - 52) } else { significand.shift_right(52 - exp) };
+        return checked_int128(dst, if (shifted.compare(limit) > 0) { limit } else { shifted }, sign);
+    }
     let limit = magnitude(magnitude_limit(dst, sign));
     if (exp >= 64) { return checked_integer(dst, limit, sign); }
     var n = bits % 4503599627370496 + 4503599627370496;
@@ -83,7 +145,7 @@ fn cast_float_integer(v: i32, dst: i32) -> i32 {
 }
 fn cast_constant(v: i32, dst: i32) -> i32 {
     let src = constant_value(v).ty;
-    if (type_id(src).is_integer() && type_id(dst).is_address() && wide(v) == 0) { return new_constant(dst, 0); }
+    if (type_id(src).is_integer() && type_id(dst).is_address() && integer128(v).is_zero()) { return new_constant(dst, 0); }
     if (type_id(src).is_address() && type_id(dst).is_address()) {
         if (src != dst && src != RAWPTR && dst != RAWPTR) { return fail("use rawptr for pointer reinterpretation"); }
         return new_constant(dst, 0);
@@ -98,10 +160,11 @@ fn cast_constant(v: i32, dst: i32) -> i32 {
     if (type_id(src).is_integer()) { n = wide(v); sign = constant_value(v).sign; }
     else { n = rt_u64_parts(constant_value(v).payload, 0); }
     if (type_id(dst).is_float()) {
-        let digits = Buffers::create(); if (sign != 0) { append(digits, "-"); } print_unsigned(digits, n);
+        let digits = Buffers::create(); if (sign != 0) { append(digits, "-"); } print_integer_magnitude(digits, v);
         if (dst == F32) { return new_constant(F32, rt_bits32(rt_parse_f32(digits))); }
         return words(F64, rt_bits64(rt_parse_f64(digits)));
     }
+    if (type_id(dst).is_wide_integer()) { return int128_from_bits(dst, int128_bits(v)); }
     if (dst == CHAR) { return new_constant(CHAR, rt_u64_low(n)); }
     let zero: u64 = 0; if (sign != 0) { n = zero - n; }
     var top: u64 = 1; var i = 1;

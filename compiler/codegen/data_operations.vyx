@@ -1,0 +1,144 @@
+module vyxc.core;
+use vyxc.buffers;
+use vyxc.types;
+
+const DATA_MATMUL: i32 = -10;
+const DATA_RELU: i32 = -11;
+const DATA_SOFTMAX: i32 = -12;
+const DATA_FMA: i32 = -13;
+
+derive(Copy)
+struct MatmulShape { element: i32, batch: i32, rows: i32, inner: i32, columns: i32, batched: bool, result: i32 }
+
+fn matmul_shape(a: DataShape, b: DataShape) -> MatmulShape {
+    let rank = Buffers::len(a.dimensions);
+    if (rank < 2 || rank != Buffers::len(b.dimensions)) { fail("matmul requires matrices or tensors of the same rank >= 2"); }
+    check_type(b.element, a.element);
+    let result = Buffers::create(); var batch = 1; var i = 0;
+    while (i < rank - 2) {
+        let extent = Buffers::get(a.dimensions, i);
+        if (extent != Buffers::get(b.dimensions, i)) { fail("matmul batch dimensions must match"); }
+        batch *= extent; Buffers::push(result, extent); i += 1;
+    }
+    let rows = Buffers::get(a.dimensions, rank - 2);
+    let inner = Buffers::last(a.dimensions);
+    let columns = Buffers::last(b.dimensions);
+    if (inner != Buffers::get(b.dimensions, rank - 2)) { fail("matmul inner dimensions must match"); }
+    if (batch * rows > 2147483647 / columns) { fail("matmul result has too many elements"); }
+    Buffers::push(result, rows); Buffers::push(result, columns);
+    let kind = if (a.kind == DATA_TENSOR || b.kind == DATA_TENSOR) { DATA_TENSOR } else { DATA_MATRIX };
+    return MatmulShape { element: a.element, batch: batch, rows: rows, inner: inner, columns: columns,
+        batched: rank > 2, result: shaped_type(a.element, result, kind) };
+}
+
+derive(Copy)
+struct DataCall { operation: i32, into: bool }
+fn data_builtin(name: i32) -> DataCall {
+    if (find(declarations_state.overloads, name) != 0) { return DataCall { operation: 0, into: false }; }
+    let into = equals(name, "matmul_into") || equals(name, "relu_into") || equals(name, "softmax_into") || equals(name, "fma_into");
+    var op = 0;
+    if (equals(name, "matmul") || equals(name, "matmul_into")) { op = DATA_MATMUL; }
+    elif (equals(name, "relu") || equals(name, "relu_into")) { op = DATA_RELU; }
+    elif (equals(name, "softmax") || equals(name, "softmax_into")) { op = DATA_SOFTMAX; }
+    elif (equals(name, "fma") || equals(name, "fma_into")) { op = DATA_FMA; }
+    return DataCall { operation: op, into: into };
+}
+fn data_arity(op: i32) -> i32 {
+    if (op == DATA_RELU || op == DATA_SOFTMAX) { return 1; }
+    if (op == DATA_FMA) { return 3; }
+    return 2;
+}
+fn data_type_of(value: i32, into: bool) -> i32 {
+    let ty = value_type(value); let kind = type_id(ty);
+    if (into) {
+        if (!kind.is_pointer()) { return fail("data destination and inputs require typed pointers to shaped data"); }
+        return pointee(ty);
+    }
+    if (borrowed_aggregate(ty)) { return referent_type(ty); }
+    return ty;
+}
+fn data_address(value: i32, into: bool) -> i32 {
+    if (into || type_id(value_type(value)).is_view()) { return value; }
+    let slot = allocate_slot(value_type(value)); store_slot(slot, value); return slot;
+}
+fn relu_operation(element: i32) -> &str {
+    if (type_id(element).is_float()) { return "arith.maximumf"; }
+    if (type_id(element).is_unsigned()) { return "arith.maxui"; }
+    return "arith.maxsi";
+}
+fn fused_multiply_add(a: i32, b: i32, c: i32, ty: i32) -> i32 {
+    sdk_data_operations = true;
+    return sdk_instruction(body(), "math.fma", ty, sdk_three(a, b, c));
+}
+fn scalar_data_operation(op: i32, values: i32) -> i32 {
+    let value = arithmetic_operand(PLUS, Buffers::get(values, 0));
+    let ty = value_type(value);
+    if (op == DATA_RELU && type_id(ty).is_numeric()) {
+        return sdk_instruction(body(), relu_operation(ty), ty, pair(value, vx_literal(ty, 0)));
+    }
+    if (op != DATA_FMA) { return fail("expected Vector, Matrix or Tensor"); }
+    let b = arithmetic_operand(PLUS, Buffers::get(values, 1));
+    let c = arithmetic_operand(PLUS, Buffers::get(values, 2));
+    let ab = numeric_binary_type(PLUS, ty, value_type(b));
+    let common = numeric_binary_type(PLUS, ab, value_type(c));
+    if (!type_id(common).is_float()) { return fail("fma requires floating-point operands"); }
+    return fused_multiply_add(cast_value(value, common), cast_value(b, common), cast_value(c, common), common);
+}
+
+fn data_call(call: DataCall, leading: i32 = -1) -> i32 {
+    vx_need(LPAREN);
+    let mark = Buffers::len(ownership_state.temp_loans); let values = Buffers::create();
+    var destination = -1; var needs_separator = false;
+    if (call.into) {
+        if (leading >= 0) { destination = leading; }
+        else { destination = argument_expression(0); needs_separator = true; }
+    } elif (leading >= 0) { Buffers::push(values, leading); }
+    let count = data_arity(call.operation);
+    while (Buffers::len(values) < count) {
+        if (needs_separator) { vx_need(COMMA); }
+        Buffers::push(values, argument_expression(0)); needs_separator = true;
+    }
+    vx_need(RPAREN);
+    let value = data_evaluate(call.operation, values, destination);
+    Buffers::truncate(ownership_state.temp_loans, mark);
+    return value;
+}
+fn data_binary(op: i32, lhs: i32, rhs: i32) -> i32 {
+    if (!arithmetic_operator(op)) { return fail("shaped operands require elementwise +, -, *, / or %"); }
+    return data_evaluate(op, pair(lhs, rhs), -1);
+}
+fn data_evaluate(op: i32, values: i32, destination: i32) -> i32 {
+    let into = destination >= 0;
+    let input_type = data_type_of(Buffers::get(values, 0), into);
+    if (data_kind(input_type) == 0 && !into) { return scalar_data_operation(op, values); }
+    let shape = data_shape(input_type);
+    if ((op == DATA_FMA || op == DATA_SOFTMAX) && !type_id(shape.element).is_float()) {
+        return fail("fma and softmax require floating-point elements");
+    }
+    let gpu = starts(native_target_triple(), "nvptx");
+    if (gpu && !into) { return fail("NVPTX shaped operations require a destination pointer and an _into operation"); }
+    var result_type = input_type;
+    var product = MatmulShape { element: 0, batch: 0, rows: 0, inner: 0, columns: 0, batched: false, result: 0 };
+    if (op == DATA_MATMUL) {
+        product = matmul_shape(shape, data_shape(data_type_of(Buffers::get(values, 1), into)));
+        result_type = product.result;
+    } else {
+        var i = 1;
+        while (i < Buffers::len(values)) { check_type(data_type_of(Buffers::get(values, i), into), input_type); i += 1; }
+    }
+    var out = destination;
+    if (into) { check_type(data_type_of(destination, true), result_type); }
+    else { out = allocate_slot(result_type); }
+    let inputs = Buffers::create(); var n = 0;
+    while (n < Buffers::len(values)) { Buffers::push(inputs, data_address(Buffers::get(values, n), into)); n += 1; }
+    let a = Buffers::get(inputs, 0);
+    if (gpu) {
+        emit_nvptx_data(op, shape, product, out, inputs);
+    } elif (op == DATA_MATMUL) {
+        linalg_product(product, out, a, Buffers::get(inputs, 1));
+    } elif (op == DATA_SOFTMAX) {
+        linalg_softmax(shape, out, a);
+    } else { linalg_elementwise(op, shape, out, inputs); }
+    if (into) { return new_value(VOID); }
+    return load_place(out);
+}

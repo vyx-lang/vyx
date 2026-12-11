@@ -1,0 +1,129 @@
+module vyxc.core;
+use vyxc.buffers;
+use vyxc.types;
+
+fn nvptx_register(name: &str) -> i32 {
+    let attr = sdk_text_attribute("intrin", text_bytes(name));
+    return sdk_instruction(body(), "llvm.call_intrinsic", U32, 0, sdk_one(attr));
+}
+fn nvptx_x_index() -> i32 {
+    let tid = cast_value(nvptx_register("llvm.nvvm.read.ptx.sreg.tid.x"), USIZE);
+    let block = cast_value(nvptx_register("llvm.nvvm.read.ptx.sreg.ctaid.x"), USIZE);
+    let width = cast_value(nvptx_register("llvm.nvvm.read.ptx.sreg.ntid.x"), USIZE);
+    return vx_binary(PLUS, vx_binary(STAR, block, width), tid);
+}
+fn data_cell(address: i32, element: i32, index: i32) -> i32 {
+    return sdk_gep(body(), element, sdk_type(element), pair(address, index), sdk_one(SDK_DYNAMIC_INDEX));
+}
+fn data_item(address: i32, element: i32, index: i32) -> i32 { return load_place(data_cell(address, element, index)); }
+
+struct DataLoop { frame: i32, slot: i32, index: i32 }
+impl DataLoop {
+    fn open(count: i32) -> Self {
+        let slot = allocate_slot(USIZE); store_slot(slot, vx_literal(USIZE, 0));
+        let frame = open_loop(0, false); let index = load_place(slot);
+        loop_condition(frame, vx_binary(LT, index, vx_literal(USIZE, count)));
+        return Self { frame: frame, slot: slot, index: index };
+    }
+    fn close(&self) -> void {
+        store_slot(self.slot, vx_binary(PLUS, self.index, vx_literal(USIZE, 1)));
+        finish_loop(self.frame);
+    }
+}
+fn nvptx_product(plan: MatmulShape, output: i32, left: i32, right: i32, index: i32) -> void {
+    let element = plan.element;
+    let row = vx_binary(SLASH, index, vx_literal(USIZE, plan.columns));
+    let batch = vx_binary(SLASH, row, vx_literal(USIZE, plan.rows));
+    let column = vx_binary(REM, index, vx_literal(USIZE, plan.columns));
+    let a = vx_binary(STAR, row, vx_literal(USIZE, plan.inner));
+    let batch_stride = vx_literal(USIZE, plan.inner * plan.columns);
+    let b = vx_binary(PLUS, vx_binary(STAR, batch, batch_stride), column);
+    let accumulator = allocate_slot(element); store_slot(accumulator, vx_literal(element, 0));
+    let step = DataLoop::open(plan.inner);
+    let left_index = vx_binary(PLUS, a, step.index);
+    let right_index = vx_binary(PLUS, b, vx_binary(STAR, step.index, vx_literal(USIZE, plan.columns)));
+    let x = data_item(left, element, left_index); let y = data_item(right, element, right_index);
+    let product = vx_binary(STAR, x, y);
+    store_slot(accumulator, vx_binary(PLUS, load_place(accumulator), product));
+    step.close();
+    store_slot(data_cell(output, element, index), load_place(accumulator));
+}
+fn nvptx_maximum(a: i32, b: i32) -> i32 {
+    let ty = value_type(a);
+    if (!type_id(ty).is_float()) { return scalar_select(vx_binary(GT, a, b), a, b); }
+    let greater = sdk_instruction(body(), "arith.ori", BOOL, pair(vx_binary(GT, a, b), vx_binary(NE, a, a)));
+    return scalar_select(greater, a, b);
+}
+fn data_double(value: f64) -> i32 { return emit_constant(words(F64, rt_bits64(value))); }
+fn nvptx_power_of_two(exponent: i32) -> i32 {
+    let biased = cast_value(vx_binary(PLUS, exponent, vx_literal(I32, 1023)), U64);
+    let bits = vx_binary(SHL, biased, vx_literal(U64, 52));
+    return sdk_instruction(body(), "arith.bitcast", F64, sdk_one(bits));
+}
+fn nvptx_exp_f64(value: i32) -> i32 {
+    // Softmax only needs exp on [-infinity, 0]. Reduce to half an ln(2)
+    // and evaluate the exponential before scaling by an exact power of two.
+    let bound = data_double(-746.0);
+    let x = nvptx_maximum(value, bound);
+    let scaled = fused_multiply_add(x, data_double(1.4426950408889634), data_double(-0.5), F64);
+    let exponent = cast_value(scaled, I32);
+    let n = sdk_instruction(body(), "arith.negf", F64, sdk_one(cast_value(exponent, F64)));
+    let high = fused_multiply_add(n, data_double(0.6931471803691238), x, F64);
+    let r = fused_multiply_add(n, data_double(1.9082149292705877e-10), high, F64);
+    var polynomial = data_double(1.0 / 479001600.0);
+    let terms = [39916800.0, 3628800.0, 362880.0, 40320.0, 5040.0, 720.0, 120.0, 24.0, 6.0, 2.0, 1.0, 1.0];
+    for denominator in terms { polynomial = fused_multiply_add(polynomial, r, data_double(1.0 / denominator), F64); }
+    let floor = vx_literal(I32, -1022);
+    let normal = scalar_select(vx_binary(LT, exponent, floor), floor, exponent);
+    let residual = vx_binary(MINUS, exponent, normal);
+    return vx_binary(STAR, vx_binary(STAR, polynomial, nvptx_power_of_two(residual)), nvptx_power_of_two(normal));
+}
+fn nvptx_exp(value: i32) -> i32 {
+    if (value_type(value) == F64) { return nvptx_exp_f64(value); }
+    let scale = emit_constant(new_constant(F32, rt_bits32(1.4426950408889634f32)));
+    let exponent = vx_binary(STAR, value, scale);
+    return sdk_instruction(body(), "llvm.call_intrinsic", F32, sdk_one(exponent),
+                           sdk_one(sdk_text_attribute("intrin", text_bytes("llvm.nvvm.ex2.approx.f"))));
+}
+fn nvptx_softmax(shape: DataShape, output: i32, input: i32, row: i32) -> void {
+    let element = shape.element; let columns = Buffers::last(shape.dimensions);
+    let offset = vx_binary(STAR, row, vx_literal(USIZE, columns));
+    let maximum = allocate_slot(element); store_slot(maximum, data_negative_infinity(element));
+    let scan = DataLoop::open(columns);
+    let index = vx_binary(PLUS, offset, scan.index);
+    store_slot(maximum, nvptx_maximum(load_place(maximum), data_item(input, element, index)));
+    scan.close();
+    let max = load_place(maximum);
+    let sum = allocate_slot(element); store_slot(sum, vx_literal(element, 0));
+    let reduce = DataLoop::open(columns);
+    let item = vx_binary(PLUS, offset, reduce.index);
+    let exponent = nvptx_exp(vx_binary(MINUS, data_item(input, element, item), max));
+    store_slot(data_cell(output, element, item), exponent);
+    store_slot(sum, vx_binary(PLUS, load_place(sum), exponent));
+    reduce.close();
+    let scale = load_place(sum);
+    let normalize = DataLoop::open(columns);
+    let dest = data_cell(output, element, vx_binary(PLUS, offset, normalize.index));
+    store_slot(dest, vx_binary(SLASH, load_place(dest), scale));
+    normalize.close();
+}
+fn emit_nvptx_data(op: i32, shape: DataShape, product: MatmulShape, output: i32, inputs: i32) -> void {
+    var count = shape.count;
+    if (op == DATA_MATMUL) { count = product.batch * product.rows * product.columns; }
+    elif (op == DATA_SOFTMAX) { count /= Buffers::last(shape.dimensions); }
+    let index = nvptx_x_index();
+    vx_if_test(vx_binary(LT, index, vx_literal(USIZE, count)));
+    let a = Buffers::get(inputs, 0);
+    if (op == DATA_MATMUL) { nvptx_product(product, output, a, Buffers::get(inputs, 1), index); }
+    elif (op == DATA_SOFTMAX) { nvptx_softmax(shape, output, a, index); }
+    else {
+        let element = shape.element; let value = data_item(a, element, index); var result = 0;
+        if (op == DATA_RELU) { result = nvptx_maximum(value, vx_literal(element, 0)); }
+        else {
+            let y = data_item(Buffers::get(inputs, 1), element, index); let z = data_item(Buffers::get(inputs, 2), element, index);
+            result = fused_multiply_add(value, y, z, element);
+        }
+        store_slot(data_cell(output, element, index), result);
+    }
+    vx_else_start(); vx_if_end();
+}

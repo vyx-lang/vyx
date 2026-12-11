@@ -342,6 +342,9 @@ if(BUILD_TESTING)
         add_test(NAME language.effects COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/effect_schemas.py" --compiler "${stage2}")
         set_tests_properties(language.effects PROPERTIES FIXTURES_REQUIRED bootstrapped)
+        add_test(NAME language.numeric_data COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/data_operations.py" --compiler "${stage2}")
+        set_tests_properties(language.numeric_data PROPERTIES FIXTURES_REQUIRED bootstrapped)
         add_test(NAME language.combinations COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/combinations.py" --compiler "${stage2}" --cases 4
             --out "${bin}/test-output/combinations")
@@ -350,6 +353,10 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib.py" --compiler "${stage2}")
             set_tests_properties(build.stdlib PROPERTIES FIXTURES_REQUIRED bootstrapped
                 ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
+            add_test(NAME build.gpu_data COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/data_operations.py" --compiler "${stage2}" --gpu
+                --clang "${VYX_CLANG}" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}")
+            set_tests_properties(build.gpu_data PROPERTIES FIXTURES_REQUIRED bootstrapped)
             set(VYX_ANDROID_NDK "$ENV{ANDROID_NDK_HOME}" CACHE PATH "Android NDK for cross-target async tests")
             if(EXISTS "${VYX_ANDROID_NDK}/source.properties")
                 add_test(NAME build.android_async COMMAND "${Python3_EXECUTABLE}"
