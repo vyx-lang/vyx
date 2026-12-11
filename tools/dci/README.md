@@ -156,6 +156,37 @@ definitions never select or expand it. Within that scope, representable entities
 are emitted with diagnostics for rejected entities. Layout/base dependencies
 are measured to validate the selected API.
 
+#### C++ operators
+
+```sh
+vyx-dci class-stub contracts/Api.dcib --header include/Api.hpp --class math::Number --compiler clang++ --module native.numbers --output-dir build/numbers
+```
+
+The generated module exposes the existing Vyx operator methods for fixed
+`noexcept` signatures. Import `native.numbers`, construct values with
+`new_Number(...)`, and write `a + b`, `a += b` or `a == b`. The Stub binds
+free operators to the left operand, including friends found through ADL. When
+selecting Adapter exports explicitly, list free operators with
+`--export-function`, for example `math::operator-`. Link the generated object
+with the Vyx caller and the original C++ implementation.
+
+An object returned by value is owned and destroyed by its Vyx wrapper.
+Assignment methods update the native left operand and return `void`. Describe
+the source ownership in the contract when the C++ assignment returns a reference.
+A borrowed scalar result such as `operator[]` or `operator*` can carry the
+following producer guarantee. A mutable result requires an exclusive receiver.
+
+```cpp
+/* dci-ownership
+{"math::Number::operator[](int) const":{"return":"borrow","borrow_from":"receiver"}}
+dci-ownership-end */
+```
+
+Plain `convert` reports operators as candidates for `class-stub`. The Stub
+reports C++ operators without corresponding Vyx methods, such as increment,
+decrement and three-way comparison. Vyx logical operators retain short-circuit
+evaluation.
+
 Scalar/null default arguments are declaration facts on the original signature.
 The Converter emits supported defaults in Vyx; the Consumer supplies them at
 the call site and still calls the original native symbol. Built-in constant

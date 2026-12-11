@@ -31,7 +31,10 @@ from typing import Any, Iterator, Sequence
 try:
     from . import dcib
     from . import cpp_toolchains
+    from .cpp_operators import FREE_DECLARATION, operator_name
 except ImportError:
+    from cpp_operators import FREE_DECLARATION, operator_name
+
     _DCIB_SPEC = importlib.util.spec_from_file_location(
         "vyx_dci_dcib", Path(__file__).with_name("dcib.py")
     )
@@ -267,6 +270,7 @@ class Symbol:
     unwind: str = "unknown"
     parameter_ownerships: dict[int, str] = field(default_factory=dict)
     return_ownership: str = ""
+    borrow_from: str = ""
     # Non-empty only for methods of instances the project handed to
     # --export-instance: the symbol describes the ABI the producer will
     # implement, but the definition itself is materialized at consumer build
@@ -982,7 +986,8 @@ def symbol_selector(symbol: Symbol) -> str:
         canonical_cpp_name(str(parameter.get("type", {}).get("cpp_type") or ""))
         for parameter in symbol.params
     )
-    suffix = " const" if symbol.is_const else ""
+    qualifiers = symbol.member_qualifiers if operator_name(symbol.member_name) else ("const" if symbol.is_const else "")
+    suffix = " " + qualifiers if qualifiers else ""
     return f"{symbol.name}({params}){suffix}"
 
 
@@ -998,6 +1003,7 @@ def symbol_identity(symbol: Symbol) -> tuple[Any, ...]:
         parameter_types,
         symbol.is_const,
         symbol.is_static,
+        symbol.member_qualifiers if operator_name(symbol.member_name) else "",
         symbol.mangled,
     )
 
@@ -1044,6 +1050,15 @@ def apply_ownership_annotations(
                     f"dci-ownership {selector!r} has invalid return ownership {returned!r}"
                 )
             symbol.return_ownership = returned
+        if "borrow_from" in rule:
+            result_type = (symbol.ret or {}).get("type", {})
+            if (rule["borrow_from"] != "receiver" or returned != "borrow" or not symbol.owner
+                    or symbol.kind != "method" or symbol.is_static or result_type.get("reference") != "reference"
+                    or result_type.get("reference_kind") != "lvalue"):
+                raise AdapterContractError(
+                    f"dci-ownership selector {selector!r}: borrow_from requires a borrowed lvalue from an instance receiver"
+                )
+            symbol.borrow_from = "receiver"
 
 
 def import_operation_ownership(
@@ -1491,6 +1506,16 @@ def discover_free_function_names(headers: list[str]) -> list[str]:
                 class_depth = depth + raw_line.count("{") - raw_line.count("}")
                 if class_depth > depth:
                     class_scopes.append(class_depth)
+            # Capture inline definitions and hidden friends as well as declarations.
+            # Clang checks which candidates are free functions in the project headers.
+            operator = FREE_DECLARATION.search(line)
+            if operator and (not class_scopes or re.search(r"\bfriend\b", line[:operator.start()])):
+                name = "operator" + operator[1]
+                prefix = "::".join(ns for ns, _ in namespaces)
+                candidate = f"{prefix}::{name}" if prefix else name
+                if candidate not in seen:
+                    seen.add(candidate)
+                    out.append(candidate)
             # The AST filter only needs a candidate name. Preserve a declaration
             # split across parameter lines until its terminating semicolon.
             if not class_scopes and pending:
@@ -2508,9 +2533,12 @@ def walk(node: Any):
             yield from walk(child)
 
 
-def ast_symbols(nodes: list[dict[str, Any]], record_names: set[str], free_names: set[str]) -> list[Symbol]:
+def ast_symbols(
+    nodes: list[dict[str, Any]], record_names: set[str], free_names: set[str],
+    operator: str = "", project_headers: set[Path] | None = None,
+) -> list[Symbol]:
     out: list[Symbol] = []
-    seen: set[tuple[str, str, str, str]] = set()
+    seen: set[tuple[Any, ...]] = set()
     for top in nodes:
         for rec in walk(top):
             if rec.get("kind") in ("CXXRecordDecl", "ClassTemplateSpecializationDecl") and rec.get("completeDefinition"):
@@ -2540,18 +2568,29 @@ def ast_symbols(nodes: list[dict[str, Any]], record_names: set[str], free_names:
                         if key not in seen:
                             seen.add(key)
                             out.append(sym)
-            elif rec.get("kind") == "FunctionDecl" and (rec.get("name") or "") in free_names:
+            elif rec.get("kind") == "FunctionDecl":
+                name = rec.get("name") or ""
+                export_name = name
+                if operator_name(name):
+                    loc = rec.get("loc") or {}
+                    file = (loc.get("expansionLoc") or loc).get("file")
+                    if (not operator or name != last_cpp_component(operator) or not file
+                            or not project_headers or Path(file).resolve() not in project_headers
+                            or rec.get("storageClass") == "static"):
+                        continue
+                    export_name = operator
+                elif name not in free_names:
+                    continue
                 if rec.get("isImplicit") or rec.get("explicitlyDeleted"):
                     continue
                 mangled = rec.get("mangledName") or ""
-                name = rec.get("name") or ""
                 if not mangled or not name:
                     continue
                 qual_type = (rec.get("type") or {}).get("qualType") or ""
                 ret, params_raw, _ = split_function_type(qual_type)
                 params = parameters_from_ast(params_raw, rec)
                 sym = Symbol(
-                    name=name,
+                    name=export_name,
                     owner="",
                     member_name=name,
                     mangled=mangled,
@@ -4091,6 +4130,8 @@ def emit_ast_scan(
     records: list[str],
     frees: list[str],
     instance_records: list[str] | None = None,
+    project_headers: list[str] | None = None,
+    declared_functions: list[str] | None = None,
 ) -> tuple[list[Symbol], dict[str, dict[str, Any]]]:
     """Extract linkable symbols (and AST record traits) from the probe dump.
 
@@ -4106,18 +4147,29 @@ def emit_ast_scan(
     symbols: list[Symbol] = []
     contracts: dict[str, dict[str, Any]] = {}
     filters: list[str] = []
-    for name in records + frees + instance_names:
+    operators = {f for f in frees if operator_name(last_cpp_component(f))}
+    operator_headers = {Path(path).resolve() for path in project_headers or []}
+    spellings = {last_cpp_component(name) for name in operators}
+    qualified_operators = sorted(
+        {name for name in declared_functions or frees if "::" in name and last_cpp_component(name) in spellings},
+        key=lambda name: (-len(name), name),
+    )
+    operator_filters = operators | set(qualified_operators)
+    # A leaf filter can match several namespaces. Claim each native symbol
+    # using the most specific filter, including scopes that were not selected.
+    operator_links: set[str] = set()
+    for name in records + qualified_operators + frees + instance_names:
         if name not in filters:
             filters.append(name)
+        if name in operator_filters:
+            continue
         short = last_cpp_component(name)
         if short and short not in filters:
             filters.append(short)
         short_no_template = last_cpp_component_without_template_args(name)
         if short_no_template and short_no_template not in filters:
             filters.append(short_no_template)
-    for text in clang_ast_dump_filter_texts(
-        clang, std, target, probe, extra, filters
-    ):
+    for name, text in zip(filters, clang_ast_dump_filter_texts(clang, std, target, probe, extra, filters), strict=True):
         nodes = json_stream(text)
         # Alias RecordType IDs and specialization IDs come from the SAME
         # Clang invocation. This resolves omitted default template arguments
@@ -4146,10 +4198,18 @@ def emit_ast_scan(
         # symbols so a spelled alias (``string_view_t``) resolves to the record
         # whose layout the same dump provides.
         harvest_ast_type_aliases(nodes)
-        symbols.extend(ast_symbols(nodes, set(records) | set(instance_names), set(frees)))
+        for symbol in ast_symbols(nodes, set(records) | set(instance_names), set(frees),
+                                  name if name in operator_filters else "", operator_headers):
+            if symbol.kind == "function" and operator_name(symbol.member_name):
+                if symbol.mangled in operator_links:
+                    continue
+                operator_links.add(symbol.mangled)
+                if name not in operators:
+                    continue
+            symbols.append(symbol)
         contracts.update(ast_record_contracts(nodes, set(records)))
     dedup: list[Symbol] = []
-    seen: set[tuple[str, str, str, str, str]] = set()
+    seen: set[tuple[Any, ...]] = set()
     for sym in symbols:
         key = symbol_identity(sym)
         if key not in seen:
@@ -4588,6 +4648,7 @@ def symbol_copy_for_alias(sym: Symbol, alias: TypeAlias) -> Symbol:
         unwind=sym.unwind,
         parameter_ownerships=dict(sym.parameter_ownerships),
         return_ownership=sym.return_ownership,
+        borrow_from=sym.borrow_from,
         semantic_id=sym.semantic_id,
         native_template=sym.native_template,
         list_arguments=sym.list_arguments,
@@ -4980,9 +5041,14 @@ def probe_aggregate_call_frames(toolchain, std, target, headers, symbols, compil
         def measure(batch):
             lines = [f'#include "{header}"' for header in headers]
             for i, sym in enumerate(batch):
+                namespace = sym.name.rpartition("::")[0]
+                if namespace:
+                    lines.append(f"namespace {namespace} {{")
                 lines += [f"using vyx_frame_type{i} = {sym.frame_type};",
                           f'extern "C" vyx_frame_type{i} vyx_frame{i};',
                           f'auto vyx_frame_address{i}() {{ return &vyx_frame{i}; }}']
+                if namespace:
+                    lines.append("}")
             probe.write_text("\n".join(lines) + "\n", encoding="utf8")
             ir = _run_codegen_probe(toolchain, std, probe, compiler_args, target)
             if ir is None and len(batch) > 1:
@@ -5122,6 +5188,8 @@ def symbol_json(
             normalized_return["ownership"] = return_ownership(
                 return_type, known_records, sym.name, sym.return_ownership
             )
+            if sym.borrow_from:
+                normalized_return["borrow_from"] = sym.borrow_from
     abi_return = abi_value_lowering(
         normalized_return.get("type") if normalized_return is not None else None,
         known_records,
@@ -5214,6 +5282,8 @@ def symbol_json(
             }]
     if sym.semantic_id:
         payload["semantic_id"] = sym.semantic_id
+    if sym.kind == "method" and operator_name(sym.member_name):
+        payload["cpp_receiver_qualifiers"] = sym.member_qualifiers
     if sym.native_template:
         if "&&" in sym.member_qualifiers:
             raise AdapterContractError("rvalue-qualified native receiver requires explicit move semantics")
@@ -6752,7 +6822,8 @@ def main(argv: list[str]) -> int:
             + [alias.name for alias in aliases]
             + [alias.target for alias in aliases]
         )
-        free_names = discover_free_function_names(project_headers)
+        declared_functions = discover_free_function_names(project_headers)
+        free_names = declared_functions
         selected_api = bool(args.export_type or args.export_function)
         if selected_api:
             requested = unique_names([canonical_cpp_name(name) for name in args.export_type])
@@ -6840,9 +6911,8 @@ def main(argv: list[str]) -> int:
             record_names = unique_names(record_names + sorted(base_names))
             ownership_annotations = {
                 selector: facts for selector, facts in ownership_annotations.items()
-                if (selector.split("(", 1)[0].rsplit("::", 1)[0] in record_names
-                    if "::" in selector.split("(", 1)[0]
-                    else selector.split("(", 1)[0] in free_names)
+                if selector.split("(", 1)[0] in free_names
+                or ("::" in selector.split("(", 1)[0] and selector.split("(", 1)[0].rsplit("::", 1)[0] in record_names)
             }
         # B. Discover enum underlying integers with the selected compiler (the
         #    ABI authority) from every not-yet-resolved class-like field type,
@@ -6866,6 +6936,8 @@ def main(argv: list[str]) -> int:
             record_names,
             free_names,
             instance_record_names,
+            project_headers,
+            declared_functions,
         )
         # Methods of --export-instance instances describe a *request*, not a
         # provider export: the producer header never instantiated them, so

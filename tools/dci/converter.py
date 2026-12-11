@@ -12,6 +12,11 @@ import os
 from pathlib import Path
 import re
 
+if __package__:
+    from .cpp_operators import operator_name
+else:
+    from cpp_operators import operator_name
+
 class ConversionError(ValueError):
     pass
 
@@ -356,6 +361,9 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
         if s["visibility"] != "public" and not (s["visibility"] == "protected" and s.get("is_virtual")):
             continue
         name = s.get("member_name") or s["name"]
+        if document.get("source", {}).get("language") == "cpp" and operator_name(name):
+            rejected.append({"selector": s["name"], "reason": "use class-stub to generate Vyx operator methods"})
+            continue
         if s["kind"] not in {"constructor", "destructor"} and not re.fullmatch(r"[A-Za-z_]\w*", name):
             rejected.append({"selector": s["name"], "reason": "native name has no supported consumer declaration syntax"})
             continue

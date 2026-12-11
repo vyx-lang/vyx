@@ -5,8 +5,10 @@ import re
 
 if __package__:
     from .converter import VYX_RESERVED
+    from .cpp_operators import operator_name
 else:
     from converter import VYX_RESERVED
+    from cpp_operators import operator_name
 
 IDENT = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
 LINK = re.compile(r"[a-zA-Z_?$][a-zA-Z0-9_?$@.]*")
@@ -39,6 +41,7 @@ def bind(document):
                 return name
         return None
     functions = [s for s in original["symbols"] if s["kind"] == "function" and not s.get("owner")
+                 and not operator_name(s.get("member_name") or s["name"])
                  and any(owner(v) for v in [*s["params"], s.get("return")])]
     if not functions:
         return original

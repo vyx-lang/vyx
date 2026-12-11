@@ -402,9 +402,10 @@ def symbol_binding_identity(symbol: dict[str, Any]) -> tuple[Any, ...]:
     return (
         symbol.get("kind"),
         symbol.get("owner", ""),
-        symbol.get("member_name") or symbol.get("name"),
+        (symbol.get("member_name") if symbol.get("owner") else symbol.get("name")) or symbol.get("name"),
         bool(symbol.get("is_static")),
         bool(symbol.get("is_const")),
+        symbol.get("cpp_receiver_qualifiers", ""),
         canonical_json(param_types),
         canonical_json(return_type),
     )
@@ -638,6 +639,15 @@ def semantic_errors(document: dict[str, Any], strict: bool) -> list[str]:
             if isinstance(value, str) and value:
                 symbol_refs.add(value)
                 symbols_by_ref.setdefault(value, []).append((index, symbol))
+        returned = symbol.get("return")
+        if isinstance(returned, dict) and "borrow_from" in returned:
+            ty = returned.get("type")
+            if (returned["borrow_from"] != "receiver" or returned.get("ownership") != "borrow"
+                    or symbol.get("kind") != "method" or not symbol.get("owner") or symbol.get("is_static")
+                    or not isinstance(ty, dict) or ty.get("reference") != "reference" or ty.get("reference_kind") != "lvalue"):
+                errors.append(
+                    f"$.exports.symbols[{index}].return.borrow_from: requires a borrowed lvalue from an instance receiver"
+                )
         if strict:
             if not symbol.get("link_name"):
                 errors.append(
@@ -654,7 +664,6 @@ def semantic_errors(document: dict[str, Any], strict: bool) -> list[str]:
                             f"$.exports.symbols[{index}].params[{param_index}].ownership: "
                             "required by --strict"
                         )
-            returned = symbol.get("return")
             if isinstance(returned, dict) and "ownership" not in returned:
                 errors.append(
                     f"$.exports.symbols[{index}].return.ownership: required by --strict"

@@ -136,6 +136,35 @@ Qt 协议由 Adapter 的 SDK profile 提供。布局、继承偏移、虚表和 
 消费端调用、inline 定义不会选择或扩张范围。范围内可表达的实体全部输出，不能
 表达的实体记录诊断；布局和基类依赖由 Adapter 测量以验证所选 API。
 
+#### C++ 运算符
+
+`class-stub` 根据契约生成带运算符方法的 Vyx 模块和配套对象。
+
+```sh
+vyx-dci class-stub contracts/Api.dcib --header include/Api.hpp --class math::Number --compiler clang++ --module native.numbers --output-dir build/numbers
+```
+
+导入 `use native.numbers;` 后可用 `new_Number(...)` 构造，再直接写
+`a + b`、`a += b` 或 `a == b`。算术、一元、位运算、赋值、比较、调用和
+下标使用 Vyx 原有的运算符方法。具有固定 `noexcept` 签名的非成员运算符绑定到
+左操作数的类型，包括通过 ADL 找到的友元。显式限定 Adapter 的导出时，在
+`--export-function` 中列出希望公开的非成员运算符，例如 `math::operator-`。
+用原生工具链链接生成的对象、Vyx 调用方和生产端实现。
+
+按值返回的 C++ 对象交给 Vyx 包装记录析构。赋值运算修改原生左值，Vyx
+的方法返回 `void`。若原生赋值返回引用，仍需在契约中声明其返回所有权。
+借出标量引用的 `operator[]` 和 `operator*` 可用下面的契约标注把寿命绑定到
+接收者。对可变引用，生成的 Vyx 方法要求独占借用。
+
+```cpp
+/* dci-ownership
+{"math::Number::operator[](int) const":{"return":"borrow","borrow_from":"receiver"}}
+dci-ownership-end */
+```
+
+普通 `convert` 会提示运算符使用 `class-stub`。Vyx 的逻辑运算仍按短路规则求值。
+生成器会报告当前 Vyx 语法无法映射的 C++ 运算符，例如自增、自减和三路比较。
+
 标量/null 默认参数是原始签名上的声明事实。Converter 生成可支持的 Vyx 默认参数，
 Consumer 在调用处补齐参数，仍直接调用原生符号。内置常量表达式和枚举常量交由
 生产端编译器求值。未知或动态默认值记录诊断，要求调用者显式提供参数，不生成
