@@ -173,6 +173,14 @@ C 回调类型写作 `cfn(i32) -> i32`，存储大小和对齐与目标平台指
 
 外部函数可使用整型、浮点和原生指针参数或结果，也支持 `void` 结果和调用期间有效的 `&str` 参数。本机目标的指针宽度决定 `usize` 和 `isize` 的 MLIR 位宽。当前 Vyx 字符串引用指向一个包含四字节本机长度和随后 UTF-8 字节的对象。C 函数读取时须遵循此布局和借用期。这是 Vyx 自身的 ABI。
 
+## 类型化序列化
+
+项目依赖 `std:serde` 后可用 `use std.serde;` 导入 `Serialize` 和 `Deserialize`。用 `#[derive(Serialize, Deserialize)]` 或 `derive(Serialize, Deserialize)` 为结构体和枚举生成实现。字段类型需实现对应 trait。SDK 已提供布尔、整数、浮点数、Unicode 字符、`String`、`Vec<T>` 和 `Option<T>` 的实现。自定义类型也可以手写 trait 实现。
+
+`json_to_string(&value)` 和 `toml_to_string(&value)` 返回 `Result<String, SerdeError>`。用 `json_from_str::<T>(text)` 或 `toml_from_str::<T>(text)` 直接得到拥有型的 `T`。结构体按字段名读写，读取时允许额外字段，缺少必填字段报 `MissingField`。缺少 `Option` 字段或显式传入 JSON `null` 得到 `None`。
+
+枚举用只有一个键的对象保存变体名。单元变体的值是空对象，位置载荷是数组，具名载荷是对象。例如 `{"Idle":{}}`、`{"Pair":[1,2]}` 和 `{"Move":{"x":1}}`。两种格式都用 `{"None":{}}` 和 `{"Some":值}` 区分选项，因此嵌套选项可完整往返。TOML 顶层须为表。用 `tests/stdlib_serde_derive.vyx` 和 `build.stdlib` 验证手写输入、跨格式往返、跨模块派生及错误分类。
+
 ## 原生异步任务
 
 项目在 `[dependencies]` 中声明 `scheduler = "std:tasks"`，在目标的 `deps` 中加入 `"scheduler"`，源码导入 `use std.tasks;`。`async fn f(...) -> T` 在调用时排入当前线程的就绪队列，并交付拥有型 `Task<T>`。普通入口和异步任务都可用 `await f(...)` 取得结果。无返回值的任务交付空元组。丢弃任务句柄会等待任务结束并清理结果，因此其析构也可能运行其他已就绪任务。

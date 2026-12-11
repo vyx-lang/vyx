@@ -40,7 +40,7 @@ serde_sdk = "std:serde"
                "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"],
                "delegate": ["delegates"], "jobs": ["parallel"], "sync": ["parallel", "collections"],
                "pointer": ["core"], "regex": ["regex_sdk"], "stb_image": ["image_sdk", "collections"],
-               "serde": ["serde_sdk"]}
+               "serde": ["serde_sdk"], "serde_derive": ["serde_sdk", "collections", "serde_model"]}
     for target, deps in targets.items():
         file = f"stdlib_{target}.vyx"
         shutil.copyfile(tests / file, root / file)
@@ -50,6 +50,8 @@ serde_sdk = "std:serde"
             shutil.copyfile(tests / native, root / native)
             inputs.append(native)
         config += f'\n[targets.{target}]\nsources = {json.dumps(inputs)}\ndeps = {json.dumps(deps)}\n'
+    shutil.copyfile(tests / "stdlib_serde_model.vyx", root / "stdlib_serde_model.vyx")
+    config += '\n[targets.serde_model]\nkind = "static"\nsources = ["stdlib_serde_model.vyx"]\ndeps = ["serde_sdk"]\n'
     config += '\n[targets.pointer_affinity]\nsources = ["pointer_affinity.vyx"]\ndeps = ["core", "parallel"]\n'
     manifest = root / "Vyx.toml"
     manifest.write_text(config, encoding="utf-8")
@@ -82,6 +84,24 @@ serde_sdk = "std:serde"
             assert result.returncode == 42, result
         else:
             run("run", "--target", target, "--locked", status=42)
+    serde_interfaces = next(path for path in root.glob(".vyx/build/*/*/work/vyx/modules/interfaces")
+                            if (path / "std" / "serde.vyi").is_file())
+    serde_case = root / "serde_diagnostic.vyx"
+    for protocol, definition in (
+        ("Serialize", "struct Invalid { value: Opaque }"),
+        ("Deserialize", "enum Invalid { Found { value: Opaque } }"),
+    ):
+        serde_case.write_text("module invalid; use std.serde;\n"
+                              "struct Opaque { id: i32 }\n"
+                              f"#[derive({protocol})]\n{definition}\n", encoding="utf-8")
+        error = run(serde_case, "--interface-root", serde_interfaces, "--emit=mir", status=1)
+        assert "serde_diagnostic.vyx:3:" in error and f"must implement {protocol}" in error, error
+    serde_case.write_text("module shadow; use std.serde;\n"
+                          "struct Result { local: i32 }\n"
+                          "#[derive(Serialize, Deserialize)] struct Model { value: i32 }\n"
+                          "fn finish() -> i32 { let result = json_from_str::<Model>(\"{\\\"value\\\":42}\"); "
+                          "return match result { case Ok(value) => value.value, default => 0 }; }\n", encoding="utf-8")
+    run(serde_case, "--interface-root", serde_interfaces, "--emit=mir", "-o", root / "serde_shadow.mir")
     affinity = root / "pointer_affinity.vyx"
     for setup, misuse in (
         ("let handle = Rc<i32>::new(42);", "handle.get();"),

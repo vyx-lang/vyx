@@ -16,6 +16,7 @@ set(vyx_compiler_sources
     driver/namespaces.vyx
     driver/modules.vyx
     traits/derive/derive.vyx
+    traits/derive/derive_serde.vyx
     traits/derive/derive_values.vyx
     traits/derive/derive_operators.vyx
     declarations/statics.vyx
