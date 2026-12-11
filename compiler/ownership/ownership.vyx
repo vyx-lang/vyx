@@ -3,20 +3,61 @@ use vyxc.types;
 use vyxc.buffers;
 use vyxc.flow;
 
-// Each local row stores name, operand, binding kind, initialization, loan origin
-// and lexical depth. A reference carries a set of possible source places.
-const INITIALIZED: i32 = 3;
-const ORIGIN: i32 = 4;
-const DEPTH: i32 = 5;
-const BORROW_SLOT: i32 = 6;
+// References retain binding identities through speculative checking and flow joins.
+struct LocalBinding {
+    name: i32, slot: i32, kind: i32, initialized: i32, origin: i32, depth: i32,
+    borrow_slot: i32, partial_moves: i32, constant: i32, static_item: i32, static_initializer_marker: i32,
+}
+
+fn new_binding(name: i32, slot: i32, kind: i32, source: i32, depth: i32) -> i32 {
+    return Buffers::new_record(LocalBinding { name: name, slot: slot, kind: kind, initialized: 1,
+        origin: source, depth: depth, borrow_slot: -1, partial_moves: 0, constant: 0, static_item: 0,
+        static_initializer_marker: 0,
+    }, CompilerRecordKind::Binding, name);
+}
+fn binding_address(id: i32) -> *LocalBinding { return Buffers::record::<LocalBinding>(id, CompilerRecordKind::Binding); }
+fn binding_info(id: i32) -> LocalBinding { return ptr_read(binding_address(id)); }
+fn copy_binding(id: i32) -> i32 {
+    let info = binding_info(id); return Buffers::new_record(info, CompilerRecordKind::Binding, info.name);
+}
+fn binding_initialized(id: i32, value: i32) -> i32 {
+    var address = binding_address(id); let info = ptr_borrow_mut(address, &mut address);
+    info.initialized = value; return 0;
+}
+fn binding_origin(id: i32, value: i32) -> i32 {
+    var address = binding_address(id); let info = ptr_borrow_mut(address, &mut address);
+    info.origin = value; return 0;
+}
+fn binding_borrow_slot(id: i32, value: i32) -> i32 {
+    var address = binding_address(id); let info = ptr_borrow_mut(address, &mut address);
+    info.borrow_slot = value; return 0;
+}
+fn binding_partial_moves(id: i32, value: i32) -> i32 {
+    var address = binding_address(id); let info = ptr_borrow_mut(address, &mut address);
+    info.partial_moves = value; return 0;
+}
+
 const DEFER: i32 = 375;
 const TEMPORARY_DEPTH: i32 = 2147483647;
 
+struct TemporaryLoan { sources: i32, ty: i32 }
+struct PendingDrop { value: i32, guard: i32, sources: i32 }
+
+fn add_pending_drop(value: i32, guard: i32, sources: i32) -> i32 {
+    let item = Buffers::new_record(PendingDrop { value: value, guard: guard, sources: sources }, CompilerRecordKind::PendingDrop);
+    return Buffers::push(ownership_state.expression_drops, item);
+}
+fn pending_drop_address(id: i32) -> *PendingDrop {
+    return Buffers::record::<PendingDrop>(id, CompilerRecordKind::PendingDrop);
+}
+fn pending_drop(id: i32) -> PendingDrop { return ptr_read(pending_drop_address(id)); }
+fn temporary_loan(id: i32) -> TemporaryLoan {
+    return ptr_read(Buffers::record::<TemporaryLoan>(id, CompilerRecordKind::TemporaryLoan));
+}
+
 // Give a borrowed temporary a lifetime shorter than any lexical binding.
 fn temporary_origin() -> i32 {
-    let row = Buffers::create();
-    while (Buffers::len(row) < DEPTH) { Buffers::push(row, 0); }
-    Buffers::push(row, TEMPORARY_DEPTH); return single_origin(row);
+    return single_origin(new_binding(0, 0, 0, 0, TEMPORARY_DEPTH));
 }
 // A match arm can skip construction. Keep the guard in the entry block so
 // every path to the cleanup can test it, including later loop iterations.
@@ -25,16 +66,14 @@ fn retain_temporary(slot: i32, sources: i32) -> i32 {
     let active = allocate_slot(BOOL); let saved = body();
     emission_state.body = emission_state.allocs; store_slot(active, vx_literal(BOOL, 0)); emission_state.body = saved;
     store_slot(active, vx_literal(BOOL, 1));
-    let item = pair(slot, active); Buffers::push(item, sources);
-    return Buffers::push(ownership_state.expression_drops, item);
+    return add_pending_drop(slot, active, sources);
 }
 // An owned operand awaits transfer while the remaining arguments or fields
 // are evaluated. A propagation edge between these two points must drop it.
 fn hold_operand(value: i32) -> i32 {
     if (dci_state.unwind_abi == 0) { if (fallible_kind(emission_state.result) == 0) { return value; } }
     if (has_drop(value_type(value))) {
-        let item = pair(value, -1); Buffers::push(item, origin(value));
-        Buffers::push(ownership_state.expression_drops, item);
+        add_pending_drop(value, -1, origin(value));
     }
     return value;
 }
@@ -43,11 +82,11 @@ fn transfer_operand(value: i32) -> i32 {
     if (!has_drop(value_type(value))) { return value; }
     let pending = ownership_state.expression_drops; var i = Buffers::len(pending);
     while (i > 0) {
-        i = i - 1; let item = Buffers::get(pending, i);
-        if (Buffers::get(item, 1) == -1) { if (Buffers::get(item, 0) == value) {
+        i = i - 1; let item = pending_drop(Buffers::get(pending, i));
+        if (item.guard == -1 && item.value == value) {
             while (i + 1 < Buffers::len(pending)) { Buffers::set(pending, i, Buffers::get(pending, i + 1)); i = i + 1; }
             Buffers::pop(pending); return value;
-        } }
+        }
     }
     return value;
 }
@@ -58,11 +97,11 @@ fn finish_temporaries() -> i32 { return finish_temporaries_since(0); }
 fn finish_temporaries_since(mark: i32) -> i32 {
     let pending = ownership_state.expression_drops;
     while (Buffers::len(pending) > mark) {
-        let item = Buffers::pop(pending); let active = Buffers::get(item, 1);
-        if (active < 0) { discard_value(Buffers::get(item, 0)); } else {
+        let item = pending_drop(Buffers::pop(pending)); let active = item.guard;
+        if (active < 0) { discard_value(item.value); } else {
         let yes = next_label(); let done = next_label();
         choose(load_place(active), yes, done); label(yes);
-        destroy_place(Buffers::get(item, 0)); store_slot(active, vx_literal(BOOL, 0));
+        destroy_place(item.value); store_slot(active, vx_literal(BOOL, 0));
         jump(done); label(done); }
     }
     return 0;
@@ -76,7 +115,9 @@ fn register_defer() -> i32 {
     vx_need(SEMI);
     let name = Buffers::create(); append(name, "@defer"); number(name, parser_state.cursor);
     vx_bind_local(name, ty, action, LET);
-    return Buffers::set(Buffers::last(ownership_state.locals), 2, DEFER);
+    var address = binding_address(Buffers::last(ownership_state.locals));
+    let info = ptr_borrow_mut(address, &mut address); info.kind = DEFER;
+    return 0;
 }
 // Scalar reference tags encode the pointee and mutability; string views carry UTF-8 semantics.
 fn referent_type(ty: i32) -> i32 {
@@ -103,19 +144,19 @@ fn set_origin(id: i32, source: i32) -> i32 { Buffers::set(ownership_state.origin
 // live across loop backedges. A later shadow of the same spelling can only
 // extend a loan here; scope and origin checks still use declaration identity.
 fn loan_used_again(local_row: i32) -> bool {
-    if (Buffers::get(local_row, 2) == DEFER) { return true; }
+    if (binding_info(local_row).kind == DEFER) { return true; }
     // Lexical last-use scanning cannot see the implicit call to drop.
-    if (cleanup_reads_loans(Buffers::get(local_row, 1))) { return true; }
+    if (cleanup_reads_loans(binding_info(local_row).slot)) { return true; }
     let loops = emission_state.loops;
-    if (Buffers::len(loops) != 0) {
-        let entry = FlowSnapshot { entries: Buffers::get(Buffers::last(loops), 2) };
+    if (loops.len() != 0) {
+        let entry = loops.get(loops.len() - 1).entry;
         var i = 0; while (i < entry.size()) {
             if (Buffers::get(ownership_state.locals, i) == local_row) { return true; } i = i + 1;
         }
     }
-    let name: i32 = Buffers::get(local_row, 0); let tokens: i32 = parser_state.tokens;
+    let name: i32 = binding_info(local_row).name; let tokens: i32 = parser_state.tokens;
     // Parameters live in the function scope immediately outside the body.
-    var depth = Buffers::get(local_row, DEPTH); if (depth < 2) { depth = 2; }
+    var depth = binding_info(local_row).depth; if (depth < 2) { depth = 2; }
     var pos: i32 = parser_state.statement_pos; var blocks = Buffers::len(ownership_state.scopes) - depth + 1;
     if (blocks < 1) { blocks = 1; }
     while (pos < Buffers::len(tokens)) {
@@ -141,7 +182,10 @@ impl OwnershipScope {
     }
     fn clear_temporaries(&self) -> i32 { return Buffers::truncate(self.loans, 0); }
     fn track_loan(&self, source: i32, ty: i32) -> i32 {
-        if (source != 0) { Buffers::push(self.loans, pair(source, ty)); }
+        if (source != 0) {
+            let loan = Buffers::new_record(TemporaryLoan { sources: source, ty: ty }, CompilerRecordKind::TemporaryLoan);
+            Buffers::push(self.loans, loan);
+        }
         return 0;
     }
     fn check_conflict(&self, row: i32, exclusive: i32, path: i32 = 0) -> i32 {
@@ -149,16 +193,16 @@ impl OwnershipScope {
         let locals: i32 = self.locals; var i: i32 = 0;
         while (i < Buffers::len(locals)) {
             let r: i32 = Buffers::get(locals, i);
-            if (Buffers::get(r, INITIALIZED) != 0) {
-                if (loan_overlaps(Buffers::get(r, ORIGIN), row, path)) {
+            if (binding_info(r).initialized != 0) {
+                if (loan_overlaps(binding_info(r).origin, row, path)) {
                     if (loan_used_again(r)) {
                         if (exclusive != 0) {
                             return fail_with_help(DiagnosticCode::BorrowConflict, "owner is borrowed", "finish using the borrow before modifying or moving its owner",
-                                -1, diagnostic_name_pos(Buffers::get(r, 0)), "this binding holds the borrow");
+                                -1, diagnostic_name_pos(binding_info(r).name), "this binding holds the borrow");
                         }
-                        if (loan_overlaps(write_origins(Buffers::get(r, 1), Buffers::get(r, ORIGIN)), row, path)) {
+                        if (loan_overlaps(write_origins(binding_info(r).slot, binding_info(r).origin), row, path)) {
                             return fail_with_help(DiagnosticCode::BorrowConflict, "owner is exclusively borrowed", "access the value through the existing borrow or finish using it first",
-                                -1, diagnostic_name_pos(Buffers::get(r, 0)), "this binding holds the exclusive borrow");
+                                -1, diagnostic_name_pos(binding_info(r).name), "this binding holds the exclusive borrow");
                         }
                     }
                 }
@@ -170,19 +214,19 @@ impl OwnershipScope {
     fn check_temp_atom(&self, row: i32, exclusive: i32, path: i32 = 0) -> i32 {
         let pending = self.drops; var tindex = 0;
         while (tindex < Buffers::len(pending)) {
-            let item = Buffers::get(pending, tindex); let ty = value_type(Buffers::get(item, 0));
-            if (cleanup_reads_loans(Buffers::get(item, 0))) { if (loan_overlaps(Buffers::get(item, 2), row, path)) {
+            let item = pending_drop(Buffers::get(pending, tindex)); let ty = value_type(item.value);
+            if (cleanup_reads_loans(item.value) && loan_overlaps(item.sources, row, path)) {
                 if (exclusive != 0) { return fail("temporary destructor holds borrow"); }
                 if (has_exclusive(ty)) { return fail("temporary destructor holds exclusive borrow"); }
-            } }
+            }
             tindex = tindex + 1;
         }
         let temps: i32 = self.loans; var i: i32 = 0;
         while (i < Buffers::len(temps)) {
-            let t: i32 = Buffers::get(temps, i);
-            if (loan_overlaps(Buffers::get(t, 0), row, path)) {
+            let loan = temporary_loan(Buffers::get(temps, i));
+            if (loan_overlaps(loan.sources, row, path)) {
                 if (exclusive != 0) { return fail("owner is borrowed in this expression"); }
-                if (has_exclusive(Buffers::get(t, 1))) { return fail("conflicting temporary borrow"); }
+                if (has_exclusive(loan.ty)) { return fail("conflicting temporary borrow"); }
             }
             i = i + 1;
         }
@@ -198,7 +242,7 @@ fn check_storage_lifetime(source: i32, depth: i32, within_expression: bool) -> i
     while (i < Buffers::len(source)) {
         let atom: i32 = loan_root(Buffers::get(source, i));
         if (atom > 0) {
-            let lifetime = Buffers::get(atom, DEPTH);
+            let lifetime = binding_info(atom).depth;
             if (lifetime == TEMPORARY_DEPTH) {
                 if (!within_expression) { return fail("receiver borrow outlives temporary"); }
             } else { if (lifetime > depth) {
@@ -210,40 +254,40 @@ fn check_storage_lifetime(source: i32, depth: i32, within_expression: bool) -> i
     return 0;
 }
 fn load_local(row: i32) -> i32 {
-    let slot: i32 = Buffers::get(row, 1); let ty: i32 = value_type(slot);
-    if (!(type_id(ty).is_aggregate())) { if (!has_drop(ty)) { if (Buffers::get(row, 2) == LET || Buffers::get(row, 2) == TEMPORARY_PROJECTION) { return set_pattern(slot, local_pattern(row)); } } }
+    let slot: i32 = binding_info(row).slot; let ty: i32 = value_type(slot);
+    if (!(type_id(ty).is_aggregate())) { if (!has_drop(ty)) { if (binding_info(row).kind == LET || binding_info(row).kind == TEMPORARY_PROJECTION) { return set_pattern(slot, local_pattern(row)); } } }
     let id = load_place(slot);
     if (shared_aggregate_ref(ty)) { Buffers::set(ownership_state.member_origins, id, Buffers::get(ownership_state.member_origins, slot)); }
     Buffers::set(ownership_state.trivial_cleanup, id, Buffers::get(ownership_state.trivial_cleanup, slot));
     Buffers::set(ownership_state.capture_writes, id, Buffers::get(ownership_state.capture_writes, slot)); return set_pattern(id, local_pattern(row));
 }
 fn take_local(row: i32, pos: i32 = -1) -> i32 {
-    if (Buffers::get(row, INITIALIZED) != 1) {
+    if (binding_info(row).initialized != 1) {
         var at = pos; if (at < 0) { at = parser_state.cursor; }
-        let name = Buffers::get(row, 0);
+        let name = binding_info(row).name;
         return report_diagnostic(DiagnosticLevel::Error, DiagnosticCode::MovedValue, named_problem("use of moved or possibly moved value", name),
             DiagnosticSite::token(at), text_bytes("borrow before transferring ownership, or initialize the binding again before using it"),
             diagnostic_name_pos(name), "binding declared here");
     }
     let id: i32 = load_local(row); let ty: i32 = value_type(id);
-    if (type_id(ty).is_aggregate()) { Buffers::set(ownership_state.member_origins, id, Buffers::get(ownership_state.member_origins, Buffers::get(row, 1))); }
-    if (Buffers::get(row, PARTIAL_MOVES) != 0) { return fail("use of partially moved aggregate"); }
-    if (Buffers::get(row, 2) == CAPTURE) { if (has_drop(ty)) { return fail("cannot move out of a closure capture"); } if (has_exclusive(ty)) { return fail("cannot move out of a closure capture"); } }
+    if (type_id(ty).is_aggregate()) { Buffers::set(ownership_state.member_origins, id, Buffers::get(ownership_state.member_origins, binding_info(row).slot)); }
+    if (binding_info(row).partial_moves != 0) { return fail("use of partially moved aggregate"); }
+    if (binding_info(row).kind == CAPTURE) { if (has_drop(ty)) { return fail("cannot move out of a closure capture"); } if (has_exclusive(ty)) { return fail("cannot move out of a closure capture"); } }
     var moving = has_drop(ty); if (has_exclusive(ty)) { moving = true; }
-    if (moving) { ir_event("move", id, Buffers::get(row, 0), Buffers::get(row, 1), -1); }
-    else { ir_event("copy", id, Buffers::get(row, 0), Buffers::get(row, 1), -1); }
+    if (moving) { ir_event("move", id, binding_info(row).name, binding_info(row).slot, -1); }
+    else { ir_event("copy", id, binding_info(row).name, binding_info(row).slot, -1); }
     if (moving) {
         if (is_static_row(row)) { return fail("cannot move out of static storage"); }
         OwnershipScope::active().check_conflict(row, 1);
-        Buffers::set(row, INITIALIZED, 0);
+        binding_initialized(row, 0);
     } else { OwnershipScope::active().check_conflict(row, 0); }
     if (has_drop(ty)) {
-        mark_drop_flags(Buffers::get(row, 1), 0);
+        mark_drop_flags(binding_info(row).slot, 0);
         let nil = zero_value(ty);
-        store_slot(Buffers::get(row, 1), nil);
+        store_slot(binding_info(row).slot, nil);
     }
     if (has_loan(ty)) {
-        let source: i32 = Buffers::get(row, ORIGIN); set_origin(id, source);
+        let source: i32 = binding_info(row).origin; set_origin(id, source);
         check_temp_conflict(source, 0); check_temp_conflict(write_origins(id, source), 1);
         track_value_loans(id, source);
     }
@@ -259,18 +303,18 @@ fn borrow_call_place(name: i32, mutable: i32, wanted: i32, param: i32) -> i32 {
     return borrow_call_row(row, name, mutable, wanted, param);
 }
 fn borrow_call_row(row: i32, name: i32, mutable: i32, wanted: i32, param: i32) -> i32 {
-    if (Buffers::get(row, INITIALIZED) != 1) { return fail("borrow of moved value"); }
-    if (Buffers::get(row, PARTIAL_MOVES) != 0) { return fail("borrow of partially moved aggregate"); }
-    let base: i32 = value_type(Buffers::get(row, 1));
+    if (binding_info(row).initialized != 1) { return fail("borrow of moved value"); }
+    if (binding_info(row).partial_moves != 0) { return fail("borrow of partially moved aggregate"); }
+    let base: i32 = value_type(binding_info(row).slot);
     if (mutable != 0) {
-        if (Buffers::get(row, 2) != VAR) { return immutable_binding("mutable borrow requires var", row, parser_state.cursor - 4); }
+        if (binding_info(row).kind != VAR) { return immutable_binding("mutable borrow requires var", row, parser_state.cursor - 4); }
         var known_fields = false;
         if (param != 0) { if (writeback_desc(param) != 0) { known_fields = base == referent_type(wanted); } }
-        if (!known_fields) { Buffers::set(ownership_state.member_origins, Buffers::get(row, 1), 0); }
+        if (!known_fields) { Buffers::set(ownership_state.member_origins, binding_info(row).slot, 0); }
     }
     OwnershipScope::active().check_conflict(row, mutable);
-    let source: i32 = union_origins(static_loan(row), Buffers::get(row, ORIGIN));
-    let slot: i32 = Buffers::get(row, 1); var ty: i32 = STR;
+    let source: i32 = union_origins(static_loan(row), binding_info(row).origin);
+    let slot: i32 = binding_info(row).slot; var ty: i32 = STR;
     if (mutable != 0) { ty = MUT_STR; }
     var address_slot: bool = base != OWNER;
     if (type_id(wanted).is_dynamic()) { address_slot = true; }
@@ -278,9 +322,9 @@ fn borrow_call_row(row: i32, name: i32, mutable: i32, wanted: i32, param: i32) -
     if (address_slot) {
         ty = scalar_ref(base, mutable);
         var place: i32 = slot;
-        if (Buffers::get(row, 2) == LET) { if (base != OWNER) { if (!(type_id(base).is_aggregate())) {
-            place = Buffers::get(row, BORROW_SLOT);
-            if (place < 0) { place = allocate_slot(base); Buffers::set(row, BORROW_SLOT, place); }
+        if (binding_info(row).kind == LET) { if (base != OWNER) { if (!(type_id(base).is_aggregate())) {
+            place = binding_info(row).borrow_slot;
+            if (place < 0) { place = allocate_slot(base); binding_borrow_slot(row, place); }
             // The first borrow can occur on either side of a branch.
             store_slot(place, slot);
         } } }
@@ -288,11 +332,11 @@ fn borrow_call_row(row: i32, name: i32, mutable: i32, wanted: i32, param: i32) -
         let ref = sdk_gep_at(body(), ty, -8, place, 0);
         ir_borrow(ref, place, name, mutable);
         if (mutable != 0) { if (type_id(base).is_aggregate()) {
-            let writes = union_origins(static_loan(row), write_origins(slot, Buffers::get(row, ORIGIN)));
+            let writes = union_origins(static_loan(row), write_origins(slot, binding_info(row).origin));
             Buffers::set(ownership_state.capture_writes, ref, writes);
         } }
         if (shared_aggregate_ref(ty)) { if (has_loan(base)) {
-            attach_shared_target(ref, pair(Buffers::get(row, ORIGIN), Buffers::get(ownership_state.member_origins, slot)));
+            attach_shared_target(ref, pair(binding_info(row).origin, Buffers::get(ownership_state.member_origins, slot)));
         } }
         track_value_loans(ref, source); return set_origin(ref, source);
     }
@@ -323,18 +367,18 @@ fn discard_value(id: i32) -> i32 {
 // cleanup can still read on this exit, after any intervening reassignments.
 impl OwnershipScope {
     fn check_drop_order(&self, index: i32) -> i32 {
-        let holder = Buffers::get(self.locals, index); let sources = Buffers::get(holder, ORIGIN);
+        let holder = Buffers::get(self.locals, index); let sources = binding_info(holder).origin;
         if (sources == 0) { return 0; }
-        if (Buffers::get(holder, INITIALIZED) == 0) { return 0; }
-        if (Buffers::get(holder, 2) == CAPTURE) { return 0; }
-        if (Buffers::get(holder, 2) != DEFER) {
-            if (!cleanup_reads_loans(Buffers::get(holder, 1))) { return 0; }
+        if (binding_info(holder).initialized == 0) { return 0; }
+        if (binding_info(holder).kind == CAPTURE) { return 0; }
+        if (binding_info(holder).kind != DEFER) {
+            if (!cleanup_reads_loans(binding_info(holder).slot)) { return 0; }
         }
         var i = index + 1;
         while (i < Buffers::len(self.locals)) {
             let owner = Buffers::get(self.locals, i);
-            if (loan_overlaps(sources, owner, 0)) { if (Buffers::get(owner, 2) != CAPTURE) {
-                if (has_drop(value_type(Buffers::get(owner, 1)))) { return fail("borrow outlives its owner during cleanup"); }
+            if (loan_overlaps(sources, owner, 0)) { if (binding_info(owner).kind != CAPTURE) {
+                if (has_drop(value_type(binding_info(owner).slot))) { return fail("borrow outlives its owner during cleanup"); }
             } }
             i = i + 1;
         }
@@ -345,15 +389,15 @@ impl OwnershipScope {
         while (i > first) {
             i = i - 1; let row: i32 = Buffers::get(self.locals, i);
             if (is_static_row(row)) { continue; }
-            if (Buffers::get(row, 2) == STATIC_INITIALIZER) {
+            if (binding_info(row).kind == STATIC_INITIALIZER) {
                 abort_static_initializer(row);
                 continue;
             }
             self.check_drop_order(i);
-            if (Buffers::get(row, 2) == DEFER) {
-                emit_indirect_call(load_place(Buffers::get(row, 1)), Buffers::create());
+            if (binding_info(row).kind == DEFER) {
+                emit_indirect_call(load_place(binding_info(row).slot), Buffers::create());
             }
-            if (Buffers::get(row, 2) != CAPTURE) { if (has_drop(value_type(Buffers::get(row, 1)))) { destroy_place(Buffers::get(row, 1)); } }
+            if (binding_info(row).kind != CAPTURE) { if (has_drop(value_type(binding_info(row).slot))) { destroy_place(binding_info(row).slot); } }
         }
         return 0;
     }
@@ -365,10 +409,10 @@ impl OwnershipScope {
         while (i < Buffers::len(self.locals)) {
             let row = Buffers::get(self.locals, i);
             snap.push(LocalFlow {
-                initialized: Buffers::get(row, INITIALIZED),
-                origin: Buffers::get(row, ORIGIN),
-                partial_moves: Buffers::get(row, PARTIAL_MOVES),
-                member_loans: Buffers::get(self.members, Buffers::get(row, 1)),
+                initialized: binding_info(row).initialized,
+                origin: binding_info(row).origin,
+                partial_moves: binding_info(row).partial_moves,
+                member_loans: Buffers::get(self.members, binding_info(row).slot),
             });
             i = i + 1;
         }
@@ -380,10 +424,10 @@ impl OwnershipScope {
         while (i < snap.size()) {
             let row = Buffers::get(self.locals, i);
             let facts = snap.local(i);
-            Buffers::set(row, INITIALIZED, facts.initialized);
-            Buffers::set(row, ORIGIN, facts.origin);
-            Buffers::set(row, PARTIAL_MOVES, facts.partial_moves);
-            Buffers::set(self.members, Buffers::get(row, 1), facts.member_loans);
+            binding_initialized(row, facts.initialized);
+            binding_origin(row, facts.origin);
+            binding_partial_moves(row, facts.partial_moves);
+            Buffers::set(self.members, binding_info(row).slot, facts.member_loans);
             i = i + 1;
         }
         return 0;
@@ -393,17 +437,17 @@ impl OwnershipScope {
         var i = 0;
         while (i < snap.size()) {
             let row = Buffers::get(self.locals, i);
-            let slot = Buffers::get(row, 1);
+            let slot = binding_info(row).slot;
             let facts = snap.local(i);
             let current = Buffers::get(self.members, slot);
             if (facts.member_loans != current) {
-                let merged = merge_loan_nodes(value_type(slot), pair(Buffers::get(row, ORIGIN), current),
+                let merged = merge_loan_nodes(value_type(slot), pair(binding_info(row).origin, current),
                                               pair(facts.origin, facts.member_loans));
                 Buffers::set(self.members, slot, Buffers::get(merged, 1));
             }
-            Buffers::set(row, ORIGIN, union_origins(Buffers::get(row, ORIGIN), facts.origin));
-            Buffers::set(row, PARTIAL_MOVES, union_origins(Buffers::get(row, PARTIAL_MOVES), facts.partial_moves));
-            if (Buffers::get(row, INITIALIZED) != facts.initialized) { Buffers::set(row, INITIALIZED, 2); }
+            binding_origin(row, union_origins(binding_info(row).origin, facts.origin));
+            binding_partial_moves(row, union_origins(binding_info(row).partial_moves, facts.partial_moves));
+            if (binding_info(row).initialized != facts.initialized) { binding_initialized(row, 2); }
             i = i + 1;
         }
         return 0;
@@ -426,8 +470,8 @@ fn same_snapshot(a: FlowSnapshot, b: FlowSnapshot) -> bool {
 fn ref_place(name: i32, write: i32) -> i32 {
     let row: i32 = storage_local(name);
     if (row == 0) { return fail("unknown reference"); }
-    if (Buffers::get(row, INITIALIZED) != 1) { return fail("use of moved reference"); }
-    let ty: i32 = value_type(Buffers::get(row, 1));
+    if (binding_info(row).initialized != 1) { return fail("use of moved reference"); }
+    let ty: i32 = value_type(binding_info(row).slot);
     if (type_id(ty).is_pointer()) {
         if (pointee(ty) == VOID) { return fail("cannot dereference void pointer"); }
         OwnershipScope::active().check_conflict(row, 0); return load_local(row);
@@ -498,7 +542,7 @@ fn argument_value(expected: i32, escapes: bool, expanded: i32, param: i32, end: 
         if (end >= 0) { return native_pipe_source(stages, expected); }
         return expression_with_type(1, expected);
     }
-    let actual = value_type(Buffers::get(row, 1));
+    let actual = value_type(binding_info(row).slot);
     if (!escapes) { if (type_id(expected).is_view()) { if (type_id(actual).is_exclusive()) {
         var shared = actual - 1; if (actual == MUT_STR) { shared = STR; }
         var matches = expected == shared;
@@ -511,33 +555,33 @@ fn argument_value(expected: i32, escapes: bool, expanded: i32, param: i32, end: 
     return class_base_borrow(value, expected);
 }
 fn reborrow_argument(row: i32, expected: i32) -> i32 {
-    if (Buffers::get(row, INITIALIZED) != 1) { return fail("use of moved reference"); }
-    let source: i32 = Buffers::get(row, ORIGIN);
+    if (binding_info(row).initialized != 1) { return fail("use of moved reference"); }
+    let source: i32 = binding_info(row).origin;
     var exclusive: i32 = 0;
     if (type_id(expected).is_exclusive()) { exclusive = 1; }
     let ref: i32 = projection_access(row, exclusive);
     OwnershipScope::active().track_loan(source, expected);
     if (type_id(expected).is_dynamic()) { return dyn_coerce(set_origin(ref, source), expected); }
     let id = sdk_gep_at(body(), expected, -8, ref, 0);
-    ir_event("reborrow", id, Buffers::get(row, 0), ref, -1);
+    ir_event("reborrow", id, binding_info(row).name, ref, -1);
     return set_origin(id, source);
 }
 fn call_argument_type(call: i32, index: i32) -> i32 {
-    let f = Buffers::get(call, 0); let params = Buffers::get(f, 2);
-    let types = Buffers::get(call, 3);
+    let f = call_info(call).function; let params = function_info(f).params;
+    let types = call_info(call).type_arguments;
     if (packed_position(params, index)) { return pack_argument_type(call, index); }
     if (index >= Buffers::len(params)) {
         if (types == 0 && c_variadic(f)) { return 0; }
         return fail("wrong argument count");
     }
-    let formal = Buffers::get(Buffers::get(params, index), 1);
+    let formal = parameter_info(Buffers::get(params, index)).ty;
     if (types != 0) { return substitute_type(formal, types); }
     return formal;
 }
 fn direct_argument(expanded: i32, end: i32 = -1, stages: i32 = 0) -> i32 {
-    let call = Buffers::last(emission_state.calls); let f = Buffers::get(call, 0);
-    let index = Buffers::get(call, 5); let params = Buffers::get(f, 2);
-    let types = Buffers::get(call, 3); var local_row = expanded;
+    let call = Buffers::last(emission_state.calls); let f = call_info(call).function;
+    let index = call_info(call).next_argument; let params = function_info(f).params;
+    let types = call_info(call).type_arguments; var local_row = expanded;
     if (local_row == 0) { local_row = bare_argument_local(false, end); }
     if (types == 0 && index >= Buffers::len(params) && c_variadic(f)) {
         return argument_value(0, true, expanded, 0, end, stages);
@@ -547,16 +591,16 @@ fn direct_argument(expanded: i32, end: i32 = -1, stages: i32 = 0) -> i32 {
     var escapes = false;
     if (types != 0) {
         let p = Buffers::get(params, formal);
-        if (wanted == 0) { wanted = inferred_argument_context(Buffers::get(p, 1), local_row); }
+        if (wanted == 0) { wanted = inferred_argument_context(parameter_info(p).ty, local_row); }
         if (local_row != 0) { if (type_id(wanted).is_view()) {
             // The named argument already determines its reference type, before
             // deciding whether this call may keep a loan from that position.
-            if (!packed_position(params, index)) { if (substitute_type(Buffers::get(p, 1), types) == 0) {
-                infer_type(Buffers::get(p, 1), wanted, types);
+            if (!packed_position(params, index)) { if (substitute_type(parameter_info(p).ty, types) == 0) {
+                infer_type(parameter_info(p).ty, wanted, types);
             } }
             escapes = template_argument_escapes(f, p, types, index);
         } }
-    } else { escapes = has_atom(Buffers::get(f, 4), index); }
+    } else { escapes = has_atom(function_info(f).sources, index); }
     if (writeback_argument_escapes(params, formal)) { escapes = true; }
     return argument_value(wanted, escapes, expanded, Buffers::get(params, formal), end, stages);
 }
