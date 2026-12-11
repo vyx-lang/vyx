@@ -22,6 +22,7 @@ set(vyx_compiler_sources
     declarations/local_statics.vyx
     declarations/wasm_statics.vyx
     frontend/lexer.vyx
+    frontend/ast.vyx
     frontend/async.vyx
     frontend/syntax.vyx
     frontend/pipeline.vyx
@@ -72,8 +73,9 @@ set(vyx_compiler_sources
     types/aliases.vyx
     evaluation/loops.vyx
     frontend/parser.vyx
-    codegen/intermediate.vyx
-    codegen/constant_propagation.vyx
+    ir/mir.vyx
+    ir/constant_propagation.vyx
+    codegen/lower.vyx
     codegen/emitter.vyx
     codegen/mlir_sdk.vyx
     ownership/ownership.vyx

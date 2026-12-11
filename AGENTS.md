@@ -88,9 +88,10 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | 路径 | 职责 |
 | --- | --- |
 | `compiler/frontend/lexer.vyx` | 带行列位置的 token、关键字、字符串和嵌套注释 |
+| `compiler/frontend/ast.vyx` | AST 节点、父子关系、原始源码区间和供语义遍历使用的声明及定界符索引 |
 | `compiler/frontend/parser.vyx` | 声明块、表达式优先级、语句及两遍函数处理 |
 | `compiler/frontend/pipeline.vyx`、`compiler/evaluation/comptime_pipeline.vyx` | UFCS 和管道调用向普通实参解析交付第一个实参 |
-| `compiler/codegen/emitter.vyx` | 名称和类型检查、作用域、控制流、MLIR 发射 |
+| `compiler/codegen/emitter.vyx` | 名称和类型检查、作用域及 MIR 构建 |
 | `compiler/driver/driver.vyx`、`compiler/driver/opt.vyx`、`compiler/driver/link.vyx` | CLI、分步编译、LLVM 优化、目标链接和产物发布 |
 | `compiler/driver/modules.vyx` | 模块声明索引、导入解析与接口读写 |
 | `compiler/frontend/tokens.vyx` | `vyxc.tokens` 按源字节识别词法入口，解析上下文位于 `frontend/parser.vyx` |
@@ -98,7 +99,8 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | `compiler/driver/index.vyx` | `vyxc.modules` 按模块名和 token 区间查找编译单元，并将位置映射到源文件字节偏移 |
 | `compiler/generics/jobs.vyx` | `vyxc.jobs` 管理单态实例缓存和延迟发射队列，新增任务按版本、协议、泛型、闭包、静态对象的顺序调度 |
 | `compiler/ownership/flow.vyx` | `vyxc.flow` 保存分支、循环和异常清理边的局部所有权事实 |
-| `compiler/codegen/mlir_sdk.vyx`、`runtime/mlir/` | MIR 操作记录、直接通过 MLIR C API 构造与优化、LLVM IR 翻译 |
+| `compiler/ir/`、`compiler/codegen/lower.vyx` | MIR 函数和模块、基本块验证与优化、向 MLIR 代码生成传递已验证的函数体 |
+| `compiler/codegen/mlir_sdk.vyx`、`runtime/mlir/` | 目标操作描述、通过 MLIR C API 构造与优化、LLVM IR 翻译 |
 | `compiler/dci/`、`runtime/mlir/unwind.vyx` | DCIB 编解码、签名核对、布局及调用约定验证和原生异常清理 |
 | `compiler/support/vec.vyx` | 编译器私有的 i32 向量、稳定句柄表、扩容和只读视图检查 |
 | `runtime/memory.mlir` | 自举用原始存储、指针读写和字节数计算 |
@@ -393,9 +395,11 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 用 `vyxc file.vyx --emit=syntax` 检查单个源文件的 token、定界符分组和注释。每行依次列出节点编号、父节点编号、种类、起始字节和结束字节。区间按原始 UTF-8 文件计数，包含起点并排除终点。普通注释和文档注释分别标记为 `comment` 和 `doc`。
 
-用 `vyxc file.vyx --emit=hir` 查看重载或泛型调用最终选择的符号、实参值、借用与所有权操作。用 `--emit=mir` 查看所属基本块、字段与索引投影、解引用、清理和控制流终结指令。两种输出都沿用实际编译入口的名字解析和所有权检查。
+`--emit=ast` 和 `--stop-after-parse` 解析给定源码的原始语法，支持多个文件。每个 `file` 行给出文件编号及路径，后续节点依次给出节点编号、父节点编号、种类、起止字节和语法锚点字节。节点编号以文件为单位，区间以原始 UTF-8 字节计数。缺少或错配的定界符对应 `error` 节点。原始 AST 保留平台属性和异步声明，正常编译在模块展开后的 token 上构建同一种树，使用其声明区间和定界符索引完成语义遍历。
 
-每个具体函数在发射时建立自己的 MIR 基本块，验证终结指令及跳转目标后写入 MLIR 并释放块缓冲区。
+`--emit=mir` 查看类型、实参、符号、借用、移动、清理、投影和基本块。MIR 输出中的 `source` 行记录函数的源码路径及 UTF-8 字节区间，`site` 行记录语义事实的编号和对应语句的起始字节。`--stop-after-sema` 输出零优化级别的 MIR，`--emit=hir` 是该输出的兼容入口。
+
+语义检查和单态化完成后交付 MIR 模块。每个函数包含 SSA 类型、基本块、指令范围和已验证的终结指令。Codegen 读取已验证的函数，按目标 ABI 生成 MLIR 基本块，并释放已消费的块缓冲区。底层指令与 ABI 辅助入口复用目标操作描述。AST 和 MIR 输出在 Codegen 前交付。
 `--mir-opt=0` 保留初始控制流。正级别在 MIR 的可执行边上传播 `i32` 和 `bool` 常量，同一局部存储在各条可达路径取得相同常量时可以折叠后续读取。取过地址的存储保守处理。MIR 折叠已知条件、跳过仅含无条件跳转的中转块，随后剔除不可达块。条件求值产生的调用仍会执行。原生降低前还会运行 MLIR 优化。`--llvm-opt=0..3` 独立选择 LLVM 优化级别，正级别由 `vyxc` 通过 LLVM C API 运行对应流水线。新版 Clang 生成的 DCI 异常适配 IR 若使用 LLVM 18 无法读取的语法，由配套的 Clang 完成优化。用 `driver.pipeline` 对照各阶段产物和程序行为。
 
 `vyxc opt input.ll --passes 'function(mem2reg,instcombine)' --emit=bc -o optimized.bc` 直接运行 LLVM SDK 流水线。输入也可为 bitcode，输出可选 `--emit=llvm`。用 `-O0` 至 `-O3` 选择 LLVM 预设流水线，省略时为 `-O2`。`.mlir` 输入使用 MLIR SDK，可以输出优化后的 MLIR，也可用 `--emit=llvm` 降低并翻译。Android 应用运行库用这一入口降低 `memory.mlir`。优化验证输入和结果，成功后交付产物。

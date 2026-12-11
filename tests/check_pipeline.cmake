@@ -9,6 +9,46 @@ foreach(fragment IN ITEMS "doc\t0\t7" "group\t12\t14" "doc\t15\t25" "comment\t26
         message(FATAL_ERROR "Missing syntax span '${fragment}' in ${tree}")
     endif()
 endforeach()
+set(ast_input [[/// 文
+use unresolved.module;
+@[platform(windows)] async fn compute(n: i32) -> i32 {
+    let v = obj.add(n + 2 * 3);
+    return v;
+}
+]])
+file(CONFIGURE OUTPUT "${dir}/ast.vyx" CONTENT "${ast_input}" NEWLINE_STYLE LF)
+file(WRITE "${dir}/partial.vyx" "fn missing_close(\n")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env "VYX_MLIR_LIBRARY=${dir}/missing-sdk"
+    "${COMPILER}" "${dir}/ast.vyx" "${dir}/partial.vyx" --stop-after-parse
+    OUTPUT_VARIABLE ast COMMAND_ERROR_IS_FATAL ANY)
+string(FIND "${ast_input}" "compute" ast_name)
+string(FIND "${ast_input}" "@[platform" ast_start)
+string(FIND "${ast_input}" "}" ast_end)
+math(EXPR ast_end "${ast_end} + 1")
+string(FIND "${ast_input}" "+" ast_plus)
+string(FIND "${ast_input}" "*" ast_times)
+foreach(fragment IN ITEMS "VYX-AST\t1" "function\t${ast_start}\t${ast_end}\t${ast_name}"
+        "parameter\t" "attribute\t" "binding\t" "call\t" "member\t" "return\t" "file\t1\t" "error\t")
+    string(FIND "${ast}" "${fragment}" offset)
+    if(offset LESS 0)
+        message(FATAL_ERROR "Missing AST structure '${fragment}' in ${ast}")
+    endif()
+endforeach()
+if(NOT ast MATCHES "([0-9]+)\t[0-9]+\tbinary\t[0-9]+\t[0-9]+\t${ast_plus}\n")
+    message(FATAL_ERROR "Missing addition node with its own source anchor: ${ast}")
+endif()
+set(ast_addition "${CMAKE_MATCH_1}")
+if(NOT ast MATCHES "[0-9]+\t${ast_addition}\tbinary\t[0-9]+\t[0-9]+\t${ast_times}\n")
+    message(FATAL_ERROR "Multiplication did not bind more tightly than addition: ${ast}")
+endif()
+file(WRITE "${dir}/bad-sema.vyx" "fn f()->i32 { return missing(); }\n")
+execute_process(COMMAND "${COMPILER}" "${dir}/bad-sema.vyx" --emit=ast
+    OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${COMPILER}" "${dir}/bad-sema.vyx" --stop-after-sema
+    RESULT_VARIABLE sema_status ERROR_VARIABLE sema_error)
+if(NOT sema_status STREQUAL "1" OR NOT sema_error MATCHES "missing")
+    message(FATAL_ERROR "Semantic phase accepted an unresolved call: ${sema_status}, ${sema_error}")
+endif()
 file(MAKE_DIRECTORY "${dir}/tool paths")
 file(WRITE "${dir}/fail-stage.c" "int main(void) { return 7; }\n")
 set(failed_tool "${dir}/tool paths/failed-stage.exe")
@@ -151,23 +191,25 @@ fn choose(flag:bool)->i32 {
     if(2==3){return 37491;}
     return value;
 }]])
-execute_process(COMMAND "${COMPILER}" "${dir}/places.vyx" --emit=hir OUTPUT_VARIABLE hir COMMAND_ERROR_IS_FATAL ANY)
-foreach(fragment IN ITEMS "hir fn " "call _Z4bumpRi" ": &mut i32" "project.deref.read" "project.deref.write" "literal 41")
-    string(FIND "${hir}" "${fragment}" where)
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env "VYX_MLIR_LIBRARY=${dir}/missing-sdk"
+    "${COMPILER}" "${dir}/places.vyx" --stop-after-sema OUTPUT_VARIABLE typed_mir COMMAND_ERROR_IS_FATAL ANY)
+foreach(fragment IN ITEMS "mir fn " "call _Z4bumpRi" ": &mut i32" "project.deref.read" "project.deref.write" "literal 41"
+        "source " "site ")
+    string(FIND "${typed_mir}" "${fragment}" where)
     if(where LESS 0)
-        message(FATAL_ERROR "Missing '${fragment}' in HIR: ${hir}")
+        message(FATAL_ERROR "Missing '${fragment}' in typed MIR: ${typed_mir}")
     endif()
 endforeach()
-if(NOT hir MATCHES "bind value %v([0-9]+) : i32 place")
-    message(FATAL_ERROR "Mutable binding lacks its storage identity: ${hir}")
+if(NOT typed_mir MATCHES "bind value %v([0-9]+) : i32 place")
+    message(FATAL_ERROR "Mutable binding lacks its storage identity: ${typed_mir}")
 endif()
 set(place "${CMAKE_MATCH_1}")
-if(NOT hir MATCHES "borrow.exclusive value %v([0-9]+) : &mut i32 from %v${place}\n")
-    message(FATAL_ERROR "Borrow lost its source or result type: ${hir}")
+if(NOT typed_mir MATCHES "borrow.exclusive value %v([0-9]+) : &mut i32 from %v${place}\n")
+    message(FATAL_ERROR "Borrow lost its source or result type: ${typed_mir}")
 endif()
 set(borrow "${CMAKE_MATCH_1}")
-if(NOT hir MATCHES "argument %v${borrow} : &mut i32 to %v[0-9]+ index 0")
-    message(FATAL_ERROR "Call operand differs from the exclusive borrow: ${hir}")
+if(NOT typed_mir MATCHES "argument %v${borrow} : &mut i32 to %v[0-9]+ index 0")
+    message(FATAL_ERROR "Call operand differs from the exclusive borrow: ${typed_mir}")
 endif()
 foreach(level IN ITEMS 0 1)
     execute_process(COMMAND "${COMPILER}" "${dir}/places.vyx" "--mir-opt=${level}" --emit=mir
@@ -177,9 +219,9 @@ foreach(level IN ITEMS 0 1)
         message(FATAL_ERROR "Incorrect MIR for optimization level ${level}: ${mir}")
     endif()
 endforeach()
-execute_process(COMMAND "${COMPILER}" "${SOURCE}/dynamic.vyx" --emit=hir OUTPUT_VARIABLE hir COMMAND_ERROR_IS_FATAL ANY)
-if(NOT hir MATCHES "call.dynamic" OR NOT hir MATCHES "&dyn Meter")
-    message(FATAL_ERROR "Missing trait dispatch or erased receiver in HIR")
+execute_process(COMMAND "${COMPILER}" "${SOURCE}/dynamic.vyx" --emit=mir OUTPUT_VARIABLE typed_mir COMMAND_ERROR_IS_FATAL ANY)
+if(NOT typed_mir MATCHES "call.dynamic" OR NOT typed_mir MATCHES "&dyn Meter")
+    message(FATAL_ERROR "Missing trait dispatch or erased receiver in MIR")
 endif()
 file(WRITE "${dir}/join.vyx" [[fn choose(x:i32)->i32 {
     var flag=1; if(x>0){flag=2;}else{flag=2;}
