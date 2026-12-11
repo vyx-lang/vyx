@@ -75,6 +75,8 @@ C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块�
 
 Vyx 按目标 ABI 计算按值记录的寄存器、栈参数与隐藏返回指针，导入、导出及 `cfn` 共用这套分类。当前分类涵盖 x86-64 System V 和 Windows、x86 的 System V 和 Windows 及 Darwin、Arm AAPCS 和 WebAssembly 基本 C ABI。其他目标的按值记录签名会得到诊断。`--emit=lowered-mlir` 输出 LLVM 方言和 ABI 属性。`vyxc opt --emit=llvm` 可翻译这份 MLIR。SDK 在 MLIR 18 翻译时写入 AAPCS64 浮点聚合的栈对齐，并将参数和返回属性带到调用点。`--emit=llvm` 直接得到完整 IR。用 `tests/check_abi.cmake` 链接独立编译的 C 对象验证双向调用，用 `tests/project_build.py` 验收动态库加载。
 
+ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 LLVM 18 将分散的参数栈槽当作连续聚合读取。`language.itanium` 检查 Android ARM32 的 LLVM IR。找到 `qemu-arm` 或 `qemu-arm-static` 时，该测试还会执行与独立 C 对象链接的双向调用。
+
 可在 `extern "C"` 块中导入带固定形参的变参函数，例如 `fn snprintf(dst: rawptr, size: usize, format: *u8, ...) -> i32;`。尾部实参按 C 默认规则提升，`f32` 转为 `f64`，`bool` 与小于 `i32` 的整数转为 `i32`。`extern_data::<T>("symbol")` 返回所链接 C 数据符号的 `*T`，由调用方保证 `T` 与符号的布局一致并遵守访问规则。`tests/c_direct.c` 验证独立 C 对象与 Vyx 的变参调用和数据访问。
 
 `extern "system"` 用于以系统约定导入固定签名的函数。32 位 Windows x86 通过 `stdcall` 直接调用，支持整字宽标量、浮点数和裸指针。其他目标采用目标 C 调用约定。运行库用它直接调用 Windows TLS API，并通过 POSIX pthread 接口适配 Unix TLS。

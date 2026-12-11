@@ -38,7 +38,7 @@ if(NOT status STREQUAL "42")
     message(FATAL_ERROR "Vyx caller of an exported definition returned ${status}, expected 42")
 endif()
 
-foreach(fixture IN ITEMS c_values c_callbacks c_userdata c_direct local_statics_threads)
+foreach(fixture IN ITEMS c_values c_callbacks c_userdata c_direct arm32_stack local_statics_threads)
     set(thread_flags)
     if(fixture STREQUAL "local_statics_threads" AND NOT CMAKE_HOST_WIN32)
         set(thread_flags -pthread)
@@ -112,4 +112,34 @@ string(REGEX MATCHALL [=[@c_point\(\[2 x double\] alignstack\(8\)]=] aligned_poi
 list(LENGTH aligned_points aligned_point_count)
 if(NOT aligned_point_count EQUAL 2)
     message(FATAL_ERROR "AAPCS64 floating-point aggregate requires stack alignment at declaration and call")
+endif()
+
+set(arm32_target armv7a-linux-androideabi24)
+set(arm32_env "VYX_TARGET_TRIPLE=${arm32_target}" "VYX_TARGET_LAYOUT=32,4,1,2,4,8,4,8,0"
+    "VYX_TARGET_FLAGS=[\"--target=${arm32_target}\",\"-mfloat-abi=softfp\"]")
+set(arm32_llvm "${work}/arm32_stack_android.ll")
+execute_process(COMMAND ${sdk} ${arm32_env} "${COMPILER}" "${SOURCE}/arm32_stack.vyx"
+    -O0 --emit=llvm -o "${arm32_llvm}" COMMAND_ERROR_IS_FATAL ANY)
+file(READ "${arm32_llvm}" arm32_ir)
+if(NOT arm32_ir MATCHES [=[extractvalue \{ i1, i8, i16 \} %2, 1]=])
+    message(FATAL_ERROR "ARM32 must materialize the incoming packet field from its own ABI slot")
+endif()
+
+find_program(qemu_arm NAMES qemu-arm qemu-arm-static)
+if(qemu_arm)
+    set(arm32_c "${work}/arm32_stack_android_c.o")
+    execute_process(COMMAND "${CLANG}" "--target=${arm32_target}" -mfloat-abi=softfp -ffreestanding
+        -DVYX_ARM32_FREESTANDING -O2 -c "${SOURCE}/arm32_stack.c" -o "${arm32_c}" COMMAND_ERROR_IS_FATAL ANY)
+    foreach(level IN ITEMS 0 2)
+        set(object "${work}/arm32_stack_android_O${level}.o")
+        set(program "${work}/arm32_stack_android_O${level}")
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E env ${arm32_env} "VYX_CLANG=${CLANG}"
+            "${COMPILER}" "${SOURCE}/arm32_stack.vyx" "-O${level}" --emit=obj -o "${object}" COMMAND_ERROR_IS_FATAL ANY)
+        execute_process(COMMAND "${CLANG}" "--target=${arm32_target}" -fuse-ld=lld -nostdlib -static
+            -Wl,-e,_start "${arm32_c}" "${object}" -o "${program}" COMMAND_ERROR_IS_FATAL ANY)
+        execute_process(COMMAND "${qemu_arm}" "${program}" RESULT_VARIABLE status TIMEOUT 15)
+        if(NOT status STREQUAL "42")
+            message(FATAL_ERROR "Android ARM32 stack interoperability at -O${level} returned ${status}, expected 42")
+        endif()
+    endforeach()
 endif()
