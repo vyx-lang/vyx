@@ -13,7 +13,7 @@
 - `main` 独立开发，清单最后一行是当前母本，前面的行是从 C++ 开始的全部过渡提交。日常提交和功能发布均不增加自举阶段号。
 - 当变更开始需要当前母本尚不能解析的语法或语义时，先在仍兼容的线上提交并验证能处理新源码的编译器。将这个最后兼容的提交标记为下一份过渡提交，再在下一代清单末尾追加它的完整 SHA。先提交编译器能力，再提交依赖该能力的编译器源码。
 - `bootstrap/v2` 使用 `transition/v1` 为母本，`transition/v2` 标记交接点 `75cda47f98883bdb05b383ba67d908488705c47f`。
-- `bootstrap/v3` 使用 `transition/v2` 为母本，`transition/v3` 标记交接点 `ab9daeeb9cb44737c93a87ce123fd70bf1512f67`。v3 母本支持宿主和 MLIR SDK 使用的 `cfn`、`export "C"`、平台选择及按值 C ABI。它先从当前源码构建 Vyx 宿主、应用运行库和 SDK，再用这些产物构建当前两代编译器。`bootstrap/runtime/` 的旧兼容实现以 v3 过渡提交为准。保留旧分支、过渡标签和祖先提交。
+- `bootstrap/v3` 使用 `transition/v2` 为母本，`transition/v3` 标记交接点 `ab9daeeb9cb44737c93a87ce123fd70bf1512f67`。母本构建当前运行库、第一代编译器和临时 SDK。第一代经临时 SDK 生成发布 SDK，按值 C 调用采用当前的 MLIR 降低。两代的固定点检查使用发布 SDK。`bootstrap/runtime/` 的旧兼容实现以 v3 过渡提交为准。保留旧分支、过渡标签和祖先提交。
 - GitHub Actions 对推送、拉取请求和手动运行执行默认构建、固定点及语言测试，随后上传带源码 SHA、母本清单和运行库的 Linux x86-64 压缩包。包内入口为 `bin/vyxc`，使用 LLVM/MLIR 18 工具。新阶段可先在开发分支验证，向主线合并同时需要更新对应清单。
 
 按[设计文档](设计文档.md)的表格顺序逐行验收。“值与类型”已验收绑定、编译期标量常量、标量、字面量与转换、原语字符串、拥有型字符串、数组与元组、类型名与函数类型、指针与布局。“声明与组合”和“所有权、借用与析构”按下表定位回归用例。新增语法或调整类型规则时，同时验收合法程序的行为与非法程序的诊断。
@@ -73,7 +73,7 @@ C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块�
 
 `extern "C"` 和 `export "C"` 支持按值传入和返回 `@[repr(C)]` 结构体。按值结构体须含有字段，字段可使用 C 对应的标量、裸指针、C 函数指针、有正长度的定长数组及其他 `repr(C)` 结构体。记录须可平凡析构，字段不得持有 Vyx 所有者或借用。含按值结构体的签名也支持以 `bool` 对应 C `_Bool` 参数和结果。
 
-按值调用的 Vyx 侧桥接由 MLIR 生成，目标 Clang 校验字段布局并决定 C 侧寄存器、栈参数与隐藏返回指针。`--emit=lowered-mlir` 保留桥接及其 C 源，`--emit=llvm` 输出已合并目标 ABI 的完整 LLVM IR。用 `tests/check_abi.cmake` 链接独立编译的 C 对象验证双向调用，用 `tests/project_build.py` 验收动态库加载。
+Vyx 按目标 ABI 计算按值记录的寄存器、栈参数与隐藏返回指针，导入、导出及 `cfn` 共用这套分类。当前分类涵盖 x86-64 System V 和 Windows、x86 的 System V 和 Windows 及 Darwin、Arm AAPCS 和 WebAssembly 基本 C ABI。其他目标的按值记录签名会得到诊断。`--emit=lowered-mlir` 输出 LLVM 方言和 ABI 属性。`vyxc opt --emit=llvm` 可翻译这份 MLIR。SDK 在 MLIR 18 翻译时写入 AAPCS64 浮点聚合的栈对齐，并将参数和返回属性带到调用点。`--emit=llvm` 直接得到完整 IR。用 `tests/check_abi.cmake` 链接独立编译的 C 对象验证双向调用，用 `tests/project_build.py` 验收动态库加载。
 
 可在 `extern "C"` 块中导入带固定形参的变参函数，例如 `fn snprintf(dst: rawptr, size: usize, format: *u8, ...) -> i32;`。尾部实参按 C 默认规则提升，`f32` 转为 `f64`，`bool` 与小于 `i32` 的整数转为 `i32`。`extern_data::<T>("symbol")` 返回所链接 C 数据符号的 `*T`，由调用方保证 `T` 与符号的布局一致并遵守访问规则。`tests/c_direct.c` 验证独立 C 对象与 Vyx 的变参调用和数据访问。
 
@@ -110,7 +110,7 @@ C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块�
 | `compiler/types/arrays.vyx`、`compiler/types/tuples.vyx`、`compiler/types/aggregates.vyx`、`compiler/ownership/member_lifetimes.vyx` | 聚合布局、投影、部分移动和成员借用来源 |
 | `compiler/types/aliases.vyx`、`compiler/types/callables.vyx`、`compiler/declarations/closures.vyx` | 类型别名、函数值、闭包环境的构造和析构 |
 | `compiler/codegen/abi.vyx`、`tests/check_abi.cmake` | Itanium 符号编码及独立 C、C++ 对象链接测试 |
-| `compiler/codegen/c_values.vyx`、`compiler/codegen/c_callbacks.vyx` | C 按值结构体布局和 `cfn` 双向调用桥接 |
+| `compiler/codegen/c_abi_layout.vyx`、`c_values.vyx`、`c_callbacks.vyx`、`runtime/mlir/call_abi.vyx` | C ABI 分类、按值记录降低、回调及调用点属性 |
 | `compiler/types/pointers.vyx`、`compiler/types/layout.vyx`、`compiler/codegen/heap.vyx`、`runtime/heap.vyx` | 类型指针、目标布局查询、堆对象与默认分配器 |
 | `compiler/ownership/lifetimes.vyx` | 函数签名中的生命周期、返回来源集合及调用点替换 |
 | `compiler/generics/generics.vyx` | 函数模板、类型推导、单态实例缓存及按需发射 |
@@ -378,7 +378,7 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 用 `vyxc file.vyx --emit=hir` 查看重载或泛型调用最终选择的符号、实参值、借用与所有权操作。用 `--emit=mir` 查看所属基本块、字段与索引投影、解引用、清理和控制流终结指令。两种输出都沿用实际编译入口的名字解析和所有权检查。
 
 每个具体函数在发射时建立自己的 MIR 基本块，验证终结指令及跳转目标后写入 MLIR 并释放块缓冲区。
-`--mir-opt=0` 保留初始控制流。正级别在 MIR 的可执行边上传播 `i32` 和 `bool` 常量，同一局部存储在各条可达路径取得相同常量时可以折叠后续读取。取过地址的存储保守处理。MIR 折叠已知条件、跳过仅含无条件跳转的中转块，随后剔除不可达块。条件求值产生的调用仍会执行。原生降低前还会运行 MLIR 优化。`--llvm-opt=0..3` 独立选择 LLVM 优化级别，正级别由 `vyxc` 通过 LLVM C API 运行对应流水线。新版 Clang 合并的 ABI IR 若使用 LLVM 18 无法读取的语法，由配套的 Clang 完成优化。用 `driver.pipeline` 对照各阶段产物和程序行为。
+`--mir-opt=0` 保留初始控制流。正级别在 MIR 的可执行边上传播 `i32` 和 `bool` 常量，同一局部存储在各条可达路径取得相同常量时可以折叠后续读取。取过地址的存储保守处理。MIR 折叠已知条件、跳过仅含无条件跳转的中转块，随后剔除不可达块。条件求值产生的调用仍会执行。原生降低前还会运行 MLIR 优化。`--llvm-opt=0..3` 独立选择 LLVM 优化级别，正级别由 `vyxc` 通过 LLVM C API 运行对应流水线。新版 Clang 生成的 DCI 异常适配 IR 若使用 LLVM 18 无法读取的语法，由配套的 Clang 完成优化。用 `driver.pipeline` 对照各阶段产物和程序行为。
 
 `vyxc opt input.ll --passes 'function(mem2reg,instcombine)' --emit=bc -o optimized.bc` 直接运行 LLVM SDK 流水线。输入也可为 bitcode，输出可选 `--emit=llvm`。用 `-O0` 至 `-O3` 选择 LLVM 预设流水线，省略时为 `-O2`。`.mlir` 输入使用 MLIR SDK，可以输出优化后的 MLIR，也可用 `--emit=llvm` 降低并翻译。Android 应用运行库用这一入口降低 `memory.mlir`。优化验证输入和结果，成功后交付产物。
 

@@ -1,0 +1,156 @@
+module vyxc.mlir.sdk;
+
+extern "C" {
+    fn LLVMGetNamedFunction(module_handle: rawptr, name: *u8) -> rawptr;
+    fn LLVMGetModuleContext(module_handle: rawptr) -> rawptr;
+    fn LLVMGetEnumAttributeKindForName(name: *u8, length: usize) -> u32;
+    fn LLVMCreateEnumAttribute(context: rawptr, kind: u32, value: u64) -> rawptr;
+    fn LLVMAddAttributeAtIndex(function: rawptr, index: u32, attribute: rawptr) -> void;
+    fn LLVMCountParams(function: rawptr) -> u32;
+    fn LLVMGlobalGetValueType(function: rawptr) -> rawptr;
+    fn LLVMIsDeclaration(function: rawptr) -> i32;
+    fn LLVMGetFirstBasicBlock(function: rawptr) -> rawptr;
+    fn LLVMGetNextBasicBlock(block: rawptr) -> rawptr;
+    fn LLVMGetFirstInstruction(block: rawptr) -> rawptr;
+    fn LLVMGetNextInstruction(instruction: rawptr) -> rawptr;
+    fn LLVMIsACallInst(instruction: rawptr) -> rawptr;
+    fn LLVMGetCalledValue(call: rawptr) -> rawptr;
+    fn LLVMGetCalledFunctionType(call: rawptr) -> rawptr;
+    fn LLVMIsAFunction(value: rawptr) -> rawptr;
+    fn LLVMGetNumArgOperands(call: rawptr) -> u32;
+    fn LLVMGetAttributeCountAtIndex(function: rawptr, index: u32) -> u32;
+    fn LLVMGetAttributesAtIndex(function: rawptr, index: u32, attributes: *rawptr) -> void;
+    fn LLVMAddCallSiteAttribute(call: rawptr, index: u32, attribute: rawptr) -> void;
+    fn LLVMGetFirstUse(value: rawptr) -> rawptr;
+    fn LLVMDeleteFunction(function: rawptr) -> void;
+}
+
+fn named_llvm_function(module_handle: rawptr, name: MlirText) -> rawptr {
+    let storage = checked_memory(null, name.size + 1, 1) as *u8;
+    memcpy(storage as rawptr, name.data as rawptr, name.size);
+    ptr_write(ptr_offset(storage, name.size), 0u8);
+    let value = LLVMGetNamedFunction(module_handle, storage);
+    free(storage as rawptr);
+    return value;
+}
+
+fn find_abi_call(function: rawptr, prototype: rawptr) -> rawptr {
+    var found: rawptr = null;
+    var block = LLVMGetFirstBasicBlock(function);
+    while (!ptr_is_null(block)) {
+        var instruction = LLVMGetFirstInstruction(block);
+        while (!ptr_is_null(instruction)) {
+            if (!ptr_is_null(LLVMIsACallInst(instruction))) {
+                let target = LLVMGetCalledValue(instruction);
+                if (target == prototype || ptr_is_null(LLVMIsAFunction(target))) {
+                    if (!ptr_is_null(found)) { return null; }
+                    found = instruction;
+                }
+            }
+            instruction = LLVMGetNextInstruction(instruction);
+        }
+        block = LLVMGetNextBasicBlock(block);
+    }
+    return found;
+}
+
+fn copy_abi_attributes(prototype: rawptr, call: rawptr) -> bool {
+    let count = LLVMCountParams(prototype);
+    if (count != LLVMGetNumArgOperands(call) || LLVMGlobalGetValueType(prototype) != LLVMGetCalledFunctionType(call)) {
+        return false;
+    }
+    var index = 0u32;
+    while (index <= count) {
+        let length = LLVMGetAttributeCountAtIndex(prototype, index) as usize;
+        if (length != 0) {
+            var stack = [null as rawptr, null, null, null];
+            let temporary = temporary_memory(ptr_from_ref(&mut stack[0]) as rawptr, 4, length, sizeof::<rawptr>());
+            let attributes = temporary.address as *rawptr;
+            LLVMGetAttributesAtIndex(prototype, index, attributes);
+            var i = 0usize;
+            while (i < length) {
+                LLVMAddCallSiteAttribute(call, index, ptr_read(ptr_offset(attributes, i))); i = i + 1;
+            }
+        }
+        index = index + 1;
+    }
+    return true;
+}
+
+fn invalid_abi_call() -> bool {
+    let message = sdk_text("vyxc: invalid C ABI call signature in MLIR\n");
+    diagnostic(message.text, null);
+    return false;
+}
+
+// AAPCS64 puts alignstack on a floating-point aggregate. MLIR 18 only
+// accepts its llvm.alignstack attribute on pointers.
+fn restore_stack_alignment(module_handle: MlirHandle, llvm_module: rawptr) -> bool {
+    let key = sdk_text("vyx.cabi.alignstack");
+    let symbol = sdk_text("sym_name");
+    let spelling = sdk_text("alignstack");
+    let kind = LLVMGetEnumAttributeKindForName(spelling.text.data, spelling.text.size);
+    let context = LLVMGetModuleContext(llvm_module);
+    var operation = mlirBlockGetFirstOperation(mlirModuleGetBody(module_handle));
+    while (!is_nil(operation)) {
+        let entries = mlirOperationGetDiscardableAttributeByName(operation, key.text);
+        if (!is_nil(entries)) {
+            let name = mlirOperationGetInherentAttributeByName(operation, symbol.text);
+            if (is_nil(name) || !mlirAttributeIsAString(name) || !mlirAttributeIsADenseI32Array(entries)) { return false; }
+            let function = named_llvm_function(llvm_module, mlirStringAttrGetValue(name));
+            if (ptr_is_null(function)) { return false; }
+            let count = mlirDenseArrayGetNumElements(entries); var i: isize = 0;
+            if (count % 2 != 0) { return false; }
+            let params = LLVMCountParams(function);
+            while (i < count) {
+                let index = mlirDenseI32ArrayGetElement(entries, i) as u32;
+                let bytes = mlirDenseI32ArrayGetElement(entries, i + 1);
+                if (index == 0 || index > params || bytes <= 0 || (bytes & (bytes - 1)) != 0) { return false; }
+                let attribute = LLVMCreateEnumAttribute(context, kind, bytes as u64);
+                LLVMAddAttributeAtIndex(function, index, attribute); i = i + 2;
+            }
+        }
+        operation = mlirOperationGetNextInBlock(operation);
+    }
+    return true;
+}
+
+// LLVM dialect 18 carries argument attributes on llvm.func. Reuse those
+// translated attributes on the matching call before running LLVM passes.
+fn apply_call_abi(module_handle: MlirHandle, llvm_module: rawptr) -> bool {
+    if (!restore_stack_alignment(module_handle, llvm_module)) { return invalid_abi_call(); }
+    let signature_key = sdk_text("vyx.cabi.prototype");
+    let type_only = sdk_text("vyx.cabi.type_only");
+    let function_name = sdk_text("sym_name");
+    let first = mlirBlockGetFirstOperation(mlirModuleGetBody(module_handle));
+    var operation = first;
+    while (!is_nil(operation)) {
+        let reference = mlirOperationGetDiscardableAttributeByName(operation, signature_key.text);
+        if (!is_nil(reference)) {
+            let name = mlirOperationGetInherentAttributeByName(operation, function_name.text);
+            if (is_nil(name) || !mlirAttributeIsAString(name) || !mlirAttributeIsAFlatSymbolRef(reference)) {
+                return invalid_abi_call();
+            }
+            let function = named_llvm_function(llvm_module, mlirStringAttrGetValue(name));
+            let prototype = named_llvm_function(llvm_module, mlirFlatSymbolRefAttrGetValue(reference));
+            if (ptr_is_null(function) || ptr_is_null(prototype)) { return invalid_abi_call(); }
+            let call = find_abi_call(function, prototype);
+            if (ptr_is_null(call) || !copy_abi_attributes(prototype, call)) { return invalid_abi_call(); }
+        }
+        operation = mlirOperationGetNextInBlock(operation);
+    }
+    operation = first;
+    while (!is_nil(operation)) {
+        if (!is_nil(mlirOperationGetDiscardableAttributeByName(operation, type_only.text))) {
+            let name = mlirOperationGetInherentAttributeByName(operation, function_name.text);
+            if (is_nil(name) || !mlirAttributeIsAString(name)) { return invalid_abi_call(); }
+            let prototype = named_llvm_function(llvm_module, mlirStringAttrGetValue(name));
+            if (ptr_is_null(prototype) || LLVMIsDeclaration(prototype) == 0 || !ptr_is_null(LLVMGetFirstUse(prototype))) {
+                return invalid_abi_call();
+            }
+            LLVMDeleteFunction(prototype);
+        }
+        operation = mlirOperationGetNextInBlock(operation);
+    }
+    return true;
+}

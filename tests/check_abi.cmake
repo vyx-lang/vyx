@@ -59,7 +59,9 @@ foreach(fixture IN ITEMS c_values c_callbacks c_userdata c_direct local_statics_
                     COMMAND_ERROR_IS_FATAL ANY)
             else()
                 set(llvm "${work}/${unit}_vyx.ll")
-                execute_process(COMMAND "${COMPILER}" "${SOURCE}/${unit}.vyx" "-O${level}" --emit=llvm -o "${llvm}"
+                # The SDK must produce fully lowered IR without compiling an auxiliary C unit.
+                execute_process(COMMAND "${CMAKE_COMMAND}" -E env "VYX_CLANG=${work}/missing-clang"
+                    "${COMPILER}" "${SOURCE}/${unit}.vyx" "-O${level}" --emit=llvm -o "${llvm}"
                     COMMAND_ERROR_IS_FATAL ANY)
                 execute_process(COMMAND "${CLANG}" -O2 -c -x ir "${llvm}" -o "${object}"
                     COMMAND_ERROR_IS_FATAL ANY)
@@ -74,3 +76,40 @@ foreach(fixture IN ITEMS c_values c_callbacks c_userdata c_direct local_statics_
         endif()
     endforeach()
 endforeach()
+
+set(lowered "${work}/c_values.lowered.mlir")
+set(roundtrip "${work}/c_values.roundtrip.ll")
+set(sdk "${CMAKE_COMMAND}" -E env "VYX_CLANG=${work}/missing-clang")
+execute_process(COMMAND ${sdk} "${COMPILER}" "${SOURCE}/c_values.vyx" --emit=lowered-mlir -o "${lowered}"
+    COMMAND_ERROR_IS_FATAL ANY)
+file(READ "${lowered}" mlir)
+if(mlir MATCHES "vyx[.]cabi[.](imports|exports)" OR NOT mlir MATCHES "llvm[.]sret")
+    message(FATAL_ERROR "Lowered MLIR should carry the native C ABI signature")
+endif()
+execute_process(COMMAND ${sdk} "${COMPILER}" opt "${lowered}" --passes "builtin.module()" --emit=llvm -o "${roundtrip}"
+    COMMAND_ERROR_IS_FATAL ANY)
+file(READ "${roundtrip}" llvm)
+if(NOT llvm MATCHES "call void @c_batch[(]ptr sret" OR llvm MATCHES "__vyx_cfn_type_")
+    message(FATAL_ERROR "LLVM translation did not transfer C ABI call attributes")
+endif()
+execute_process(COMMAND "${CLANG}" -c -x ir "${roundtrip}" -o "${work}/c_values_roundtrip.o"
+    COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${CLANG}" "${work}/c_values_native.o" "${work}/c_values_roundtrip.o" "${RUNTIME}"
+    -o "${work}/c_values_roundtrip${EXE}" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${work}/c_values_roundtrip${EXE}" RESULT_VARIABLE status TIMEOUT 15)
+if(NOT status STREQUAL "42")
+    message(FATAL_ERROR "Round-tripped C ABI program returned ${status}, expected 42")
+endif()
+
+# MLIR 18 restricts its stack alignment attribute to pointer parameters.
+# AAPCS64 also requires it on homogeneous floating-point aggregate values.
+set(arm_llvm "${work}/c_values-aarch64.ll")
+execute_process(COMMAND ${sdk} "VYX_TARGET_TRIPLE=aarch64-unknown-linux-gnu"
+    "VYX_TARGET_LAYOUT=64,8,1,2,4,8,4,8,0" "${COMPILER}" "${SOURCE}/c_values.vyx"
+    --emit=llvm -o "${arm_llvm}" COMMAND_ERROR_IS_FATAL ANY)
+file(READ "${arm_llvm}" arm_ir)
+string(REGEX MATCHALL [=[@c_point\(\[2 x double\] alignstack\(8\)]=] aligned_points "${arm_ir}")
+list(LENGTH aligned_points aligned_point_count)
+if(NOT aligned_point_count EQUAL 2)
+    message(FATAL_ERROR "AAPCS64 floating-point aggregate requires stack alignment at declaration and call")
+endif()

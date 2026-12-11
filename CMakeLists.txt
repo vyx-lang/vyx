@@ -148,12 +148,17 @@ foreach(unit IN ITEMS text heap console streams panic statics)
     list(APPEND app_runtime "${bin}/${unit}${obj}")
 endforeach()
 vyx_archive("${VYX_RUNTIME}" ${compiler_runtime} "${bin}/host${obj}" ${app_runtime})
-vyx_build_mlir("${VYX_RUNTIME}")
+add_custom_target(vyx_mlir_runtime DEPENDS "${VYX_RUNTIME}")
 add_custom_command(OUTPUT "${compiler}"
     COMMAND "${CMAKE_COMMAND}" -E env ${seed_environment} "VYX_RUNTIME=${VYX_RUNTIME}"
         "${seed}" ${source} --emit=exe -o "${compiler}"
-    DEPENDS ${seed_inputs} ${compiler_inputs} "${VYX_RUNTIME}" vyx_mlir VERBATIM)
+    DEPENDS ${seed_inputs} ${compiler_inputs} "${VYX_RUNTIME}" VERBATIM)
+# The mother's SDK builds the first compiler and a temporary SDK. The first
+# compiler then lowers the shipped SDK's C calls using the current compiler.
+vyx_build_mlir(vyx_mlir_bootstrap "${seed}" "${VYX_RUNTIME}" DEPENDS ${seed_inputs})
+vyx_build_mlir(vyx_mlir "${compiler}" "${VYX_RUNTIME}" BOOTSTRAP_SDK vyx_mlir_bootstrap)
 add_custom_target(Vyxc ALL DEPENDS "${compiler}" "${VYX_RUNTIME}")
+add_dependencies(Vyxc vyx_mlir)
 
 add_custom_command(OUTPUT "${stage2}"
     COMMAND "${compiler}" ${source} --emit=exe -o "${stage2}"
