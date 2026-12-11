@@ -121,12 +121,19 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | `compiler/types/text.vyx` | UTF-8 校验、字面量表示、字符串操作和分配代码生成 |
 | `compiler/ownership/ownership.vyx` | 所有者初始化状态、借用来源、控制流检查、自动析构 |
 | `compiler/support/session.vyx` | 各阶段的具名状态与嵌套检查的 `CompilerSnapshot`；快照保留共享声明表的句柄 |
-| `compiler/support/runtime.vyx`、`runtime/host/`、`runtime/panic.vyx`、`runtime/streams.vyx` | 文件、进程、SDK 加载、诊断输出及标准流 |
+| `compiler/support/runtime.vyx`、`runtime/host/`、`runtime/panic.vyx`、`runtime/streams.vyx` | 文件、进程、SDK 加载及标准流 |
+| `compiler/support/diagnostics.vyx`、`compiler/types/diagnostics.vyx` | 诊断位置、严重度、相关声明、类型拼写与修复建议 |
 | `compiler/project/toml.vyx`、`runtime/vendor/tomlc99/` | 项目配置、锁文件和目标参数的 TOML 解码 |
 | `bootstrap/seed.mlir` | Vyx 编译器生成的整机 MLIR 快照，用于可选快速构建 |
 | `tests/native.vyx`、`tests/check.cmake` | 原生执行、C ABI 实参顺序及错误诊断回归 |
 
 自举 Vec 通过 C ABI 直接调用 libc 的 `realloc`、`memmove` 和 `memcmp`。句柄和缓冲区由一次编译进程持有，随进程退出释放。`boot_vec_*` 属于编译器私有接口。使用字符串的普通程序可以直接链接宿主 libc。
+
+## 编译诊断
+
+编译诊断写入标准错误。源码问题以 `文件:行:列` 开头，随后给出严重度、问题和源码位置。行和 UTF-8 字节列从 1 开始。能定位相关声明时附上 `note`，能给出具体修复时附上 `help`。类型不匹配显示期望类型和实际类型。模块合并和异步降低后的错误仍定位到对应源文件。
+
+终端默认按严重度着色。重定向、非空 `NO_COLOR` 和 `TERM=dumb` 下默认输出纯文本。单文件编译可用 `--color=auto|always|never` 覆盖，`VYX_COLOR` 可为整个项目及其编译子进程设置相同选项。`language.diagnostics` 验收两代编译器的定位、建议、颜色和退出状态。
 
 ## 当前语法
 

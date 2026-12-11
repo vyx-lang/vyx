@@ -1,0 +1,133 @@
+"""Verify compiler diagnostics on a pipe, in a terminal, and across source units."""
+import errno
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+
+ANSI = re.compile(rb"\x1b\[[0-9;]+m")
+
+
+def terminal_stderr(command, root, env):
+    import pty
+
+    master, slave = pty.openpty()
+    try:
+        try:
+            result = subprocess.run(command, cwd=root, env=env, stdout=subprocess.PIPE,
+                                    stderr=slave, timeout=20)
+        finally:
+            os.close(slave)
+        assert result.returncode == 1 and result.stdout == b"", result
+        output = bytearray()
+        while True:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+            if not chunk:
+                break
+            output += chunk
+        return bytes(output)
+    finally:
+        os.close(master)
+
+
+def verify(compiler, root):
+    env = dict(os.environ, TERM="xterm")
+    for key in ("NO_COLOR", "VYX_COLOR"):
+        env.pop(key, None)
+
+    def write(name, text):
+        (root / name).write_bytes(text.encode("utf-8"))
+
+    def run(*args, config=env, status=1):
+        result = subprocess.run([compiler, *args], cwd=root, env=config, capture_output=True, timeout=20)
+        assert result.returncode == status, result
+        if status != 0:
+            assert result.stdout == b"", result
+        return result.stderr.replace(b"\r\n", b"\n")
+
+    filename = "type error.vyx"
+    write(filename, "fn f() -> i32 {\r\n\tlet value: i32 = true;\r\n\treturn value;\r\n}\r\n")
+    plain = run(filename)
+    assert plain.startswith(b"type error.vyx:2:19: error[VYX0301]: expected i32, found bool\n"), plain
+    assert b"2 | \tlet value: i32 = true;\n" in plain and b"^\nhelp: " in plain, plain
+    assert not ANSI.search(plain), plain
+    forced = run("--color=always", filename)
+    assert b"\x1b[1;31merror[VYX0301]\x1b[0m" in forced and b"\x1b[1;32mhelp\x1b[0m" in forced, forced
+    assert ANSI.sub(b"", forced) == plain, forced
+    assert run(filename, config=dict(env, VYX_COLOR="always")) == forced
+    assert run("--color=never", filename, config=dict(env, VYX_COLOR="always")) == plain
+    assert b"--color expects auto, always or never" in run("--color=rainbow", filename)
+    if os.name == "posix":
+        command = [compiler, filename]
+        assert ANSI.search(terminal_stderr(command, root, env))
+        assert not ANSI.search(terminal_stderr(command, root, dict(env, NO_COLOR="1")))
+        assert not ANSI.search(terminal_stderr(command, root, dict(env, TERM="dumb")))
+        assert not ANSI.search(terminal_stderr([compiler, "--color=never", filename], root, env))
+
+    write("syntax.vyx", "fn f() -> i32 {\n    return 1\n}\n")
+    syntax = run("syntax.vyx")
+    assert b"syntax.vyx:3:1: error[VYX0101]: expected ;, found }" in syntax, syntax
+    assert b"help: terminate the preceding declaration or statement with ';'" in syntax, syntax
+    write("syntax.vyx", "fn f() -> i32 {\n    return 1;\n}\n")
+    assert not run("syntax.vyx", status=0)
+
+    write("lex.vyx", "// header\n  /* unclosed\n")
+    lex = run("lex.vyx")
+    assert b"lex.vyx:2:3: error[VYX0100]: unterminated comment" in lex, lex
+    assert b"help: close the block comment with '*/'" in lex, lex
+
+    write("names.vyx", "fn f() -> i32 {\n    return missing();\n}\n")
+    names = run("names.vyx")
+    assert b"names.vyx:2:12: error[VYX0203]: unknown function 'missing'" in names, names
+    assert b"import the module that declares the function" in names, names
+
+    write("assign.vyx", "fn f() -> i32 {\n    let value = 1;\n    value = 42;\n    return value;\n}\n")
+    assign = run("assign.vyx")
+    assert b"assign.vyx:3:5: error[VYX0401]: assignment requires var 'value'" in assign, assign
+    assert b"assign.vyx:2:9: note: binding declared here" in assign, assign
+    assert b"help: declare this binding with `var`" in assign, assign
+    write("assign.vyx", "fn f() -> i32 { var value = 1; value = 42; return value; }\n")
+    assert not run("assign.vyx", status=0)
+
+    write("move.vyx", "fn f(x: String) -> String {\n    let moved = x;\n    return x;\n}\n")
+    move = run("move.vyx")
+    assert b"move.vyx:3:12: error[VYX0402]: use of moved or possibly moved value 'x'" in move, move
+    assert b"note: binding declared here" in move and b"help: borrow before transferring ownership" in move, move
+
+    before = 'fn f() -> i32 { let text = "中文"; return '
+    write("unicode.vyx", before + "false; }\n")
+    unicode_error = run("unicode.vyx").decode("utf-8")
+    assert unicode_error.startswith(f"unicode.vyx:1:{len(before.encode('utf-8')) + 1}: error[VYX0301]"), unicode_error
+    assert "    | " + " " * (len(before) + 2) + "^" in unicode_error, unicode_error
+
+    write("main part.vyx", "module split;\nfn main() -> i32 { return other(); }\n")
+    write("other part.vyx", "module split;\n\nfn other() -> i32 {\n    return false;\n}\n")
+    merged = run("main part.vyx", "other part.vyx")
+    assert b"other part.vyx:4:12: error[VYX0301]: expected i32, found bool" in merged, merged
+    assert b"4 |     return false;" in merged, merged
+
+    write("async.vyx", "use std.tasks;\nasync fn f(x: i32) -> i32 {\n    return false;\n}\n")
+    tasks = Path(__file__).resolve().parents[1] / "stdlib" / "tasks" / "tasks.vyx"
+    asynchronous = run("async.vyx", "--module-source", tasks)
+    assert b"async.vyx:3:12: error[VYX0301]: expected i32, found bool" in asynchronous, asynchronous
+    assert b"3 |     return false;" in asynchronous, asynchronous
+
+    write("legacy.vyx", '@[discard("use the new entry point")] fn old() -> i32 { return 0; }\n'
+          'fn f() -> i32 { return old(); }\n')
+    warning = run("--color=always", "legacy.vyx", status=0)
+    assert b"legacy.vyx:2:" in warning and b"\x1b[1;33mwarning\x1b[0m" in warning, warning
+    assert b"use the new entry point" in warning, warning
+
+
+if __name__ == "__main__":
+    for executable in sys.argv[1:]:
+        with tempfile.TemporaryDirectory(prefix="vyx diagnostics ") as directory:
+            verify(Path(executable).resolve(strict=True), Path(directory))

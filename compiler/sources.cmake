@@ -2,6 +2,7 @@
 set(vyx_compiler_sources
     support/session.vyx
     support/runtime.vyx
+    support/diagnostics.vyx
     effects/schemas.vyx
     effects/discard.vyx
     effects/facts.vyx
@@ -24,6 +25,7 @@ set(vyx_compiler_sources
     frontend/async.vyx
     frontend/syntax.vyx
     types/scalars.vyx
+    types/diagnostics.vyx
     types/casts.vyx
     evaluation/constant_values.vyx
     evaluation/comptime_loans.vyx
