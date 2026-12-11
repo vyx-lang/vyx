@@ -250,7 +250,8 @@ def bridge_symbol(req):
 
 
 def member_request(req, owners):
-    matches = bool(owners and owners[0] and req.path.rpartition(".")[0] == owners[0].path)
+    matches = bool(owners and owners[0] and owners[0].path
+                   and req.path.rpartition(".")[0] == owners[0].path)
     if req.member and not matches:
         raise ValueError(f"DCI member {req.path} requires a receiver of its declaring record")
     return matches

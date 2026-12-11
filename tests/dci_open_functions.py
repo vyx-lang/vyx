@@ -157,7 +157,7 @@ def verify_portable(args, root, run, write, compiler, triple):
 extern "dci" {
     public bridge.Cell<T> { pub value:T, pub fn copied(&self)->T; }
     @[dci_open("bridge.identity")] pub fn identity<T>(value:T)->T;
-    @[dci_open("bridge.replace")] pub fn replace<T>(out:&mut T, value:T)->void;
+    pub fn replace<T>(out:&mut T, value:T)->void;
     @[dci_open("bridge.cell")] pub fn cell<T>(value:T)->Cell<T>;
     @[dci_open("bridge.first")] pub fn first<T, Tail...>(value:T, rest:Tail...)->T;
     @[dci_open("bridge.arity")] pub fn arity<Ts...>(values:Ts...)->i32;
@@ -183,9 +183,9 @@ fn main()->i32 {
     pack_calls = ("if (arity() != 0 || arity(state, 3u8, copy) != 3) { return 5; }\n"
                   "    if (first(copy, state, true).header.tag != 7) { return 6; }")
     write("portable.vyx", fields.replace("PACKS", pack_calls))
-    write("portable.hpp", '''namespace bridge {
+    write("portable.hpp", '''template<class T> void replace(T& out, T x) { out = x; }
+namespace bridge {
 template<class T> T identity(T x) { return x; }
-template<class T> void replace(T& out, T x) { out = x; }
 template<class T> struct Cell { T value; T copied() const { return value; } };
 template<class T> Cell<T> cell(T x) { return {x}; }
 template<class T, class... Tail> T first(T x, Tail...) { return x; }
@@ -213,9 +213,9 @@ template<class... T> int arity(T...) { return sizeof...(T); }
     if not args.rustc:
         return
     write("portable.vyx", fields.replace("PACKS", ""))
-    write("portable.rs", '''pub mod bridge {
+    write("portable.rs", '''pub fn replace<T>(out: &mut T, x: T) { *out = x; }
+pub mod bridge {
 pub fn identity<T>(x: T) -> T { x }
-pub fn replace<T>(out: &mut T, x: T) { *out = x; }
 #[repr(C)] #[derive(Copy, Clone)] pub struct Cell<T> { pub value: T }
 impl<T: Copy> Cell<T> { pub fn copied(&self) -> T { self.value } }
 pub fn cell<T>(value: T) -> Cell<T> { Cell { value } }
