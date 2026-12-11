@@ -720,6 +720,38 @@ reject("struct B<const N: i32> { x: [i32; N] } fn bad(x: B<-1>) -> i32 { return 
 run_example(bughunt)
 run_example(supertraits)
 run_example(pipeline)
+run_example(ufcs_borrows)
+reject([[fn touch(n: &mut i32) -> void { *n = 1; }
+fn bad() -> void { let n = 0; n.touch(); }]] "mutable receiver requires var")
+reject([[fn touch(n: &mut i32) -> void { *n = 1; }
+fn bad(r: &i32) -> void { r.touch(); }]] "mutable receiver requires exclusive borrow")
+reject([[struct Holder<'a> { value: &'a mut i32 }
+fn touch(n: &mut i32) -> void { *n = 1; }
+fn bad(r: &Holder) -> void { r.value.touch(); }]] "mutable receiver requires exclusive borrow")
+reject([[fn touch(n: &mut i32) -> void { *n = 1; }
+fn bad() -> void { var n = 0; let r = &n; n.touch(); let x = *r; }]] "borrowed")
+reject([[fn touch(n: &mut i32, other: &i32) -> void { *n = *other; }
+fn bad() -> void { var n = 0; n.touch(&n); }]] "borrow")
+reject([[fn hold(n: &i32) -> &i32 { return n; }
+fn bad() -> &i32 { let n = 0; return n.hold(); }]] "outlives")
+reject([[fn hold(n: &i32) -> &i32 { return n; }
+fn make() -> i32 { return 0; } fn bad() -> &i32 { return make().hold(); }]] "outlives")
+reject([[fn reborrow(n: &mut i32) -> &mut i32 { return n; }
+fn bad() -> i32 { var n = 0; let r = &mut n; let s = r.reborrow(); *r = 1; return *s; }]] "borrowed")
+reject([[fn pin(n: &'static i32) -> i32 { return *n; }
+fn bad() -> i32 { let n = 0; return n.pin(); }]] "static")
+reject([[@[packed] struct Packed { x: u8, n: i32 }
+fn read(n: &i32) -> i32 { return *n; }
+fn bad(p: &Packed) -> i32 { return p.n.read(); }]] "unaligned packed field")
+reject([[fn read(n: &i32) -> i32 { return *n; }
+fn bad() -> i32 { let n = 0; return n |> read(); }]] "expected &i32, found i32")
+reject([[fn touch(n: &mut i32) -> i32 { *n = 1; return *n; }
+const BAD = comptime { let n = 0; n.touch() };]] "mutable receiver requires var")
+reject([[fn hold(n: &i32) -> &i32 { return n; }
+fn make() -> i32 { return 0; } const BAD = comptime { make().hold() };]] "outlives temporary receiver")
+reject([[fn touch(n: &mut i32, other: &i32) -> i32 { *n = *other; return *n; }
+fn touch(n: &i32, flag: bool) -> i32 { return *n; }
+const BAD = comptime { var n = 0; n.touch(&n) };]] "conflicting temporary comptime borrow")
 reject([[fn bad() -> i32 { return 1 |> 2; }]] "expected a function call after")
 reject([[fn bad() -> i32 { return 1 |> uncalled; }]] "expected a function call after")
 reject([[fn bad() -> i32 { return 1.missing(); }]] "unknown method or free function")
