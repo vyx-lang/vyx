@@ -165,7 +165,7 @@ def bind_byte_slices(exports, pointer_bits):
             if bridge in declarations:
                 raise ValueError("duplicate Rust slice bridge name: " + bridge)
             declarations.add(bridge)
-            symbol.update(name=bridge, params=params, calling_convention="c")
+            symbol.update(name=bridge, params=params, calling_convention="c", native_storage="")
             abi.update(calling_convention="c", parameters=lowered)
             result = symbol.get("return")
             result_type = result["type"]["name"] if result else "void"

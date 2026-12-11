@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 
+DCI_TOOL = (sys.executable, Path(__file__).resolve().parents[1] / "tools" / "dci" / "dci.py")
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/dci"))
 import dcib
 
@@ -28,7 +30,7 @@ def main():
             cmd = subprocess.run(
                 argv,
                 cwd=root,
-                env=dict(os.environ, VYX_PYTHON=sys.executable),
+                env=dict(os.environ, VYX_PYTHON="missing-python", VYX_DCI_DIRECT="missing-dci-tools"),
                 text=True,
                 capture_output=True,
             )
@@ -93,15 +95,14 @@ fn main() -> i32 {
 """,
         )
         run(cc, "geometry.vyx", "--emit=dcib", "-o", "geometry.dcib")
-        run(cc, "dci", "validate", "--strict", "geometry.dcib")
+        run(*DCI_TOOL, "validate", "--strict", "geometry.dcib")
         run(cc, "geometry.vyx", "--emit=obj", "-o", "geometry.o")
         run(args.clang, "client.c", "geometry.o", "-o", "c-client.exe")
         run(root / "c-client.exe", result=42)
 
         def separated(contract, obj):
             run(
-                cc,
-                "dci",
+                *DCI_TOOL,
                 "convert",
                 contract,
                 "--module",
@@ -151,8 +152,7 @@ void sink(Pair p,int* out) noexcept {*out=p.x;}
         )
         run(args.clang, "-c", "producer.cpp", "-o", "producer.o")
         run(
-            cc,
-            "dci",
+            *DCI_TOOL,
             "adapter",
             "--language",
             "cpp",
@@ -178,7 +178,7 @@ void sink(Pair p,int* out) noexcept {*out=p.x;}
             "api.vyx",
             original.replace("pub x: i32, pub y: i32", "pub y: i32, pub x: i32"),
         )
-        run(cc, "api.vyx", result=1, error="DCI signature missing")
+        run(cc, "api.vyx", result=1, error="DCI record signature differs from the contract")
         write("api.vyx", original)
         doc = dcib.decode((root / "native.dcib").read_bytes())
         layout = next(l for l in doc["exports"]["layouts"] if l["type_name"] == "Pair")

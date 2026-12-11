@@ -140,6 +140,8 @@ def consumer_exports(document):
             result = {key: rewrite(item) for key, item in value.items()}
             for key in ("type_name", "owner"):
                 if key in result:
+                    if key == "type_name" and "fields" in result and result[key] in qualified:
+                        result["producer_path"] = result[key].replace("::", ".")
                     result[key] = qualified.get(result[key], result[key])
             if result.get("kind") in {"class", "record"} and "name" in result:
                 result["name"] = qualified.get(result["name"], result["name"])
@@ -223,6 +225,9 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
         from .vyx_records import source_shape
     else:
         from vyx_records import source_shape
+    out.append(f'@[dcib_import("{contract}")]')
+    out += [f'@[cpp_include("{header}")]' for header in headers]
+    out.append('extern "dci" {')
     records = set()
     for name, layout in layouts.items():
         if by_owner[name] or name in VYX_RESERVED:
@@ -234,15 +239,14 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
         if any(field in VYX_RESERVED for field, _ in shape.fields):
             continue
         fields = ", ".join("pub " + f["name"] + ": " + type_shape(f["type"]) for f in layout["fields"])
+        if "producer_path" in layout:
+            out.append(f"    @[dci_open({json.dumps(layout['producer_path'])})]")
         if shape.pack:
-            out.append(f"@[packed({shape.pack})]")
+            out.append(f"    @[packed({shape.pack})]")
         if shape.minimum_alignment > 1:
-            out.append(f"@[align({shape.minimum_alignment})]")
-        out.append(f"pub struct {name} {{ {fields} }}")
+            out.append(f"    @[align({shape.minimum_alignment})]")
+        out.append(f"    public {name} {{ {fields} }}")
         records.add(name)
-    out.append(f'@[dci_import("{contract}")]')
-    out += [f'@[cpp_include("{header}")]' for header in headers]
-    out.append('extern "dci" {')
     def declaration(s):
         used, names = set(), []
         defaults = []
@@ -273,7 +277,7 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
         if s["kind"] == "destructor":
             return f'~{s["owner"]}();'
         result = type_shape(s["return"])
-        return ("public " if s.get("owner") else "") + ("static " if s.get("is_static") else "") + ("virtual " if s.get("is_virtual") else "") + f'fn {s.get("member_name") or s["name"]}({params})' + (" const" if s.get("is_const") else "") + (f" -> {result}" if result != "void" else "") + ";"
+        return ("public " if s.get("owner") else "pub ") + ("static " if s.get("is_static") else "") + ("virtual " if s.get("is_virtual") else "") + f'fn {s.get("member_name") or s["name"]}({params})' + (" const" if s.get("is_const") else "") + (f" -> {result}" if result != "void" else "") + ";"
     # Stable topological order also detects malformed or cyclic hierarchy facts.
     pending, done = {n: l for n, l in layouts.items() if n not in records}, set(records)
     while pending:
@@ -290,6 +294,8 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
             out.append("    };")
             done.add(name)
     for s in sorted(by_owner[""], key=lambda s: (s["name"], s["link_name"])):
+        if "native_storage" in s:
+            out.append(f"    @[dci_native({json.dumps(s['link_name'])}, {json.dumps(s['native_storage'])})]")
         out.append("    " + declaration(s))
     out += ["}", *exports.get("vyx_wrappers", []), ""]
     return "\n".join(out), rejected

@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 SDK = Path(__file__).resolve().parents[1] / "tools/dci"
+DCI_TOOL = (sys.executable, SDK / "dci.py")
 sys.path.insert(0, str(SDK))
 import dcib
 
@@ -19,7 +20,7 @@ def main():
     args = parser.parse_args()
     triple = subprocess.check_output([args.clang, "-dumpmachine"], text=True).strip()
     compiler = args.compiler.resolve()
-    env = dict(os.environ, VYX_PYTHON=sys.executable)
+    env = dict(os.environ, VYX_PYTHON="missing-python", VYX_DCI_DIRECT="missing-dci-tools")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
 
@@ -39,7 +40,6 @@ def main():
         write("provider.vyx", provider)
         env["VYX_PYTHON"] = str(root / "no-python")
         run(compiler, "provider.vyx", "--emit=dcib", "-o", "math.dcib")
-        env["VYX_PYTHON"] = sys.executable
         contract = root / "math.dcib"
         blob = contract.read_bytes()
         doc = dcib.decode(blob)
@@ -51,8 +51,8 @@ def main():
         target = dcib.decode((root / "cross.dcib").read_bytes())["target"]
         assert (target["triple"], target["pointer_width"]) == ("aarch64-unknown-linux-gnu", 64), target
         assert [s["link_name"] for s in doc["exports"]["symbols"]] == ["native_sum"]
-        run(compiler, "dci", "validate", "--strict", "math.dcib")
-        run(sys.executable, SDK / "dci.py", "convert", "math.dcib", "--module", "foreign",
+        run(*DCI_TOOL, "validate", "--strict", "math.dcib")
+        run(*DCI_TOOL, "convert", "math.dcib", "--module", "foreign",
             "-o", "api.vyx")
         run(compiler, "provider.vyx", "--emit=obj", "-o", "provider.o")
         write("c_client.c", "extern int native_sum(int,int); int main(void){return native_sum(29,12);}")
@@ -69,9 +69,9 @@ def main():
         run(compiler, "api.vyx", "--emit=mlir", "-o", "math.dcib", expected=1, diagnostic="overwrite DCI contract")
         assert contract.read_bytes() == blob
         write("provider.hpp", 'extern "C" int ticks(int value) noexcept;')
-        run(sys.executable, SDK / "dci.py", "adapter", "--language", "cpp", "provider.hpp",
+        run(*DCI_TOOL, "adapter", "--language", "cpp", "provider.hpp",
             "--toolchain", "clang", "--compiler", args.clang, "--target", triple, "--extractor", args.clang, "-o", "ticks.dcib")
-        run(sys.executable, SDK / "dci.py", "convert", "ticks.dcib", "--module", "measured", "-o", "ticks.vyx")
+        run(*DCI_TOOL, "convert", "ticks.dcib", "--module", "measured", "-o", "ticks.vyx")
         write("ticks.cpp", '#include "provider.hpp"\nextern "C" int ticks(int value) noexcept {return value+1;}')
         write("ticks_client.vyx", "module TicksClient; use measured; fn main() -> i32 {return ticks(41);}")
         run(compiler, "ticks_client.vyx", "--module-source", "ticks.vyx", "--emit=obj", "-o", "ticks_client.o")
@@ -106,7 +106,7 @@ int main(void) {
 }''')
         run(args.clang, "-O2", "small.c", "narrow.o", "-o", "small.exe")
         run(root / "small.exe", expected=42)
-        run(compiler, "dci", "convert", "narrow.dcib", "--module", "smallapi", "-o", "smallapi.vyx")
+        run(*DCI_TOOL, "convert", "narrow.dcib", "--module", "smallapi", "-o", "smallapi.vyx")
         write("small_client.vyx", '''module smallclient; use smallapi;
 fn main() -> i32 {
     let a: i8 = -111; let b: u16 = 65000;
@@ -127,9 +127,9 @@ unsigned short small_bits(unsigned short *p) { return *p; }
         run(root / "small.exe", expected=42)
         write("small.hpp", """extern "C" int small_sum(signed char a, unsigned char b,
     short c, unsigned short d) noexcept;""")
-        run(compiler, "dci", "adapter", "--language", "cpp", "small.hpp", "--toolchain", "clang",
+        run(*DCI_TOOL, "adapter", "--language", "cpp", "small.hpp", "--toolchain", "clang",
             "--compiler", args.clang, "--extractor", args.clang, "--target", triple, "-o", "c_small.dcib")
-        run(compiler, "dci", "convert", "c_small.dcib", "--module", "csmall", "-o", "csmall.vyx")
+        run(*DCI_TOOL, "convert", "c_small.dcib", "--module", "csmall", "-o", "csmall.vyx")
         write("csmall_client.vyx", """module csmallclient; use csmall;
 fn main() -> i32 { if (small_sum(-111, 254, -32000, 65000) == 33143) { return 42; } return 1; }
 """)
@@ -163,7 +163,7 @@ fn main() -> i32 { if (small_sum(-111, 254, -32000, 65000) == 33143) { return 42
 @[dci_export(symbol="opaque_slot")] pub fn slot(p: *rawptr) -> *rawptr { return p; }
 ''')
         run(compiler, "ptr.vyx", "--emit=dcib", "-o", "ptr.dcib")
-        run(compiler, "dci", "validate", "--strict", "ptr.dcib")
+        run(*DCI_TOOL, "validate", "--strict", "ptr.dcib")
         run(compiler, "ptr.vyx", "--emit=obj", "-o", "ptr.o")
         write("ptr_client.c", '''extern int *update_word(int *);
 extern void *echo_address(void *);
@@ -178,7 +178,7 @@ int main(void) {
 }''')
         run(args.clang, "ptr_client.c", "ptr.o", "-o", "ptr_client.exe")
         run(root / "ptr_client.exe", expected=42)
-        run(compiler, "dci", "convert", "ptr.dcib", "--module", "ptrapi", "-o", "ptr_api.vyx")
+        run(*DCI_TOOL, "convert", "ptr.dcib", "--module", "ptrapi", "-o", "ptr_api.vyx")
         run(compiler, "ptr_api.vyx", "--emit=vyi", "-o", "interfaces/ptr_api.vyi")
         write("ptr.hpp", '''extern "C" int* increment(int* value) noexcept;
 extern "C" void* address(void* value) noexcept;
@@ -190,9 +190,9 @@ extern "C" void** slot(void** value) noexcept;
  "deep(int***)":{"parameters":{"0":"borrow"},"return":"borrow"},
  "slot(void**)":{"parameters":{"0":"borrow"},"return":"borrow"}}
 dci-ownership-end */''')
-        run(compiler, "dci", "adapter", "--language", "cpp", "ptr.hpp", "--toolchain", "clang",
+        run(*DCI_TOOL, "adapter", "--language", "cpp", "ptr.hpp", "--toolchain", "clang",
             "--compiler", args.clang, "--target", triple, "--extractor", args.clang, "-o", "measured.dcib")
-        run(compiler, "dci", "convert", "measured.dcib", "--module", "ptrapi", "-o", "measured.vyx")
+        run(*DCI_TOOL, "convert", "measured.dcib", "--module", "ptrapi", "-o", "measured.vyx")
         write("ptr_client.vyx", '''module PtrClient; use ptrapi;
 extern "C" { fn word() -> *i32; }
 fn main() -> i32 {
@@ -238,6 +238,8 @@ fn main() -> i32 {
         write("api.vyx", original)
         contract.write_bytes(blob[:-1])
         run(compiler, "api.vyx", expected=1, diagnostic="payload length")
+        contract.write_bytes(blob[:20] + bytes([blob[20] ^ 1]) + blob[21:])
+        run(compiler, "api.vyx", expected=1, diagnostic="payload CRC mismatch")
         for key in ("abi", "abi_family", "object_format"):
             changed = dcib.decode(blob)
             changed["target"][key] = "incompatible"

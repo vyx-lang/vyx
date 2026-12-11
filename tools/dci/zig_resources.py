@@ -85,6 +85,7 @@ def bind(exports, width):
         if release not in owners:
             owner = reserve("Owned_" + destroy["name"])
             destroy["name"] = reserve("_dci_release_" + destroy["name"])
+            destroy["native_storage"] = ""
             owners[release] = owner
             destroy["params"][0].update(type=deepcopy(ptr), ownership="copy")
             wrappers += [f"pub struct {owner} {{ handle: rawptr }}", f"impl {owner} {{",
@@ -93,6 +94,7 @@ def bind(exports, width):
         owner = owners[release]
         nullable = create["return"]["type"].get("nullable")
         create["name"] = reserve("_dci_create_" + name)
+        create["native_storage"] = ""
         create["return"] = dict(create["return"], type=deepcopy(ptr), ownership="copy")
         params = ", ".join(f"a{i}: {p['type']['name']}" for i, p in enumerate(create["params"]))
         args = ", ".join(f"a{i}" for i in range(len(create["params"])))

@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 
+DCI_TOOL = (sys.executable, Path(__file__).resolve().parents[1] / "tools" / "dci" / "dci.py")
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -18,7 +20,7 @@ def main():
         root = Path(temp)
         def run(*command, expected=0):
             result = subprocess.run(command, cwd=root, capture_output=True, text=True,
-                                    env=dict(os.environ, VYX_PYTHON=sys.executable))
+                                    env=dict(os.environ, VYX_PYTHON="missing-python", VYX_DCI_DIRECT="missing-dci-tools"))
             assert result.returncode == expected, (command, result.stdout, result.stderr)
             return result
         def write(name, source):
@@ -51,12 +53,12 @@ extern "C" void recycle(Chunk* p) noexcept { delete p; }
 extern "C" int finish(Chunk* p) noexcept { int n=p->read(); delete p; return n; }
 extern "C" int drops() {return destroyed;}
 ''')
-        run(compiler, "dci", "adapter", "--language", "cpp", "classes.hpp", "--toolchain", "clang",
+        run(*DCI_TOOL, "adapter", "--language", "cpp", "classes.hpp", "--toolchain", "clang",
             "--compiler", args.clang, "--target", triple, "--extractor", args.clang, "--boundary", "shared_abi", "-o", "classes.dcib")
-        bindings = ["dci","class-stub","classes.dcib","--header","classes.hpp","--compiler",args.clang,
+        bindings = ["class-stub","classes.dcib","--header","classes.hpp","--compiler",args.clang,
                     "--class","Meter","--class","Dual","--class","Chunk","--resource","Chunk=recycle",
                     "--override","Meter.value=vyx_callback","--module","binding","--output-dir","out"]
-        run(compiler, *bindings)
+        run(*DCI_TOOL, *bindings)
         write("main.vyx", '''module Test; use binding;
 extern "C" { fn drops() -> i32; }
 @[dci_export(symbol="vyx_callback")] pub fn callback(n: i32) -> i32 { return n + 10; }

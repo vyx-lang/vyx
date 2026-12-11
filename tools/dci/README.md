@@ -4,8 +4,7 @@
 
 This directory contains producer Adapters, a contract-to-Vyx Converter, validation and encoding,
 Active Adapter sessions, and Stub backends. The unified command is
-`python tools/dci/dci.py`; `vyxc dci` discovers the same tools beside the SDK
-or through `VYX_DCI_TOOLS`.
+`python tools/dci/dci.py`. Vyxc reads DCIB contracts directly at compile time.
 
 DCI follows the Fact Semantic Ownership System model: the producer owns source-language semantics; the
 Consumer uses verified facts for a particular operation and target. Contracts
@@ -18,7 +17,7 @@ SDK 1.1 organizes built-in and third-party implementations through the same
 parameter model and registration API. The contract format remains independently versioned at 1.0.
 
 ```text
-CLI / vyxc dci
+DCI CLI
     → declarative parameters → AdapterRequest
     → AdapterPlugin → producer facts
     → validation / encoding / Stub / artifact delivery
@@ -64,7 +63,7 @@ python tools/dci/dci.py doctor --language rust
 python tools/dci/dci.py plugins
 ```
 
-Equivalent entry points are `vyxc dci ...`, the Windows `tools\dci\dci.cmd`,
+Equivalent entry points are the Windows `tools\dci\dci.cmd`,
 and the installed `vyx-dci` console command. Installation and plugin APIs are
 documented in [the SDK extension guide (Chinese)](EXTENDING.md).
 
@@ -134,7 +133,7 @@ vyx-dci convert contracts/Api.dcib --module native.api --header Api.hpp -o src/n
 
 `python tools/dci/dci.py` supplies the same commands without installation.
 `converter` and `convertor` are aliases of `convert`. The result is an ordinary
-module with `@[dci_import(...)]` and `extern "dci"`: class identities, public
+module with `@[dcib_import(...)]` and `extern "dci"`: class identities, public
 bases, constructors, destructors, methods, const and virtual signatures remain
 visible. Vyx subclasses use these signatures with `override`. The Consumer
 cross-checks authored declarations against the original measured contract.

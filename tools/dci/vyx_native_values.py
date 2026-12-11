@@ -97,12 +97,12 @@ def bind(document):
     exports["layouts"] = [layout for layout in exports["layouts"] if layout["type_name"] not in opaque]
     exports["symbols"] = [s for s in exports["symbols"] if s.get("owner") not in opaque and s not in functions]
     api = exports["vyx_wrappers"] = []
-    bindings = exports["native_value_bindings"] = {}
     physical = {}
-    def entry(link, args, result, out=None):
+    def entry(link, args, result, storage):
         if not LINK.fullmatch(link):
             raise ValueError("invalid native lifecycle symbol")
-        signature = (args, result, out)
+        shape = "".join(f"{name}:{layouts[name]['size']}:{layouts[name]['alignment']};" for name in storage)
+        signature = (args, result, shape)
         if link in physical and physical[link] != signature:
             raise ValueError("conflicting native lifecycle signatures")
         name = "vyx_dci_" + hashlib.sha256(link.encode()).hexdigest()[:24]
@@ -115,25 +115,7 @@ def bind(document):
             return {"type": PTR if ty == "rawptr" else {"kind":"primitive","name":ty,"reference":"value"}, "ownership":"copy"}
         params = [dict(value(ty), name=f"a{i}") for i, ty in enumerate(args)]
         exports["symbols"].append({"kind":"function","name":name,"link_name":link,"visibility":"public","params":params,
-                                   "return":value(result),"linkage":"external"})
-        key = ":".join([name, *args]) + "->" + result
-        def mlir(t):
-            return {"rawptr":"!llvm.ptr","void":"()","u32":"i32","u64":"i64"}.get(t,t)
-        types = [mlir(t) for t in args]
-        decl = list(types)
-        if out:
-            decl[0] += f" {{llvm.sret = !llvm.array<{out['size']} x i8>, llvm.align = {out['alignment']} : i64}}"
-        ret = mlir(result)
-        suffix = "" if result == "void" else " -> " + ret
-        operands = [f"%a{i}" for i in range(len(args))]
-        formals = ", ".join(n + ": " + t for n,t in zip(operands,types))
-        code = [f'  func.func private @"{link}"({", ".join(decl)}){suffix}',
-                f'  func.func @{name}({formals}){suffix} attributes {{llvm.linkage = #llvm.linkage<linkonce_odr>}} {{',
-                "    " + ("%r = " if suffix else "") + f'func.call @"{link}"({", ".join(operands)}) : ({", ".join(types)}) -> {ret}',
-                "    func.return" + (" %r : "+ret if suffix else ""), "  }"]
-        if out:
-            code.insert(0,"// vyx-dci-call-extensions")
-        bindings[key] = name + "\t" + ("\n".join(code)+"\n").replace("\n","\x1e")
+                                   "return":value(result),"linkage":"external","native_storage":shape})
         return name
     alloc, free = ("_aligned_malloc", "_aligned_free") if windows else ("aligned_alloc", "free")
     api.append(f'extern "C" {{ fn {alloc}(a:usize,b:usize)->rawptr; fn {free}(p:rawptr)->void; fn abort()->void; }}')
@@ -204,7 +186,7 @@ def bind(document):
         args = ["rawptr", "rawptr"] if constructor else ["rawptr"]
         if most_derived:
             args.append("i32")
-        link = entry(op["link_name"], args, "rawptr" if constructor and windows else "void")
+        link = entry(op["link_name"], args, "rawptr" if constructor and windows else "void", [name])
         return link, most_derived
     for name in sorted(selected):
         layout = layouts[name]
@@ -230,7 +212,7 @@ def bind(document):
                 or abi["calling_convention"]!=s["calling_convention"] or s["calling_convention"] not in {convention,"cdecl","c"}
                 or not valid_flow(s, allow_throw=True)):
             raise ValueError("unsupported native value function: "+name)
-        args, params, operands, statements, transfers = [], [], [], [], []
+        args, params, operands, statements, transfers, storage = [], [], [], [], [], []
         def check_plan(plan, ty, mode, val):
             if (plan["passing"]!=mode or plan.get("size")!=layouts[ty]["size"] or plan.get("alignment")!=layouts[ty]["alignment"]
                     or plan.get("type")!=val["type"] or plan.get("attributes") or plan.get("registers")):
@@ -242,6 +224,7 @@ def bind(document):
                 raise ValueError("invalid native value result ownership")
             statements.append(f"var result = storage_{ret}();")
             args.append("rawptr"); operands.append("result.storage")
+            storage.append(ret)
         native_result = "void" if ret else scalar(s.get("return"))
         if not ret:
             ty = s["return"]["type"] if s.get("return") else {"kind": "primitive", "name": "void"}
@@ -264,13 +247,14 @@ def bind(document):
                 if windows:
                     transfers.append(f"temp{i}.initialized = false;")
                 args.append("rawptr"); operands.append(f"temp{i}.storage")
+                storage.append(ty)
             else:
                 t = scalar(v)
                 if (plan["passing"] != "direct" or plan.get("attributes") or plan.get("registers")
                         or plan.get("type") != v["type"] or plan.get("size", int(t[1:]) // 8) != int(t[1:]) // 8):
                     raise ValueError("unsupported native scalar passing")
                 args.append(t); params.append(f"a{i}:{t}"); operands.append(f"a{i}")
-        op = entry(s["link_name"],args,native_result,layouts[ret] if ret else None)
+        op = entry(s["link_name"], args, native_result, storage)
         call = op+"("+",".join(operands)+");"
         statements.extend(transfers)
         statements.append(("return " if native_result!="void" else "")+call)

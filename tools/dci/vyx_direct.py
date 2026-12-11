@@ -190,13 +190,9 @@ def import_contract(target, source, contract, output, destination=None, *, clang
     else:
         from converter import consumer_exports
     exports = consumer_exports(doc)
-    if exports.get("native_value_bindings") and doc["control_flow"].get("default_boundary") == "shared_abi":
-        if unwind_abi != doc["control_flow"]["propagation"]["abi"]:
-            raise ValueError("native value contract requires matching shared unwind ABI")
-    rows.update(exports.get("native_value_bindings", {}))
     layouts = {layout["type_name"]: layout for layout in exports["layouts"]}
     for symbol in exports["symbols"]:
-        if "abi" not in symbol and "native_value_bindings" in exports:
+        if "abi" not in symbol:
             continue
         binding = direct_binding(symbol, conventions, doc["control_flow"], target["pointer_width"] // 8, clang, layouts, unwind_abi)
         if binding:

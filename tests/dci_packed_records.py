@@ -6,13 +6,15 @@ import subprocess
 import sys
 import tempfile
 
+DCI_TOOL = (sys.executable, Path(__file__).resolve().parents[1] / "tools" / "dci" / "dci.py")
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/dci"))
 import dcib
 
 
 def verify(compiler, clang, work):
     def run(*command, status=0, diagnostic=None):
-        p = subprocess.run(command, cwd=work, env=dict(os.environ, VYX_PYTHON=sys.executable),
+        p = subprocess.run(command, cwd=work, env=dict(os.environ, VYX_PYTHON="missing-python", VYX_DCI_DIRECT="missing-dci-tools"),
                            capture_output=True, text=True)
         assert p.returncode == status, (command, p.returncode, p.stderr)
         if diagnostic:
@@ -59,10 +61,10 @@ fn main()->i32 {
     run(work / "c.exe", status=42)
     run(clang, "-c", "producer.cpp", "-o", "producer.o")
     target = run(clang, "-dumpmachine").strip()
-    run(compiler, "dci", "adapter", "--language", "cpp", "producer.hpp", "--toolchain", "clang",
+    run(*DCI_TOOL, "adapter", "--language", "cpp", "producer.hpp", "--toolchain", "clang",
         "--target", target, "--compiler", clang, "--extractor", clang, "-o", "cpp.dcib")
     for contract in ("vyx.dcib", "cpp.dcib"):
-        run(compiler, "dci", "convert", contract, "--module", "imported", "-o", "api.vyx", "--force")
+        run(*DCI_TOOL, "convert", contract, "--module", "imported", "-o", "api.vyx", "--force")
         run(compiler, "api.vyx", "--emit=vyi", "-o", "api.vyi")
         run(compiler, "caller.vyx", "--interface", "api.vyi", "--emit=obj", "-o", "caller.o")
         run(clang, "caller.o", "producer.o", "-o", "v.exe")
@@ -76,7 +78,7 @@ fn main()->i32 {
                 assert "ptr byval(" in call and f") align {argument_align} %" in call, call
         api = (work / "api.vyx").read_text()
         write("api.vyx", api.replace("@[packed(2)]", "@[packed(1)]"))
-        run(compiler, "api.vyx", status=1, diagnostic="DCI signature missing")
+        run(compiler, "api.vyx", status=1, diagnostic="DCI record signature differs from the contract")
     doc = dcib.decode((work / "vyx.dcib").read_bytes())
     packet = next(layout for layout in doc["exports"]["layouts"] if layout["type_name"] == "Packet")
     assert (packet["size"], packet["alignment"], packet["fields"][1]["offset"]) == (6, 2, 2)

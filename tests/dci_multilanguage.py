@@ -3,7 +3,10 @@ import argparse
 from pathlib import Path
 import subprocess
 import shlex
+import sys
 import tempfile
+
+DCI_TOOL = (sys.executable, Path(__file__).resolve().parents[1] / "tools" / "dci" / "dci.py")
 
 
 def main():
@@ -55,13 +58,13 @@ export fn recycle(p: *i32) void { heap.destroy(p); count += 1; }
 export fn releases() i32 { return count; }
 """)
         try:
-            run(vyxc, "dci", "adapter", "--language", "cpp", "add.hpp", "--toolchain", "clang",
+            run(*DCI_TOOL, "adapter", "--language", "cpp", "add.hpp", "--toolchain", "clang",
                 "--compiler", tools.clang, "--target", triple, "--extractor", tools.clang, "-o", "cpp.dcib")
-            run(vyxc, "dci", "adapter", "--language", "rust", "check.rs", "--compiler", tools.rustc,
+            run(*DCI_TOOL, "adapter", "--language", "rust", "check.rs", "--compiler", tools.rustc,
                 "--target", rust_target, "--namespace", "check", "-o", "rust.dcib")
-            run(vyxc, "dci", "adapter", "--language", "zig", "pair.zig", "--compiler", tools.zig,
+            run(*DCI_TOOL, "adapter", "--language", "zig", "pair.zig", "--compiler", tools.zig,
                 "--target", zig_target, "--namespace", "pair", "--resource", "acquire=recycle", "-o", "zig.dcib")
-            run(vyxc, "dci", "adapter", "--language", "rust", "borrow.rs", "--compiler", tools.rustc,
+            run(*DCI_TOOL, "adapter", "--language", "rust", "borrow.rs", "--compiler", tools.rustc,
                 "--target", rust_target, "--emit-views", "--native-lib-out", "borrow.a", "-o", "borrow.dcib")
             probe = run(tools.rustc, "--crate-type=staticlib", "--print=native-static-libs", "borrow.rs", "-o", "probe.a")
             native = next(line.partition("native-static-libs: ")[2] for line in probe.stderr.splitlines()
@@ -69,15 +72,15 @@ export fn releases() i32 { return count; }
             libs = shlex.split(native)
             if "msvc" in rust_target:
                 libs = [arg for lib in libs for arg in ["-Xlinker", lib]]
-            run(vyxc, "dci", "adapter", "--language", "rust", "actions.rs", "--compiler", tools.rustc,
+            run(*DCI_TOOL, "adapter", "--language", "rust", "actions.rs", "--compiler", tools.rustc,
                 "--target", rust_target, "-o", "actions.dcib")
-            bridge = run(vyxc, "dci", "rust-trait-stub", "actions.dcib", "--producer", "actions.rs",
+            bridge = run(*DCI_TOOL, "rust-trait-stub", "actions.dcib", "--producer", "actions.rs",
                          "--compiler", tools.rustc, "--function", "dispatch", "--module", "actions", "--output-dir", "api")
             archive = bridge.stdout.strip().splitlines()[-1]
             modules = ["--module-source", "api/actions.vyx"]
             for provider in ("cpp", "rust", "zig", "borrow"):
-                run(vyxc, "dci", "validate", "--strict", provider + ".dcib")
-                run(vyxc, "dci", "convert", provider + ".dcib", "--module", provider + "_api", "-o", provider + ".vyx")
+                run(*DCI_TOOL, "validate", "--strict", provider + ".dcib")
+                run(*DCI_TOOL, "convert", provider + ".dcib", "--module", provider + "_api", "-o", provider + ".vyx")
                 modules.extend(["--module-source", provider + ".vyx"])
             write("main.vyx", """module client; use cpp_api; use rust_api; use zig_api; use borrow_api; use actions;
 fn scale(context: rawptr, x: i32) -> i32 { return *(context as *i32) * x; }

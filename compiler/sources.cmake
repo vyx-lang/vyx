@@ -85,6 +85,12 @@ set(vyx_compiler_sources
     types/text.vyx
     dci/writer.vyx
     dci/records.vyx
+    dci/reader.vyx
+    dci/consumer.vyx
+    dci/abi_facts.vyx
+    dci/native_values.vyx
+    dci/producer_bindings.vyx
+    dci/bindings.vyx
     dci/open.vyx
     dci/contracts.vyx
     driver/driver.vyx

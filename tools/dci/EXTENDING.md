@@ -34,7 +34,6 @@ tools/dci/
   `--` 透传、`--target` 兼容别名，以及**全部历史参数拼写**：`--cxx`/`--rustc`/
   `--zig`/`--clang`/`--crate-name`/`--rustc-arg`/`--zig-arg`/`-I`/`-j` …）。
   统一参数只是加规范名，历史拼写一律保留为别名（见 README「One parameter set」）。
-* `dci.py` 的路径与 `VYX_DCI_TOOLS` 发现方式（`vyxc dci` 依赖）。
 * 适配器实现模块的独立可调用性：门脚本直接调
   `dci_adapter_msvc.py` / `merge_instance_layouts.py` / `verify_instance_layouts.py`。
 * `.dcib` 二进制格式与 schema（`dcib.py` / `schema/dci-1.0.schema.json`）。

@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 
+DCI_TOOL = (sys.executable, Path(__file__).resolve().parents[1] / "tools" / "dci" / "dci.py")
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/dci"))
 import dcib
 
@@ -36,7 +38,7 @@ struct Right : {virtual}Shared {{
 
     def run(*command, expected=0):
         result = subprocess.run(command, cwd=root, capture_output=True, text=True,
-                                env=dict(os.environ, VYX_PYTHON=sys.executable))
+                                env=dict(os.environ, VYX_PYTHON="missing-python", VYX_DCI_DIRECT="missing-dci-tools"))
         assert result.returncode == expected, (command, result.returncode, result.stderr)
         return result
 
@@ -96,9 +98,9 @@ fn main()->i32 {
         client = client.replace("let t =", "if (read_payload(Payload { tag: 9 }) != 9) { return 1; } let t =")
     (root / "client.vyx").write_text(client, encoding="utf8")
 
-    run(compiler, "dci", "adapter", "--language", "cpp", "native.hpp", "--toolchain", "clang",
+    run(*DCI_TOOL, "adapter", "--language", "cpp", "native.hpp", "--toolchain", "clang",
         "--compiler", clang, "--extractor", clang, "--target", triple, "-o", "native.dcib")
-    run(compiler, "dci", "convert", "native.dcib", "--module", "binding", "-o", "binding.vyx")
+    run(*DCI_TOOL, "convert", "native.dcib", "--module", "binding", "-o", "binding.vyx")
     run(compiler, "binding.vyx", "--emit=vyi", "-o", "binding.vyi")
     run(compiler, "binding.vyx", "--emit=obj", "-o", "binding.o")
     run(compiler, "client.vyx", "--interface", "binding.vyi", "--emit=obj", "-o", "client.o")
@@ -112,7 +114,7 @@ fn main()->i32 {
     measured = contract.read_bytes()
     cases = [("receiver", "unsupported destroy signature"), ("return", "unsupported native scalar result ABI")]
     if inherited:
-        cases.append(("deleting", "complete-object destroy"))
+        cases.append(("deleting", "DCI native value symbol missing from contract"))
     if hierarchy == "diamond" and os.name == "nt":
         cases.extend([("missing_flag", "hidden parameter plan"), ("wrong_flag", "hidden parameter plan")])
     for field, diagnostic in cases:
@@ -140,7 +142,7 @@ fn main()->i32 {
             reader["abi"]["return"].update(passing="indirect", size=4, alignment=4)
         contract.write_bytes(dcib.encode(changed))
         result = run(compiler, "binding.vyx", "--emit=obj", "-o", "invalid.o", expected=1)
-        assert diagnostic in result.stderr, result.stderr
+        assert diagnostic in result.stderr, (hierarchy, field, result.stderr)
     contract.write_bytes(measured)
 
     header = root / "native.hpp"
@@ -175,9 +177,9 @@ int main() {
     return 42;
 }
 ''', encoding="utf8")
-    run(compiler, "dci", "adapter", "--language", "cpp", "native.hpp", "--toolchain", "clang",
+    run(*DCI_TOOL, "adapter", "--language", "cpp", "native.hpp", "--toolchain", "clang",
         "--compiler", clang, "--extractor", clang, "--target", triple, "--boundary", "shared_abi", "-o", "eh.dcib")
-    run(compiler, "dci", "convert", "eh.dcib", "--module", "binding", "-o", "eh.vyx")
+    run(*DCI_TOOL, "convert", "eh.dcib", "--module", "binding", "-o", "eh.vyx")
     identity = "dci.eh.msvc-cxx.v1" if os.name == "nt" else "dci.eh.itanium-cxx.v1"
     eh = ["--dci-unwind", identity]
     run(compiler, "eh.vyx", "--emit=obj", "-o", "invalid.o", expected=1)

@@ -3,8 +3,7 @@
 [English](README.md) · [文档目录](../../docs/README.md) · [DCI 规范](../../docs/DCI_SPEC_ZH.md) · [事实语义所有权系统](../../docs/MOSP_ZH.md)
 
 本目录包含生产端 Adapter、契约到 Vyx 的 Converter、契约校验与编码、Active Adapter 会话和 Stub 后端。
-统一命令为 `python tools/dci/dci.py`；`vyxc dci` 从 SDK 邻近目录或
-`VYX_DCI_TOOLS` 查找同一套工具。
+统一命令为 `python tools/dci/dci.py`。Vyxc 在编译期直接读取 DCIB 契约。
 
 DCI 遵循 事实语义所有权系统 模型：生产端负责源语言语义，消费端依据经过验证的事实执行特定目标上的操作。
 契约承载闭合 ABI 事实；Active / Online Adapter 可以在构建期间请求新事实与实现产物。
@@ -14,7 +13,7 @@ DCI 遵循 事实语义所有权系统 模型：生产端负责源语言语义�
 SDK 1.1 使用同一套参数模型与注册接口组织内建和第三方实现，契约格式版本独立保持为 1.0。
 
 ```text
-CLI / vyxc dci
+DCI CLI
     → 声明式参数表 → AdapterRequest
     → AdapterPlugin → 生产端事实
     → 校验 / 编码 / Stub / 产物交付
@@ -58,7 +57,7 @@ python tools/dci/dci.py doctor --language rust
 python tools/dci/dci.py plugins
 ```
 
-其他入口包括 `vyxc dci ...`、Windows 下的 `tools\dci\dci.cmd`，
+其他入口包括 Windows 下的 `tools\dci\dci.cmd`，
 以及安装后的 `vyx-dci` 命令。安装与插件 API 见 [SDK 扩展指南](EXTENDING.md)。
 
 ## 生成与检查契约
@@ -121,7 +120,7 @@ vyx-dci convert contracts/Api.dcib --module native.api --header Api.hpp -o src/n
 
 未安装工具时，使用 `python tools/dci/dci.py` 的相同命令。
 `converter` 和 `convertor` 是 `convert` 的别名。输出是普通 Vyx 模块，使用
-`@[dci_import(...)]` 和 `extern "dci"`，保留类型身份、公开基类、构造/析构函数、
+`@[dcib_import(...)]` 和 `extern "dci"`，保留类型身份、公开基类、构造/析构函数、
 方法、const 和 virtual 签名。Vyx 派生类依据这些签名实现 `override`；Consumer
 将人工维护的声明与原始契约交叉验证。转换不测量或改变 ABI、ownership、lifecycle。
 已有定义文件只有显式传入 `--force` 才能覆写。`--report` 保存不能表达的声明诊断；

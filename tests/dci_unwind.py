@@ -6,6 +6,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+DCI_TOOL = (sys.executable, Path(__file__).resolve().parents[1] / "tools" / "dci" / "dci.py")
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -20,12 +22,12 @@ def main():
 
         def run(*command, status=0):
             p = subprocess.run(command, cwd=root, capture_output=True, text=True,
-                               env=dict(os.environ, VYX_PYTHON=sys.executable))
+                               env=dict(os.environ, VYX_PYTHON="missing-python", VYX_DCI_DIRECT="missing-dci-tools"))
             assert p.returncode == status, (command, p.stdout, p.stderr)
             return p
 
         (root/"api.hpp").write_text('extern "C" int risky(int);', encoding="utf8")
-        run(compiler, "dci", "adapter", "--language", "cpp", "api.hpp", "--toolchain", "clang",
+        run(*DCI_TOOL, "adapter", "--language", "cpp", "api.hpp", "--toolchain", "clang",
             "--compiler", args.clang, "--target", triple, "--extractor", args.clang, "--boundary", "shared_abi", "-o", "api.dcib")
         (root/"probe.vyx").write_text('''module probe;
 @[dci_import("api.dcib")] extern "dci" { fn risky(n:i32) -> i32; }
@@ -61,7 +63,7 @@ int main() {
         run(compiler, "probe.vyx", "--emit=obj", "-o", "invalid.o", status=1)
         run(compiler, "probe.vyx", "--dci-unwind", abi, "--emit=obj", "-o", "probe.o")
         run(compiler, "probe.vyx", "--dci-unwind", abi, "--emit=dcib", "-o", "probe.dcib")
-        run(compiler, "dci", "validate", "--strict", "probe.dcib")
+        run(*DCI_TOOL, "validate", "--strict", "probe.dcib")
         run(compiler, "probe.vyx", "--dci-unwind", abi, "--emit=vyi", "-o", "probe.vyi")
         (root/"client.vyx").write_text("use probe; fn main()->i32 {return enter(0);}", encoding="utf8")
         assert "shared unwind" in run(compiler, "client.vyx", "--interface", "probe.vyi", status=1).stderr

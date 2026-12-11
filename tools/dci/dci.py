@@ -14,7 +14,6 @@ diagnostics have a single source.
 
 Historical, intentionally preserved interfaces:
 
-* this exact path is discovered by ``vyxc dci`` and ``VYX_DCI_TOOLS``;
 * the CLI surface (``adapter`` / ``validate`` / ``inspect`` / ``encode`` /
   ``decode`` / ``doctor``, incl. aliases and every historical option
   spelling) is unchanged;
@@ -152,8 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
             "One parameter, one canonical spelling: --compiler / --compiler-arg /\n"
             "--extractor / --extractor-arg / --namespace, with the per-language\n"
             "aliases (--cxx|--rustc|--zig, --clang, --crate-name, ...) accepted too.\n"
-            "Run `dci <command> -h` for per-command options. `vyxc dci ...`\n"
-            "discovers this tool beside an SDK or from VYX_DCI_TOOLS.\n"
+            "Run `dci <command> -h` for per-command options.\n"
             "`dci plugins` lists every registered adapter/command/backend.\n"
             "\n"
             "exit codes: 0 ok, 1 validation failure, 2 usage/input error"

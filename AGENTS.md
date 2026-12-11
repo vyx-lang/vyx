@@ -99,7 +99,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | `compiler/generics/jobs.vyx` | `vyxc.jobs` 管理单态实例缓存和延迟发射队列，新增任务按版本、协议、泛型、闭包、静态对象的顺序调度 |
 | `compiler/ownership/flow.vyx` | `vyxc.flow` 保存分支、循环和异常清理边的局部所有权事实 |
 | `compiler/codegen/mlir_sdk.vyx`、`runtime/mlir/` | MIR 操作记录、直接通过 MLIR C API 构造与优化、LLVM IR 翻译 |
-| `compiler/dci/binary.vyx` | `vyxc.dcib` 编码二进制契约标签和值 |
+| `compiler/dci/`、`runtime/mlir/unwind.vyx` | DCIB 编解码、签名核对、布局及调用约定验证和原生异常清理 |
 | `compiler/support/vec.vyx` | 编译器私有的 i32 向量、稳定句柄表、扩容和只读视图检查 |
 | `runtime/memory.mlir` | 自举用原始存储、指针读写和字节数计算 |
 | `compiler/declarations/records.vyx`、`compiler/declarations/methods.vyx`、`compiler/traits/traits.vyx`、`compiler/generics/bounds.vyx` | 命名记录、方法解析、协议实现与泛型约束检查 |
@@ -570,27 +570,45 @@ Vyx 源文件用 `use std.collections;` 和 `use std.reflect;` 导入模块。SD
 
 ### DCI 验收
 
-Rust 的 trait 调用可用 `vyxc dci rust-trait-stub api.dcib --producer lib.rs --function dispatch --module callbacks --output-dir bridge` 生成 Vyx 模块和静态桥接库。对于一个接收 `&dyn Trait` 或 `&mut dyn Trait` 的生产者函数，模块生成带 `context` 和逐方法 `cfn` 字段的回调记录。rustc 为转发到这些回调的具体类型生成真正的 trait 实现，借用在本次生产者调用内有效。方法参数和返回可用 32/64 位整数与浮点数，方法也可返回 `void`。
+Rust 的 trait 调用可用 `python tools/dci/dci.py rust-trait-stub api.dcib --producer lib.rs --function dispatch --module callbacks --output-dir bridge` 生成 Vyx 模块和静态桥接库。对于一个接收 `&dyn Trait` 或 `&mut dyn Trait` 的生产者函数，模块生成带 `context` 和逐方法 `cfn` 字段的回调记录。rustc 为转发到这些回调的具体类型生成真正的 trait 实现，借用在本次生产者调用内有效。方法参数和返回可用 32/64 位整数与浮点数，方法也可返回 `void`。
 
-Rust 生产者可用 `vyxc dci adapter --language rust lib.rs --emit-views --native-lib-out producer.a -o api.dcib` 导出切片桥接库。转换后的 Vyx 函数接收 `&[u8; N]` 或 `&mut [u8; N]`，长度从实参推导。消费端检查生产者量测的指针、长度、偏移和借用方式。用 `rustc --print=native-static-libs --crate-type=staticlib` 查询最终链接所需的宿主库。底层 `ptr_from_ref(ref)` 得到指向有尺寸对象的裸指针，调用者负责裸指针的有效期和别名规则。
+Rust 生产者可用 `python tools/dci/dci.py adapter --language rust lib.rs --emit-views --native-lib-out producer.a -o api.dcib` 导出切片桥接库。转换后的 Vyx 函数接收 `&[u8; N]` 或 `&mut [u8; N]`，长度从实参推导。消费端检查生产者量测的指针、长度、偏移和借用方式。用 `rustc --print=native-static-libs --crate-type=staticlib` 查询最终链接所需的宿主库。底层 `ptr_from_ref(ref)` 得到指向有尺寸对象的裸指针，调用者负责裸指针的有效期和别名规则。
 
-`@[dci_export]` 发布已闭合的自由函数。`@[dci_export(symbol="native_sum")]` 额外提供指定名称的原生入口，普通 Vyx 调用仍使用 Itanium 符号。`vyxc provider.vyx --emit=dcib -o api.dcib` 原生生成 DCIB v1，目标信息由负责对象发射的 Clang 提供。对同一源码使用 `--emit=obj` 得到配套对象。导出检查具体调用和析构路径，外部调用、递归或间接派发会使当前无展开证明失败。
+`export "dci" { ... }` 发布块内已闭合的自由函数。函数可以在块内定义，也可在块内声明签名并引用同模块中的定义。`@[dci_export("native_sum")]` 指定契约名称和对应的原生入口。省略属性时，契约使用函数名，链接使用 Vyx 的 Itanium 符号。`vyxc provider.vyx --emit=dcib -o api.dcib` 原生生成 DCIB v1，目标信息由负责对象发射的 Clang 提供。对同一源码使用 `--emit=obj` 得到配套对象。导出检查具体调用和析构路径，外部调用、递归或间接派发会使当前无展开证明失败。
 
-`vyxc dci validate --strict api.dcib` 验证契约，`vyxc dci convert api.dcib --module foreign -o foreign.vyx` 生成带 `@[dci_import]` 的声明块。消费者按目标、签名、调用约定、参数传递和控制流事实检查声明。Direct 支持 `i32/u32/i64/u64/f32/f64`、指向这些标量或原生地址的多层裸指针、`rawptr` 和 `void` 返回值。Vyx 导出的裸指针按值复制地址。导入的可空指针形参可声明 `copy`、`borrow` 或 `borrow_mut`，指针返回值可声明 `copy` 或 `borrow`。调用者负责裸地址有效期。消费端拒绝转移所有权、只读指针结果和未支持的指针形状。单独编译的 `.vyi` 保留契约路径。CMake 的 `LINK_LIBRARIES` 接收用于最终链接的原生库或对象。
+`python tools/dci/dci.py validate --strict api.dcib` 验证契约，`python tools/dci/dci.py convert api.dcib --module foreign -o foreign.vyx` 生成带 `@[dcib_import]` 的声明块。消费者按目标、签名、调用约定、参数传递和控制流事实检查声明。Direct 支持 `i32/u32/i64/u64/f32/f64`、指向这些标量或原生地址的多层裸指针、`rawptr` 和 `void` 返回值。Vyx 导出的裸指针按值复制地址。导入的可空指针形参可声明 `copy`、`borrow` 或 `borrow_mut`，指针返回值可声明 `copy` 或 `borrow`。调用者负责裸地址有效期。消费端拒绝转移所有权、只读指针结果和未支持的指针形状。单独编译的 `.vyi` 保留契约路径。CMake 的 `LINK_LIBRARIES` 接收用于最终链接的原生库或对象。`.dcib` 只在编译期读取。用 `tests/dci_blocks.py` 验收移走契约后的原生执行。
 
-Direct 的按值记录使用全部字段公开、无析构钩子的具体记录，可包含嵌套记录，并保留 packing 与显式对齐。生成契约和消费契约时，SDK 调用当前 Clang 量测字段偏移、尺寸、对齐和整次调用的原生传递方式。MLIR 适配入口负责寄存器拆分、间接参数和隐藏返回缓冲区。可用 `language.dci_records` 检查 C 与 Vyx 双向调用及接口分离编译。
+Direct 的按值记录使用全部字段公开、无析构钩子的具体记录，可包含嵌套记录，并保留 packing 与显式对齐。Vyxc 使用本机 C ABI 分类计算布局和传递方式，核对契约中的字段偏移、尺寸、对齐、寄存器和隐藏返回缓冲区。MLIR 负责生成相应调用。可用 `language.dci_records` 检查 C 与 Vyx 双向调用及接口分离编译。
 
 Windows x64 与 Linux x86-64 上，DCI Direct 可从 C++ 自由函数契约绑定带非平凡析构的完整 C++ 值对象，包括带虚表的多继承和菱形虚继承对象。复制形参借用 Vyx 拥有者，移动形参消费拥有者。复制、移动和析构使用生产者的完整对象入口。对于带虚基类的 MSVC x64 对象，构造契约的 `abi.hidden_parameters` 记录 `most_derived` 的位置、类型和值；消费旧契约若缺少此项，应使用 C++ Adapter 重新量测。原生虚调用和基类子对象的清理由 C++ 生产端执行。共享异常 ABI 时，只有完成构造的对象承担析构责任。用 `tests/dci_native_values.py` 验收分离编译、原生构造失败和被调函数抛出时的清理，用 `tests/dci_packed_records.py` 验收嵌套压紧记录。
 
-导入和 SDK 命令使用 Python 3.10+ 和 `jsonschema>=4.18`。用 `VYX_PYTHON` 选择解释器，用 `VYX_DCI_DIRECT` 指定 SDK 中的 `vyx_direct.py`。CTest 的 `language.dci_direct` 验证 Vyx 原生写入、SDK 严格校验、C++ Adapter 量测、跨语言链接和错误契约诊断。
+Vyxc 直接解析和生成 DCIB。Adapter、独立校验器和 Converter 通过 `python tools/dci/dci.py` 运行，使用 Python 3.10+ 和 `jsonschema>=4.18`。Converter 生成完整的 Vyx 声明，原生对象的入口由 Vyxc 按契约验证和降低。CTest 的 `language.dci_direct` 将 Python 和 DCI 工具路径指向不存在的位置，再验收原生导入、导出、跨语言链接和错误契约诊断。
 
-`vyxc dci class-stub api.dcib --header api.hpp --class Counter --compiler clang++ --module native.model --output-dir build/bridge` 生成拥有型 Vyx 记录、构造入口和生产端桥接对象。最终链接使用配套的 C++ 工具链、桥接对象和生产端实现。虚方法调用及基类接收者调整由生产端 C++ ABI 执行；`--override Counter.read=my_read` 绑定签名匹配的原生回调符号。对于标明所有权移交的指针，`--resource Chunk=recycle` 指定契约中的消费函数。返回空指针得到 `MaybeChunk::None`，返回对象可移动、可传回原生消费者，仍然拥有它的作用域负责释放。验收见 `tests/dci_classes.py`。
+`python tools/dci/dci.py class-stub api.dcib --header api.hpp --class Counter --compiler clang++ --module native.model --output-dir build/bridge` 生成拥有型 Vyx 记录、构造入口和生产端桥接对象。最终链接使用配套的 C++ 工具链、桥接对象和生产端实现。虚方法调用及基类接收者调整由生产端 C++ ABI 执行；`--override Counter.read=my_read` 绑定签名匹配的原生回调符号。对于标明所有权移交的指针，`--resource Chunk=recycle` 指定契约中的消费函数。返回空指针得到 `MaybeChunk::None`，返回对象可移动、可传回原生消费者，仍然拥有它的作用域负责释放。验收见 `tests/dci_classes.py`。
 
 跨 Vyx 帧传播原生 C++ 异常时，Windows x86-64 选用 `--dci-unwind dci.eh.msvc-cxx.v1`，Linux x86-64 选用 `--dci-unwind dci.eh.itanium-cxx.v1`。参与模块在生成对象、契约与接口时使用相同的选项。Vyx 在展开边上清理已构造的局部值和临时值，再继续传播原异常。通过 `tests/dci_unwind.py` 验证原生捕获、逆序析构、间接调用与接口参与检查。
 
-开放泛型自由函数可以声明为 `@[dci_open("math.twice")] pub fn twice<T>(x: T) -> T;`。用 `vyxc client.vyx --interface math.vyi --emit=dci-requests -o calls.tsv` 从消费端导出实际单态实例，再用 `vyxc dci close-functions --requests calls.tsv --lang cpp --provider math.hpp --compiler clang++ --target TRIPLE -o math.o` 生成可链接对象。`--requests` 可重复，符号相同的实例合并。Rust 使用 `--lang rust --compiler rustc`，输出静态库，链接时加入 rustc 报告的 native-static-libs。当前这条路径支持 i32、u32、i64、u64、f32、f64 以及 void 返回值；生产编译器检查实例的完整函数签名和约束。验收见 `tests/dci_open_functions.py`。
+DCI 记录声明包含完整的字段名、类型、可见性和顺序。记录的借用方法可写在同一个声明体内，并直接引用记录的类型参数。
 
-同一属性也可写在泛型记录上。例如 `@[dci_open("math.Pair")] pub struct Pair<T> { pub first:T, pub second:T }`。调用 `@[dci_open("math.Pair.sum")] pub fn total<T>(p:&Pair<T>)->T;` 时，生产端按接收者实例定位 `sum` 方法。独占借用匹配可变方法。每个闭合记录的请求携带类型实参、大小、对齐、字段名、类型及偏移。生产编译器验证这些事实、字段集合和可复制性后生成方法入口。借用记录按地址传递。按值传参与返回时，Vyx 为闭合函数生成保持 Vyx 调用约定的入口，生产端桥接函数通过独立的记录存储读入或写回。已验证的记录也可作为开放函数的类型实参。记录的字段和类型实参均可嵌套其他已登记的开放记录。闭合工具按依赖顺序验证各层布局，再生成 C++ 或 Rust 入口。
+```vyx
+@[dcib_import("math.dcib")]
+extern "dci" {
+    public math.Pair<T> {
+        pub first: T, pub second: T, pub extra: i64, pub last: i64,
+        @[dci_open("sum")]
+        pub fn total(&self) -> T;
+        @[dci_open("math.Pair.set")]
+        pub fn update(&mut self, next: T) -> void;
+    }
+    public math.Boxed<T> { pub value: T }
+    @[dci_open("math.twice")]
+    pub fn twice<T>(x: T) -> T;
+}
+```
+
+Vyx 通过 `Pair<T>`、`pair.total()` 和 `pair.update(next)` 使用这些声明。方法可以有自己的类型参数。省略 `dci_open` 时使用同名生产者声明。方法别名可填写生产者成员名或带完整记录路径的名称。记录的本地名与生产者路径不同时，用 `@[dci_open("producer.Pair")]` 指定完整路径。`&self` 和 `&mut self` 沿用普通方法的借用规则。具体记录在导入时核对契约中的完整布局签名。泛型记录按实际类型实参生成布局请求。
+
+用 `vyxc client.vyx --interface math.vyi --emit=dci-requests -o calls.tsv` 从消费端导出单态实例。用 `python tools/dci/dci.py close-functions --requests calls.tsv --lang cpp --provider math.hpp --compiler clang++ --target TRIPLE -o math.o` 生成可链接对象。可重复传入 `--requests`，符号相同的实例合并。Rust 使用 `--lang rust --compiler rustc`，输出静态库，链接时加入 rustc 报告的 native-static-libs。生产编译器核对完整函数签名、约束、字段集合和可复制性，并按依赖顺序验证记录的大小、对齐、字段类型及偏移。借用记录按地址传递。按值传参与返回时，生产端入口通过记录存储读入或写回。开放函数当前支持 i32、u32、i64、u64、f32、f64、已验证的记录及 void 返回值。
 
 Zig 生产端可在生成契约时使用 `--resource acquire=recycle` 声明分配函数与消费指针的释放函数。转换后的 Vyx 工厂返回可移动的拥有者；生产端允许空指针时返回 `Option<Owned_recycle>`。析构运行契约指定的释放入口。`ptr_is_null(p)` 可检查类型指针或 `rawptr`。用 `tests/dci_multilanguage.py` 验收 Zig 页面分配器的成功、空返回与释放次数。
 

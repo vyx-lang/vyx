@@ -39,7 +39,7 @@ class Layout:
     @classmethod
     def parse(cls, columns):
         _, key, path, args, size, align, fields = columns
-        args = tuple(args.split(","))
+        args = tuple(args.split(",")) if args else ()
         parsed = []
         for entry in fields.split(",") if fields else ():
             name, _, remainder = entry.partition(":")
@@ -59,7 +59,9 @@ class Layout:
 
     def cpp(self, layouts):
         record = self.alias
-        instance = self.path.replace(".", "::") + "<" + ", ".join(value_type(t, layouts, cpp=True) for t in self.args) + ">"
+        instance = self.path.replace(".", "::")
+        if self.args:
+            instance += "<" + ", ".join(value_type(t, layouts, cpp=True) for t in self.args) + ">"
         lines = [f"using {record} = ::{instance};",
                  f"static_assert(__is_standard_layout({record}) && __is_trivially_copyable({record}));",
                  f"static_assert(sizeof({record}) == {self.size} && alignof({record}) == {self.alignment});"]
@@ -76,7 +78,10 @@ class Layout:
     def rust(self, layouts):
         record = self.alias
         path = "producer::" + self.path.replace(".", "::")
-        lines = [f"type {record} = {path}<{', '.join(value_type(t, layouts, cpp=False) for t in self.args)}>;",
+        instance = path
+        if self.args:
+            instance += f"<{', '.join(value_type(t, layouts, cpp=False) for t in self.args)}>"
+        lines = [f"type {record} = {instance};",
                  f"const _: () = assert!(core::mem::size_of::<{record}>() == {self.size});",
                  f"const _: () = assert!(core::mem::align_of::<{record}>() == {self.alignment});"]
         for name, _, offset in self.fields:
@@ -97,18 +102,21 @@ class Request:
     types: tuple
     params: tuple
     result: str
+    member: bool = False
 
     @classmethod
     def parse(cls, columns):
-        name, symbol, concrete, params, result = columns
-        types = tuple(concrete.split(","))
+        name, symbol, concrete, params, result, *kind = columns
+        if kind and kind != ["member"]:
+            raise ValueError("invalid open DCI request kind")
+        types = tuple(concrete.split(",")) if concrete else ()
         params = tuple(params.split(",")) if params else ()
         if (not valid_path(name) or not re.fullmatch(r"_Z[A-Za-z_0-9]+", symbol)
                 or (result not in CPP_TYPES and not record_value(result))
                 or any(not scalar(t) and not record_value(t) for t in types)
                 or any(not scalar(t) and not record_value(t) and not re.fullmatch(r"&(?:mut:)?[A-Za-z0-9_]+", t) for t in params)):
             raise ValueError("invalid open DCI name or signature")
-        return cls(name, symbol, types, params, result)
+        return cls(name, symbol, types, params, result, bool(kind))
 
 
 def read_requests(files):
@@ -119,7 +127,7 @@ def read_requests(files):
             if columns[0] == "@layout" and len(columns) == 7:
                 item = Layout.parse(columns)
                 table, key = layouts, item.key
-            elif len(columns) == 5:
+            elif len(columns) in {5, 6}:
                 item = Request.parse(columns)
                 table, key = requests, item.symbol
             else:
@@ -177,6 +185,13 @@ def bridge_symbol(req):
     return req.symbol
 
 
+def member_request(req, owners):
+    matches = bool(owners and owners[0] and req.path.rpartition(".")[0] == owners[0].path)
+    if req.member and not matches:
+        raise ValueError(f"DCI member {req.path} requires a receiver of its declaring record")
+    return matches
+
+
 def cpp_wrapper(req, layouts):
     params, owners = param_info(req.params, layouts, cpp=True)
     result = value_type(req.result, layouts, cpp=True)
@@ -184,11 +199,13 @@ def cpp_wrapper(req, layouts):
     signature = [f"{result} *out"] if out else []
     signature += [f"{t} const* a{i}" if record_value(kind) else f"{t} a{i}"
                   for i, (kind, t) in enumerate(zip(req.params, params))]
-    method = owners and owners[0] and req.path.rpartition(".")[0] == owners[0].path
+    method = member_request(req, owners)
     if method:
         const = "" if req.params[0].startswith("&mut:") else " const"
         member = req.path.rpartition(".")[2]
         target = f"{owners[0].alias}::{member}"
+        if req.member and req.types:
+            target += "<" + ", ".join(value_type(t, layouts, cpp=True) for t in req.types) + ">"
         proto = f"{result} ({owners[0].alias}::*)({', '.join(params[1:])}){const}"
         call = "(a0.*f)"
     else:
@@ -214,9 +231,11 @@ def rust_wrapper(req, layouts):
     signature += [f"a{i}: &{t}" if record_value(kind) else f"a{i}: {t}"
                   for i, (kind, t) in enumerate(zip(req.params, params))]
     args = ", ".join(("*" if record_value(kind) else "") + f"a{i}" for i, kind in enumerate(req.params))
-    method = owners and owners[0] and req.path.rpartition(".")[0] == owners[0].path
+    method = member_request(req, owners)
     if method:
         target = owners[0].alias + "::" + req.path.rpartition(".")[2]
+        if req.member and req.types:
+            target += "::<" + ", ".join(value_type(t, layouts, cpp=False) for t in req.types) + ">"
     else:
         template_args = ", ".join(value_type(t, layouts, cpp=False) for t in req.types)
         target = "producer::" + req.path.replace(".", "::") + "::<" + template_args + ">"
