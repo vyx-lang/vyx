@@ -29,7 +29,8 @@ set(VYX_SEED_MLIR_LIBRARY "${bin}/${CMAKE_SHARED_LIBRARY_PREFIX}vyx_mlir_seed${C
 set(VYX_MLIR_LIBRARY "${bin}/${CMAKE_SHARED_LIBRARY_PREFIX}vyx_mlir${CMAKE_SHARED_LIBRARY_SUFFIX}")
 
 function(vyx_build_mlir compiler runtime)
-    set(sources runtime/mlir/api.vyx runtime/mlir/builder.vyx runtime/mlir/sdk.vyx runtime/mlir/llvm_opt.vyx)
+    set(sources runtime/mlir/api.vyx runtime/mlir/builder.vyx runtime/mlir/sdk.vyx
+        runtime/mlir/llvm_opt.vyx runtime/mlir/opt_file.vyx)
     list(TRANSFORM sources PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
     set(ir "${bin}/mlir-sdk.ll")
     set(object "${bin}/mlir-sdk${obj}")
@@ -47,10 +48,10 @@ function(vyx_build_mlir compiler runtime)
     endif()
     if(APPLE)
         target_link_options(vyx_mlir PRIVATE "LINKER:-exported_symbol,_vyx_mlir_transform_v2"
-            "LINKER:-exported_symbol,_vyx_llvm_optimize_v1")
+            "LINKER:-exported_symbol,_vyx_llvm_optimize_v1" "LINKER:-exported_symbol,_vyx_mlir_optimize_file_v1")
     elseif(UNIX)
         set(exports "${bin}/mlir-sdk.exports")
-        file(GENERATE OUTPUT "${exports}" CONTENT "{ global: vyx_mlir_transform_v2; vyx_llvm_optimize_v1; local: *; };\n")
+        file(GENERATE OUTPUT "${exports}" CONTENT "{ global: vyx_mlir_transform_v2; vyx_llvm_optimize_v1; vyx_mlir_optimize_file_v1; local: *; };\n")
         target_link_options(vyx_mlir PRIVATE "LINKER:--version-script=${exports}")
         set_property(TARGET vyx_mlir APPEND PROPERTY LINK_DEPENDS "${exports}")
     endif()

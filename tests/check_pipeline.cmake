@@ -47,6 +47,27 @@ file(READ "${dir}/optimized.ll" optimized)
 if(NOT optimized MATCHES "ret i32 42" OR optimized MATCHES "alloca i32")
     message(FATAL_ERROR "The LLVM SDK did not optimize and round-trip bitcode: ${optimized}")
 endif()
+file(WRITE "${dir}/input.mlir" [[module {
+    func.func @answer() -> i32 {
+        %left = arith.constant 40 : i32
+        %right = arith.constant 2 : i32
+        %sum = arith.addi %left, %right : i32
+        return %sum : i32
+    }
+}
+]])
+execute_process(COMMAND ${embedded_opt} "${dir}/input.mlir" --emit=mlir -o "${dir}/optimized.mlir"
+    COMMAND_ERROR_IS_FATAL ANY)
+file(READ "${dir}/optimized.mlir" mlir_result)
+if(NOT mlir_result MATCHES "arith.constant 42" OR mlir_result MATCHES "arith.addi")
+    message(FATAL_ERROR "The SDK did not optimize the MLIR input: ${mlir_result}")
+endif()
+execute_process(COMMAND ${embedded_opt} "${dir}/optimized.mlir" --emit=llvm -o "${dir}/lowered.ll"
+    COMMAND_ERROR_IS_FATAL ANY)
+file(READ "${dir}/lowered.ll" lowered)
+if(NOT lowered MATCHES "ret i32 42")
+    message(FATAL_ERROR "The SDK did not translate the optimized MLIR input: ${lowered}")
+endif()
 execute_process(COMMAND ${embedded_opt} "${dir}/unoptimized.ll" --passes vyx-invalid-pass -o "${dir}/optimized.ll"
     RESULT_VARIABLE opt_status ERROR_VARIABLE opt_error)
 file(READ "${dir}/optimized.ll" prior_opt)
@@ -56,6 +77,70 @@ endif()
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env "VYX_CLANG=${failed_tool}"
     "${COMPILER}" "${SOURCE}/native.vyx" --llvm-opt=2 --emit=llvm -o "${dir}/in-process.ll"
     COMMAND_ERROR_IS_FATAL ANY)
+
+set(link_dir "${dir}/link paths")
+file(MAKE_DIRECTORY "${link_dir}")
+file(WRITE "${link_dir}/provider.c" [[
+#if defined(_WIN32) && defined(VYX_SHARED)
+__declspec(dllexport)
+#endif
+int link_answer(void) { return 42; }
+]])
+file(WRITE "${link_dir}/client.vyx" [[extern "C" { fn link_answer() -> i32; }
+fn main() -> i32 { return link_answer(); }]])
+set(provider "${link_dir}/provider.o")
+set(client "${link_dir}/client.o")
+set(pic)
+if(NOT CMAKE_HOST_WIN32)
+    set(pic -fPIC)
+endif()
+execute_process(COMMAND "${CLANG}" ${pic} -c "${link_dir}/provider.c" -o "${provider}" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${COMPILER}" "${link_dir}/client.vyx" --emit=obj -o "${client}" COMMAND_ERROR_IS_FATAL ANY)
+set(archive "${link_dir}/answer.a")
+execute_process(COMMAND "${COMPILER}" link --kind static "${provider}" -o "${archive}" COMMAND_ERROR_IS_FATAL ANY)
+set(program "${link_dir}/answer.exe")
+execute_process(COMMAND "${COMPILER}" link "${client}" "${archive}" -o "${program}" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${program}" RESULT_VARIABLE answer)
+if(NOT answer STREQUAL "42")
+    message(FATAL_ERROR "Staged native link returned ${answer}")
+endif()
+file(SHA256 "${program}" original)
+execute_process(COMMAND "${COMPILER}" link "${client}" -o "${program}" RESULT_VARIABLE bad_link)
+file(SHA256 "${program}" published)
+if(bad_link STREQUAL "0" OR NOT published STREQUAL original)
+    message(FATAL_ERROR "Failed native link damaged an existing executable")
+endif()
+execute_process(COMMAND "${COMPILER}" "${link_dir}/client.vyx" --link-obj "${archive}" --emit=exe -o "${program}"
+    COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${program}" RESULT_VARIABLE combined)
+if(NOT combined STREQUAL "42")
+    message(FATAL_ERROR "Source compilation and linking returned ${combined}")
+endif()
+if(CMAKE_HOST_WIN32)
+    set(shared "${link_dir}/answer.dll")
+    set(import_library "${link_dir}/answer.lib")
+    set(import_option --import-lib "${import_library}")
+elseif(CMAKE_HOST_APPLE)
+    set(shared "${link_dir}/libanswer.dylib")
+    set(import_library "${shared}")
+    set(shared_search --link-arg -rpath --link-arg "${link_dir}")
+else()
+    set(shared "${link_dir}/libanswer.so")
+    set(import_library "${shared}")
+    set(import_option)
+endif()
+set(shared_object "${link_dir}/shared-provider.o")
+execute_process(COMMAND "${CLANG}" ${pic} -DVYX_SHARED -c "${link_dir}/provider.c" -o "${shared_object}"
+    COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${COMPILER}" link --kind shared "${shared_object}" ${import_option} -o "${shared}"
+    COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${COMPILER}" link "${client}" "${import_library}" ${shared_search} -o "${program}"
+    COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${program}" RESULT_VARIABLE linked_shared)
+if(NOT linked_shared STREQUAL "42")
+    message(FATAL_ERROR "Shared library consumer returned ${linked_shared}")
+endif()
+
 file(WRITE "${dir}/places.vyx" [[fn bump(p:&mut i32)->i32 { *p = *p + 1; return *p; }
 fn choose(flag:bool)->i32 {
     var value = 41;

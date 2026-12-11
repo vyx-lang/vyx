@@ -55,7 +55,7 @@ endfunction()
 # Use the selected compiler as the dependency scanner. Group source parts in
 # caller order; that order also determines static initialization within a module.
 function(vyx_compile_modules target)
-    cmake_parse_arguments(PARSE_ARGV 1 arg "" "COMPILER;CLANG;RUNTIME;PLAN" "SOURCES;INTERFACES;ATTRIBUTE_SCHEMAS;TARGET_FLAGS;TARGET_ENV;TOOL_INPUTS")
+    cmake_parse_arguments(PARSE_ARGV 1 arg "" "COMPILER;CLANG;RUNTIME;PLAN" "SOURCES;INTERFACES;ATTRIBUTE_SCHEMAS;TARGET_FLAGS;TARGET_ENV;TOOL_INPUTS;COMPILE_OPTIONS;CODEGEN_OPTIONS")
     if(arg_UNPARSED_ARGUMENTS OR arg_KEYWORDS_MISSING_VALUES OR NOT arg_SOURCES)
         message(FATAL_ERROR "vyx_compile_modules expects COMPILER, CLANG and SOURCES")
     endif()
@@ -259,10 +259,10 @@ function(vyx_compile_modules target)
         vyx_module_task("${iface}" "Publishing Vyx interface ${mod}" iface_inputs make_iface_dir emit_iface publish_iface)
 
         set(make_obj_dir "${CMAKE_COMMAND}" -E make_directory "${root}/objects")
-        set(compile ${compiler_command} ${parts_${mod}} ${object_flags} ${schema_flags})
+        set(compile ${compiler_command} ${parts_${mod}} ${object_flags} ${schema_flags} ${arg_COMPILE_OPTIONS})
         if(arg_TARGET_FLAGS)
             list(APPEND compile --emit=llvm -o "${obj}.ll")
-            set(assemble "${arg_CLANG}" ${arg_TARGET_FLAGS} -Wno-override-module -x ir -c "${obj}.ll" -o "${obj}.tmp")
+            set(assemble "${arg_CLANG}" ${arg_TARGET_FLAGS} ${arg_CODEGEN_OPTIONS} -Wno-override-module -x ir -c "${obj}.ll" -o "${obj}.tmp")
             set(compile_steps compile assemble)
         else()
             list(APPEND compile --emit=obj -o "${obj}.tmp")
@@ -306,8 +306,8 @@ function(vyx_add_executable target)
         list(APPEND libraries -lm)
     endif()
     add_custom_command(OUTPUT "${executable}"
-        COMMAND "${arg_CLANG}" ${objects} ${libraries} -o "${executable}"
-        DEPENDS "${arg_CLANG}" "${arg_RUNTIME}" ${arg_LINK_LIBRARIES} ${objects}
+        COMMAND "${arg_COMPILER}" link --driver "${arg_CLANG}" ${objects} ${libraries} -o "${executable}"
+        DEPENDS "${arg_COMPILER}" "${arg_CLANG}" "${arg_RUNTIME}" ${arg_LINK_LIBRARIES} ${objects}
         COMMENT "Linking Vyx executable ${target}" VERBATIM)
     add_custom_target("${target}" ALL DEPENDS "${executable}")
     set_property(TARGET "${target}" PROPERTY VYX_EXECUTABLE "${executable}")

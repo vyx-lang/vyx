@@ -15,6 +15,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <direct.h>
 #include <process.h>
 #else
 #include <dirent.h>
@@ -143,6 +144,15 @@ int rt_llvm_optimize(int input, int output, int passes, int triple, int layout, 
     free(data_layout);
     return result;
 }
+int rt_mlir_optimize_file(int input, int output, int passes, int llvm) {
+    VyxMlirOptimizeFile optimize = (VyxMlirOptimizeFile)mlir_symbol(VYX_OPT_LIBRARY, "vyx_mlir_optimize_file_v1");
+    char *source = as_string(input), *target = as_string(output), *pipeline = as_string(passes);
+    int result = optimize(source, target, pipeline, llvm);
+    free(source);
+    free(target);
+    free(pipeline);
+    return result;
+}
 char *rt_host_string(int id) { return as_string(id); }
 int rt_host_text(const char *s) { return string(s); }
 /* A project cross-build probes these ABI values with its target Clang. */
@@ -245,7 +255,7 @@ int rt_interface_files(int directory) {
     return files;
 }
 /* Publish a finished binary in one rename, on the destination filesystem. */
-int rt_atomic_write(int path, int data) {
+static int publish(int path, int data, FILE *input) {
     char *dst = as_string(path);
 #ifdef _WIN32
     char *dir = _strdup(dst);
@@ -266,9 +276,21 @@ int rt_atomic_write(int path, int data) {
     FILE *out = fdopen(fd, "wb");
 #endif
     int ok = out != NULL;
-    int count = boot_vec_len(data);
-    for (int i = 0; ok && i < count; ++i)
-        ok = fputc(boot_vec_get(data, i), out) != EOF;
+    if (input) {
+        unsigned char buffer[65536];
+        size_t count;
+        while (ok && (count = fread(buffer, 1, sizeof buffer, input)) != 0)
+            ok = fwrite(buffer, 1, count, out) == count;
+        if (ferror(input)) ok = 0;
+#ifndef _WIN32
+        struct stat info;
+        if (ok) ok = !fstat(fileno(input), &info) && !chmod(temp, info.st_mode & 0777);
+#endif
+    } else {
+        int count = boot_vec_len(data);
+        for (int i = 0; ok && i < count; ++i)
+            ok = fputc(boot_vec_get(data, i), out) != EOF;
+    }
     if (out && fclose(out)) ok = 0;
 #ifdef _WIN32
     if (ok) ok = MoveFileExA(temp, dst, MOVEFILE_REPLACE_EXISTING) != 0;
@@ -280,6 +302,26 @@ int rt_atomic_write(int path, int data) {
     free(temp);
 #endif
     free(dst); return 0;
+}
+int rt_atomic_write(int path, int data) { return publish(path, data, NULL); }
+int rt_atomic_copy(int source, int destination) {
+    char *path = as_string(source);
+    FILE *input = fopen(path, "rb");
+    if (!input) file_error(path);
+    int result = publish(destination, 0, input);
+    fclose(input);
+    free(path);
+    return result;
+}
+int rt_remove_temporary(int path, int directory) {
+    char *name = as_string(path);
+#ifdef _WIN32
+    int result = directory ? _rmdir(name) : remove(name);
+#else
+    int result = directory ? rmdir(name) : remove(name);
+#endif
+    free(name);
+    return result;
 }
 int rt_same_path(int a, int b) {
     char *x = as_string(a), *y = as_string(b); int same = 0;
@@ -338,8 +380,8 @@ int rt_tool(int which) {
 #else
         "python3",
 #endif
-        VYX_DCI_DIRECT, VYX_PROJECT, VYX_CMAKE, VYX_WEB, VYX_LLI};
-    static const char *keys[] = {"VYX_MLIR_OPT","VYX_MLIR_TRANSLATE","VYX_CLANG","VYX_RUNTIME","VYX_PYTHON","VYX_DCI_DIRECT","VYX_PROJECT","VYX_CMAKE","VYX_WEB","VYX_LLI"};
+        VYX_DCI_DIRECT, VYX_PROJECT, VYX_CMAKE, VYX_WEB, VYX_LLI, VYX_AR, VYX_WASM_LD};
+    static const char *keys[] = {"VYX_MLIR_OPT","VYX_MLIR_TRANSLATE","VYX_CLANG","VYX_RUNTIME","VYX_PYTHON","VYX_DCI_DIRECT","VYX_PROJECT","VYX_CMAKE","VYX_WEB","VYX_LLI","VYX_AR","VYX_WASM_LD"};
     if (which < 0 || (size_t)which >= sizeof(defaults)/sizeof(*defaults)) fatal("unknown tool");
     const char *s = getenv(keys[which]); return string(s && *s ? s : defaults[which]);
 }

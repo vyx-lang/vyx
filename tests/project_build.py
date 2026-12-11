@@ -70,6 +70,7 @@ post-build = ["post.vyx"]
     assert exe.is_file()
     assert subprocess.run([exe, "argument"]).returncode == 42
     run("run", "--", "argument", code=42)
+    run("run", "-O2", "--", "argument", code=42)
     timestamp = exe.stat().st_mtime_ns
     assert "no work to do" in run("build", "-j2")
     assert exe.stat().st_mtime_ns == timestamp
@@ -102,9 +103,14 @@ post-build = ["post.vyx"]
         assert not hasattr(library, "__vyx_static_enter")
         import _ctypes
         _ctypes.FreeLibrary(library._handle)
-    run("build", "--target", "one", "--triplet", "aarch64-unknown-linux-gnu", "--artifact-file", "obj.txt")
-    obj = Path((root / "obj.txt").read_text().strip()).read_bytes()
+    (root / "foreign.vyx").write_text("module foreign; pub fn width()->usize {var n = sizeof::<usize>(); return n;}")
+    run("build", "--target", "one", "--triplet", "aarch64-unknown-linux-gnu", "--mir-opt=0",
+        "--llvm-opt=2", "--artifact-file", "obj.txt")
+    object_path = Path((root / "obj.txt").read_text().strip())
+    obj = object_path.read_bytes()
     assert obj[:5] == b"\x7fELF\x02" and int.from_bytes(obj[18:20], "little") == 183
+    optimized_ir = (object_path.parents[1] / "vyx" / "modules" / "objects" / "foreign.o.ll").read_text(encoding="utf-8")
+    assert 'target triple = "aarch64-unknown-linux-gnu"' in optimized_ir and "alloca" not in optimized_ir
     # These freestanding objects require no foreign SDK. Check both the file
     # format and the machine field so a silent host fallback cannot pass.
     for triple, offset, expected in (

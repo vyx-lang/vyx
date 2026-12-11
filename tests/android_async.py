@@ -40,6 +40,7 @@ def verify(compiler, ndk, serial, root):
     host = platform.system().lower() + "-x86_64"
     clang = ndk / "toolchains" / "llvm" / "prebuilt" / host / "bin" / ("clang.exe" if os.name == "nt" else "clang")
     env = dict(os.environ, VYX_CLANG=str(clang.resolve(strict=True)), VYX_STDLIB=str(TESTS.parent / "stdlib"))
+    env.update(VYX_MLIR_OPT=str(root / "unavailable-mlir-opt"), VYX_MLIR_TRANSLATE=str(root / "unavailable-mlir-translate"))
     shutil.copyfile(TESTS / "stdlib_tasks.vyx", root / "suite.vyx")
     shutil.copyfile(TESTS / "stdlib_io.vyx", root / "io.vyx")
     (root / "native-probe.c").write_text(

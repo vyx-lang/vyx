@@ -87,7 +87,7 @@ C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块�
 | `compiler/frontend/lexer.vyx` | 带行列位置的 token、关键字、字符串和嵌套注释 |
 | `compiler/frontend/parser.vyx` | 声明块、表达式优先级、语句及两遍函数处理 |
 | `compiler/codegen/emitter.vyx` | 名称和类型检查、作用域、控制流、MLIR 发射 |
-| `compiler/driver/driver.vyx` | CLI、编译流程、LLVM 方言降低、LLVM IR 翻译和 Clang 调用 |
+| `compiler/driver/driver.vyx`、`compiler/driver/opt.vyx`、`compiler/driver/link.vyx` | CLI、分步编译、LLVM 优化、目标链接和产物发布 |
 | `compiler/driver/modules.vyx` | 模块声明索引、导入解析与接口读写 |
 | `compiler/frontend/tokens.vyx` | `vyxc.tokens` 按源字节识别词法入口，解析上下文位于 `frontend/parser.vyx` |
 | `compiler/types/identity.vyx` | `vyxc.types` 定义类型标识的取值范围、标量分类和引用判定 |
@@ -379,7 +379,7 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 每个具体函数在发射时建立自己的 MIR 基本块，验证终结指令及跳转目标后写入 MLIR 并释放块缓冲区。
 `--mir-opt=0` 保留初始控制流。正级别在 MIR 的可执行边上传播 `i32` 和 `bool` 常量，同一局部存储在各条可达路径取得相同常量时可以折叠后续读取。取过地址的存储保守处理。MIR 折叠已知条件、跳过仅含无条件跳转的中转块，随后剔除不可达块。条件求值产生的调用仍会执行。原生降低前还会运行 MLIR 优化。`--llvm-opt=0..3` 独立选择 LLVM 优化级别，正级别由 `vyxc` 通过 LLVM C API 运行对应流水线。新版 Clang 合并的 ABI IR 若使用 LLVM 18 无法读取的语法，由配套的 Clang 完成优化。用 `driver.pipeline` 对照各阶段产物和程序行为。
 
-`vyxc opt input.ll --passes 'function(mem2reg,instcombine)' --emit=bc -o optimized.bc` 直接运行 LLVM SDK 流水线。输入也可为 bitcode，输出可选 `--emit=llvm`。用 `-O0` 至 `-O3` 选择预设流水线，省略时为 `-O2`。优化验证输入和结果，成功后交付产物。
+`vyxc opt input.ll --passes 'function(mem2reg,instcombine)' --emit=bc -o optimized.bc` 直接运行 LLVM SDK 流水线。输入也可为 bitcode，输出可选 `--emit=llvm`。用 `-O0` 至 `-O3` 选择 LLVM 预设流水线，省略时为 `-O2`。`.mlir` 输入使用 MLIR SDK，可以输出优化后的 MLIR，也可用 `--emit=llvm` 降低并翻译。Android 应用运行库用这一入口降低 `memory.mlir`。优化验证输入和结果，成功后交付产物。
 
 MLIR 18 的通用 `mem2reg` 在含大量栈槽和基本块的函数上可能耗时很长。任一函数的两者数量乘积超过一百万时，该编译单元跳过 MLIR 的通用栈槽提升，继续执行 MIR 优化、MLIR 常量传播、规范化及公共子表达式消除。可用 `python tests/combinations.py --compiler <vyxc> --seed 20261210 --cases 1 --steps 30 --mir-opt=2 --llvm-opt=0 --timeout 300` 重放大函数回归。
 
@@ -508,7 +508,7 @@ sysroot = "sdk/android/sysroot"
 
 使用 `--triplet aarch64-unknown-linux-gnu` 选择目标 ABI。Clang 探测目标指针宽度、标量对齐和实际三元组。需要 Vyx 运行库的交叉链接须提供目标 ABI 对应的运行库。目标架构与工具链设置隔离在 `.vyx/build/` 下。用 `build.system_profiles` 验收库名、库路径、系统选择和交叉编译钩子。
 
-项目模块接口、Vyx 对象、C 和 C++ 翻译单元均通过 `runtime/parallel/` 的 oneTBB 任务图调度。`-j` 限制单次构建的并发回调数。每个 Vyx 编译任务使用独立编译器进程；接口内容不变时保留时间戳，依赖它的消费者可复用已有对象。CMake 和 Ninja 负责最终的归档和链接。开发 Vyx 线程库时继续采用 oneTBB 后端；宿主构建器与目标程序分别使用适合各自 ABI 的库。
+项目模块接口、Vyx 对象、C 和 C++ 翻译单元均通过 `runtime/parallel/` 的 oneTBB 任务图调度。`-j` 限制单次构建的并发回调数。每个 Vyx 编译任务使用独立编译器进程，接口内容不变时保留时间戳，依赖它的消费者可复用已有对象。项目支持 `-O0` 至 `-O3` 与独立的 `--mir-opt`、`--llvm-opt`，编译产物按目标和优化配置缓存。CMake 与 Ninja 编排依赖和增量构建，归档与链接通过 `vyxc link` 调用目标工具。开发 Vyx 线程库时继续采用 oneTBB 后端，宿主构建器与目标程序分别使用适合各自 ABI 的库。
 
 ## SDK 容器与反射
 
@@ -593,7 +593,9 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-`vyxc SOURCE` 将 MLIR 写入标准输出，`--emit=mlir|opt-mlir|lowered-mlir|llvm|bc|asm|obj|exe -o PATH` 选择产物。Vyx 将类型、属性、SSA 值和基本块交给宿主 `vyx_mlir` 共享库，由 MLIR C API 创建模块、运行优化和方言降低，再翻译为 LLVM IR。DCI 从模块中的调用操作读取调用图。外部 DCI 工具生成的 ABI 适配器仍通过 MLIR 文本格式导入。Clang 负责目标机器码和链接。迁移或安装 SDK 时可用 `VYX_MLIR_LIBRARY` 指定宿主共享库，用 `VYX_RUNTIME` 指定应用运行库。冻结母本和最初的源码自举链接使用 MLIR 命令行工具。
+`vyxc SOURCE` 将 MLIR 写入标准输出，`--emit=mlir|opt-mlir|lowered-mlir|llvm|bc|asm|obj|exe -o PATH` 选择产物。Vyx 将类型、属性、SSA 值和基本块交给宿主 `vyx_mlir` 共享库，由 MLIR C API 创建模块、运行优化和方言降低，再翻译为 LLVM IR。DCI 从模块中的调用操作读取调用图。外部 DCI 工具生成的 ABI 适配器通过 MLIR 文本格式导入。Clang 生成目标机器码，并为原生链接选用对应的 CRT 和链接器。迁移或安装 SDK 时可用 `VYX_MLIR_LIBRARY` 指定宿主共享库，用 `VYX_RUNTIME` 指定应用运行库。冻结母本和最初的源码自举链接使用 MLIR 命令行工具。
+
+`vyxc link --kind exe app.o support.a -L native -l codec -o app` 将已有对象和库链接为可执行文件。`--kind` 还接受 `static`、`shared` 和 `wasm`。目标设置用 `--triplet`、`--target-cpu` 和 `--sysroot`，可用 `--link-arg` 逐项传入链接器参数。用 `--with-runtime` 链接 SDK 运行库，或用 `--runtime PATH` 指定目标版本。Windows 共享库可用 `--import-lib PATH` 同时生成导入库。`--emit=exe` 也接受 `--link-obj`、`-L`、`-l` 和 `--link-arg`。独立链接先在临时位置生成产物，成功后发布。用 `VYX_AR` 与 `VYX_WASM_LD` 选择归档器和裸 Wasm 链接器。
 
 ## 自举验收与种子更新
 

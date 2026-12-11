@@ -120,12 +120,23 @@ function(run)
         message(FATAL_ERROR "web ${mode} build failed (status ${status})")
     endif()
 endfunction()
-run("${CMAKE_COMMAND}" -E env "VYX_TARGET_TRIPLE=${target}" "VYX_TARGET_LAYOUT=32,4,1,2,4,8,4,8,0" "VYX_TARGET_FLAGS=[\"--target=${target}\"]"
-    "${compiler}" ${sources} ${frontend} --emit=llvm -o "${stage}/module.ll")
-run("${clang}" "--target=${target}" "${opt}" -Wno-override-module -x ir -c "${stage}/module.ll" -o "${stage}/module.o")
+file(WRITE "${stage}/target.c" "const int vyx_web_target = 1;\n")
+execute_process(COMMAND "${clang}" "--target=${target}" -S -emit-llvm "${stage}/target.c" -o -
+    OUTPUT_VARIABLE target_ir RESULT_VARIABLE probe_status)
+string(REGEX MATCH "target datalayout = \"([^\"]+)\"" layout_line "${target_ir}")
+set(llvm_layout "${CMAKE_MATCH_1}")
+if(NOT probe_status STREQUAL "0" OR NOT llvm_layout)
+    file(REMOVE_RECURSE "${stage}")
+    message(FATAL_ERROR "cannot determine the LLVM data layout for ${target}")
+endif()
+run("${CMAKE_COMMAND}" -E env "VYX_CLANG=${clang}" "VYX_TARGET_TRIPLE=${target}" "VYX_TARGET_LAYOUT=32,4,1,2,4,8,4,8,0"
+    "VYX_TARGET_DATALAYOUT=${llvm_layout}" "VYX_TARGET_FLAGS=[\"--target=${target}\"]"
+    "${compiler}" ${sources} ${frontend} "${opt}" --emit=obj -o "${stage}/module.o")
+
+set(link "${compiler}" link --driver "${clang}" --triplet "${target}")
 
 if(mode STREQUAL "webgpu")
-    run("${clang}" "--target=${target}" -nostdlib "-Wl,--no-entry,--export=main"
+    run(${link} --flag -nostdlib --link-arg --no-entry --link-arg --export=main
         "${stage}/module.o" ${libraries} -o "${stage}/app.wasm")
     configure_file("${shader}" "${stage}/shader.wgsl" COPYONLY)
     foreach(asset IN ITEMS index.html webgpu.mjs)
@@ -138,13 +149,13 @@ elseif(mode STREQUAL "wasi")
     if(NOT EXISTS "${builtins}")
         set(builtins)
     endif()
-    run("${clang}" "--target=${target}" "--sysroot=${sysroot}" -nodefaultlibs
+    run(${link} --sysroot "${sysroot}" --flag -nodefaultlibs
         "${stage}/module.o" ${libraries} -lc ${builtins} -o "${stage}/${filename}")
 else()
     # Link the SDK's standalone startup and libc using LLVM's native driver.
-    run("${clang}" "--target=${target}" "--sysroot=${sysroot}" -nostdlib "-L${emscripten_libdir}"
+    run(${link} --sysroot "${sysroot}" --flag -nostdlib "-L${emscripten_libdir}"
         "${emscripten_libdir}/crt1.o" "${stage}/module.o" ${libraries} -lstandalonewasm -lc -lcompiler_rt
-        -Wl,--export-memory -o "${stage}/${filename}")
+        --link-arg --export-memory -o "${stage}/${filename}")
 endif()
 foreach(result IN LISTS outputs)
     file(RENAME "${stage}/${result}" "${directory}/${result}")

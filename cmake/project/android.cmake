@@ -9,11 +9,11 @@ function(vyx_android_runtime target)
         FLAGS ${object_flags} ENVIRONMENT ${frontend_env})
     list(APPEND objects "${out}/memory.o")
     add_custom_command(OUTPUT "${out}/memory.o"
-        COMMAND "${opt}" "${src}/memory.mlir" --convert-arith-to-llvm --convert-func-to-llvm
-                --reconcile-unrealized-casts -o "${out}/memory.mlir"
-        COMMAND "${translate}" --mlir-to-llvmir "${out}/memory.mlir" -o "${out}/memory.ll"
+        COMMAND "${compiler}" opt "${src}/memory.mlir" --emit=llvm
+                --passes "builtin.module(convert-arith-to-llvm,convert-func-to-llvm,reconcile-unrealized-casts)"
+                -o "${out}/memory.ll"
         COMMAND "${clang}" ${object_flags} -O2 -Wno-override-module -c "${out}/memory.ll" -o "${out}/memory.o"
-        DEPENDS "${src}/memory.mlir" "${clang}" "${opt}" "${translate}" VERBATIM)
+        DEPENDS "${src}/memory.mlir" "${compiler}" "${clang}" VERBATIM)
     foreach(unit panic streams text heap console statics)
         set(object "${out}/${unit}.o")
         set(source "${src}/${unit}.vyx")
@@ -27,9 +27,10 @@ function(vyx_android_runtime target)
             COMMAND "${CMAKE_COMMAND}" -E env ${frontend_env} "${compiler}"
                     "${source}" --emit=llvm -o "${out}/${unit}.ll"
             COMMAND "${clang}" ${object_flags} -O2 -Wno-override-module -c "${out}/${unit}.ll" -o "${object}"
-            DEPENDS "${source}" "${compiler}" "${clang}" "${opt}" "${translate}" VERBATIM)
+            DEPENDS "${source}" "${compiler}" "${clang}" VERBATIM)
         list(APPEND objects "${object}")
     endforeach()
     add_library("${target}" STATIC ${objects})
     set_target_properties("${target}" PROPERTIES LINKER_LANGUAGE C)
+    set_property(TARGET "${target}" PROPERTY RULE_LAUNCH_LINK "\"${compiler}\" link --driver-command")
 endfunction()
