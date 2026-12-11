@@ -554,6 +554,14 @@ Vyx 源文件用 `use std.collections;` 和 `use std.reflect;` 导入模块。SD
 
 `fields::<T>()` 和 `methods::<T>()` 枚举已登记且对世界可见的成员；可用运行时字符串调用 `find`，用 `borrowField::<T,V>(&object, name)` 按类型取得字段共享引用，或用方法 ID 和 `getType(object).bind(id, &object)` 创建具有明确签名的函数值。元数据由编译器在编译期生成，名称查询和遍历位于 Vyx 标准库。反射 ID 用于当前构建与具体类型。用 `build.stdlib` 验收 SDK 重定位、锁文件、分离编译和容器与反射的联合使用。
 
+## SDK 正则与图像
+
+项目依赖 `std:regex` 后用 `use std.regex;`。可用 `Regex::compile(pattern)` 或 `Regex::compile_with(pattern, options)` 编译。默认使用 PCRE2 的 UTF-8 与 Unicode 字符属性模式。选项可控制大小写、多行、点号匹配换行及字节模式。`find(text)` 返回可选的半开字节区间，`is_match(text)` 搜索，`is_full_match(text)` 要求匹配覆盖整个输入。`captures(text)` 支持按编号和名称返回区间。捕获结果借用正则，区间无需保留输入字符串。模式错误带字节位置，匹配超出 PCRE2 资源限制时返回 `MatchLimit`。
+
+项目依赖 `std:stb_image` 后用 `use std.image;`。`Image::decode(&bytes)` 从拥有型字节向量的借用读入图像，默认得到 RGBA8。也可以请求 Gray8、GrayAlpha8 或 RGB8。`Image::from_pixels(width, height, format, pixels)` 接管逐行紧密排列的像素。`pixels()` 借用像素，`resize(width, height, space)` 返回独立图像并支持 sRGB 与线性颜色空间。`encode(format)` 返回 PNG、JPEG、BMP 或 TGA 字节，JPEG 可指定 1 到 100 的质量值。原生分配与 C 回调生命周期由模块管理。
+
+用 `build.stdlib` 验收 SDK 重定位、PCRE2 和 STB 的目标编译、模块接口与原生链接。
+
 ## SDK 输入输出
 
 项目在 `[dependencies]` 中声明 `io = "std:io"`，把 `"io"` 加入目标的 `deps`，源码用 `use std.io;` 导入。错误以 `Result<T, IoError>` 返回，`kind` 给出分类，`code` 保留原生错误码。`File`、`Directory` 和 `Process` 移动其句柄并在析构时回收。写入方可用 `File.close()` 取得关闭错误，标准流包装借用宿主的流。
