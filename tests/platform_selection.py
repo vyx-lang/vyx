@@ -13,12 +13,25 @@ def main(compiler):
         model = directory / "model.vyx"
         model.write_text('''module model;
 @[platform("linux")] pub struct Entry { pub value: i32 }
-@[platform("windows")] pub struct Entry { pub other: i64 }
-@[platform(linux)] static let offset:i32 = 1;
-@[platform(windows)] static let offset:i32 = 2;
-@[platform(linux, darwin)] pub fn answer()->i32 {return Entry { value: 41 }.value + offset;}
-@[platform("x86_64-pc-windows-msvc")] pub fn answer()->i32 {return (Entry { other: 40i64 }.other as i32) + offset;}
-@[platform("unused")] pub fn broken(x: MissingType)->i32 {return missing(x);}
+@[platform(linux, darwin)] {
+    extern "C" { fn abs(value:i32)->i32; }
+    static let offset:i32 = 1;
+    pub fn answer()->i32 {return abs(Entry { value: 41 }.value) + offset;}
+}
+@[platform(windows)] {
+    pub struct Entry { pub other: i64 }
+    static let offset:i32 = 2;
+    @[platform("x86_64-pc-windows-msvc")] {
+        @[platform(msvc)] pub fn answer()->i32 {return (Entry { other: 40i64 }.other as i32) + offset;}
+    }
+    @[platform(linux)] { use disabled.in.nested.block; }
+}
+@[platform("unused")] {
+    use missing.in.block;
+    pub fn broken(x: MissingType)->i32 {return missing(x);}
+    async fn disabled(x: MissingType)->MissingType {return missing(x);}
+}
+@[platform("unused")] async fn no_async_runtime()->MissingType {return missing();}
 ''', encoding="utf-8")
         client = directory / "client.vyx"
         client.write_text("module client; use model; fn main()->i32{return answer();}", encoding="utf-8")
@@ -84,6 +97,15 @@ sources = ["model.vyx", "disabled.vyx"]
 
         model.write_text('@[platform("")] fn f()->i32{return 0;}', encoding="utf-8")
         assert "empty platform selector" in run("aarch64-apple-darwin23", model, ok=False)
+        model.write_text('''module model;
+@[platform(linux)] {
+    fn invalid() -> i32 { return unknown_name; }
+}
+''', encoding="utf-8")
+        assert ":3:" in run("x86_64-unknown-linux-gnu", model, ok=False)
+        assert 'unknown_name' not in run("x86_64-pc-windows-msvc", model)
+        model.write_text('@[platform(linux)] { fn f()->i32{return 0;}', encoding="utf-8")
+        assert "end" in run("x86_64-pc-windows-msvc", model, ok=False).lower()
 
 
 if __name__ == "__main__":
