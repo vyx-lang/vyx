@@ -17,6 +17,7 @@ default = "vec"
 [dependencies]
 scheduler = "std:tasks"
 collections = "std:collections"
+algorithms = "std:algorithm"
 reflection = { sdk = "std:std", version = "0.1.0" }
 io_sdk = "std:io"
 delegates = "std:delegate"
@@ -37,6 +38,7 @@ serde_sdk = "std:serde"
         return result.stdout
 
     targets = {"tasks": ["scheduler"], "vec": ["collections"], "dict": ["collections"], "reflect": ["reflection"],
+               "containers": ["collections"], "algorithm": ["algorithms", "collections"],
                "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"],
                "delegate": ["delegates"], "jobs": ["parallel"], "sync": ["parallel", "collections"],
                "pointer": ["core"], "regex": ["regex_sdk"], "stb_image": ["image_sdk", "collections"],
@@ -45,8 +47,8 @@ serde_sdk = "std:serde"
         file = f"stdlib_{target}.vyx"
         shutil.copyfile(tests / file, root / file)
         inputs = [file]
-        if target in ("jobs", "pointer"):
-            native = f"stdlib_{target}.c"
+        if target in ("jobs", "pointer", "containers"):
+            native = "stdlib_jobs.c" if target == "jobs" else "stdlib_pointer.c"
             shutil.copyfile(tests / native, root / native)
             inputs.append(native)
         config += f'\n[targets.{target}]\nsources = {json.dumps(inputs)}\ndeps = {json.dumps(deps)}\n'
@@ -57,7 +59,7 @@ serde_sdk = "std:serde"
     manifest.write_text(config, encoding="utf-8")
     graph = json.loads(run("metadata"))
     assert {edge["sdk"] for edge in graph["edges"]} == {
-        "std:collections", "std:core", "std:delegate", "std:io", "std:regex", "std:stb_image",
+        "std:algorithm", "std:collections", "std:core", "std:delegate", "std:io", "std:regex", "std:stb_image",
         "std:serde", "std:std", "std:sync", "std:tasks"}
     lock = (root / "Vyx.lock").read_bytes()
     assert str(tests.parent).encode() not in lock
@@ -195,6 +197,16 @@ fn invalid(v: &mut Vec<{element}>) -> i32 {{
 }}
 """, encoding="utf-8")
         assert "borrow" in run(invalid, *sources, "--emit=mlir", status=1).lower().split(": ", 1)[-1]
+    for body, diagnostic in (
+        ("fn bad(d: &mut Deque<i32>) -> i32 { let element = d.at(0); d.push_front(1); return *element; }",
+         "borrow"),
+        ("fn bad(s: &mut Set<i32>) -> i32 { let key = 1; let item = s.get(&key); s.clear(); "
+         "return match item { case Some(value) => *value, case None => 0, }; }", "borrow"),
+        ("fn bad(q: Queue<i32>) -> usize { for item in q { break; } return q.len(); }", "moved"),
+    ):
+        invalid.write_text("module borrower; use std.collections; " + body, encoding="utf-8")
+        error = run(invalid, *sources, "--emit=mlir", status=1)
+        assert diagnostic in error, error
     task_source = relocated / "tasks" / "tasks.vyx"
     for body, diagnostic in (
         ("async fn f(v: &mut i32)->i32 { yieldNow(); return *v; } "

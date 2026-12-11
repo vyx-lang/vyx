@@ -560,17 +560,26 @@ sysroot = "sdk/android/sysroot"
 ```toml
 [dependencies]
 collections = "std:collections"
+algorithm = "std:algorithm"
 reflect = { sdk = "std:std", version = "0.1.0" }
 
 [targets.app]
 kind = "exe"
 sources = ["main.vyx"]
-deps = ["collections", "reflect"]
+deps = ["collections", "algorithm", "reflect"]
 ```
 
-Vyx 源文件用 `use std.collections;` 和 `use std.reflect;` 导入模块。SDK 包随编译器分发；`VYX_STDLIB` 可指定包含两个包目录的安装位置。锁文件记录 SDK 身份、目标和版本，移动 SDK 后仍可用 `--locked` 构建。
+Vyx 源文件用 `use std.collections;`、`use std.algorithm;` 和 `use std.reflect;` 导入模块。SDK 包随编译器分发。`VYX_STDLIB` 可指定标准库包目录所在的位置。锁文件记录 SDK 身份、目标和版本，移动 SDK 后仍可用 `--locked` 构建。
 
 `Vec<T>` 使用连续存储。普通空向量在首次写入时分配，扩容时优先使用同一分配器的 `realloc`，并保持高对齐元素的对齐。通过 `push`、`pop`、`remove` 转移元素，`try_reserve` 报告扩容失败，原内容和容量仍可用。`truncate` 与 `clear` 释放移出的元素并保留容量，`reset` 归还普通元素的存储。`at` 和 `at_mut` 返回受容器生命周期约束的引用，越界终止。`as_ptr` 和 `as_mut_ptr` 供原生接口使用，调用者负责遵守指针有效期及读写权限。对 `Copy` 元素，`get` 返回 `Option<T>`，`resize`、`extend_from`、`extend_range` 和 `extend_from_within` 支持批量更新。`Dict<K,V>` 要求 `K: Eq + Hashable`，相等键必须产生相同的哈希。插入等价键保留原键并返回旧值，`get`、`get_mut` 返回可选借用，`remove` 移出值。两种容器均支持消费式 `for in`，提前退出会析构剩余元素。
+
+`Stack<T>` 的 `push` 和 `pop` 按后进先出转移元素，`peek` 和 `peek_mut` 借用栈顶。`Queue<T>` 的同名操作按先进先出执行。`Deque<T>` 用环形缓冲区提供 `push_front`、`push_back`、`pop_front` 和 `pop_back`。队列两端的 `front`、`back` 及其可变版本在空时返回 `None`。`Deque` 支持下标读写及带边界检查的 `at`、`at_mut`。首尾插入的均摊复杂度为常数，移除为常数。三种容器的消费迭代分别按栈顶到栈底或队首到队尾进行。
+
+`Set<T>` 要求 `T: Eq + Hashable`。插入等价键时保留原元素并返回 `false`。`get` 借用实际存储的元素，`take` 移出该元素，`remove` 交付是否移除成功。查重和移除复用哈希表。`is_subset` 与 `is_disjoint` 直接检查集合关系，产生新集合的并集、交集、差集和对称差集还要求 `Clone`。消费迭代按哈希表的遍历顺序交付元素。
+
+`std.algorithm` 的随机访问算法适用于 `Vec`、`Deque`、定长数组及实现 `RandomAccess` 的自定义类型。`sort` 原地执行堆排序，最坏时间复杂度为 O(n log n)，等价元素的相对次序可变。`sort_by` 等自定义比较版本接收返回负数、零或正数的比较函数。`lower_bound` 和 `upper_bound` 返回有序序列中等价区间的起止位置。`binary_search` 返回第一个匹配的索引，找不到时返回 `None`。`partition_point` 返回单调谓词首次为假的索引。默认比较要求元素实现 `Ord`。
+
+迭代算法接收 `Iterator`，例如 `fold(queue.iter(), 0, add)`。`fold` 使用显式初值，`reduce` 用首元素并在输入为空时返回 `None`。`find`、`position`、`all` 和 `any` 可提前结束。消费式 `map`、`filter` 和 `collect` 交付新的 `Vec`。用 `build.stdlib` 验收包解析、算法和容器的分离编译、回绕扩容、借用检查及析构。
 
 `fields::<T>()` 和 `methods::<T>()` 枚举已登记且对世界可见的成员；可用运行时字符串调用 `find`，用 `borrowField::<T,V>(&object, name)` 按类型取得字段共享引用，或用方法 ID 和 `getType(object).bind(id, &object)` 创建具有明确签名的函数值。元数据由编译器在编译期生成，名称查询和遍历位于 Vyx 标准库。反射 ID 用于当前构建与具体类型。用 `build.stdlib` 验收 SDK 重定位、锁文件、分离编译和容器与反射的联合使用。
 
