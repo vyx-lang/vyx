@@ -562,6 +562,14 @@ Vyx 源文件用 `use std.collections;` 和 `use std.reflect;` 导入模块。SD
 
 用 `build.stdlib` 验收 SDK 重定位、PCRE2 和 STB 的目标编译、模块接口与原生链接。
 
+## SDK 序列化
+
+项目依赖 `std:serde` 后用 `use std.serde;`。`json_decode`、`toml_decode`、`yaml_decode` 和 `ini_decode` 返回拥有型 `Value`。同名的 `*_encode(&value)` 交付 `String`。通过 `get(key)` 查询对象，通过 `at(index)` 查询数组。查询返回与文档寿命关联的借用。用 `as_str()`、`as_i64()`、`as_u64()`、`as_f64()`、`as_bool()` 和 `as_temporal()` 读取标量，用 `Value::array` 和 `Value::object` 从容器构造复合值。错误由 `SerdeError.kind` 分类，可定位的文本语法问题带零基字节位置。
+
+JSON 在 Vyx 里直接绑定 cJSON。整数精确表示到 `i64` 或 `u64` 的范围，浮点使用 `f64`，文本和键保留转义的零字节。TOML 用 tomlc17 解码，数组表可逐项查询，日期时间保留微秒和时区偏移。YAML 用 libyaml 读取采用 1.2 核心标量规则的单文档，映射键为文本，别名展开为拥有型值。循环别名和超出展开上限的文档会返回错误。
+
+CSV 通过 `csv_decode(text, delimiter)` 与 `csv_encode(&table, delimiter)` 读写 `Csv.records`，默认分隔符为逗号，支持双引号字段和字段内换行。INI 的全局键与区段都位于根对象，区段包含文本值。全行注释以 `#` 或 `;` 开头，键和值可用 `=` 或 `:` 分隔。用 `tests/stdlib_serde.vyx` 和 `build.stdlib` 验收解码、往返编码、错误和 SDK 分离编译。
+
 ## SDK 输入输出
 
 项目在 `[dependencies]` 中声明 `io = "std:io"`，把 `"io"` 加入目标的 `deps`，源码用 `use std.io;` 导入。错误以 `Result<T, IoError>` 返回，`kind` 给出分类，`code` 保留原生错误码。`File`、`Directory` 和 `Process` 移动其句柄并在析构时回收。写入方可用 `File.close()` 取得关闭错误，标准流包装借用宿主的流。

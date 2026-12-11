@@ -24,6 +24,7 @@ parallel = "std:sync"
 core = "std:core"
 regex_sdk = "std:regex"
 image_sdk = "std:stb_image"
+serde_sdk = "std:serde"
 """
     env = dict(os.environ)
     env.pop("VYX_STDLIB", None)
@@ -38,7 +39,8 @@ image_sdk = "std:stb_image"
     targets = {"tasks": ["scheduler"], "vec": ["collections"], "dict": ["collections"], "reflect": ["reflection"],
                "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"],
                "delegate": ["delegates"], "jobs": ["parallel"], "sync": ["parallel", "collections"],
-               "pointer": ["core"], "regex": ["regex_sdk"], "stb_image": ["image_sdk", "collections"]}
+               "pointer": ["core"], "regex": ["regex_sdk"], "stb_image": ["image_sdk", "collections"],
+               "serde": ["serde_sdk"]}
     for target, deps in targets.items():
         file = f"stdlib_{target}.vyx"
         shutil.copyfile(tests / file, root / file)
@@ -54,7 +56,7 @@ image_sdk = "std:stb_image"
     graph = json.loads(run("metadata"))
     assert {edge["sdk"] for edge in graph["edges"]} == {
         "std:collections", "std:core", "std:delegate", "std:io", "std:regex", "std:stb_image",
-        "std:std", "std:sync", "std:tasks"}
+        "std:serde", "std:std", "std:sync", "std:tasks"}
     lock = (root / "Vyx.lock").read_bytes()
     assert str(tests.parent).encode() not in lock
     # A moved SDK can consume the same lockfile.

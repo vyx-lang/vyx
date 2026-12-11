@@ -1,0 +1,211 @@
+module std.serde;
+use std.collections;
+
+// tomlc17 stores each variant in a union aligned for both a double and a
+// pointer. The table variant occupies four pointer-sized words.
+@[repr(C)]
+struct NativeTomlValue {
+    kind: i32, flags: u32, line: i32, column: i32, source: *u8,
+    data: [u64; sizeof::<usize>() / 2],
+}
+
+@[repr(C)]
+struct NativeTomlResult { ok: bool, root: NativeTomlValue, error: [u8; 200], internal: rawptr }
+
+@[repr(C)]
+struct NativeTomlText { bytes: *u8, length: i32 }
+
+@[repr(C)]
+struct NativeTomlArray { len: i32, items: *NativeTomlValue }
+
+@[repr(C)]
+struct NativeTomlTable { len: i32, keys: **u8, lengths: *i32, values: *NativeTomlValue }
+
+@[repr(C)]
+struct NativeTomlTime {
+    year: i16, month: i16, day: i16,
+    hour: i16, minute: i16, second: i16,
+    microsecond: i32, offset_minutes: i16,
+}
+
+extern "C" {
+    fn vyx_sdk_toml_parse(text: *u8, length: i32) -> NativeTomlResult;
+    fn vyx_sdk_toml_free(document: NativeTomlResult) -> void;
+}
+
+pub fn toml_decode(text: &str) -> Result<Value, SerdeError> {
+    let input = TextInput::new(text);
+    let document = vyx_sdk_toml_parse(input.bytes, input.len as i32);
+    let result = if (document.ok) { toml_read(&document.root, 0) } else { Err(SerdeError::new(SerdeErrorKind::Syntax)) };
+    vyx_sdk_toml_free(document);
+    return result;
+}
+
+fn toml_read(node: &NativeTomlValue, depth: i32) -> Result<Value, SerdeError> {
+    if (depth > SERDE_MAX_DEPTH) { return Err(SerdeError::new(SerdeErrorKind::Limit)); }
+    let data = ptr_from_ref(&node.data) as rawptr;
+    if (node.kind == 1) {
+        let text = ptr_read(data as *NativeTomlText);
+        return Ok(Value::Text(decode_text(text.bytes, text.length as usize)?));
+    }
+    if (node.kind == 2) { return Ok(Value::Integer(ptr_read(data as *i64))); }
+    if (node.kind == 3) { return Ok(Value::Float(ptr_read(data as *f64))); }
+    if (node.kind == 4) { return Ok(Value::Boolean(ptr_read(data as *u8) != 0u8)); }
+    if (node.kind >= 5 && node.kind <= 8) { return Ok(Value::Temporal(toml_time(node.kind, data))); }
+    if (node.kind == 9) { return toml_array(ptr_read(data as *NativeTomlArray), depth); }
+    if (node.kind == 10) { return toml_table(ptr_read(data as *NativeTomlTable), depth); }
+    return Err(SerdeError::new(SerdeErrorKind::Syntax));
+}
+
+fn toml_time(tag: i32, data: rawptr) -> TemporalValue {
+    let value = ptr_read(data as *NativeTomlTime);
+    let kind = if (tag == 5) { TemporalKind::Date } elif (tag == 6) { TemporalKind::Time }
+        elif (tag == 7) { TemporalKind::DateTime } else { TemporalKind::OffsetDateTime };
+    return TemporalValue { kind: kind, year: value.year as i32, month: value.month as i32, day: value.day as i32,
+        hour: value.hour as i32, minute: value.minute as i32, second: value.second as i32,
+        microsecond: value.microsecond, offset_minutes: value.offset_minutes as i32 };
+}
+
+fn toml_array(source: NativeTomlArray, depth: i32) -> Result<Value, SerdeError> {
+    var items = Vec<Value>::new();
+    if (!items.try_reserve(source.len as usize)) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+    var i: usize = 0;
+    while (i < source.len as usize) {
+        let node = ptr_read(ptr_offset(source.items, i));
+        items.push(toml_read(&node, depth + 1)?);
+        i += 1;
+    }
+    return Ok(Value::array(items));
+}
+
+fn toml_table(source: NativeTomlTable, depth: i32) -> Result<Value, SerdeError> {
+    var fields = Vec<Field>::new();
+    if (!fields.try_reserve(source.len as usize)) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+    var i: usize = 0;
+    while (i < source.len as usize) {
+        let key = ptr_read(ptr_offset(source.keys, i));
+        let length = ptr_read(ptr_offset(source.lengths, i));
+        let name = decode_text(key, length as usize)?;
+        let node = ptr_read(ptr_offset(source.values, i));
+        fields.push(Field { name: name, value: toml_read(&node, depth + 1)? });
+        i += 1;
+    }
+    return Ok(Value::object(fields));
+}
+
+pub fn toml_encode(value: &Value) -> Result<String, SerdeError> {
+    return match value {
+        case Value::Object(object) => toml_document(object.fields()),
+        default => Err(SerdeError::new(SerdeErrorKind::UnsupportedValue)),
+    };
+}
+
+fn toml_document(fields: &Vec<Field>) -> Result<String, SerdeError> {
+    var text = String::new();
+    toml_fields(&mut text, fields, 0, false)?;
+    return Ok(text);
+}
+
+fn toml_fields(out: &mut String, fields: &Vec<Field>, depth: i32, inline: bool) -> Result<(), SerdeError> {
+    if (inline) { out.push('{'); }
+    var i: usize = 0;
+    while (i < fields.len()) {
+        if (inline && i != 0) { out.push_str(", "); }
+        check_field_name(fields, i)?;
+        let field = fields.at(i);
+        write_quoted(out, field.name.as_str())?;
+        out.push_str(" = ");
+        toml_write(out, &field.value, depth + 1)?;
+        if (!inline) { out.push('\n'); }
+        i += 1;
+    }
+    if (inline) { out.push('}'); }
+    return Ok(());
+}
+
+fn toml_write(out: &mut String, value: &Value, depth: i32) -> Result<(), SerdeError> {
+    if (depth > SERDE_MAX_DEPTH) { return Err(SerdeError::new(SerdeErrorKind::Limit)); }
+    return match value {
+        case Value::Integer(n) => write_integer(out, *n),
+        case Value::Unsigned(n) => toml_unsigned(out, *n),
+        case Value::Float(n) => toml_float(out, *n),
+        case Value::Boolean(flag) => write_literal(out, if (*flag) { "true" } else { "false" }),
+        case Value::Text(text) => write_quoted(out, text.as_str()),
+        case Value::Array(array) => toml_write_array(out, array.items(), depth),
+        case Value::Object(object) => toml_fields(out, object.fields(), depth, true),
+        case Value::Temporal(time) => toml_write_time(out, time),
+        case Value::Null => Err(SerdeError::new(SerdeErrorKind::UnsupportedValue)),
+    };
+}
+
+fn toml_unsigned(out: &mut String, value: u64) -> Result<(), SerdeError> {
+    if (value > 9223372036854775807u64) { return Err(SerdeError::new(SerdeErrorKind::NumberOutOfRange)); }
+    return write_unsigned(out, value);
+}
+
+fn toml_float(out: &mut String, value: f64) -> Result<(), SerdeError> {
+    let kind = float_class(value);
+    if (kind == 0) { write_finite_float(out, value); return Ok(()); }
+    return write_literal(out, if (kind == 1) { "nan" } elif (kind < 0) { "-inf" } else { "inf" });
+}
+
+fn toml_write_array(out: &mut String, items: &Vec<Value>, depth: i32) -> Result<(), SerdeError> {
+    out.push('[');
+    var i: usize = 0;
+    while (i < items.len()) {
+        if (i != 0) { out.push_str(", "); }
+        toml_write(out, items.at(i), depth + 1)?;
+        i += 1;
+    }
+    out.push(']');
+    return Ok(());
+}
+
+fn write_padded(out: &mut String, value: i32, first_place: i32) -> void {
+    var place = first_place;
+    while (place != 0) {
+        out.push((48 + value / place % 10) as u8 as char);
+        place = place / 10;
+    }
+}
+
+fn toml_valid_date(year: i32, month: i32, day: i32) -> bool {
+    if (year < 0 || year > 9999 || month <= 0 || month > 12 || day <= 0) { return false; }
+    if (month == 2) {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        return day <= (if (leap) { 29 } else { 28 });
+    }
+    if (month == 4 || month == 6 || month == 9 || month == 11) { return day <= 30; }
+    return day <= 31;
+}
+
+fn toml_write_time(out: &mut String, time: &TemporalValue) -> Result<(), SerdeError> {
+    if (time.kind != TemporalKind::Time) {
+        if (!toml_valid_date(time.year, time.month, time.day)) { return Err(SerdeError::new(SerdeErrorKind::UnsupportedValue)); }
+        write_padded(out, time.year, 1000); out.push('-');
+        write_padded(out, time.month, 10); out.push('-');
+        write_padded(out, time.day, 10);
+        if (time.kind == TemporalKind::Date) { return Ok(()); }
+        out.push('T');
+    }
+    if (time.hour < 0 || time.hour >= 24 || time.minute < 0 || time.minute >= 60 ||
+        time.second < 0 || time.second > 60 || time.microsecond < 0 || time.microsecond > 999999) {
+        return Err(SerdeError::new(SerdeErrorKind::UnsupportedValue));
+    }
+    write_padded(out, time.hour, 10); out.push(':');
+    write_padded(out, time.minute, 10); out.push(':');
+    write_padded(out, time.second, 10);
+    if (time.microsecond != 0) { out.push('.'); write_padded(out, time.microsecond, 100000); }
+    if (time.kind == TemporalKind::OffsetDateTime) {
+        let offset = time.offset_minutes;
+        if (offset <= -1440 || offset >= 1440) { return Err(SerdeError::new(SerdeErrorKind::UnsupportedValue)); }
+        if (offset == 0) { out.push('Z'); }
+        else {
+            out.push(if (offset < 0) { '-' } else { '+' });
+            let minutes = if (offset < 0) { -offset } else { offset };
+            write_padded(out, minutes / 60, 10); out.push(':');
+            write_padded(out, minutes % 60, 10);
+        }
+    }
+    return Ok(());
+}

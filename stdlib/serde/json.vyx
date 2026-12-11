@@ -1,0 +1,282 @@
+module std.serde;
+use std.collections;
+
+// This storage is read directly from cJSON. The Vyx value owns its decoded data.
+@[repr(C)]
+struct CJson {
+    next: rawptr, previous: rawptr, child: rawptr,
+    kind: i32, text: *u8, integer: i32, number: f64, name: *u8,
+}
+
+extern "system" {
+    fn cJSON_ParseWithLengthOpts(text: *u8, length: usize, end: **u8, terminated: i32) -> rawptr;
+    fn cJSON_Delete(root: rawptr) -> void;
+}
+
+const JSON_FALSE: i32 = 1;
+const JSON_TRUE: i32 = 2;
+const JSON_NULL: i32 = 4;
+const JSON_NUMBER: i32 = 8;
+const JSON_TEXT: i32 = 16;
+const JSON_ARRAY: i32 = 32;
+const JSON_OBJECT: i32 = 64;
+
+pub fn json_decode(text: &str) -> Result<Value, SerdeError> {
+    let input = TextInput::new(text);
+    var start: usize = 0;
+    if (input.len >= 3 && input.byte(0) == 239u8 && input.byte(1) == 187u8 && input.byte(2) == 191u8) { start = 3; }
+    let source = ptr_offset(input.bytes, start);
+    var end = source;
+    let root = cJSON_ParseWithLengthOpts(source, input.len - start, ptr_from_ref(&mut end), 0);
+    if (ptr_is_null(root)) {
+        let from = ptr_read((ptr_from_ref(&source) as rawptr) as *usize);
+        let to = ptr_read((ptr_from_ref(&end) as rawptr) as *usize);
+        return Err(SerdeError::at(SerdeErrorKind::Syntax, start + to - from));
+    }
+    defer [root]() -> void { cJSON_Delete(root); };
+    var reader = JsonReader { input: input, pos: start };
+    let result = reader.value(root, 0)?;
+    reader.space();
+    if (reader.pos != input.len) { return Err(reader.syntax()); }
+    return Ok(result);
+}
+
+struct JsonReader { input: TextInput, pos: usize }
+
+impl JsonReader {
+    fn syntax(&self) -> SerdeError { return SerdeError::at(SerdeErrorKind::Syntax, self.pos); }
+
+    fn peek(&self) -> u8 {
+        if (self.pos == self.input.len) { return 0u8; }
+        return self.input.byte(self.pos);
+    }
+
+    fn space(&mut self) -> void {
+        var c = self.peek();
+        while (c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8) {
+            self.pos += 1;
+            c = self.peek();
+        }
+    }
+
+    fn take(&mut self, byte: u8) -> bool {
+        if (self.pos >= self.input.len || self.peek() != byte) { return false; }
+        self.pos += 1;
+        return true;
+    }
+
+    fn expect(&mut self, byte: u8) -> Result<(), SerdeError> {
+        self.space();
+        if (!self.take(byte)) { return Err(self.syntax()); }
+        return Ok(());
+    }
+
+    fn literal(&mut self, text: &str) -> Result<(), SerdeError> {
+        var i = 0;
+        while (i < str_len(text)) {
+            if (!self.take(str_byte(text, i) as u8)) { return Err(self.syntax()); }
+            i += 1;
+        }
+        return Ok(());
+    }
+
+    fn hex4(&mut self) -> Result<u32, SerdeError> {
+        var code: u32 = 0;
+        var digits = 0;
+        while (digits < 4) {
+            let c = self.peek() as u32;
+            let digit = if (c >= 48 && c <= 57) { c - 48 }
+                elif (c >= 65 && c <= 70) { c - 55 }
+                elif (c >= 97 && c <= 102) { c - 87 }
+                else { 16u32 };
+            if (digit == 16) { return Err(self.syntax()); }
+            code = code * 16 + digit;
+            self.pos += 1;
+            digits += 1;
+        }
+        return Ok(code);
+    }
+
+    fn escaped_width(&mut self) -> Result<usize, SerdeError> {
+        let c = self.peek();
+        if (self.pos >= self.input.len) { return Err(self.syntax()); }
+        self.pos += 1;
+        if (c == 117u8) {
+            let high = self.hex4()?;
+            if (high >= 55296u32 && high <= 56319u32) {
+                if (!self.take(92u8) || !self.take(117u8)) { return Err(self.syntax()); }
+                let low = self.hex4()?;
+                if (low < 56320u32 || low > 57343u32) { return Err(self.syntax()); }
+                return Ok(4);
+            }
+            if (high >= 56320u32 && high <= 57343u32) { return Err(self.syntax()); }
+            return Ok(if (high < 128u32) { 1usize } elif (high < 2048u32) { 2usize } else { 3usize });
+        }
+        if (c == 34u8 || c == 47u8 || c == 92u8 || c == 98u8 || c == 102u8 || c == 110u8 || c == 114u8 || c == 116u8) {
+            return Ok(1);
+        }
+        return Err(self.syntax());
+    }
+
+    // The native buffer includes decoded zero bytes. Its source token gives the
+    // exact byte count even when a C string length would stop part-way through.
+    fn string_length(&mut self) -> Result<usize, SerdeError> {
+        self.expect(34u8)?;
+        var count: usize = 0;
+        while (self.pos < self.input.len) {
+            let c = self.peek();
+            self.pos += 1;
+            if (c == 34u8) { return Ok(count); }
+            if (c < 32u8) { return Err(SerdeError::at(SerdeErrorKind::Syntax, self.pos - 1)); }
+            count += if (c == 92u8) { self.escaped_width()? } else { 1usize };
+        }
+        return Err(self.syntax());
+    }
+
+    fn digits(&mut self) -> bool {
+        let start = self.pos;
+        var c = self.peek();
+        while (c >= 48u8 && c <= 57u8) {
+            self.pos += 1;
+            c = self.peek();
+        }
+        return self.pos != start;
+    }
+
+    fn number(&mut self, rounded: f64) -> Result<Value, SerdeError> {
+        let negative = self.take(45u8);
+        let start = self.pos;
+        if (!self.take(48u8) && !self.digits()) { return Err(self.syntax()); }
+        let integer_end = self.pos;
+        if (self.take(46u8) && !self.digits()) { return Err(self.syntax()); }
+        if (self.take(69u8) || self.take(101u8)) {
+            if (!self.take(43u8)) { self.take(45u8); }
+            if (!self.digits()) { return Err(self.syntax()); }
+        }
+        if (self.pos != integer_end) {
+            if (float_class(rounded) != 0) { return Err(SerdeError::at(SerdeErrorKind::NumberOutOfRange, start)); }
+            return Ok(Value::Float(rounded));
+        }
+        let token = TextInput { bytes: ptr_offset(self.input.bytes, start), len: integer_end - start };
+        return read_integer(token, 0, 10, negative);
+    }
+
+    fn value(&mut self, item: rawptr, depth: i32) -> Result<Value, SerdeError> {
+        if (depth > SERDE_MAX_DEPTH) { return Err(SerdeError::new(SerdeErrorKind::Limit)); }
+        self.space();
+        let node = ptr_read(item as *CJson);
+        if (node.kind == JSON_NULL) { self.literal("null")?; return Ok(Value::Null); }
+        if (node.kind == JSON_TRUE) { self.literal("true")?; return Ok(Value::Boolean(true)); }
+        if (node.kind == JSON_FALSE) { self.literal("false")?; return Ok(Value::Boolean(false)); }
+        if (node.kind == JSON_NUMBER) { return self.number(node.number); }
+        if (node.kind == JSON_TEXT) { return Ok(Value::Text(decode_text(node.text, self.string_length()?)?)); }
+        if (node.kind == JSON_ARRAY) { return self.array(node.child, depth); }
+        if (node.kind == JSON_OBJECT) { return self.object(node.child, depth); }
+        return Err(self.syntax());
+    }
+
+    fn array(&mut self, first: rawptr, depth: i32) -> Result<Value, SerdeError> {
+        self.expect(91u8)?;
+        var items = Vec<Value>::new();
+        var child = first;
+        while (!ptr_is_null(child)) {
+            if (!items.is_empty()) { self.expect(44u8)?; }
+            if (!items.try_reserve(1)) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+            items.push(self.value(child, depth + 1)?);
+            child = ptr_read(child as *CJson).next;
+        }
+        self.expect(93u8)?;
+        return Ok(Value::array(items));
+    }
+
+    fn object(&mut self, first: rawptr, depth: i32) -> Result<Value, SerdeError> {
+        self.expect(123u8)?;
+        var fields = Vec<Field>::new();
+        var child = first;
+        while (!ptr_is_null(child)) {
+            if (!fields.is_empty()) { self.expect(44u8)?; }
+            let node = ptr_read(child as *CJson);
+            let name = decode_text(node.name, self.string_length()?)?;
+            self.expect(58u8)?;
+            let value = self.value(child, depth + 1)?;
+            add_field(&mut fields, name, value)?;
+            child = node.next;
+        }
+        self.expect(125u8)?;
+        return Ok(Value::object(fields));
+    }
+}
+
+pub fn json_encode(value: &Value) -> Result<String, SerdeError> {
+    var text = String::new();
+    let encoder = FlowEncoder { yaml: false };
+    encoder.value(&mut text, value, 0)?;
+    return Ok(text);
+}
+
+struct FlowEncoder { yaml: bool }
+
+impl FlowEncoder {
+    fn value(&self, out: &mut String, value: &Value, depth: i32) -> Result<(), SerdeError> {
+        if (depth > SERDE_MAX_DEPTH) { return Err(SerdeError::new(SerdeErrorKind::Limit)); }
+        return match value {
+            case Value::Null => write_literal(out, "null"),
+            case Value::Boolean(flag) => write_literal(out, if (*flag) { "true" } else { "false" }),
+            case Value::Integer(number) => write_integer(out, *number),
+            case Value::Unsigned(number) => write_unsigned(out, *number),
+            case Value::Float(number) => self.float(out, *number),
+            case Value::Text(text) => write_quoted(out, text.as_str()),
+            case Value::Array(array) => self.array(out, array.items(), depth),
+            case Value::Object(object) => self.object(out, object.fields(), depth),
+            case Value::Temporal(_) => Err(SerdeError::new(SerdeErrorKind::UnsupportedValue)),
+        };
+    }
+
+    fn float(&self, out: &mut String, number: f64) -> Result<(), SerdeError> {
+        let kind = float_class(number);
+        if (kind == 0) { write_finite_float(out, number); return Ok(()); }
+        if (!self.yaml) { return Err(SerdeError::new(SerdeErrorKind::NumberOutOfRange)); }
+        return write_literal(out, if (kind == 1) { ".nan" } elif (kind < 0) { "-.inf" } else { ".inf" });
+    }
+
+    fn array(&self, out: &mut String, items: &Vec<Value>, depth: i32) -> Result<(), SerdeError> {
+        out.push('[');
+        var i: usize = 0;
+        while (i < items.len()) {
+            if (i != 0) { out.push(','); }
+            self.value(out, items.at(i), depth + 1)?;
+            i += 1;
+        }
+        out.push(']');
+        return Ok(());
+    }
+
+    fn object(&self, out: &mut String, fields: &Vec<Field>, depth: i32) -> Result<(), SerdeError> {
+        out.push('{');
+        var i: usize = 0;
+        while (i < fields.len()) {
+            if (i != 0) { out.push(','); }
+            let field = fields.at(i);
+            check_field_name(fields, i)?;
+            write_quoted(out, field.name.as_str())?;
+            out.push(':');
+            if (self.yaml) { out.push(' '); }
+            self.value(out, &field.value, depth + 1)?;
+            i += 1;
+        }
+        out.push('}');
+        return Ok(());
+    }
+}
+
+fn write_literal(out: &mut String, text: &str) -> Result<(), SerdeError> { out.push_str(text); return Ok(()); }
+
+fn write_integer(out: &mut String, number: i64) -> Result<(), SerdeError> {
+    let text = "${number}";
+    return write_literal(out, text.as_str());
+}
+
+fn write_unsigned(out: &mut String, number: u64) -> Result<(), SerdeError> {
+    let text = "${number}";
+    return write_literal(out, text.as_str());
+}

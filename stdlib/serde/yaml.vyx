@@ -1,0 +1,241 @@
+module std.serde;
+use std.collections;
+
+@[repr(C)]
+struct YamlMark { index: usize, line: usize, column: usize }
+
+@[repr(C)]
+struct YamlNode { kind: i32, tag: *u8, data: [usize; 4], start: YamlMark, end: YamlMark }
+
+@[repr(C)]
+struct YamlPair { key: i32, value: i32 }
+
+@[repr(C)]
+struct YamlScalar { bytes: *u8, length: usize, style: i32 }
+
+@[repr(C)]
+struct YamlSequence { begin: *i32, capacity: *i32, end: *i32, style: i32 }
+
+@[repr(C)]
+struct YamlMapping { begin: *YamlPair, capacity: *YamlPair, end: *YamlPair, style: i32 }
+
+extern "C" {
+    fn malloc(size: usize) -> rawptr;
+    fn free(data: rawptr) -> void;
+    fn yaml_parser_initialize(parser: rawptr) -> i32;
+    fn yaml_parser_delete(parser: rawptr) -> void;
+    fn yaml_parser_set_encoding(parser: rawptr, encoding: i32) -> void;
+    fn yaml_parser_set_input_string(parser: rawptr, input: *u8, length: usize) -> void;
+    fn yaml_parser_load(parser: rawptr, document: rawptr) -> i32;
+    fn yaml_document_delete(document: rawptr) -> void;
+    fn yaml_document_get_root_node(document: rawptr) -> *YamlNode;
+    fn yaml_document_get_node(document: rawptr, node: i32) -> *YamlNode;
+}
+
+pub fn yaml_decode(text: &str) -> Result<Value, SerdeError> {
+    let parser = malloc(*extern_data::<usize>("vyx_yaml_parser_size"));
+    if (ptr_is_null(parser)) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+    defer [parser]() -> void { free(parser); };
+    if (yaml_parser_initialize(parser) == 0) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+    defer [parser]() -> void { yaml_parser_delete(parser); };
+    let input = TextInput::new(text);
+    yaml_parser_set_encoding(parser, 1);
+    yaml_parser_set_input_string(parser, input.bytes, input.len);
+    let document = malloc(*extern_data::<usize>("vyx_yaml_document_size"));
+    if (ptr_is_null(document)) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+    defer [document]() -> void { free(document); };
+    if (yaml_parser_load(parser, document) == 0) { return Err(yaml_error(parser)); }
+    let value = yaml_root(document);
+    yaml_document_delete(document);
+    let decoded = value?;
+    if (yaml_parser_load(parser, document) == 0) { return Err(yaml_error(parser)); }
+    let more = !ptr_is_null(yaml_document_get_root_node(document));
+    yaml_document_delete(document);
+    if (more) { return Err(SerdeError::new(SerdeErrorKind::UnsupportedValue)); }
+    return Ok(decoded);
+}
+
+fn yaml_error(parser: rawptr) -> SerdeError {
+    let kind = if (ptr_read(parser as *i32) == 1) { SerdeErrorKind::OutOfMemory } else { SerdeErrorKind::Syntax };
+    return SerdeError::new(kind);
+}
+
+struct YamlReader { document: rawptr, remaining: usize, text_bytes: usize }
+
+fn yaml_root(document: rawptr) -> Result<Value, SerdeError> {
+    let node = yaml_document_get_root_node(document);
+    if (ptr_is_null(node)) { return Ok(Value::Null); }
+    var reader = YamlReader { document: document, remaining: 262144, text_bytes: 67108864 };
+    return reader.value(node, 0);
+}
+
+fn yaml_tag(tag: *u8, name: &str) -> bool {
+    if (ptr_is_null(tag)) { return false; }
+    var i = 0;
+    while (i < str_len(name)) {
+        if (ptr_read(ptr_offset(tag, i as usize)) as i32 != str_byte(name, i)) { return false; }
+        i += 1;
+    }
+    return ptr_read(ptr_offset(tag, i as usize)) == 0u8;
+}
+
+impl YamlReader {
+    fn value(&mut self, address: *YamlNode, depth: i32) -> Result<Value, SerdeError> {
+        if (depth > SERDE_MAX_DEPTH || self.remaining == 0) { return Err(SerdeError::new(SerdeErrorKind::Limit)); }
+        self.remaining -= 1;
+        if (ptr_is_null(address)) { return Err(SerdeError::new(SerdeErrorKind::Syntax)); }
+        let node = ptr_read(address);
+        let data = ptr_from_ref(&node.data) as rawptr;
+        if (node.kind == 1) {
+            let scalar = ptr_read(data as *YamlScalar);
+            if (scalar.length > self.text_bytes) { return Err(SerdeError::new(SerdeErrorKind::Limit)); }
+            self.text_bytes -= scalar.length;
+            return yaml_scalar(TextInput { bytes: scalar.bytes, len: scalar.length }, node.tag);
+        }
+        if (node.kind == 2 && yaml_tag(node.tag, "tag:yaml.org,2002:seq")) {
+            let sequence = ptr_read(data as *YamlSequence);
+            return self.array(sequence.begin, sequence.end, depth);
+        }
+        if (node.kind == 3 && yaml_tag(node.tag, "tag:yaml.org,2002:map")) {
+            let map = ptr_read(data as *YamlMapping);
+            return self.object(map.begin, map.end, depth);
+        }
+        return Err(SerdeError::new(SerdeErrorKind::UnsupportedValue));
+    }
+
+    fn child(&mut self, index: i32, depth: i32) -> Result<Value, SerdeError> {
+        let child = yaml_document_get_node(self.document, index);
+        return self.value(child, depth);
+    }
+
+    fn array(&mut self, begin: *i32, end: *i32, depth: i32) -> Result<Value, SerdeError> {
+        var items = Vec<Value>::new();
+        var cursor = begin;
+        while (cursor != end) {
+            if (!items.try_reserve(1)) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+            items.push(self.child(ptr_read(cursor), depth + 1)?);
+            cursor = ptr_offset(cursor, 1);
+        }
+        return Ok(Value::array(items));
+    }
+
+    fn object(&mut self, begin: *YamlPair, end: *YamlPair, depth: i32) -> Result<Value, SerdeError> {
+        var fields = Vec<Field>::new();
+        var cursor = begin;
+        while (cursor != end) {
+            let pair = ptr_read(cursor);
+            let key = self.child(pair.key, depth + 1)?;
+            let name = yaml_key(key)?;
+            let value = self.child(pair.value, depth + 1)?;
+            add_field(&mut fields, name, value)?;
+            cursor = ptr_offset(cursor, 1);
+        }
+        return Ok(Value::object(fields));
+    }
+}
+
+fn yaml_key(value: Value) -> Result<String, SerdeError> {
+    return match value { case Value::Text(name) => Ok(name), default => Err(SerdeError::new(SerdeErrorKind::UnsupportedValue)) };
+}
+
+fn yaml_scalar(input: TextInput, tag: *u8) -> Result<Value, SerdeError> {
+    if (yaml_tag(tag, "tag:yaml.org,2002:str")) { return Ok(Value::Text(decode_text(input.bytes, input.len)?)); }
+    let implicit = yaml_tag(tag, "tag:vyx:implicit-scalar");
+    let null_tag = yaml_tag(tag, "tag:yaml.org,2002:null");
+    let bool_tag = yaml_tag(tag, "tag:yaml.org,2002:bool");
+    let int_tag = yaml_tag(tag, "tag:yaml.org,2002:int");
+    let float_tag = yaml_tag(tag, "tag:yaml.org,2002:float");
+    if (!(implicit || null_tag || bool_tag || int_tag || float_tag)) {
+        return Err(SerdeError::new(SerdeErrorKind::UnsupportedValue));
+    }
+    let text = decode_text(input.bytes, input.len)?;
+    let spelling = text.as_str();
+    if ((implicit || null_tag) && (same_text(spelling, "") || same_text(spelling, "~") || same_text(spelling, "null") ||
+        same_text(spelling, "Null") || same_text(spelling, "NULL"))) { return Ok(Value::Null); }
+    if (implicit || bool_tag) {
+        if (same_text(spelling, "true") || same_text(spelling, "True") || same_text(spelling, "TRUE")) { return Ok(Value::Boolean(true)); }
+        if (same_text(spelling, "false") || same_text(spelling, "False") || same_text(spelling, "FALSE")) { return Ok(Value::Boolean(false)); }
+    }
+    if (implicit || float_tag) {
+        let special = yaml_nonfinite(spelling);
+        if (special != 0u64) { return Ok(Value::Float(ptr_read((ptr_from_ref(&special) as rawptr) as *f64))); }
+    }
+    if (implicit || int_tag || float_tag) {
+        let value = yaml_number(input, int_tag, float_tag)?;
+        if (match &value { case Some(_) => true, case None => false }) { return yaml_numeric_value(value); }
+    }
+    if (implicit) { return Ok(Value::Text(text)); }
+    return Err(SerdeError::new(SerdeErrorKind::Syntax));
+}
+
+fn yaml_numeric_value(value: Option<Value>) -> Result<Value, SerdeError> {
+    return match value { case Some(number) => Ok(number), case None => Err(SerdeError::new(SerdeErrorKind::Syntax)) };
+}
+
+fn yaml_nonfinite(text: &str) -> u64 {
+    if (same_text(text, ".nan") || same_text(text, ".NaN") || same_text(text, ".NAN")) { return 0x7ff8000000000000u64; }
+    if (same_text(text, ".inf") || same_text(text, ".Inf") || same_text(text, ".INF") || same_text(text, "+.inf") || same_text(text, "+.Inf") || same_text(text, "+.INF")) {
+        return 0x7ff0000000000000u64;
+    }
+    if (same_text(text, "-.inf") || same_text(text, "-.Inf") || same_text(text, "-.INF")) { return 0xfff0000000000000u64; }
+    return 0;
+}
+
+fn decimal_end(input: TextInput, start: usize) -> usize {
+    var i = start;
+    while (i < input.len && input.byte(i) >= 48u8 && input.byte(i) <= 57u8) { i += 1; }
+    return i;
+}
+
+fn yaml_number(input: TextInput, integral: bool, floating: bool) -> Result<Option<Value>, SerdeError> {
+    if (input.len == 0) { return Ok(None); }
+    if (!floating && input.len > 2 && input.byte(0) == 48u8) {
+        let prefix = input.byte(1);
+        if (prefix == 120u8 || prefix == 111u8) {
+            let radix = if (prefix == 120u8) { 16u64 } else { 8u64 };
+            var i: usize = 2;
+            while (i < input.len) {
+                if (integer_digit(input.byte(i), radix) >= radix) { return Ok(None); }
+                i += 1;
+            }
+            return Ok(Some(read_integer(input, 2, radix, false)?));
+        }
+    }
+    let first = input.byte(0);
+    let start = if (first == 43u8 || first == 45u8) { 1usize } else { 0usize };
+    let whole_end = decimal_end(input, start);
+    let dot = whole_end < input.len && input.byte(whole_end) == 46u8;
+    let fraction_end = if (dot) { decimal_end(input, whole_end + 1) } else { whole_end };
+    if (whole_end == start && (!dot || fraction_end == whole_end + 1)) { return Ok(None); }
+    let exponent = fraction_end < input.len && (input.byte(fraction_end) == 69u8 || input.byte(fraction_end) == 101u8);
+    if (exponent) {
+        var digits = fraction_end + 1;
+        if (digits < input.len && (input.byte(digits) == 43u8 || input.byte(digits) == 45u8)) { digits += 1; }
+        if (digits == input.len || decimal_end(input, digits) != input.len) { return Ok(None); }
+    } elif (fraction_end != input.len) { return Ok(None); }
+    if (!dot && !exponent && !floating) { return Ok(Some(read_integer(input, start, 10, first == 45u8)?)); }
+    if (integral) { return Ok(None); }
+    return Ok(Some(yaml_decimal(input, start, whole_end, fraction_end, dot)?));
+}
+
+fn yaml_decimal(input: TextInput, start: usize, whole_end: usize, fraction_end: usize, dot: bool) -> Result<Value, SerdeError> {
+    var normalized = String::new();
+    if (input.byte(0) == 45u8) { normalized.push('-'); }
+    var i = start;
+    while (i + 1 < whole_end && input.byte(i) == 48u8) { i += 1; }
+    if (i == whole_end) { normalized.push('0'); }
+    while (i < whole_end) { normalized.push(input.byte(i) as char); i += 1; }
+    normalized.push('.');
+    if (dot) { i += 1; }
+    if (i == fraction_end) { normalized.push('0'); }
+    while (i < input.len) { normalized.push(input.byte(i) as char); i += 1; }
+    return json_decode(normalized.as_str());
+}
+
+pub fn yaml_encode(value: &Value) -> Result<String, SerdeError> {
+    var text = String::new();
+    let encoder = FlowEncoder { yaml: true };
+    encoder.value(&mut text, value, 0)?;
+    text.push('\n');
+    return Ok(text);
+}
