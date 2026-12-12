@@ -362,6 +362,8 @@ reject("fn f() -> i32 { let n = 1; let g = [n]() -> i32 { return n; }; let h = g
 run_example(layout)
 run_example(pointers)
 run_example(pointers second-slot)
+run_example(pointer_loans)
+run_example(pointer_loans second-slot)
 run_example(heap)
 run_example(heap_owned)
 reject("const A = sizeof::<void>();" "void has no object layout")
@@ -376,8 +378,45 @@ reject("struct R { x: i32 } fn f(p: *R, i: usize) -> void { p[i].x = false; }" "
 reject("struct R { x: String } fn f(p: *R, i: usize) -> String { return p[i].x; }" "cannot move owner out of a borrowed field")
 reject("struct R { x: i32 } fn f(p: *R, i: usize) -> i32 { return p[i].missing; }" "unknown struct field")
 reject("struct R { cb: fn() -> i32 } fn f(p: *R, i: usize, n: i32) -> void { p[i].cb = [&n]() { *n }; }" "raw storage requires static borrows")
-reject("struct R { x: i32 } impl R { fn view(&self) -> &i32 { &self.x } } fn f(p: *R, i: usize) -> i32 { let v = p[i].view(); *v }" "receiver borrow outlives temporary")
-reject("fn f(p: *i32, i: usize) -> i32 { let r = &p[i]; return *r; }" "requires ptr_borrow")
+set(pointer_row [[
+derive(Copy) struct R { x: i32 }
+impl R {
+    fn view(&self) -> &i32 { &self.x }
+    fn view_mut(&mut self) -> &mut i32 { &mut self.x }
+    fn set(&mut self, x: i32) -> void { self.x = x; }
+}
+struct Table { data: *R }
+]])
+reject("${pointer_row} fn f(p: *R, i: usize) -> &i32 { p[i].view() }" "borrow outlives its owner")
+reject("${pointer_row} fn f() -> &i32 { let r=R{x:1}; let p=ptr_from_ref(&r); p[0].view() }" "borrow outlives its owner")
+reject("${pointer_row} fn f(p: *R) -> i32 { let v=p[0].view(); p[0].set(1); *v }" "owner is borrowed")
+reject("${pointer_row} fn f(p: *R, i: usize) -> i32 { let q=p; let v=p[i].view(); q[i].x=1; *v }" "owner is borrowed")
+reject("${pointer_row} fn f(p: *R, i: usize) -> i32 { let v=p[i].view_mut(); let w=p[i].view(); *v+*w }" "exclusively borrowed")
+reject("${pointer_row} fn f(p: *R, i: usize) -> i32 { let v=p[i].view(); p[i]=R{x:1}; *v }" "owner is borrowed")
+reject("${pointer_row} fn f(p: *R, i: usize) -> i32 { let q=ptr_offset(p,i); let v=p[i].view(); q[0].x=1; *v }" "owner is borrowed")
+reject("${pointer_row} fn f(p: *R) -> i32 { let q=p as rawptr as *R; let v=p[0].view(); q[0].x=1; *v }" "owner is borrowed")
+reject("${pointer_row} fn f(i:usize) -> i32 { var a=[R{x:0},R{x:1}]; let p=ptr_from_ref(&mut a[0]); let v=p[i].view(); a[i].x=0; *v }" "owner is borrowed")
+reject("${pointer_row} fn f() -> i32 { let p=new::<R>(R{x:1}); let v=p[0].view(); delete(p); *v }" "owner is borrowed")
+reject("${pointer_row} fn f(r:&R) -> i32 { let p=ptr_from_ref(r); let v=p[0].view_mut(); *v }" "exclusive source borrow")
+reject("${pointer_row} fn f(r:&'static R) -> i32 { let p=ptr_from_ref(r); let v=p[0].view_mut(); *v }" "exclusive source borrow")
+reject("${pointer_row} fn f(r:&R, b:bool) -> &i32 { let p=if (b) {ptr_from_ref(r)} else {new::<R>(R{x:0})}; p[0].view() }" "borrow outlives its owner")
+reject("${pointer_row} fn f(p:*R) -> i32 { let t=Table{data:p}; let q=ptr_from_ref(&t); let v=q[0].data[1].view(); p[1].x=1; *v }" "owner is borrowed")
+reject("${pointer_row} fn f(p:*R, i:usize) -> i32 { let table=[p,p]; let v=table[i][0].view(); p[0].x=1; *v }" "owner is borrowed")
+reject("${pointer_row} fn f(p:*R, b:bool) -> i32 { var t=Table{data:ptr_offset(p,1)}; if (b) {t.data=p;} let v=t.data[0].view(); p[0].x=1; *v }" "owner is borrowed")
+reject("${pointer_row} fn f(p:*R) -> i32 { var t=Table{data:ptr_offset(p,1)}; let r=&mut t; r.data=p; let v=t.data[0].view(); p[0].x=1; *v }" "owner is borrowed")
+reject("${pointer_row} fn f(p:*R) -> i32 { var t=Table{data:ptr_offset(p,1)}; let q=ptr_from_ref(&mut t); q[0].data=p; let v=t.data[0].view(); p[0].x=1; *v }" "owner is borrowed")
+reject("${pointer_row} fn f(p:*R) -> i32 { var q=p; let pp=ptr_from_ref(&mut q); let r=ptr_read(pp); let v=r[1].view(); p[1].x=2; *v }" "owner is borrowed")
+reject("${pointer_row} fn f(r:&mut R) -> i32 { let p=ptr_from_ref(&mut r.x); let v=&mut p[0]; r.x=1; *v }" "field is borrowed")
+reject("${pointer_row} fn f(p:*R, b:bool) -> i32 { var q=p; if (b) { q=ptr_offset(p,1); } let v=q[0].view(); p[1].x=2; *v }" "owner is borrowed")
+reject("${pointer_row} fn f(p:*R, b:bool) -> i32 { let q=if (b) {p} else {ptr_offset(p,1)}; let v=q[0].view(); p[1].x=2; *v }" "owner is borrowed")
+reject("${pointer_row} fn f(p:*R) -> i32 { var q=p; var j=0; while(j<1) { q=ptr_offset(p,1); j+=1; } let v=q[0].view(); p[1].x=2; *v }" "owner is borrowed")
+reject("${pointer_row} fn f(p:*R) -> i32 { var q=p; var j=0; while(j<2) { q=ptr_offset(q,1); j+=1; continue; } let v=q[0].view(); p[2].x=2; *v }" "owner is borrowed")
+reject("${pointer_row} fn f(p:*R) -> i32 { var t=Table{data:p}; var j=0; while(j<2) { t.data=ptr_offset(t.data,1); j+=1; } let v=t.data[0].view(); p[2].x=2; *v }" "owner is borrowed")
+reject("${pointer_row} fn f(p:*R) -> i32 { var q=p; {var item=R{x:1}; q=ptr_from_ref(&mut item);} {let v=q[0].view(); *v} }" "pointer outlives its owner")
+reject("${pointer_row} fn f(p:*R) -> i32 { let v=&mut p[0].x; let w=p[0].view_mut(); *v+*w }" "owner is borrowed")
+reject("fn f(p:*i32) -> &i32 { &p[0] }" "borrow outlives its owner")
+reject("fn f(p:*i32) -> i32 { let r=&p[0]; *p=1; *r }" "owner is borrowed")
+reject("fn f(p:*i32) -> i32 { let r=&p[1]; ptr_write(ptr_offset(p,1),2); *r }" "owner is borrowed")
 reject("fn f(p: rawptr) -> void { delete(p); }" "delete requires a typed pointer")
 reject("fn f(x: i32) -> *&i32 { return new(&x); }" "static borrows")
 

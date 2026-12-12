@@ -66,7 +66,11 @@
 
 `p[i]` 等价于 `*ptr_offset(p, i)`，`p[i] = x` 写入同一个元素。索引为 `usize`，运行时按 `T` 的存储步长寻址。调用方负责边界、对齐和元素的初始化状态。用 `tests/pointers.vyx` 验收运行时读取、写入和覆盖析构。
 
-结构体指针支持 `p[i].field`、`p[i].field = x`、`p[i].method()` 和嵌套字段。下标只求值一次，`&mut self` 直接修改目标元素。可以重复调用元素中的闭包。通过裸指针调用方法时，接收者产生的借用限于当前表达式。需要延长借用时，用 `ptr_borrow` 或 `ptr_borrow_mut` 指明拥有者。
+结构体指针支持 `p[i].field`、`p[i].field = x`、`p[i].method()` 和嵌套字段。下标只求值一次，`&mut self` 直接修改目标元素。可以重复调用元素中的闭包。
+
+`let v = p[i].view()`、`let r = &p[i]` 和 `let x = &mut p[i].field` 得到的借用可以跨语句使用。编译器跟踪指针复制、`ptr_offset`、地址转换和本地聚合字段中的指针来源。借用存续期间禁止对重叠位置的冲突访问，最后一次使用后可以重新写入。可区分的常量下标与不同字段允许独立访问。运行时下标和循环中可能累积的偏移按可能重叠处理。用 `tests/pointer_loans.vyx` 与 `tests/check.cmake` 验收。
+
+`ptr_from_ref` 保留来源的借用权限与寿命信息。从输入引用取得指针后，可以按原引用的寿命契约返回派生借用。单独的裸指针形参没有可供返回的寿命，派生借用只能在函数内使用。需要关联外部拥有者时用 `ptr_borrow` 或 `ptr_borrow_mut`。调用者始终负责裸指针的有效期，包括编译器无法追踪的外部释放和别名。
 
 `sizeof::<T>()` 和 `alignof::<T>()` 以字节为单位，`bitsizeof::<T>()` 以位为单位；三者均返回 `usize`，可用于静态断言。标量 `bool` 的表示为一位，存储占一字节。聚合的存储大小含目标 ABI 所要求的填充。
 
@@ -150,6 +154,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | `compiler/codegen/c_abi_layout.vyx`、`c_values.vyx`、`c_callbacks.vyx`、`runtime/mlir/call_abi.vyx` | C ABI 分类、按值记录降低、回调及调用点属性 |
 | `compiler/types/pointers.vyx`、`compiler/types/layout.vyx`、`compiler/codegen/heap.vyx`、`runtime/heap.vyx` | 类型指针、目标布局查询、堆对象与默认分配器 |
 | `compiler/ownership/lifetimes.vyx` | 函数签名中的生命周期、返回来源集合及调用点替换 |
+| `compiler/ownership/pointer_loans.vyx` | 裸指针来源、元素偏移和派生借用的冲突检查 |
 | `compiler/generics/generics.vyx` | 函数模板、类型推导、单态实例缓存及按需发射 |
 | `compiler/types/scalars.vyx`、`compiler/types/casts.vyx`、`compiler/evaluation/constant_values.vyx` | 标量、显式转换和常量计算 |
 | `compiler/frontend/interpolation.vyx`、`runtime/text.vyx` | 插值词法、格式化、文本拼接与缓冲区增长 |

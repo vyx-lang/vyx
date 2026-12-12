@@ -88,6 +88,7 @@ set(vyx_compiler_sources
     codegen/mlir_sdk.vyx
     ownership/ownership.vyx
     ownership/lifetimes.vyx
+    ownership/pointer_loans.vyx
     ownership/member_lifetimes.vyx
     ownership/writebacks.vyx
     generics/generics.vyx

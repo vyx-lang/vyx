@@ -162,7 +162,9 @@ fn loan_used_again(local_row: i32) -> bool {
     if (blocks < 1) { blocks = 1; }
     while (pos < tokens.end()) {
         let kind: i32 = tokens.at(pos).kind;
-        if (kind == NAME) { if (Buffers::equal(tokens.at(pos).value, name) != 0) { return true; } }
+        if (kind == NAME && (pos < 4 || tokens.at(pos - 4).kind != 46)) {
+            if (Buffers::equal(tokens.at(pos).value, name) != 0) { return true; }
+        }
         if (kind == LBRACE) { blocks = blocks + 1; }
         if (kind == RBRACE) { blocks = blocks - 1; if (blocks == 0) { return false; } }
         pos = pos + 4;
@@ -189,12 +191,15 @@ impl OwnershipScope {
         }
         return 0;
     }
-    fn check_conflict(&self, row: i32, exclusive: i32, path: i32 = 0) -> i32 {
-        static_access(row, exclusive);
+    fn check_conflict(&self, row: i32, exclusive: i32, path: i32 = 0, parents: i32 = 0) -> i32 {
+        if (row > 0) { static_access(row, exclusive); }
         let locals: i32 = self.locals; var i: i32 = 0;
         while (i < Buffers::len(locals)) {
             let r: i32 = Buffers::get(locals, i);
-            if (binding_info(r).initialized != 0) {
+            // A pointer derived by reborrowing an exclusive reference can
+            // use the suspended parent, just like a field projection.
+            let suspended = parents != 0 && has_atom(parents, binding_info(r).slot);
+            if (!suspended && binding_info(r).initialized != 0) {
                 if (loan_overlaps(binding_info(r).origin, row, path)) {
                     if (loan_used_again(r)) {
                         if (exclusive != 0) {
@@ -259,10 +264,11 @@ fn inline_binding(ty: i32) -> bool {
 }
 fn load_local(row: i32) -> i32 {
     let slot: i32 = binding_info(row).slot; let ty: i32 = value_type(slot);
-    if (inline_binding(ty) && (binding_info(row).kind == LET || binding_info(row).kind == TEMPORARY_PROJECTION)) {
+    if (inline_binding(ty) && (binding_info(row).kind == LET || binding_info(row).kind == TEMPORARY_PROJECTION || binding_info(row).kind == RAW_POINTER_PROJECTION)) {
         return set_pattern(slot, local_pattern(row));
     }
     let id = load_place(slot);
+    set_pointer_node(id, pointer_node(slot));
     if (shared_aggregate_ref(ty)) { Buffers::set(ownership_state.member_origins, id, Buffers::get(ownership_state.member_origins, slot)); }
     Buffers::set(ownership_state.trivial_cleanup, id, Buffers::get(ownership_state.trivial_cleanup, slot));
     Buffers::set(ownership_state.capture_writes, id, Buffers::get(ownership_state.capture_writes, slot)); return set_pattern(id, local_pattern(row));
@@ -337,6 +343,7 @@ fn borrow_call_row(row: i32, name: i32, mutable: i32, wanted: i32, param: i32) -
         // Zero-offset GEP gives this borrow an SSA identity distinct from its owner.
         let ref = sdk_gep_at(body(), ty, -8, place, 0);
         ir_borrow(ref, place, name, mutable);
+        if (borrowed_aggregate(ty)) { set_pointer_node(ref, pointer_node(slot)); }
         if (type_id(base).is_callable()) {
             var writes = write_origins(slot, binding_info(row).origin);
             if (mutable != 0) { writes = union_origins(static_loan(row), writes); }
@@ -422,6 +429,7 @@ impl OwnershipScope {
             snap.push(LocalFlow {
                 initialized: binding_info(row).initialized,
                 origin: binding_info(row).origin,
+                pointer_node: pointer_node(binding_info(row).slot),
                 partial_moves: binding_info(row).partial_moves,
                 member_loans: Buffers::get(self.members, binding_info(row).slot),
             });
@@ -437,6 +445,7 @@ impl OwnershipScope {
             let facts = snap.local(i);
             binding_initialized(row, facts.initialized);
             binding_origin(row, facts.origin);
+            set_pointer_node(binding_info(row).slot, facts.pointer_node);
             binding_partial_moves(row, facts.partial_moves);
             Buffers::set(self.members, binding_info(row).slot, facts.member_loans);
             i = i + 1;
@@ -457,6 +466,7 @@ impl OwnershipScope {
                 Buffers::set(self.members, slot, loan_node(merged).children);
             }
             binding_origin(row, union_origins(binding_info(row).origin, facts.origin));
+            if (facts.pointer_node != 0) { set_pointer_node(slot, merge_pointer_nodes(value_type(slot), pointer_node(slot), facts.pointer_node)); }
             binding_partial_moves(row, union_origins(binding_info(row).partial_moves, facts.partial_moves));
             if (binding_info(row).initialized != facts.initialized) { binding_initialized(row, 2); }
             i = i + 1;
@@ -494,6 +504,7 @@ fn ref_place(name: i32, write: i32) -> i32 {
 }
 fn read_referent(ref: i32) -> i32 {
     if (type_id(value_type(ref)).is_dynamic()) { return fail("cannot dereference unsized dynamic trait"); }
+    if (type_id(value_type(ref)).is_pointer()) { check_pointer_access(pointer_origin(ref), 0); }
     let ty = referent_type(value_type(ref));
     if (has_drop(ty)) { return fail("cannot move owner out of a borrowed place"); }
     if (has_exclusive(ty)) { return fail("cannot move exclusive reference out of a borrowed place"); }
@@ -503,10 +514,12 @@ fn read_referent(ref: i32) -> i32 {
         if (shared_aggregate_ref(value_type(ref))) { assign_node(value, shared_target(ref)); }
         else { set_origin(value, origin(ref)); }
     }
-    return value;
+    if (type_id(value_type(ref)).is_pointer()) { return read_pointer_target(value, pointer_origin(ref)); }
+    return read_pointer_target(value, origin(ref));
 }
 fn write_referent(ref: i32, value: i32) -> i32 {
     if (type_id(value_type(ref)).is_dynamic()) { return fail("cannot dereference unsized dynamic trait"); }
+    if (type_id(value_type(ref)).is_pointer()) { check_pointer_access(pointer_origin(ref), 1); }
     let ty = referent_type(value_type(ref));
     check_type(value_type(value), ty);
     return write_referent_path(ref, value, ty, Buffers::create());
@@ -515,6 +528,9 @@ fn write_referent_path(ref: i32, value: i32, base: i32, path: i32) -> i32 {
     let ty = referent_type(value_type(ref)); check_type(value_type(value), ty);
     ir_event("project.deref.write", ref, 0, value, -1);
     if (has_loan(ty)) { writeback_value(origin(ref), base, path, ty, value_node(value)); }
+    var sources = origin(ref);
+    if (type_id(value_type(ref)).is_pointer() && sources == 0) { sources = pointer_origin(ref); }
+    write_pointer_target(sources, base, path, value);
     let b: i32 = body();
     if (has_drop(ty)) {
         let previous = sdk_instruction(b, "llvm.load", ty, sdk_one(ref), c_access_attributes(ref));

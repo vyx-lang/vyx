@@ -64,9 +64,11 @@ fn pointer_offset_index() -> i32 {
     check_type(value_type(index), USIZE, pos);
     return index;
 }
-fn pointer_offset(pointer: i32, index: i32) -> i32 {
+fn pointer_offset(pointer: i32, index: i32, offset: i32) -> i32 {
     let ty = value_type(pointer);
-    return sdk_gep(body(), ty, sdk_type(pointee(ty)), pair(pointer, index), sdk_one(SDK_DYNAMIC_INDEX));
+    let address = sdk_gep(body(), ty, sdk_type(pointee(ty)), pair(pointer, index), sdk_one(SDK_DYNAMIC_INDEX));
+    let sources = ensure_pointer_origin(pointer, Buffers::len(ownership_state.scopes));
+    return set_pointer_origin(address, offset_pointer_origins(sources, offset));
 }
 fn pointer_index_follows(ty: i32) -> bool {
     return vx_peek() == LBRACKET && type_id(ty).is_address();
@@ -76,35 +78,62 @@ fn pointer_index_address(pointer: i32) -> i32 {
     if (!(type_id(ty).is_pointer())) { return fail("pointer indexing requires a typed pointer"); }
     if (pointee(ty) == VOID) { return fail("pointer indexing requires a sized element"); }
     vx_need(LBRACKET);
+    let offset = pointer_literal_offset();
     let index = pointer_offset_index();
     vx_need(RBRACKET);
-    return pointer_offset(pointer, index);
+    return pointer_offset(pointer, index, offset);
 }
-const RAW_POINTER_STORAGE: i32 = 501;
-
-fn pointer_projection(pointer: i32, write: i32, pending: *PendingUnary, wanted: i32) -> i32 {
+fn indexed_pointer(pointer: i32) -> i32 {
     var address = pointer_index_address(pointer);
     while (pointer_index_follows(pointee(value_type(address)))) {
-        address = pointer_index_address(read_referent(address));
+        let inner = indirect_pointer(read_referent(address), pointer_origin(address));
+        address = pointer_index_address(inner);
     }
+    return address;
+}
+fn pointer_projection(pointer: i32, write: i32, pending: *PendingUnary, wanted: i32) -> i32 {
+    let address = indexed_pointer(pointer);
     let element = pointee(value_type(address));
     if (type_id(element).is_aggregate() && (place_projection(element) || method_dot() || operator_follows(element, parser_state.op_minimum))) {
-        // Project from the element itself. The raw address supplies no owner
-        // that could extend the lifetime of a receiver borrow.
         let ref = pointer_cast(address, scalar_ref(element, 1));
-        let storage = new_binding(0, address, RAW_POINTER_STORAGE, 0, TEMPORARY_DEPTH);
-        set_origin(ref, single_origin(storage));
-        return project_reference_value(ref, write, pending, wanted);
+        set_origin(ref, pointer_origin(address));
+        set_pointer_node(ref, pointer_target_node(element, origin(ref)));
+        return project_reference_value(ref, write, pending, wanted, RAW_POINTER_PROJECTION);
     }
     if (write == 0) {
         if (type_id(element).is_callable() && vx_peek() == LPAREN) {
-            return invoke(load_place(environment_slot(address, element)));
+            let source = pointer_origin(address);
+            check_pointer_access(source, 0);
+            let mark = Buffers::len(ownership_state.temp_loans);
+            OwnershipScope::active().track_loan(source, STR);
+            let result = invoke(load_place(environment_slot(address, element)));
+            Buffers::truncate(ownership_state.temp_loans, mark);
+            track_value_loans(result, origin(result)); return result;
         }
         return read_referent(address);
     }
     if (!assignment_token(vx_peek())) { return vx_syntax_error(ASSIGN); }
     assign_referent(address);
     return vx_need(SEMI);
+}
+fn borrow_indexed_pointer(pointer: i32, mutable: i32, wanted: i32) -> i32 {
+    let address = indexed_pointer(pointer);
+    var cell = environment_slot(address, pointee(value_type(address)));
+    let path = Buffers::create(); let base = pointer_origin(address);
+    let mark = Buffers::len(ownership_state.temp_loans);
+    OwnershipScope::active().track_loan(base, STR);
+    while (is_projection() && !pointer_index_follows(value_type(cell))) {
+        cell = index_address(cell, path).address;
+    }
+    Buffers::truncate(ownership_state.temp_loans, mark);
+    let sources = project_loans(base, path);
+    if (pointer_index_follows(value_type(cell))) {
+        check_pointer_access(sources, 0);
+        let inner = indirect_pointer(load_place(cell), sources);
+        return borrow_indexed_pointer(inner, mutable, wanted);
+    }
+    check_pointer_access(sources, mutable);
+    return borrow_projected_cell(0, cell, path, sources, mutable, wanted);
 }
 
 // Raw allocations have no tracked owner. The caller maintains the initialized
@@ -118,6 +147,7 @@ fn raw_storage_builtin(name: i32) -> bool {
 }
 fn raw_storage_call(name: i32, expected: i32) -> i32 {
     vx_need(LPAREN);
+    let mark = Buffers::len(ownership_state.temp_loans);
     let pointer = expression(1); let ty = value_type(pointer);
     if (equals(name, "ptr_is_null")) {
         vx_need(RPAREN); if (!(type_id(ty).is_address())) { return fail("ptr_is_null requires a native pointer"); }
@@ -128,15 +158,20 @@ fn raw_storage_call(name: i32, expected: i32) -> i32 {
         if (ty < REF_BASE || !(type_id(ty).is_view()) || type_id(ty).is_dynamic()) {
             return fail("ptr_from_ref requires a sized object borrow");
         }
-        return pointer_cast(pointer, pointer_type(referent_type(ty)));
+        let result = pointer_cast(pointer, pointer_type(referent_type(ty)));
+        let access = if (type_id(ty).is_exclusive()) { PointerAccess::Mutable } else { PointerAccess::Shared };
+        Buffers::truncate(ownership_state.temp_loans, mark);
+        let sources = origin(pointer);
+        if (sources == 0) { ensure_pointer_origin(result, 1, access); return result; }
+        return set_pointer_origin(result, project_loans(sources, 0, access, pointer_parents(sources)));
     }
     if (!(type_id(ty).is_pointer())) { return fail("raw storage requires a typed pointer"); }
     let element = pointee(ty);
     if (element == VOID) { return fail("raw storage requires a sized element"); }
     if (atomic_storage_builtin(name)) { return atomic_storage_call(name, pointer, element); }
     if (equals(name, "ptr_offset")) {
-        vx_need(COMMA); let index = pointer_offset_index(); vx_need(RPAREN);
-        return pointer_offset(pointer, index);
+        vx_need(COMMA); let offset = pointer_literal_offset(); let index = pointer_offset_index(); vx_need(RPAREN);
+        return pointer_offset(pointer, index, offset);
     }
     if (equals(name, "ptr_borrow") || equals(name, "ptr_borrow_mut")) {
         vx_need(COMMA); let anchor = expression(1); let anchor_type = type_id(value_type(anchor));
@@ -160,10 +195,13 @@ fn raw_storage_call(name: i32, expected: i32) -> i32 {
     }
     let slot = environment_slot(pointer, element);
     if (equals(name, "ptr_read")) {
-        vx_need(RPAREN); return load_place(slot);
+        vx_need(RPAREN); check_pointer_access(pointer_origin(pointer), 0);
+        return read_pointer_target(load_place(slot), pointer_origin(pointer));
     }
     vx_need(COMMA); let value = expression_with_type(1, element); vx_need(RPAREN);
     check_type(value_type(value), element);
     if (origin(value) != 0) { return fail("raw storage requires static borrows"); }
+    check_pointer_access(pointer_origin(pointer), 1);
+    write_pointer_target(pointer_origin(pointer), element, 0, value);
     store_slot(slot, value); return new_value(VOID);
 }
