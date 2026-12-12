@@ -1,0 +1,191 @@
+module std.network;
+use std.collections;
+
+type AlpnSelect = cfn(rawptr, **u8, *u8, *u8, u32, rawptr) -> i32;
+extern "C" {
+    fn TLS_client_method() -> rawptr;
+    fn TLS_server_method() -> rawptr;
+    fn SSL_CTX_new(method: rawptr) -> rawptr;
+    fn SSL_CTX_free(ctx: rawptr) -> void;
+    fn SSL_CTX_ctrl(ctx: rawptr, cmd: i32, value: CLong, arg: rawptr) -> CLong;
+    fn SSL_CTX_use_certificate_chain_file(ctx: rawptr, path: *u8) -> i32;
+    fn SSL_CTX_use_PrivateKey_file(ctx: rawptr, path: *u8, format: i32) -> i32;
+    fn SSL_CTX_check_private_key(ctx: rawptr) -> i32;
+    fn SSL_CTX_set_verify(ctx: rawptr, mode: i32, callback: rawptr) -> void;
+    fn SSL_CTX_set_default_verify_paths(ctx: rawptr) -> i32;
+    fn SSL_CTX_load_verify_locations(ctx: rawptr, file: *u8, dir: rawptr) -> i32;
+    fn SSL_CTX_set_alpn_select_cb(ctx: rawptr, callback: AlpnSelect, arg: rawptr) -> void;
+    fn SSL_new(ctx: rawptr) -> rawptr;
+    fn SSL_free(ssl: rawptr) -> void;
+    fn SSL_set1_host(ssl: rawptr, name: *u8) -> i32;
+    fn SSL_get0_param(ssl: rawptr) -> rawptr;
+    fn X509_VERIFY_PARAM_set1_ip_asc(param: rawptr, ip: *u8) -> i32;
+    fn SSL_ctrl(ssl: rawptr, cmd: i32, value: CLong, arg: rawptr) -> CLong;
+    fn SSL_set_alpn_protos(ssl: rawptr, list: *u8, size: u32) -> i32;
+    fn SSL_get0_alpn_selected(ssl: rawptr, data: **u8, size: *u32) -> void;
+    fn SSL_set_accept_state(ssl: rawptr) -> void;
+    fn SSL_set_connect_state(ssl: rawptr) -> void;
+    fn SSL_do_handshake(ssl: rawptr) -> i32;
+    fn SSL_get_error(ssl: rawptr, rc: i32) -> i32;
+    fn SSL_read(ssl: rawptr, buf: *u8, n: i32) -> i32;
+    fn SSL_write(ssl: rawptr, buf: *u8, n: i32) -> i32;
+    fn SSL_shutdown(ssl: rawptr) -> i32;
+    fn ERR_clear_error() -> void;
+    fn SSL_set_bio(ssl: rawptr, input: rawptr, output: rawptr) -> void;
+    fn SSL_get_rbio(ssl: rawptr) -> rawptr;
+    fn SSL_get_wbio(ssl: rawptr) -> rawptr;
+    fn BIO_s_mem() -> rawptr;
+    fn BIO_new(method: rawptr) -> rawptr;
+    fn BIO_free(bio: rawptr) -> i32;
+    fn BIO_ctrl_pending(bio: rawptr) -> usize;
+    fn BIO_write(bio: rawptr, src: *u8, n: i32) -> i32;
+    fn BIO_read(bio: rawptr, dst: *u8, n: i32) -> i32;
+}
+fn select_h2(ssl: rawptr, out: **u8, size: *u8, list: *u8, count: u32, arg: rawptr) -> i32 {
+    var i = 0usize;
+    while (i < count as usize) {
+        let len = list[i] as usize;
+        i += 1;
+        if (len > count as usize - i) { return 2; }
+        if (len == 2 && list[i] == 104 && list[i + 1] == 50) {
+            *out = ptr_offset(list, i);
+            *size = 2;
+            return 0;
+        }
+        i += len;
+    }
+    return 2;
+}
+
+pub struct TlsConfig { ctx: rawptr, server_side: bool, h2: bool }
+impl TlsConfig {
+    fn drop(&mut self) -> void { SSL_CTX_free(self.ctx); }
+    fn create(method: rawptr, server: bool) -> Result<Self,NetError> {
+        let ctx = SSL_CTX_new(method);
+        if (ptr_is_null(ctx)) { return Err(bad("TLS initialization failed")); }
+        let cfg = Self { ctx: ctx, server_side: server, h2: false };
+        // SSL_CTRL_SET_MIN_PROTO_VERSION, TLS 1.2
+        if (SSL_CTX_ctrl(ctx, 123, 0x0303, null) != 1) { return Err(bad("TLS minimum version")); }
+        return Ok(cfg);
+    }
+    pub fn server(cert_chain: &str, private_key: &str) -> Result<Self,NetError> {
+        let cfg = Self::create(TLS_server_method(), true)?;
+        let cert = terminated(cert_chain)?;
+        let key = terminated(private_key)?;
+        if (SSL_CTX_use_certificate_chain_file(cfg.ctx, cert.as_ptr()) != 1 ||
+            SSL_CTX_use_PrivateKey_file(cfg.ctx, key.as_ptr(), 1) != 1 || SSL_CTX_check_private_key(cfg.ctx) != 1) {
+            return Err(bad("invalid certificate chain or private key"));
+        }
+        return Ok(cfg);
+    }
+    pub fn client(ca_file: &str) -> Result<Self,NetError> {
+        let cfg = Self::create(TLS_client_method(), false)?;
+        SSL_CTX_set_verify(cfg.ctx, 1, null);
+        if (ca_file.len() == 0) {
+            if (SSL_CTX_set_default_verify_paths(cfg.ctx) != 1) { return Err(bad("default CA paths")); }
+        } else {
+            let file = terminated(ca_file)?;
+            if (SSL_CTX_load_verify_locations(cfg.ctx, file.as_ptr(), null) != 1) { return Err(bad("invalid CA file")); }
+        }
+        return Ok(cfg);
+    }
+    pub fn require_h2(&mut self) -> void {
+        if (self.server_side) { SSL_CTX_set_alpn_select_cb(self.ctx, select_h2, null); }
+        self.h2 = true;
+    }
+    pub fn accept(&self, stream: TcpStream) -> Result<TcpStream,NetError> {
+        if (!self.server_side) { return Err(bad("expected TLS server config")); }
+        return self.start(stream, "");
+    }
+    pub fn connect(&self, host: &str, port: u16) -> Result<TcpStream,NetError> {
+        return self.wrap(TcpStream::connect(host, port)?, host);
+    }
+    pub fn wrap(&self, stream: TcpStream, name: &str) -> Result<TcpStream,NetError> {
+        if (self.server_side || name.len() == 0) { return Err(bad("expected TLS client config and host")); }
+        return self.start(stream, name);
+    }
+    fn start(&self, stream: TcpStream, name: &str) -> Result<TcpStream,NetError> {
+        var s = stream;
+        if (s.encrypted()) { return Err(bad("already using TLS")); }
+        let ssl = SSL_new(self.ctx);
+        if (ptr_is_null(ssl)) { return Err(bad("TLS allocation")); }
+        s.tls = ssl;
+        let input = BIO_new(BIO_s_mem());
+        let output = BIO_new(BIO_s_mem());
+        if (ptr_is_null(input) || ptr_is_null(output)) {
+            BIO_free(input); BIO_free(output);
+            return Err(bad("TLS buffer allocation"));
+        }
+        SSL_set_bio(ssl, input, output);
+        if (self.server_side) { SSL_set_accept_state(ssl); }
+        else {
+            SSL_set_connect_state(ssl);
+            let host = terminated(name)?;
+            if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host.as_ptr()) != 1) {
+                if (SSL_set1_host(ssl, host.as_ptr()) != 1 || SSL_ctrl(ssl, 55, 0, host.as_ptr() as rawptr) != 1) {
+                    return Err(bad("invalid TLS host"));
+                }
+            }
+            if (self.h2) {
+                var protocols: [u8;3] = [2,104,50];
+                if (SSL_set_alpn_protos(ssl, ptr_from_ref(&mut protocols[0]), 3) != 0) { return Err(bad("ALPN setup")); }
+            }
+        }
+        let until = s.socket.deadline();
+        s.tls_io(0, null, 0, until)?;
+        if (self.h2) {
+            var proto: *u8 = null;
+            var n = 0u32;
+            SSL_get0_alpn_selected(ssl, ptr_from_ref(&mut proto), ptr_from_ref(&mut n));
+            if (n != 2 || proto[0] != 104 || proto[1] != 50) { return Err(bad("HTTP/2 not negotiated")); }
+        }
+        return Ok(s);
+    }
+}
+
+impl TcpStream {
+    pub fn encrypted(&self) -> bool { return !ptr_is_null(self.tls); }
+    // Memory BIOs keep all actual socket access in the nonblocking transport,
+    // including SIGPIPE suppression, deadlines and task suspension.
+    fn flush_tls(&mut self, until: u64) -> Result<(),NetError> {
+        let out = SSL_get_wbio(self.tls);
+        let count = BIO_ctrl_pending(out);
+        if (count == 0) { return Ok(()); }
+        var buffer = Vec<u8>::with_capacity(count);
+        buffer.resize(count, 0);
+        let n = BIO_read(out, buffer.as_mut_ptr(), count as i32);
+        if (n as usize != count) { return Err(bad("TLS output buffer")); }
+        return self.transmit_raw(buffer.as_ptr(), count, until);
+    }
+    fn tls_io(&mut self, op: i32, data: *u8, size: usize, until: u64) -> Result<usize,NetError> {
+        let ssl = self.tls;
+        while (true) {
+            ERR_clear_error();
+            var rc = 0;
+            if (op == 0) { rc = SSL_do_handshake(ssl); }
+            elif (op == 1) { rc = SSL_read(ssl, data, size as i32); }
+            else { rc = SSL_write(ssl, data, size as i32); }
+            let error = SSL_get_error(ssl, rc);
+            self.flush_tls(until)?;
+            if (rc > 0) { return Ok(rc as usize); }
+            if (error == 6 && op == 1) { return Ok(0); }
+            if (error != 2) { return Err(failure(error, "TLS handshake or record error")); }
+            var incoming = Vec<u8>::with_capacity(16384);
+            incoming.resize(16384, 0);
+            let n = self.receive_raw(incoming.as_mut_ptr(), 16384, until)?;
+            if (n == 0) { return Err(bad("truncated TLS stream")); }
+            if (BIO_write(SSL_get_rbio(ssl), incoming.as_ptr(), n as i32) != n as i32) { return Err(bad("TLS input buffer")); }
+        }
+        return Err(expired());
+    }
+    fn drop(&mut self) -> void {
+        if (self.encrypted()) {
+            if (!ptr_is_null(SSL_get_wbio(self.tls))) {
+                ERR_clear_error();
+                SSL_shutdown(self.tls);
+                self.flush_tls(now_ms());
+            }
+            SSL_free(self.tls);
+        }
+    }
+}
