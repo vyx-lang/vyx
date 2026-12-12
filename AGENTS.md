@@ -212,6 +212,8 @@ extern "C" {
 
 C 回调类型写作 `cfn(i32) -> i32`，存储大小和对齐与目标平台指针一致。具名函数可按期望签名绑定为回调，C 函数可接受和返回回调。复制该值只复制代码地址。回调参数和结果支持整数、浮点数、原生指针和 C 回调，返回类型也可为 `void`。带捕获的闭包需要环境，使用 Vyx 的 `fn` 类型。
 
+在 x86-64 和 AArch64 的 `extern "C"`、`export "C"` 和 `cfn` 顶层参数与返回位置，`vector<f64,2>` 和 `vector<f32,4>` 对应 C 的 128 位浮点向量。普通 Vyx 存储仍是连续数组。C 端可用 Clang 的 `__attribute__((vector_size(16)))` 声明类型。Win64 x86-64 入参通过对齐到 16 字节的地址传递，返回值走向量寄存器。用 `tests/c_simd.c` 与 `tests/c_simd.vyx` 验收。
+
 `cfn(Pair) -> Pair` 可按值接收和返回 `@[repr(C)]` 结构体，使用与 C 导入、导出相同的布局和字段规则。含按值结构体的回调签名也可使用对应 C `_Bool` 的 `bool`。绑定 `extern "C"` 函数取得原始 C 地址。绑定具名 Vyx 函数生成目标 C ABI 入口，同一编译单元中的绑定复用该入口。用 `tests/c_callbacks.c` 与 `tests/c_callbacks.vyx` 链接验证两个方向。
 
 传给 `cfn` 形参、赋给带 `cfn` 类型的绑定或从 `cfn` 返回位置交付时，可直接使用无捕获闭包。例如 `apply([](pair) { pair })` 的形参和返回类型由 `apply` 的 `cfn(Pair) -> Pair` 形参确定。编译器生成无环境的目标 C ABI 入口，C 可以保存该地址供后续调用。用 `tests/c_callbacks.c` 验收独立 C 对象调用闭包和保留回调地址。
