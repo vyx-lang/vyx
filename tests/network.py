@@ -113,8 +113,13 @@ def http_checks(app, root):
             try:
                 data = [b"a", b"b\0cd"] if mode == "http" else b"ab\0cd"
                 conn.request("POST", "/echo", data, {"X-Id": "42"}, encode_chunked=mode == "http")
+                original = conn.sock
                 res = conn.getresponse()
                 assert (res.status, res.getheader("X-Server"), res.read()) == (201, "vyx", b"ab\0cd")
+                assert not res.will_close and conn.sock is original
+                conn.request("POST", "/echo", b"second", {"X-Id": "42", "Connection": "close"})
+                res = conn.getresponse()
+                assert res.will_close and res.read() == b"second"
             finally:
                 conn.close()
     for invalid in (b"Content-Length: 1\r\nContent-Length: 2",
@@ -122,7 +127,55 @@ def http_checks(app, root):
                     b"Content-Length: 16777217"):
         with server(app, root, "http") as port, socket.create_connection(("127.0.0.1", port), 5) as conn:
             conn.sendall(b"POST /echo HTTP/1.1\r\nHost: localhost\r\n" + invalid + b"\r\n\r\n")
-            assert conn.recv(64).startswith(b"HTTP/1.1 400 ")
+            code = b"413" if invalid.endswith(b"16777217") else b"400"
+            assert conn.recv(64).startswith(b"HTTP/1.1 " + code + b" ")
+
+
+def persistence_checks(app, root):
+    def read_all(conn):
+        chunks = []
+        while True:
+            data = conn.recv(8192)
+            if not data:
+                return b"".join(chunks)
+            chunks.append(data)
+
+    # One write containing multiple complete requests, one with trailers.
+    with server(app, root, "http") as port, socket.create_connection(("127.0.0.1", port), 4) as conn:
+        conn.sendall(b"HEAD /head HTTP/1.1\r\nHost: x\r\n\r\n"
+                     b"POST /echo HTTP/1.1\r\nHost: x\r\nX-ID: 42\r\nTransfer-Encoding: chunked\r\n\r\n"
+                     b"3\r\none\r\n0\r\nX-End: yes\r\n\r\n"
+                     b"GET /empty HTTP/1.1\r\nHost: x\r\n\r\n"
+                     b"POST /echo HTTP/1.1\r\nHost: x\r\nX-Id: 42\r\nContent-Length: 3\r\n"
+                     b"Connection: keep-alive\r\nConnection: other, cLoSe\r\n\r\ntwo"
+                     b"GET /ignored HTTP/1.1\r\nHost: x\r\n\r\n")
+        data = read_all(conn)
+        assert data.count(b"HTTP/1.1 ") == 4 and data.count(b"Connection: close") == 1, data
+        assert b"Content-Length: 4\r\n" in data and b"\r\n\r\nHTTP/1.1 201" in data, data
+        assert b"\r\n\r\noneHTTP/1.1 204 " in data and data.endswith(b"two"), data
+        assert b"not a message" not in data and data.count(b"\r\n\r\nHTTP/1.1 201") == 2, data
+
+    req = b"GET /head HTTP/1.1\r\nHost: x\r\n\r\n"
+    with server(app, root, "limited") as port, socket.create_connection(("127.0.0.1", port), 4) as conn:
+        conn.sendall(req * 3)
+        data = read_all(conn)
+        assert data.count(b"HTTP/1.1 200") == 2 and data.count(b"Connection: close") == 1
+    with server(app, root, "limited") as port, socket.create_connection(("127.0.0.1", port), 4) as conn:
+        conn.sendall(req)
+        data = read_all(conn)
+        assert data.count(b"HTTP/1.1") == 1 and data.endswith(b"body")
+    for content, code in [
+        (b"Host: x\r\nContent-Length: 6\r\nExpect: 100-continue\r\n\r\n", 413),
+        (b"Host: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n", 413),
+        (b"Host: x\r\nX-Large: " + b"x" * 140 + b"\r\n\r\n", 431),
+        (b"Host: x\r\nContent-Length: 3\r\n\r\na", 408),
+        (b"Host: x\r\nX-Partial: ", 408),
+        (b"Host: x\r\nExpect: bogus\r\n\r\n", 417),
+    ]:
+        with server(app, root, "limited") as port, socket.create_connection(("127.0.0.1", port), 4) as conn:
+            conn.sendall(b"POST /echo HTTP/1.1\r\n" + content)
+            data = read_all(conn)
+            assert data.startswith(f"HTTP/1.1 {code} ".encode()) and b"Connection: close" in data, data
 
 
 def ws_checks(app, root):
@@ -250,6 +303,7 @@ def test(compiler, root):
         certificates(root)
         tls(app, root)
     http_checks(app, root)
+    persistence_checks(app, root)
     if importlib.util.find_spec("websockets"):
         ws_checks(app, root)
     if importlib.util.find_spec("grpc") and not os.environ.get("VYX_NGHTTP2_LIBRARY", "").endswith("-NOTFOUND"):

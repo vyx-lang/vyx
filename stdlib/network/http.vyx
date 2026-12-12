@@ -3,9 +3,28 @@ use std.collections;
 
 pub struct HttpRequest { pub method: String, pub target: String, pub headers: Headers, pub body: Vec<u8> }
 pub struct HttpResponse { pub status: i32, pub headers: Headers, pub body: Vec<u8> }
-struct Header { name: String, value: String }
+pub struct Header { pub name: String, pub value: String }
 pub struct Headers { fields: Vec<Header> }
 
+// Timeouts cover the whole phase, including all partial reads.
+pub struct HttpSettings {
+    pub max_requests: usize, pub keep_alive_ms: u32, pub header_timeout_ms: u32,
+    pub body_timeout_ms: u32, pub write_timeout_ms: u32,
+    pub max_header_bytes: usize, pub max_body_bytes: usize,
+}
+impl HttpSettings {
+    pub fn new() -> Self {
+        return Self { max_requests: 1000, keep_alive_ms: 15000, header_timeout_ms: 10000,
+            body_timeout_ms: 30000, write_timeout_ms: 30000,
+            max_header_bytes: 32768, max_body_bytes: 16777216 };
+    }
+    pub fn validate(&self) -> Result<(),NetError> {
+        if (self.max_requests == 0 || self.header_timeout_ms == 0 || self.body_timeout_ms == 0 ||
+            self.write_timeout_ms == 0 || self.max_header_bytes == 0 || self.max_header_bytes > 65536 ||
+            self.max_body_bytes > 16777216) { return Err(bad("invalid HTTP limits")); }
+        return Ok(());
+    }
+}
 fn ascii_lower(c: i32) -> i32 { if (c >= 65 && c <= 90) { return c + 32; } return c; }
 fn same_name(x: &str, y: &str) -> bool {
     if (x.len() != y.len()) { return false; }
@@ -79,13 +98,21 @@ impl Headers {
     pub fn has(&self, name: &str) -> bool {
         return match self.get(name) { case Some(_) => true, default => false };
     }
-    fn includes(&self, name: &str, word: &str) -> bool {
-        let text = self.value(name);
-        var i = 0usize;
-        while (i < text.len()) {
-            let end = scan(text, i, 44);
-            if (same_name(trim_http(text.slice(i,end)), word)) { return true; }
-            i = end + 1;
+    pub fn len(&self) -> usize { return self.fields.len(); }
+    pub fn at<'a>(&'a self, index: usize) -> &'a Header { return self.fields.at(index); }
+    pub fn includes(&self, name: &str, word: &str) -> bool {
+        var j = 0usize;
+        while (j < self.fields.len()) {
+            let h = self.fields.at(j);
+            j += 1;
+            if (!same_name(h.name.as_str(), name)) { continue; }
+            let text = h.value.as_str();
+            var i = 0usize;
+            while (i < text.len()) {
+                let end = scan(text, i, 44);
+                if (same_name(trim_http(text.slice(i,end)), word)) { return true; }
+                i = end + 1;
+            }
         }
         return false;
     }
@@ -103,18 +130,30 @@ impl Headers {
 }
 
 // Preserve any bytes following the header, including the first upgraded frame.
-struct HttpReader { bytes: Vec<u8>, pos: usize }
+struct HttpReader { bytes: Vec<u8>, pos: usize, deadline: u64, max_headers: usize }
 impl HttpReader {
-    fn new() -> Self { return Self { bytes: Vec<u8>::new(), pos: 0 }; }
+    fn new() -> Self { return Self { bytes: Vec<u8>::new(), pos: 0, deadline: 0, max_headers: 32768 }; }
+    fn until(&self, stream: &TcpStream) -> u64 {
+        if (self.deadline != 0) { return self.deadline; }
+        return stream.socket.deadline();
+    }
+    fn fill(&mut self, stream: &mut TcpStream) -> Result<bool,NetError> {
+        if (self.pos != self.bytes.len()) { return Ok(true); }
+        let until = self.until(stream);
+        self.bytes = stream.read_before(4096, until)?;
+        self.pos = 0;
+        return Ok(!self.bytes.is_empty());
+    }
     fn take(&mut self, stream: &mut TcpStream, count: usize) -> Result<Vec<u8>,NetError> {
-        if (self.pos == self.bytes.len()) { return stream.read_exact(count); }
+        let until = self.until(stream);
+        if (self.pos == self.bytes.len()) { return stream.exact_before(count,until); }
         var out = Vec<u8>::with_capacity(count);
         var n = self.bytes.len() - self.pos;
         if (n > count) { n = count; }
         out.extend_range(&self.bytes, self.pos, self.pos + n);
         self.pos += n;
         if (n < count) {
-            let tail = stream.read_exact(count - n)?;
+            let tail = stream.exact_before(count - n,until)?;
             out.extend_from(&tail);
         }
         return Ok(out);
@@ -122,11 +161,7 @@ impl HttpReader {
     fn line(&mut self, stream: &mut TcpStream) -> Result<String,NetError> {
         var out = Vec<u8>::new();
         while (out.len() <= 8192) {
-            if (self.pos == self.bytes.len()) {
-                self.bytes = stream.read(4096)?;
-                self.pos = 0;
-                if (self.bytes.is_empty()) { return Err(bad("truncated HTTP line")); }
-            }
+            if (!self.fill(stream)?) { return Err(bad("truncated HTTP line")); }
             let c = *self.bytes.at(self.pos);
             self.pos += 1;
             if (c == 10) {
@@ -136,32 +171,36 @@ impl HttpReader {
             }
             out.push(c);
         }
-        return Err(bad("HTTP line exceeds 8192 bytes"));
+        return Err(failure(-431,"HTTP line exceeds 8192 bytes"));
     }
     fn headers(&mut self, stream: &mut TcpStream) -> Result<Headers,NetError> {
         var out = Headers::new();
         var total = 0usize;
-        while (total < 32768) {
+        while (total <= self.max_headers) {
             let line = self.line(stream)?;
             if (line.len() == 0) { return Ok(out); }
             total += line.len() + 2;
+            if (total > self.max_headers || out.len() >= 128) { break; }
             out.parse(&line, true)?;
         }
-        return Err(bad("oversize HTTP headers"));
+        return Err(failure(-431,"oversize HTTP headers"));
     }
-    fn chunks(&mut self, stream: &mut TcpStream) -> Result<Vec<u8>,NetError> {
+    fn chunks(&mut self, stream: &mut TcpStream, limit: usize) -> Result<Vec<u8>,NetError> {
         var out = Vec<u8>::new();
         var parts = 0usize;
+        var overhead = 0usize;
         while (parts < 65536) {
             let line = self.line(stream)?;
+            overhead += line.len() + 4;
+            if (overhead > 1048576) { return Err(bad("excessive chunk framing")); }
             let text = line.as_str();
             let n = length_number(text.slice(0,scan(text,0,59)),16)?;
             if (n == 0) {
                 let trailers = self.headers(stream)?;
-                if (trailers.framing()) { return Err(bad("invalid trailers")); }
+                if (trailers.framing() || trailers.has("Connection") || trailers.has("Host")) { return Err(bad("invalid trailers")); }
                 return Ok(out);
             }
-            if (n > 16777216 - out.len()) { return Err(bad("oversize chunked body")); }
+            if (n > limit - out.len()) { return Err(failure(-413,"oversize chunked body")); }
             let part = self.take(stream,n)?;
             out.extend_from(&part);
             if (self.line(stream)?.len() != 0) { return Err(bad("invalid chunk ending")); }
@@ -181,7 +220,7 @@ fn length_number(s: &str, base: usize) -> Result<usize,NetError> {
         elif (d < 0 || d > 9) { return Err(bad("invalid length")); }
         if (d as usize >= base) { return Err(bad("invalid digit")); }
         n = n * base + d as usize;
-        if (n > 16777216) { return Err(bad("HTTP body exceeds 16 MiB")); }
+        if (n > 16777216) { return Err(failure(-413,"HTTP body exceeds 16 MiB")); }
         i += 1;
     }
     return Ok(n);
@@ -198,26 +237,40 @@ fn request_head(reader: &mut HttpReader, stream: &mut TcpStream) -> Result<HttpR
     let target = text.slice(a + 1,b);
     if (!printable(target,false)) { return Err(bad("invalid HTTP target")); }
     let headers = reader.headers(stream)?;
-    if (headers.value("Host").len() == 0) { return Err(bad("missing Host")); }
+    let host = headers.value("Host");
+    if (host.len() == 0 || !printable(host,false) || scan(host,0,44) != host.len()) { return Err(bad("invalid Host")); }
     if (headers.has("Content-Length") && headers.has("Transfer-Encoding")) { return Err(bad("ambiguous HTTP framing")); }
     return Ok(HttpRequest { method: String::from(text.slice(0,a)), target: String::from(target), headers: headers, body: Vec<u8>::new() });
+}
+impl HttpReader {
+    fn request(&mut self, stream: &mut TcpStream, limits: &HttpSettings) -> Result<HttpRequest,NetError> {
+        self.max_headers = limits.max_header_bytes;
+        var req = request_head(self, stream)?;
+        let chunked = req.headers.has("Transfer-Encoding");
+        var len = 0usize;
+        if (chunked) {
+            if (!same_name(req.headers.value("Transfer-Encoding"), "chunked")) { return Err(bad("unsupported transfer encoding")); }
+        } elif (req.headers.has("Content-Length")) {
+            len = length_number(req.headers.value("Content-Length"),10)?;
+            if (len > limits.max_body_bytes) { return Err(failure(-413,"oversized request body")); }
+        }
+        if (req.headers.has("Expect")) {
+            if (!same_name(req.headers.value("Expect"), "100-continue")) { return Err(failure(-417,"unsupported expectation")); }
+            if (len != 0 || chunked) { stream.write_str("HTTP/1.1 100 Continue\r\n\r\n")?; }
+        }
+        self.deadline = now_ms() + limits.body_timeout_ms as u64;
+        if (chunked) { req.body = self.chunks(stream,limits.max_body_bytes)?; }
+        elif (len != 0) { req.body = self.take(stream,len)?; }
+        return Ok(req);
+    }
 }
 impl HttpRequest {
     pub fn read(stream: &mut TcpStream) -> Result<Self,NetError> {
         var reader = HttpReader::new();
-        var req = request_head(&mut reader, stream)?;
-        if (req.headers.has("Expect")) {
-            if (!same_name(req.headers.value("Expect"), "100-continue")) { return Err(bad("unsupported expectation")); }
-            stream.write_str("HTTP/1.1 100 Continue\r\n\r\n")?;
-        }
-        if (req.headers.has("Transfer-Encoding")) {
-            if (!same_name(req.headers.value("Transfer-Encoding"), "chunked")) { return Err(bad("unsupported transfer encoding")); }
-            req.body = reader.chunks(stream)?;
-        } elif (req.headers.has("Content-Length")) {
-            let len = length_number(req.headers.value("Content-Length"),10)?;
-            req.body = reader.take(stream, len)?;
-        }
-        return Ok(req);
+        var limits = HttpSettings::new();
+        reader.deadline = stream.socket.deadline();
+        limits.body_timeout_ms = stream.socket.timeout;
+        return reader.request(stream,&limits);
     }
 }
 impl HttpResponse {
@@ -230,13 +283,18 @@ impl HttpResponse {
         return response;
     }
     pub fn send(&self, stream: &mut TcpStream, head_only: bool) -> Result<(),NetError> {
+        return self.write_response(stream,head_only,true);
+    }
+    fn write_response(&self, stream: &mut TcpStream, head_only: bool, close: bool) -> Result<(),NetError> {
         let code = self.status;
-        if (code < 200 || code > 599 || self.headers.framing() || self.headers.has("Connection")) {
+        if (code < 200 || code > 599 || self.headers.framing() || self.headers.has("Connection") || self.headers.has("Upgrade")) {
             return Err(bad("invalid response status or reserved header"));
         }
         let len = self.body.len();
-        var start = "HTTP/1.1 ${code} \r\nConnection: close\r\n";
-        if (code != 204 && code != 304) { start += "Content-Length: ${len}\r\n"; }
+        var start = "HTTP/1.1 ${code} \r\n";
+        if (close) { start += "Connection: close\r\n"; }
+        if (code == 205) { start += "Content-Length: 0\r\n"; }
+        elif (code != 204 && code != 304) { start += "Content-Length: ${len}\r\n"; }
         var i = 0usize;
         while (i < self.headers.fields.len()) {
             let field = self.headers.fields.at(i);
@@ -245,19 +303,52 @@ impl HttpResponse {
         }
         start += "\r\n";
         stream.write_str(&start)?;
-        if (!head_only && code != 204 && code != 304) { stream.write_all(&self.body)?; }
+        if (!head_only && code != 204 && code != 205 && code != 304) { stream.write_all(&self.body)?; }
         return Ok(());
     }
 }
-pub fn serve_http(client: TcpStream, handler: fn(HttpRequest) -> HttpResponse) -> Result<(),NetError> {
+fn reject_http(s: &mut TcpStream, code: i32) -> Result<(),NetError> {
+    var status = 400;
+    if (code == -1) { status = 408; }
+    elif (code == -413 || code == -417 || code == -431) { status = 0 - code; }
+    let error = HttpResponse::new(status,Vec<u8>::new());
+    return error.send(s,false);
+}
+pub fn serve_http_with(client: TcpStream, settings: &HttpSettings, handler: fn(HttpRequest) -> HttpResponse) -> Result<(),NetError> {
+    settings.validate()?;
     var s = client;
-    let incoming = HttpRequest::read(&mut s);
-    if (match &incoming { case Err(_) => true, default => false }) {
-        let error = HttpResponse::text(400, "Bad Request");
-        return error.send(&mut s, false);
+    if (s.negotiated_h2()) { return Err(bad("use std.http2 for negotiated h2")); }
+    s.set_timeout(settings.write_timeout_ms);
+    var reader = HttpReader::new();
+    var count = 0usize;
+    while (count < settings.max_requests) {
+        reader.deadline = now_ms() + settings.header_timeout_ms as u64;
+        if (count != 0 && reader.pos == reader.bytes.len()) {
+            reader.deadline = now_ms() + settings.keep_alive_ms as u64;
+            // Between requests, a peer disconnect or idle timeout needs no response.
+            if (match reader.fill(&mut s) { case Ok(ready) => !ready, default => true }) { return Ok(()); }
+            reader.deadline = now_ms() + settings.header_timeout_ms as u64;
+        }
+        if (count == 0) {
+            let initial = reader.fill(&mut s);
+            if (match &initial { case Err(e) => e.timeout(), default => false }) { return Ok(()); }
+            if (!initial?) { return Ok(()); }
+        }
+        let incoming = reader.request(&mut s,settings);
+        let code = match &incoming { case Err(e) => e.code, default => 0 };
+        if (code != 0) { return reject_http(&mut s,code); }
+        let req = incoming?;
+        count += 1;
+        let head = req.method == "HEAD";
+        let close = count == settings.max_requests || settings.keep_alive_ms == 0 ||
+            req.headers.includes("Connection","close") || req.headers.has("Upgrade");
+        let response = handler(req);
+        response.write_response(&mut s,head,close)?;
+        if (close) { break; }
     }
-    let req = incoming?;
-    let head = req.method == "HEAD";
-    let response = handler(req);
-    return response.send(&mut s, head);
+    return Ok(());
+}
+pub fn serve_http(client: TcpStream, handler: fn(HttpRequest) -> HttpResponse) -> Result<(),NetError> {
+    let settings = HttpSettings::new();
+    return serve_http_with(client,&settings,handler);
 }
