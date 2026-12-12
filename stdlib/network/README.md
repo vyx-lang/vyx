@@ -26,3 +26,9 @@ fn run() -> Result<(),NetError> {
 ## TLS
 
 用 `TlsConfig::server("chain.pem", "key.pem")?` 加载证书链和 PEM 私钥，`config.accept(listener.accept()?)?` 得到已握手的 `TcpStream`。客户端用 `TlsConfig::client("")?` 加载 OpenSSL 默认信任路径，或显式提供 CA 文件。用 `config.connect("example.org", 443)?` 连接，或用 `config.wrap(stream, "example.org")?` 给现有连接加密。后者的名字用于验证服务端身份。最低协议版本为 TLS 1.2。调用 `config.require_h2()` 后握手必须协商出 h2。
+
+## HTTP
+
+客户端直接链接 libcurl 7.85 或更高版本，Linux 链接 curl，Windows 链接 libcurl。用 `HttpClient::new()` 创建实例，`headers.add("Accept", "application/json")?` 添加请求头，支持 `get(url)`、`post(url, &bytes)` 和 `request(method, url, &bytes)`。连接超时和传输共用 `timeout_ms`。可在 `ca_file` 指定证书信任文件。只允许 HTTP 和 HTTPS，默认不跟随重定向。在 Vyx 任务内用 libcurl multi 驱动请求。响应状态、头和原始字节分别在 `status`、`headers`、`body`。
+
+服务端用 `serve_http(stream, handler)`，处理函数的类型为 `fn(HttpRequest) -> HttpResponse`。接入 TLS 时先调用 `config.accept(stream)?`。协议为 HTTP/1.1，每条连接处理一次请求后关闭。支持 Content-Length、分块请求和 100 Continue。请求头限 32 KiB，正文限 16 MiB。重复长度、冲突的传输编码、非法头和过长正文都会拒绝。需要自行控制响应时可分别调用 `HttpRequest::read` 和 `response.send`。

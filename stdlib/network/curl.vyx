@@ -1,0 +1,140 @@
+module std.network;
+use std.collections;
+use std.tasks;
+
+type CurlWrite = cfn(*u8, usize, usize, rawptr) -> usize;
+@[repr(C)]
+struct CurlMessage { kind: i32, easy: rawptr, code: i32 }
+extern "C" {
+    fn curl_global_init(flags: CLong) -> i32;
+    fn curl_easy_init() -> rawptr;
+    fn curl_easy_cleanup(easy: rawptr) -> void;
+    fn curl_easy_setopt(easy: rawptr, option: i32, ...) -> i32;
+    fn curl_easy_getinfo(easy: rawptr, key: i32, ...) -> i32;
+    fn curl_easy_perform(easy: rawptr) -> i32;
+    fn curl_multi_init() -> rawptr;
+    fn curl_multi_add_handle(multi: rawptr, easy: rawptr) -> i32;
+    fn curl_multi_remove_handle(multi: rawptr, easy: rawptr) -> i32;
+    fn curl_multi_cleanup(multi: rawptr) -> i32;
+    fn curl_multi_perform(multi: rawptr, running: *i32) -> i32;
+    fn curl_multi_info_read(multi: rawptr, left: *i32) -> *CurlMessage;
+    fn curl_slist_append(list: rawptr, value: *u8) -> rawptr;
+    fn curl_slist_free_all(list: rawptr) -> void;
+}
+struct Easy { handle: rawptr, list: rawptr }
+impl Easy {
+    fn drop(&mut self) -> void { curl_easy_cleanup(self.handle); curl_slist_free_all(self.list); }
+}
+fn perform(easy: rawptr) -> Result<(),NetError> {
+    if (ptr_is_null(vyx_async_current())) {
+        let status = curl_easy_perform(easy);
+        if (status != 0) { return Err(failure(status,"HTTP request failed")); }
+        return Ok(());
+    }
+    let multi = curl_multi_init();
+    if (ptr_is_null(multi)) { return Err(bad("curl multi allocation")); }
+    defer [multi]() -> void { curl_multi_cleanup(multi); };
+    if (curl_multi_add_handle(multi, easy) != 0) { return Err(bad("curl multi add")); }
+    defer [multi,easy]() -> void { curl_multi_remove_handle(multi,easy); };
+    var running = 1;
+    while (running != 0) {
+        if (curl_multi_perform(multi,ptr_from_ref(&mut running)) != 0) { return Err(bad("curl multi perform")); }
+        if (running != 0) { sleepMillis(1); }
+    }
+    let msg = curl_multi_info_read(multi,ptr_from_ref(&mut running));
+    if (ptr_is_null(msg) || (*msg).kind != 1) { return Err(bad("missing curl completion")); }
+    if ((*msg).code != 0) { return Err(failure((*msg).code,"HTTP request failed")); }
+    return Ok(());
+}
+struct Sink { data: Vec<u8>, limit: usize }
+fn receive_curl(data: *u8, size: usize, count: usize, context: rawptr) -> usize {
+    var p = context as *Sink;
+    let sink = ptr_borrow_mut(p, &mut p);
+    if (size != 1 || count > sink.limit - sink.data.len()) { return 0; }
+    sink.data.extend_from_ptr(data, count);
+    return count;
+}
+fn response_headers(bytes: Vec<u8>) -> Result<Headers,NetError> {
+    let all = utf8(bytes)?;
+    let text = all.as_str();
+    var headers = Headers::new();
+    var i = 0usize;
+    while (i < text.len()) {
+        let end = scan(text,i,10);
+        let line = text.slice(i,end);
+        if (line.len() >= 5 && scan(line,0,47) == 4 && line.slice(0,4) == "HTTP") {
+            headers = Headers::new();
+        } elif (end > i + 1) {
+            var stop = end;
+            if (str_byte(text, (end - 1) as i32) == 13) { stop -= 1; }
+            headers.parse(text.slice(i,stop),false)?;
+        }
+        i = end + 1;
+    }
+    return Ok(headers);
+}
+
+pub struct HttpClient { pub timeout_ms: i32, pub ca_file: String, pub headers: Headers }
+impl HttpClient {
+    pub fn new() -> Self { return Self { timeout_ms: 30000, ca_file: String::new(), headers: Headers::new() }; }
+    pub fn get(&self, url: &str) -> Result<HttpResponse,NetError> {
+        let empty = Vec<u8>::new();
+        return self.request("GET",url,&empty);
+    }
+    pub fn post(&self, url: &str, body: &Vec<u8>) -> Result<HttpResponse,NetError> {
+        return self.request("POST",url,body);
+    }
+    pub fn request(&self, method: &str, url: &str, body: &Vec<u8>) -> Result<HttpResponse,NetError> {
+        if (!token(method) || self.timeout_ms <= 0 || self.headers.framing() || body.len() > 16777216) {
+            return Err(bad("invalid HTTP method, timeout, framing header or body size"));
+        }
+        static let status: i32 = curl_global_init(3);
+        if (status != 0) { return Err(failure(status,"curl initialization")); }
+        let name = terminated(method)?;
+        let address = terminated(url)?;
+        let protocols = terminated("http,https")?;
+        let trust = terminated(self.ca_file.as_str())?;
+        var input = Sink { data: Vec<u8>::new(), limit: 16777216 };
+        var head = Sink { data: Vec<u8>::new(), limit: 65536 };
+        let callback: CurlWrite = receive_curl;
+        let h = curl_easy_init();
+        if (ptr_is_null(h)) { return Err(bad("curl easy allocation")); }
+        var owner = Easy { handle: h, list: null };
+        if (curl_easy_setopt(h,10318,protocols.as_ptr()) != 0 ||
+            curl_easy_setopt(h,10002,address.as_ptr()) != 0 ||
+            curl_easy_setopt(h,10036,name.as_ptr()) != 0 ||
+            curl_easy_setopt(h,99,1 as CLong) != 0 ||
+            curl_easy_setopt(h,155,self.timeout_ms as CLong) != 0 ||
+            curl_easy_setopt(h,20011,callback) != 0 ||
+            curl_easy_setopt(h,10001,ptr_from_ref(&mut input)) != 0 ||
+            curl_easy_setopt(h,20079,callback) != 0 ||
+            curl_easy_setopt(h,10029,ptr_from_ref(&mut head)) != 0) {
+            return Err(bad("curl options (libcurl 7.85 or later required)"));
+        }
+        if (self.ca_file.len() > 0 && curl_easy_setopt(h,10065,trust.as_ptr()) != 0) { return Err(bad("curl CA file")); }
+        if (method == "HEAD" && curl_easy_setopt(h,44,1 as CLong) != 0) { return Err(bad("curl HEAD")); }
+        if (method == "POST" || !body.is_empty()) {
+            var data = body.as_ptr();
+            if (body.is_empty()) { data = name.as_ptr(); }
+            if (curl_easy_setopt(h,60,body.len() as CLong) != 0 || curl_easy_setopt(h,10015,data) != 0) {
+                return Err(bad("curl request body"));
+            }
+        }
+        var i = 0usize;
+        while (i < self.headers.fields.len()) {
+            let field = self.headers.fields.at(i);
+            var line = field.name.as_str() + ": " + field.value.as_str();
+            line.push('\0');
+            let list = curl_slist_append(owner.list,line.as_ptr());
+            if (ptr_is_null(list)) { return Err(bad("curl header allocation")); }
+            owner.list = list;
+            i += 1;
+        }
+        if (i != 0 && curl_easy_setopt(h,10023,owner.list) != 0) { return Err(bad("curl header list")); }
+        perform(h)?;
+        var code = 0 as CLong;
+        if (curl_easy_getinfo(h,0x200002,ptr_from_ref(&mut code)) != 0) { return Err(bad("HTTP status")); }
+        let fields = response_headers(head.data)?;
+        return Ok(HttpResponse { status: code as i32, headers: fields, body: input.data });
+    }
+}

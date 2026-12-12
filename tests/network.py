@@ -1,11 +1,13 @@
 """Integration checks for the native network SDK using loopback only."""
 import argparse
 from contextlib import contextmanager
+import http.client
+import http.server
 import shutil
 import socket
 import ssl
 import subprocess
-from threading import Timer
+from threading import Thread, Timer
 from pathlib import Path
 import tempfile
 
@@ -75,12 +77,58 @@ def tls(app, root):
                 child.wait()
 
 
+def http_checks(app, root):
+    class Echo(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == "/echo" and self.headers["X-Id"] == "42"
+            assert self.rfile.read(int(self.headers["Content-Length"])) == b"ab\0cd"
+            self.send_response(201)
+            self.send_header("X-Peer", "ok")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"2\r\nab\r\n3\r\n\0cd\r\n0\r\n\r\n")
+
+        def log_message(self, *args):
+            pass
+
+    with http.server.HTTPServer(("127.0.0.1", 0), Echo) as peer:
+        peer.timeout = 8
+        worker = Thread(target=peer.handle_request, daemon=True)
+        worker.start()
+        client(app, root, "http", peer.server_port)
+        worker.join(10)
+
+    for mode in ("http", "https"):
+        if mode == "https" and not (root / "cert.pem").exists():
+            continue
+        with server(app, root, mode) as port:
+            if mode == "https":
+                trust = ssl.create_default_context(cafile=str(root / "cert.pem"))
+                conn = http.client.HTTPSConnection("localhost", port, context=trust, timeout=5)
+            else:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                data = [b"a", b"b\0cd"] if mode == "http" else b"ab\0cd"
+                conn.request("POST", "/echo", data, {"X-Id": "42"}, encode_chunked=mode == "http")
+                res = conn.getresponse()
+                assert (res.status, res.getheader("X-Server"), res.read()) == (201, "vyx", b"ab\0cd")
+            finally:
+                conn.close()
+    for invalid in (b"Content-Length: 1\r\nContent-Length: 2",
+                    b"Transfer-Encoding: chunked\r\nContent-Length: 1",
+                    b"Content-Length: 16777217"):
+        with server(app, root, "http") as port, socket.create_connection(("127.0.0.1", port), 5) as conn:
+            conn.sendall(b"POST /echo HTTP/1.1\r\nHost: localhost\r\n" + invalid + b"\r\n\r\n")
+            assert conn.recv(64).startswith(b"HTTP/1.1 400 ")
+
+
 def test(compiler, root):
     check(build(compiler, root, "network", ["network", "collections", "tasks"]))
     app = build(compiler, root, "web", ["network", "collections", "args"])
     if shutil.which("openssl"):
         certificates(root)
         tls(app, root)
+    http_checks(app, root)
 
 
 if __name__ == "__main__":
