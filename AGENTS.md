@@ -56,9 +56,30 @@
 
 `matmul_into(out,a,b)`、`relu_into(out,a)`、`softmax_into(out,a)` 和 `fma_into(out,a,b,c)` 接收指向定形状类型的裸指针。调用方保证缓冲区有效，输出与输入的存储互不重叠。`kind = "nvptx"` 下，在一维 CUDA 核函数中调用这些入口。矩阵乘法和逐元素运算各用一个线程写入一个输出元素，Softmax 各用一个线程处理最后一维上的一行，超出形状的线程直接跳过。调用方分配设备内存并部署 PTX。用 `build.gpu_data` 验收 PTX、启动器和可用的 CUDA 设备。
 
-内建 `str` 是 UTF-8 文本，拥有型 `String` 在 `stdlib/prelude/String.vyx` 中以记录和普通 `impl` 定义，随编译器内置并自动导入。用户也可以为它写 `impl`。编译器只在预加载源码内识别底层缓冲区类型，按普通记录字段的规则析构。用 `tests/string_record.vyx` 和 `tests/comptime_text.vyx` 验收。
+### UTF-8 文本与字符串容器
 
-普通文本字面量产生静态共享借用，含 `${表达式}` 的文本从左至右求值并生成独立的 `String`。文本、Unicode 字符、布尔和数字皆可插值。对具名拥有者插值借用其内容。`String::new()` 创建空文本，`push_str(&str)` 和 `push(char)` 通过可变接收者增长缓冲区，可通过 `&mut String` 跨函数更新。`len()` 和 `byte(i)` 使用字节计数，索引越界返回 `None`。
+内建 `str` 是不定长的 UTF-8 字节序列。字节前没有长度头，也不要求以零结尾。`&str` 和 `&mut str` 都是由数据地址和 `usize` 字节数构成的胖指针。前者可复制，后者独占借用。用 `as_ptr()` 读取首字节地址，空视图同样提供非空地址。不可通过这个只读地址修改内容，也不可在所有者释放或重新分配后继续使用。
+
+`String` 是 `stdlib/prelude/String.vyx` 中的普通记录，私有字段 `storage` 使用 `stdlib/collections/vec.vyx` 的 `Vec<u8>`。编译器从 SDK 源码自动导入 `std.prelude` 的字符串类型。它们可以使用普通 `impl` 扩展。显式导入 `std.collections` 时共享同一个 `Vec<T>` 定义。用户模块里的其他名字不受隐式依赖影响。
+
+字面量产生静态共享借用，含 `${表达式}` 的插值从左至右求值并生成独立的 `String`。文本、Unicode 字符、布尔和数字均可插值。比较和 `+` 共享借用具名文本，按 UTF-8 字节顺序比较或生成新字符串。`+=` 追加到可变的左操作数。
+
+`String::new()` 创建空容器。`with_capacity(n)`、`capacity()`、`reserve(n)` 和 `try_reserve(n)` 按字节计量容量，预留参数为额外字节数。`push_str(&str)` 和 `push(char)` 追加有效文本。`clear()` 清空内容并保留容量。`into_bytes()` 移交向量，`String::from_utf8(bytes)` 校验后接管原分配，失败时用 `Err` 交还原向量。
+
+`len()` 取字节数，`byte(i)` 返回 `Option<u8>`。`s[i]` 读取从零开始的第 i 个 Unicode 标量，越界会陷阱退出，`get(i)` 越界返回 `None`。字符下标需要从头扫描，连续遍历请使用 `chars()` 或 `for c in &s`，单次顺序遍历和 `char_count()` 的复杂度都是 O(n)。`for c in s` 消费拥有型字符串，借用迭代结束后仍可使用原容器。
+
+`s[start..end]`、`s[..end]`、`s[start..]` 和 `s[..]` 借用左闭右开的字节范围。`s.slice(start, end)` 等价于第一种写法。端点须满足 `start <= end <= s.len()`，且均位于 UTF-8 字符边界。常量求值时非法范围会产生编译错误，运行时会触发陷阱。使用 `is_char_boundary(i)` 检查端点，或用 `get_slice(start, end)` 在无效时取得 `None`。`&mut s[start..end]` 和 `slice_mut` 提供独占视图，借用存续期间禁止冲突访问。
+
+```vyx
+var s = String::from("a界🌱");
+let ch = s[1];                 // '界'
+let part = s[1..4];            // "界"，共享原分配
+let n = part.len();            // 3
+str_make_ascii_uppercase(&mut s[..1]);
+s += "!";                      // "A界🌱!"
+```
+
+用 `tests/string_record.vyx`、`tests/string_container.vyx`、`tests/string_slices.vyx`、`tests/comptime_text.vyx` 和 `tests/stdlib_vec.vyx` 验收。
 
 数组支持动态索引与边界检查，元组使用位置投影。编译器逐成员跟踪静态投影的移动、析构和借用来源。类型别名可以前向引用，解析后保留借用的生命周期。
 
@@ -98,7 +119,7 @@
 
 Vyx 的 `class` 是 `struct`、`impl` 与 trait 的语法糖。基类按书写顺序成为记录字段，具体类型的借用使用普通字段投影。动态派发复用 trait 对象，所有权、析构和布局沿用记录规则。DCI class 的跨语言契约属于独立机制。
 
-Vyx 原生符号在所有平台统一使用 Itanium 编码。自由函数编码参数类型，泛型实例还编码类型实参及模板签名，例如 `combine(i32, i32)` 为 `_Z7combineii`，`identity::<i32>(T) -> T` 为 `_Z8identityIiET_S0_`。类型别名展开，借用寿命在符号中擦除。`String`、元组、闭包等 Vyx 特有类型使用厂商扩展类型编码。可调用值以代码地址和环境地址表示。`extern "C"` 与 `main` 使用平台 C 符号，目标机决定字长、对齐、寄存器传参与对象格式。Windows 上的 C++ 调用方测试使用 Clang 的 Windows GNU 目标产生 Itanium 符号。
+Vyx 原生符号在所有平台统一使用 Itanium 编码。自由函数编码参数类型，泛型实例还编码类型实参及模板签名，例如 `combine(i32, i32)` 为 `_Z7combineii`，`identity::<i32>(T) -> T` 为 `_Z8identityIiET_S0_`。类型别名展开，借用寿命在符号中擦除。`String` 使用普通记录的类型编码。元组、闭包等 Vyx 特有类型使用厂商扩展类型编码。可调用值以代码地址和环境地址表示。`extern "C"` 与 `main` 使用平台 C 符号，目标机决定字长、对齐、寄存器传参与对象格式。Windows 上的 C++ 调用方测试使用 Clang 的 Windows GNU 目标产生 Itanium 符号。
 
 `export "C"` 定义 C ABI 入口。块内可定义多个函数，也可用 `export fn` 导出单个函数。
 
@@ -116,6 +137,8 @@ C 以函数名链接。Vyx 调用走同一函数的 Itanium 符号，跨模块�
 Vyx 按目标 ABI 计算按值记录的寄存器、栈参数与隐藏返回指针，导入、导出及 `cfn` 共用这套分类。当前分类涵盖 x86-64 System V 和 Windows、x86 的 System V 和 Windows 及 Darwin、Arm AAPCS 和 WebAssembly 基本 C ABI。其他目标的按值记录签名会得到诊断。`--emit=lowered-mlir` 输出 LLVM 方言和 ABI 属性。`vyxc opt --emit=llvm` 可翻译这份 MLIR。SDK 在 MLIR 18 翻译时写入 AAPCS64 浮点聚合的栈对齐，并将参数和返回属性带到调用点。`--emit=llvm` 直接得到完整 IR。用 `tests/check_abi.cmake` 链接独立编译的 C 对象验证双向调用，用 `tests/project_build.py` 验收动态库加载。
 
 ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 LLVM 18 将分散的参数栈槽当作连续聚合读取。`language.itanium` 检查 Android ARM32 的 LLVM IR。找到 `qemu-arm` 或 `qemu-arm-static` 时，该测试还会执行与独立 C 对象链接的双向调用。
+
+`extern "C"` 导入参数中的 `&str` 展开成两个连续的 C 参数 `const uint8_t *data, size_t length`。长度以字节为单位，子串直接传递起始地址和子串长度。C 应在调用期间按长度读取，不能按以零结尾的字符串解释。独占文本和拥有型 `String` 不可直接传入。更换旧文本 ABI 后请重新编译运行库、模块和使用旧声明的 C 对象。`tests/c_direct.c` 覆盖普通调用、变参和按值记录组合。
 
 可在 `extern "C"` 块中导入带固定形参的变参函数，例如 `fn snprintf(dst: rawptr, size: usize, format: *u8, ...) -> i32;`。尾部实参按 C 默认规则提升，`f32` 转为 `f64`，`bool` 与小于 `i32` 的整数转为 `i32`。`extern_data::<T>("symbol")` 返回所链接 C 数据符号的 `*T`，由调用方保证 `T` 与符号的布局一致并遵守访问规则。`tests/c_direct.c` 验证独立 C 对象与 Vyx 的变参调用和数据访问。
 
@@ -153,7 +176,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | `compiler/codegen/mlir_sdk.vyx`、`runtime/mlir/` | 目标操作描述、通过 MLIR C API 构造与优化、LLVM IR 翻译 |
 | `compiler/dci/`、`runtime/mlir/unwind.vyx` | DCIB 编解码、签名核对、布局及调用约定验证和原生异常清理 |
 | `compiler/support/buffers.vyx`、`stdlib/collections/vec.vyx` | 编译器缓冲区的稳定句柄和具名元数据表，连续存储及扩容由标准库 `Vec<T>` 提供 |
-| `runtime/memory.mlir` | 文本存储访问和标量位转换 |
+| `runtime/memory.mlir` | 标量位转换 |
 | `compiler/declarations/records.vyx`、`compiler/declarations/methods.vyx`、`compiler/traits/traits.vyx`、`compiler/generics/bounds.vyx` | 命名记录、方法解析、协议实现与泛型约束检查 |
 | `compiler/declarations/statics.vyx`、`compiler/declarations/local_statics.vyx`、`compiler/declarations/wasm_statics.vyx`、`runtime/statics.vyx` | 静态存储、初始化与析构，以及函数局部静态量的并发初始化 |
 | `compiler/types/atomics.vyx` | 类型化裸指针的原子读写、交换、比较交换和取旧值加法 |
@@ -172,7 +195,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | `compiler/generics/generics.vyx` | 函数模板、类型推导、单态实例缓存及按需发射 |
 | `compiler/types/scalars.vyx`、`compiler/types/casts.vyx`、`compiler/evaluation/constant_values.vyx` | 标量、显式转换和常量计算 |
 | `compiler/frontend/interpolation.vyx`、`runtime/text.vyx` | 插值词法、格式化、文本拼接与缓冲区增长 |
-| `compiler/types/text.vyx` | UTF-8 校验、字面量表示、字符串操作和分配代码生成 |
+| `compiler/types/text.vyx` | UTF-8 校验、字面量、胖指针视图、零拷贝切片及标准库方法调用 |
 | `compiler/ownership/ownership.vyx` | 所有者初始化状态、借用来源、控制流检查、自动析构 |
 | `compiler/support/session.vyx` | 各阶段的具名状态与嵌套检查的 `CompilerSnapshot`；快照保留共享声明表的句柄 |
 | `compiler/support/runtime.vyx`、`runtime/host/`、`runtime/panic.vyx`、`runtime/streams.vyx` | 文件、进程、SDK 加载及标准流 |
@@ -751,7 +774,7 @@ Zig 生产端可在生成契约时使用 `--resource acquire=recycle` 声明分�
 
 构建需要 MLIR 18 和配套 LLVM 的开发包及工具、oneTBB 开发包、宿主 C/C++17 编译器、CMake 3.20+、Ninja、Clang、llvm-ar（或 ar）和宿主链接器。Ubuntu 24.04 可安装 `libmlir-18-dev`、`llvm-18-dev`、`libzstd-dev`、`mlir-18-tools`、`clang-18` 与 `libtbb-dev`。Windows 可在 x64 开发者终端构建。SDK 安装在独立目录时，可通过 `MLIR_DIR`、`LLVM_DIR` 和 `TBB_DIR` 指定各 CMake 包位置，`VYX_LLVM_BIN` 指定自举工具目录。
 
-日常构建按阶段清单从源码启动。从最早过渡提交自带的 MLIR 快照启动并继续构建后续母本时，在新的构建目录传入 `-DVYX_BOOTSTRAP_FROM_SNAPSHOT=ON`。CMake 将各源文件直接交给母本与后续两代编译器。已有兼容的 Vyx 编译器时，可在新的构建目录指定 `-DVYX_SEED_COMPILER=/absolute/path/to/vyxc`。
+日常构建按阶段清单从源码启动。从最早过渡提交自带的 MLIR 快照启动并继续构建后续母本时，在新的构建目录传入 `-DVYX_BOOTSTRAP_FROM_SNAPSHOT=ON`。CMake 将各源文件直接交给母本与后续两代编译器。已有兼容的 Vyx 编译器时，可在新的构建目录指定 `-DVYX_SEED_COMPILER=/absolute/path/to/vyxc`。母本配套的运行库默认位于同一目录的 `vyx_runtime.a`，也可以用 `-DVYX_SEED_RUNTIME=/absolute/path/to/vyx_runtime.a` 指定。构建系统将母本运行库复制到独立的 `boot/` 目录，仅更新宿主所需对象。第一代编译器使用匹配母本的文本 ABI，随后由它生成当前运行库和发布 SDK。安装或移动 SDK 时保留 `stdlib/`，可用 `VYX_STDLIB` 显式选择其路径。
 
 ```sh
 cmake -S . -B build -G Ninja

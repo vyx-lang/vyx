@@ -66,6 +66,18 @@ function(vyx_compile_modules target)
     endforeach()
     set(root "${CMAKE_CURRENT_BINARY_DIR}/vyx/${target}")
     set(api "${root}/interfaces")
+    # The implicit SDK modules are read by both interface publication and
+    # code generation, even when the client has no explicit std dependencies.
+    if(NOT "$ENV{VYX_STDLIB}" STREQUAL "")
+        set(sdk_root "$ENV{VYX_STDLIB}")
+    elseif(NOT "$ENV{VYX_PROJECT}" STREQUAL "")
+        get_filename_component(project_dir "$ENV{VYX_PROJECT}" DIRECTORY)
+        set(sdk_root "${project_dir}/../../stdlib")
+    else()
+        set(sdk_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../stdlib")
+    endif()
+    get_filename_component(sdk_root "${sdk_root}" ABSOLUTE)
+    set(prelude_inputs "${sdk_root}/prelude/String.vyx" "${sdk_root}/collections/vec.vyx")
     set(schema_flags)
     set(schema_inputs)
     foreach(input IN LISTS arg_ATTRIBUTE_SCHEMAS)
@@ -254,7 +266,7 @@ function(vyx_compile_modules target)
         set(emit_iface ${compiler_command} ${parts_${mod}} ${peer_flags} ${schema_flags} --emit=vyi -o "${iface}.tmp")
         set(publish_iface "${CMAKE_COMMAND}" "-DINPUT=${iface}.tmp" "-DOUTPUT=${iface}"
             -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake")
-        set(iface_inputs "${arg_COMPILER}" ${schema_inputs} ${contract_inputs} ${parts_${mod}} ${interface_inputs}
+        set(iface_inputs "${arg_COMPILER}" ${prelude_inputs} ${schema_inputs} ${contract_inputs} ${parts_${mod}} ${interface_inputs}
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake")
         vyx_module_task("${iface}" "Publishing Vyx interface ${mod}" iface_inputs make_iface_dir emit_iface publish_iface)
 
@@ -269,7 +281,7 @@ function(vyx_compile_modules target)
             set(compile_steps compile)
         endif()
         set(publish_obj "${CMAKE_COMMAND}" -E rename "${obj}.tmp" "${obj}")
-        set(obj_inputs "${arg_COMPILER}" "${arg_CLANG}" ${arg_TOOL_INPUTS} ${schema_inputs} ${contract_inputs}
+        set(obj_inputs "${arg_COMPILER}" "${arg_CLANG}" ${prelude_inputs} ${arg_TOOL_INPUTS} ${schema_inputs} ${contract_inputs}
             "${iface}" ${parts_${mod}} ${final_interfaces})
         vyx_module_task("${obj}" "Compiling Vyx module ${mod}" obj_inputs make_obj_dir ${compile_steps} publish_obj)
         foreach(part IN LISTS parts_${mod})

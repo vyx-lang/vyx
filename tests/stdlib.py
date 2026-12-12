@@ -63,6 +63,7 @@ serde_sdk = "std:serde"
     shutil.copyfile(tests / "stdlib_serde_model.vyx", root / "stdlib_serde_model.vyx")
     config += '\n[targets.serde_model]\nkind = "static"\nsources = ["stdlib_serde_model.vyx"]\ndeps = ["serde_sdk", "collections"]\n'
     config += '\n[targets.pointer_affinity]\nsources = ["pointer_affinity.vyx"]\ndeps = ["core", "parallel"]\n'
+    config += '\n[targets.prelude]\nsources = ["prelude.vyx"]\ndeps = []\n'
     manifest = root / "Vyx.toml"
     manifest.write_text(config, encoding="utf-8")
     graph = json.loads(run("metadata"))
@@ -75,6 +76,22 @@ serde_sdk = "std:serde"
     relocated = root / "SDK sources"
     shutil.copytree(tests.parent / "stdlib", relocated)
     env["VYX_STDLIB"] = str(relocated)
+    # Single-file compilation also consults the installed SDK. Changing only
+    # the relocated prelude must not require rebuilding the compiler.
+    prelude = relocated / "prelude" / "String.vyx"
+    with prelude.open("a", encoding="utf-8") as stream:
+        stream.write("\nimpl String { pub fn sdk_marker(&self) -> usize { self.len() + 39 } }\n")
+    probe = root / "prelude.vyx"
+    probe.write_text('module sdk_client_probe;\nstruct Vec { n: i32 }\n'
+                     'fn main() -> i32 { let v = Vec { n: 42 }; let text = String::from("界"); '
+                     'if (v.n != 42) { return 1; } return text.sdk_marker() as i32; }\n', encoding="utf-8")
+    sample = root / ("prelude.exe" if os.name == "nt" else "prelude")
+    run(probe, "--emit=exe", "-o", sample)
+    assert subprocess.run([sample], cwd=root, timeout=15).returncode == 42
+    run("run", "--target", "prelude", "--locked", status=42)
+    prelude.write_text(prelude.read_text(encoding="utf-8").replace("self.len() + 39", "self.len() + 40"),
+                       encoding="utf-8")
+    run("run", "--target", "prelude", "--locked", status=43)
     for target in targets:
         if target == "args":
             receipt = root / "args-artifact.txt"
@@ -94,6 +111,10 @@ serde_sdk = "std:serde"
             receipt = root / "io-artifact.txt"
             run("build", "--target", target, "--locked", "--artifact-file", receipt)
             executable = Path(receipt.read_text(encoding="utf-8").strip())
+            with (root / "scalars.utf8").open("wb") as scalars:
+                for start in range(0, 0x110000, 0x800):
+                    if start != 0xD800:
+                        scalars.write("".join(map(chr, range(start, start + 0x800))).encode("utf-8"))
             process = subprocess.run([executable, "测试参数"], cwd=root, env=env,
                                      text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             assert (process.returncode, process.stdout) == (42, "std.io\n"), process

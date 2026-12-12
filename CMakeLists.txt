@@ -117,13 +117,8 @@ else()
     set(host_platform posix)
     list(APPEND app_flags -fPIC)
 endif()
-# Keep the language prelude with each compiler, including standalone SDKs.
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/stdlib/prelude/String.vyx")
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/stdlib/prelude/String.vyx" VYX_STRING_PRELUDE)
-string(REPLACE "\\" "\\\\" VYX_STRING_PRELUDE "${VYX_STRING_PRELUDE}")
-string(REPLACE "\"" "\\\"" VYX_STRING_PRELUDE "${VYX_STRING_PRELUDE}")
-string(REPLACE "\r" "" VYX_STRING_PRELUDE "${VYX_STRING_PRELUDE}")
-string(REPLACE "\n" "\\n" VYX_STRING_PRELUDE "${VYX_STRING_PRELUDE}")
+set(prelude_inputs "${CMAKE_CURRENT_SOURCE_DIR}/stdlib/prelude/String.vyx"
+    "${CMAKE_CURRENT_SOURCE_DIR}/stdlib/collections/vec.vyx")
 configure_file(runtime/host/config.vyx.in host-config.vyx @ONLY)
 add_custom_command(OUTPUT "${bin}/host-layout.vyx" BYPRODUCTS "${bin}/host-layout.ll"
     COMMAND "${VYX_CLANG}" -std=c11 -S -emit-llvm "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/layout.c" -o "${bin}/host-layout.ll"
@@ -139,16 +134,8 @@ set(buffer_interfaces --interface "${collection_interface}" --interface "${buffe
 add_custom_command(OUTPUT "${collection_interface}"
     COMMAND ${seed_command} ${collection_sources} --emit=vyi -o "${collection_interface}"
     DEPENDS ${seed_inputs} ${collection_sources} VERBATIM)
-add_custom_command(OUTPUT "${bin}/host-collections${obj}" BYPRODUCTS "${bin}/host-collections.ll"
-    COMMAND ${seed_command} ${collection_sources} --emit=llvm -o "${bin}/host-collections.ll"
-    COMMAND "${VYX_CLANG}" ${app_flags} -Wno-override-module -O2 -c "${bin}/host-collections.ll" -o "${bin}/host-collections${obj}"
-    DEPENDS ${seed_inputs} ${collection_sources} VERBATIM)
 add_custom_command(OUTPUT "${buffer_interface}"
     COMMAND ${seed_command} "${buffer_source}" --interface "${collection_interface}" --emit=vyi -o "${buffer_interface}"
-    DEPENDS ${seed_inputs} "${buffer_source}" "${collection_interface}" VERBATIM)
-add_custom_command(OUTPUT "${bin}/buffers${obj}" BYPRODUCTS "${bin}/buffers.ll"
-    COMMAND ${seed_command} "${buffer_source}" --interface "${collection_interface}" --emit=llvm -o "${bin}/buffers.ll"
-    COMMAND "${VYX_CLANG}" ${app_flags} -Wno-override-module -O2 -c "${bin}/buffers.ll" -o "${bin}/buffers${obj}"
     DEPENDS ${seed_inputs} "${buffer_source}" "${collection_interface}" VERBATIM)
 list(APPEND source ${buffer_interfaces})
 list(APPEND compiler_inputs "${buffer_interface}" "${collection_interface}")
@@ -156,30 +143,84 @@ set(host_sources runtime/host/process.vyx runtime/host/files.vyx runtime/host/se
     "runtime/host/process_${host_platform}.vyx" "runtime/host/files_${host_platform}.vyx")
 list(TRANSFORM host_sources PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 list(APPEND host_sources "${bin}/host-config.vyx" "${bin}/host-layout.vyx")
-add_custom_command(OUTPUT "${bin}/host${obj}" BYPRODUCTS "${bin}/host.ll"
-    COMMAND ${seed_command} ${host_sources} ${buffer_interfaces} --emit=llvm -o "${bin}/host.ll"
-    COMMAND "${VYX_CLANG}" ${app_flags} -Wno-override-module -O2 -c "${bin}/host.ll" -o "${bin}/host${obj}"
-    DEPENDS ${seed_inputs} "${buffer_interface}" "${collection_interface}" ${host_sources} VERBATIM)
-vyx_build_async(app_runtime "${seed}" "${VYX_CLANG}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime"
+# Each producer owns its text ABI. Refresh the host-facing objects with the
+# compiler that will use them, retaining the mother's low-level runtime only
+# in the private boot archive. Never mutate an installed or pinned archive.
+get_filename_component(seed_dir "${seed}" DIRECTORY)
+set(VYX_SEED_RUNTIME "" CACHE FILEPATH "Override the runtime archive shipped with the seed compiler")
+set(seed_archive "${seed_dir}/vyx_runtime.a")
+set(seed_archive_deps)
+if(VYX_SEED_RUNTIME)
+    set(seed_archive "${VYX_SEED_RUNTIME}")
+endif()
+if(VYX_SEED_COMPILER OR VYX_SEED_RUNTIME)
+    if(NOT EXISTS "${seed_archive}")
+        message(FATAL_ERROR "Missing seed runtime ${seed_archive}. Set VYX_SEED_RUNTIME to the matching archive.")
+    endif()
+    list(APPEND seed_archive_deps "${seed_archive}")
+endif()
+set(boot_dir "${bin}/boot")
+file(MAKE_DIRECTORY "${boot_dir}")
+set(boot_runtime "${boot_dir}/vyx_runtime.a")
+function(vyx_host_objects output directory)
+    set(result)
+    foreach(unit IN ITEMS host-collections buffers host)
+        set(args)
+        set(extra)
+        if(unit STREQUAL "host-collections")
+            set(inputs ${collection_sources})
+        elseif(unit STREQUAL "buffers")
+            set(inputs "${buffer_source}")
+            set(args --interface "${collection_interface}")
+            set(extra "${collection_interface}")
+        else()
+            set(inputs ${host_sources})
+            set(args ${buffer_interfaces})
+            set(extra "${buffer_interface}" "${collection_interface}")
+        endif()
+        set(ir "${directory}/${unit}.ll")
+        set(object "${directory}/${unit}${obj}")
+        add_custom_command(OUTPUT "${object}" BYPRODUCTS "${ir}"
+            COMMAND ${producer_command} ${inputs} ${args} --emit=llvm -o "${ir}"
+            COMMAND "${VYX_CLANG}" ${app_flags} -Wno-override-module -O2 -c "${ir}" -o "${object}"
+            DEPENDS ${producer_inputs} ${inputs} ${extra} VERBATIM)
+        list(APPEND result "${object}")
+    endforeach()
+    set(${output} ${result} PARENT_SCOPE)
+endfunction()
+
+set(producer_command ${seed_command})
+set(producer_inputs ${seed_inputs})
+vyx_host_objects(boot_objects "${boot_dir}")
+add_custom_command(OUTPUT "${boot_runtime}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${seed_archive}" "${boot_runtime}"
+    # Keep the seed's memory object with its matching text implementation.
+    COMMAND "${VYX_AR}" rcs "${boot_runtime}" "${bin}/tomlc99${obj}" ${boot_objects}
+    DEPENDS ${seed_inputs} ${seed_archive_deps} "${bin}/tomlc99${obj}" ${boot_objects} VERBATIM)
+add_custom_target(vyx_boot_runtime DEPENDS "${boot_runtime}")
+add_custom_command(OUTPUT "${compiler}"
+    COMMAND "${CMAKE_COMMAND}" -E env ${seed_environment} "VYX_RUNTIME=${boot_runtime}"
+        "${seed}" ${source} --emit=exe -o "${compiler}"
+    DEPENDS ${seed_inputs} ${compiler_inputs} "${boot_runtime}" VERBATIM)
+vyx_build_mlir(vyx_mlir_bootstrap "${seed}" "${boot_runtime}" DEPENDS ${seed_inputs})
+
+set(producer_environment ${seed_environment} "VYX_MLIR_LIBRARY=$<TARGET_FILE:vyx_mlir_bootstrap>")
+set(producer_command "${CMAKE_COMMAND}" -E env ${producer_environment} "${compiler}")
+set(producer_inputs "${compiler}" "${VYX_CLANG}" vyx_mlir_bootstrap ${prelude_inputs})
+vyx_host_objects(host_objects "${bin}")
+vyx_build_async(app_runtime "${compiler}" "${VYX_CLANG}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime"
     "${bin}/async${obj}" "${async_platform}" FLAGS ${app_flags}
-    ENVIRONMENT ${seed_environment} DEPENDS ${seed_target})
+    ENVIRONMENT ${producer_environment} DEPENDS ${producer_inputs})
 foreach(unit IN ITEMS text heap console streams panic statics)
-    add_custom_command(OUTPUT "${bin}/${unit}${obj}"
-        COMMAND ${seed_command} "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.vyx" --emit=llvm -o "${bin}/${unit}.ll"
+    add_custom_command(OUTPUT "${bin}/${unit}${obj}" BYPRODUCTS "${bin}/${unit}.ll"
+        COMMAND ${producer_command} "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${unit}.vyx" --emit=llvm -o "${bin}/${unit}.ll"
         COMMAND "${VYX_CLANG}" ${app_flags} -Wno-override-module -O2 -c "${bin}/${unit}.ll" -o "${bin}/${unit}${obj}"
-        DEPENDS ${seed_inputs} "runtime/${unit}.vyx" VERBATIM)
+        DEPENDS ${producer_inputs} "runtime/${unit}.vyx" VERBATIM)
     list(APPEND app_runtime "${bin}/${unit}${obj}")
 endforeach()
-vyx_archive("${VYX_RUNTIME}" ${compiler_runtime} "${bin}/host${obj}" "${bin}/buffers${obj}" "${bin}/host-collections${obj}" ${app_runtime})
+vyx_archive("${VYX_RUNTIME}" ${compiler_runtime} ${host_objects} ${app_runtime})
 add_custom_target(vyx_mlir_runtime DEPENDS "${VYX_RUNTIME}")
-add_custom_command(OUTPUT "${compiler}"
-    COMMAND "${CMAKE_COMMAND}" -E env ${seed_environment} "VYX_RUNTIME=${VYX_RUNTIME}"
-        "${seed}" ${source} --emit=exe -o "${compiler}"
-    DEPENDS ${seed_inputs} ${compiler_inputs} "${VYX_RUNTIME}" VERBATIM)
-# The mother's SDK builds the first compiler and a temporary SDK. The first
-# compiler then lowers the shipped SDK's C calls using the current compiler.
-vyx_build_mlir(vyx_mlir_bootstrap "${seed}" "${VYX_RUNTIME}" DEPENDS ${seed_inputs})
-vyx_build_mlir(vyx_mlir "${compiler}" "${VYX_RUNTIME}" BOOTSTRAP_SDK vyx_mlir_bootstrap)
+vyx_build_mlir(vyx_mlir "${compiler}" "${VYX_RUNTIME}" BOOTSTRAP_SDK vyx_mlir_bootstrap DEPENDS ${prelude_inputs})
 add_custom_target(Vyxc ALL DEPENDS "${compiler}" "${VYX_RUNTIME}")
 add_dependencies(Vyxc vyx_mlir)
 

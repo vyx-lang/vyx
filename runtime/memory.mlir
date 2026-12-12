@@ -1,25 +1,5 @@
-// Native text loads, stores and scalar bit conversions.
+// Scalar bit conversions shared by the compiler and the runtime.
 module {
-  func.func @rt_mem_is_null(%p: !llvm.ptr) -> i32 {
-    %null = llvm.mlir.zero : !llvm.ptr
-    %b = llvm.icmp "eq" %p, %null : !llvm.ptr
-    %v = arith.extui %b : i1 to i32
-    return %v : i32
-  }
-
-  func.func @rt_mem_load(%p: !llvm.ptr, %i: i32) -> i32 {
-    %addr = llvm.getelementptr %p[%i] : (!llvm.ptr, i32) -> !llvm.ptr, i32
-    %val = llvm.load %addr : !llvm.ptr -> i32
-    return %val : i32
-  }
-
-  func.func @rt_mem_store(%p: !llvm.ptr, %i: i32, %v: i32) -> i32 {
-    %addr = llvm.getelementptr %p[%i] : (!llvm.ptr, i32) -> !llvm.ptr, i32
-    llvm.store %v, %addr : i32, !llvm.ptr
-    %zero = arith.constant 0 : i32
-    return %zero : i32
-  }
-
   func.func @rt_u64_parts(%lo: i32, %hi: i32) -> i64 {
     %l = arith.extui %lo : i32 to i64
     %h = arith.extui %hi : i32 to i64
@@ -61,14 +41,5 @@ module {
   func.func @rt_narrow_f64(%v: f64) -> f32 {
     %r = arith.truncf %v : f64 to f32
     return %r : f32
-  }
-  func.func @rt_byte_addr(%p: !llvm.ptr, %i: i32) -> !llvm.ptr {
-    %r = llvm.getelementptr %p[%i] : (!llvm.ptr, i32) -> !llvm.ptr, i8
-    return %r : !llvm.ptr
-  }
-  func.func @rt_byte_store(%p: !llvm.ptr, %i: i32, %v: i8) {
-    %r = llvm.getelementptr %p[%i] : (!llvm.ptr, i32) -> !llvm.ptr, i8
-    llvm.store %v, %r : i8, !llvm.ptr
-    return
   }
 }

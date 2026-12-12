@@ -239,6 +239,7 @@ fn vx_symbol_signature(ty: i32, native: i32, local_symbol: bool, call_abi: i32 =
     if (parser_state.pass == CompilationPass::Declarations) {
         global_name(name);
         var symbol = name;
+        if (native == 1 && string_prelude_token(parser_state.cursor)) { symbol = module_source_name(name); }
         if (equals(name, "main")) { symbol = text_bytes("__vyx_user_main"); }
         if (native != 1) { if (!equals(name, "main")) {
             let method = find(declarations_state.methods, name);
@@ -247,6 +248,18 @@ fn vx_symbol_signature(ty: i32, native: i32, local_symbol: bool, call_abi: i32 =
         } }
         let row = new_function(name, ty, params, symbol, native, sources, ownership_state.parsed_lifetime, call_abi);
         return Buffers::push(declarations_state.functions, row);
+    }
+    if (native == 1 && string_prelude_token(parser_state.cursor)) {
+        // Only one declaration per C symbol is legal in LLVM. The SDK's
+        // private libc imports must not introduce names into the caller.
+        let other = find(declarations_state.functions, module_source_name(name));
+        if (other != 0 && function_info(other).native == 1) {
+            let info = function_info(other);
+            if (info.result != ty || !same_formals(info.params, params) || info.call_abi != call_abi) {
+                return fail("incompatible C allocator or memory function declaration in SDK");
+            }
+            return 0;
+        }
     }
     if (native == 1 && find(declarations_state.c_value_imports, name) != 0) { return 0; }
     ownership_state.expression_drops = Buffers::create(); ownership_state.drop_flags = 0; ownership_state.capture_writes = Buffers::create(); ownership_state.result_desc = ownership_state.parsed_lifetime; ownership_state.input_atoms = CompilerTable<InputLoan>::new();
@@ -263,7 +276,7 @@ fn vx_symbol_signature(ty: i32, native: i32, local_symbol: bool, call_abi: i32 =
     }
     if (call_abi == C_X86_STDCALL) {
         let attrs = pair(sdk_text_attribute("sym_visibility", text_bytes("private")), stdcall_attr());
-        return sdk_llvm_function(m, name, sdk_function_types(params), sdk_type(ty), 0, "#llvm.linkage<external>", attrs);
+        return sdk_llvm_function(m, name, sdk_function_types(params, true), sdk_type(ty), 0, "#llvm.linkage<external>", attrs);
     }
     if (native == 3) {
         let imported = find(declarations_state.functions, name);
@@ -285,6 +298,11 @@ fn vx_symbol_signature(ty: i32, native: i32, local_symbol: bool, call_abi: i32 =
         var physical = t; var consume = false;
         if (i == 0) { consume = consuming_abi(symbol); }
         if (consume) { physical = RAWPTR; }
+        // Native imports receive a UTF-8 span as two C parameters.
+        if (native == 1 && t == STR) {
+            Buffers::push(physical_params, SDK_PTR); Buffers::push(physical_params, sdk_type(USIZE));
+            i += 1; continue;
+        }
         let abi = sdk_type(physical); Buffers::push(physical_params, abi);
         if (native == 0) {
             let incoming = new_value(physical); var id = incoming;
@@ -534,17 +552,26 @@ fn vx_call_end() -> i32 {
     if (variadic) {
         c_vararg_call(f, args, id);
     } elif (c_call_abi(f) == C_X86_STDCALL) {
-        sdk_emit(body(), "llvm.call", id, args, pair(sdk_symbol_attribute("callee", function_info(f).symbol), stdcall_attr()));
+        sdk_emit(body(), "llvm.call", id, native_text_arguments(args), pair(sdk_symbol_attribute("callee", function_info(f).symbol), stdcall_attr()));
     } elif (receiver_address >= 0) {
         let physical = overload_copy(args); Buffers::set(physical, 0, receiver_address);
         sdk_emit(body(), "func.call", id, physical, sdk_one(sdk_symbol_attribute("callee", function_info(f).symbol)));
     } else {
-        sdk_emit(body(), "func.call", id, args, sdk_one(sdk_symbol_attribute("callee", function_info(f).symbol)));
+        var physical = args;
+        if (function_info(f).native == 1 && !uses_c_value_record(f)) { physical = native_text_arguments(args); }
+        sdk_emit(body(), "func.call", id, physical, sdk_one(sdk_symbol_attribute("callee", function_info(f).symbol)));
     }
     Buffers::truncate(ownership_state.temp_loans, call_info(call).loan_mark);
     dci_unwind_edge();
     apply_call_writebacks(params, args);
     if (has_loan(ty)) { assign_node(id, contract_node(ty, function_info(f).lifetime, 0, params, args)); OwnershipScope::active().track_loan(origin(id), ty); }
+    if (type_id(ty).is_pointer() && Buffers::len(args) == 1 && types_state.string_record != 0) {
+        let receiver = Buffers::get(args, 0);
+        if (value_type(receiver) == scalar_ref(types_state.string_record, 0)
+            && f == find(declarations_state.functions, method_key(types_state.string_record, 0, text_bytes("as_ptr")))) {
+            borrowed_text_pointer(id, origin(receiver));
+        }
+    }
     return set_pattern(id, pattern);
 }
 fn bitwise_operator(op: i32) -> bool {
@@ -559,6 +586,14 @@ fn arithmetic_operand(op: i32, value: i32, loans: i32 = -1) -> i32 {
     return value;
 }
 fn vx_binary(op: i32, left: i32, right: i32, right_loans: i32 = -1) -> i32 {
+    if (text_view_type(value_type(left)) && text_view_type(value_type(right))) {
+        if (op == PLUS) { return join_text(left, right); }
+        if (comparison_trait(op) != 0) {
+            let order = derive_text_call(left, right, D_ORD);
+            return vx_binary(op, order, vx_literal(I32, 0));
+        }
+        return fail("unsupported string operator");
+    }
     var a = arithmetic_operand(op, left);
     var b = arithmetic_operand(op, right, right_loans);
     if (data_kind(data_type_of(a, false)) != 0 || data_kind(data_type_of(b, false)) != 0) {
@@ -570,7 +605,6 @@ fn vx_binary(op: i32, left: i32, right: i32, right_loans: i32 = -1) -> i32 {
     if (type_id(ty).is_callable()) { return fail("unsupported function operator"); }
     if (type_id(ty).is_aggregate()) { return fail("unsupported aggregate operator"); }
     if (type_id(ty).is_view()) { return fail("unsupported string operator"); }
-    if (ty == OWNER) { return fail("unsupported String operator"); }
     if (type_id(ty).is_address()) { return compare_pointers(op, a, b); }
     if (ty == VOID) { return fail("void has no value"); }
     if (ty == BOOL) { if (op != EQ) { if (op != NE) { return fail("invalid bool operator"); } } }

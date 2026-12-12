@@ -239,6 +239,30 @@ execute_process(COMMAND "${exe}" RESULT_VARIABLE bounds_status)
 if(bounds_status STREQUAL "0" OR bounds_status STREQUAL "42")
     message(FATAL_ERROR "dynamic array index failed to trap")
 endif()
+# One executable checks both the borrowed view and owned String paths. Use
+# argc so the failing index and the selected operation are runtime values.
+file(WRITE "${bounds_src}" [=[
+fn main(argc: i32, argv: rawptr) -> i32 {
+    let s = String::from("界a");
+    let i = argc as usize;
+    if (i == 1) { let a = s[i..]; }
+    if (i == 2) { let b = s.as_str()[..i]; }
+    if (i == 3) { let c = s[i]; }
+    if (i == 4) { let d = s.as_str()[i]; }
+    if (i == 5) { let e = s.slice(0, i); }
+    if (i == 6) { let f = s.slice(i - 3, 0); }
+    return 42;
+}
+]=])
+execute_process(COMMAND "${COMPILER}" "${bounds_src}" --emit=exe -o "${exe}" COMMAND_ERROR_IS_FATAL ANY)
+set(text_args)
+foreach(index RANGE 1 6)
+    execute_process(COMMAND "${exe}" ${text_args} RESULT_VARIABLE bounds_status)
+    if(bounds_status STREQUAL "0" OR bounds_status STREQUAL "42")
+        message(FATAL_ERROR "invalid string access ${index} failed to trap")
+    endif()
+    list(APPEND text_args x)
+endforeach()
 reject("fn f() -> i32 { var s = String::from(\"abc\"); let a = (&s,); let r = &a; let b = *r; s = String::new(); return str_len(b.0); }" "borrow")
 reject("fn bad(p: &mut (&str,)) -> void { let s = String::new(); *p = (&s,); }" "outlives")
 reject("fn wrong<'a,'b>(p: (&'a str, &'b str)) -> &'a str { return p.1; }" "violates declared lifetime")
@@ -535,7 +559,7 @@ reject([[fn f<T>()->T{return 0 as T;} const BAD=f();]] "cannot infer type argume
 reject([[fn f<Ts...>(xs:Ts...)->i32{return (... + xs);} const BAD=f();]] "empty unary fold")
 reject([[const BAD = str_byte("x", 1);]] "constant string byte index out of range")
 reject([[const BAD = str_byte("x", -1);]] "constant string byte index out of range")
-reject([[const BAD = "a" == "a";]] "unsupported string operator")
+reject([[const BAD = "a" - "a";]] "unsupported string operator")
 reject([[fn f(a:i32)->i32 { return a; } const BAD = f(b:1);]] "unknown named argument")
 reject([[fn f(a:i32)->i32 { return a; } const BAD = f(a:1, a:2);]] "duplicate call argument")
 reject([[fn f(a:i32,b:i32=0)->i32 { return a; } const BAD = f(b:2);]] "missing argument")
@@ -570,7 +594,31 @@ reject([[struct Empty {} const N = comptime { for item in Empty {} { return 0; }
 run_example(comptime_resources)
 run_example(comptime_text)
 run_example(string_record)
-reject("fn f(x: String) -> void { let raw = x.storage; }" "private String storage")
+run_example(string_container)
+run_example(string_slices)
+reject([[fn f(s: &mut str) -> void { s[0] = 'a'; }]] "string indices are read-only")
+reject([[fn f() -> void { var s = String::from("a"); s[0] = 'b'; }]] "string indices are read-only")
+reject([[fn f() -> void { let s = String::from("a"); let p = s.as_ptr(); p[0] = 255u8; }]] "exclusive source borrow")
+reject([[fn f() -> void { let p = "a".as_ptr(); p[0] = 255u8; }]] "exclusive source borrow")
+reject([[fn f(s: &String) -> &str { return str_view(s.as_ptr(), 12usize, s); }]] "unknown function")
+reject([[fn f() -> &str { let s = String::from("ab"); return s[1..]; }]] "outlives")
+reject([[fn f() -> Option<&str> { let s = String::from("ab"); return s.get_slice(0,1); }]] "outlives")
+reject([[fn f() -> usize { var s = String::from("ab"); let t = s[..]; s.push('c'); return t.len(); }]] "borrow")
+reject([[fn f() -> usize { var s = String::from("ab"); let t = s[..]; let bytes = s.into_bytes(); return t.len(); }]] "borrow")
+reject([[fn f(v: &mut str) -> usize { let a = v[0..2]; let b = v.slice_mut(1,2); str_make_ascii_uppercase(b); return a.len(); }]] "borrow")
+reject([[fn f(s: &str) -> &mut str { return &mut s[0..1]; }]] "exclusive")
+reject([[fn f() -> void { let s=String::from("abc"); for c in s {} print(s); }]] "moved")
+reject([[fn f() -> void { var s=String::from("abc"); for c in &s { s.push('x'); } }]] "borrow")
+reject([[fn f() -> void { var s=String::from("abc"); for c in &mut s { s.clear(); } }]] "borrow")
+reject([[struct Doc { text: String } fn f() -> &str { let d = Doc { text: String::from("hi") }; return &d.text[1..]; }]] "outlives")
+reject([[fn f() -> &mut str { return &mut "hello"[1..]; }]] "exclusive|expected")
+reject([[fn f(s: str) -> void {}]] "bare str is unsized")
+reject([[const X = "a界"[2..4];]] "UTF-8 character boundaries")
+reject([[const X = "abc"[2..1];]] "string slice out of bounds")
+reject([[const X = "abc"[1..4];]] "string slice out of bounds")
+reject([[const X = "界"[1];]] "index out of range")
+reject([[const X=comptime { var a = String::from("abc"); let v = a.as_mut_str(); let s = v[0..2]; let b = v.slice_mut(0,1); str_make_ascii_uppercase(b); str_len(s) };]] "borrow")
+reject("fn f(x: String) -> void { let raw = x.storage; }" "field is not visible")
 reject("fn f(x: __text_buffer) -> void {}" "unknown type|expected type")
 reject([[const X=comptime { let a=String::new(); let b=a; a.clone() };]] "moved")
 reject([[const X=comptime { var a=String::from("s"); let b=a.as_str(); a.push('x'); str_len(b) };]] "borrow")

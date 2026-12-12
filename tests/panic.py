@@ -11,7 +11,7 @@ CALLER = r"""
 #include <stddef.h>
 #include <string.h>
 
-extern int rt_panic(const void *);
+extern int rt_panic(const void *, size_t);
 extern void *__vyx_env_alloc(size_t);
 extern void __vyx_env_release(void *);
 
@@ -21,9 +21,8 @@ static void drop(void *env) { if (env == expected) ++drops; }
 
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "panic") == 0) {
-        const struct { uint32_t length; unsigned char bytes[4]; } view =
-            {4, {'A', 0, 0xce, 0xbb}};
-        return rt_panic(&view);
+        const unsigned char bytes[] = {'A', 0, 0xce, 0xbb};
+        return rt_panic(bytes, sizeof bytes);
     }
     void (*destroy)(void *) = drop;
     expected = __vyx_env_alloc(sizeof destroy);

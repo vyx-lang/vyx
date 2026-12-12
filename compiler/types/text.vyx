@@ -2,8 +2,8 @@ module vyxc.core;
 use vyxc.types;
 use vyxc.buffers;
 
-// A view points at an immutable length-prefixed UTF-8 object. A String owns a
-// heap allocation with the same layout, so borrowing it needs no allocation.
+// str itself is an unsized UTF-8 sequence. Its references carry (data, byte length).
+// There is no prefix in the backing allocation, including for string literals.
 fn continuation(c: i32) -> bool {
     if (c < 128) { return false; }
     return c <= 191;
@@ -49,35 +49,146 @@ fn string_global_name(index: i32) -> i32 {
     let symbol = Buffers::create(); append(symbol, "__vyx_str_"); number(symbol, index);
     return symbol;
 }
+fn make_text_view(ty: i32, data: i32, length: i32, sources: i32) -> i32 {
+    let empty = sdk_instruction(body(), "llvm.mlir.undef", ty, 0);
+    let first = sdk_insert(body(), ty, empty, data, sdk_one(0));
+    return set_origin(sdk_insert(body(), ty, first, length, sdk_one(1)), sources);
+}
+fn text_data(view: i32) -> i32 {
+    return sdk_instruction(body(), "llvm.extractvalue", RAWPTR, sdk_one(view), sdk_positions(sdk_one(0)));
+}
+fn text_length(view: i32) -> i32 {
+    return sdk_instruction(body(), "llvm.extractvalue", USIZE, sdk_one(view), sdk_positions(sdk_one(1)));
+}
+fn reborrow_text(view: i32, ty: i32) -> i32 {
+    if (ty == MUT_STR) { check_type(value_type(view), MUT_STR); }
+    return make_text_view(ty, text_data(view), text_length(view), origin(view));
+}
+fn native_text_arguments(args: i32) -> i32 {
+    var physical = args; var i = 0;
+    while (i < Buffers::len(args)) {
+        let value = Buffers::get(args, i);
+        if (value_type(value) == STR) {
+            if (physical == args) { physical = overload_copy(args); Buffers::truncate(physical, i); }
+            Buffers::push(physical, text_data(value)); Buffers::push(physical, text_length(value));
+        } elif (physical != args) { Buffers::push(physical, value); }
+        i += 1;
+    }
+    return physical;
+}
 fn string_operand(index: i32) -> i32 {
-    return sdk_address(body(), string_global_name(index), STR);
+    let address = sdk_address(body(), string_global_name(index), RAWPTR);
+    let length = Buffers::len(Buffers::get(emission_state.strings, index));
+    return make_text_view(STR, address, vx_literal(USIZE, length), 0);
 }
 
 fn emit_text_literals(out: i32) -> void {
     let literals = emission_state.strings; var i = 0;
     while (i < Buffers::len(literals)) {
-        let bytes = Buffers::get(literals, i); let length = Buffers::len(bytes);
-        let payload = sdk_three(SDK_ARRAY, -8, length);
-        let layout = pair(SDK_STRUCT, pair(-32, payload));
+        var bytes = Buffers::get(literals, i);
+        if (Buffers::len(bytes) == 0) { bytes = sdk_one(0); }
+        let layout = sdk_three(SDK_ARRAY, -8, Buffers::len(bytes));
         let region = Buffers::create(); let code = SdkCode::entry(region, 0);
-        let empty = code.op("llvm.mlir.undef", layout, 0);
-        let size = code.op("llvm.mlir.constant", -32, 0, sdk_one(sdk_i32_attribute(-32, length)));
-        let data = code.op("llvm.mlir.constant", payload, 0, sdk_one(sdk_text_attribute("value", bytes)));
-        let header = code.insert(layout, empty, size, 0);
-        code.ret(code.insert(layout, header, data, 1), true);
+        let data = code.op("llvm.mlir.constant", layout, 0, sdk_one(sdk_text_attribute("value", bytes)));
+        code.ret(data, true);
         let attributes = sdk_one(sdk_attribute(SDK_UNIT, "constant", 0));
         sdk_global(out, string_global_name(i), layout, "#llvm.linkage<private>", region, attributes);
-        i = i + 1;
+        i += 1;
     }
 }
 
 fn is_text_builtin(name: i32) -> bool {
-    if (equals(name, "str_len")) { return true; }
+    if (equals(name, "str_len") || equals(name, "str_slice")) { return true; }
+    if (string_prelude_token(parser_state.cursor) && (equals(name, "str_view") || equals(name, "str_view_mut"))) { return true; }
     if (equals(name, "str_byte")) { return true; }
     return equals(name, "str_make_ascii_uppercase");
 }
 fn is_string(ty: i32) -> bool { return ty != 0 && ty == types_state.string_record; }
-fn text_owner(ty: i32) -> bool { return ty == OWNER || is_string(ty); }
+fn text_view_type(ty: i32) -> bool { return ty == STR || ty == MUT_STR; }
+fn text_operation(op: i32) -> bool { return op == PLUS || comparison_trait(op) != 0; }
+// A parenthesized place is still borrowed when a text operator follows it.
+// Inspect its type first so an index with side effects runs only once.
+fn grouped_text_place(minimum: i32, right: bool, constant: bool = false) -> i32 {
+    if (vx_peek() != LPAREN || minimum <= 0) { return 0; }
+    let groups = unary_place_groups(minimum, right); if (groups == 0) { return 0; }
+    let name = current_token(groups * 4).value; var base = 0;
+    if (constant) {
+        if (evaluation_state.locals == 0) { return 0; }
+        let row = find(evaluation_state.locals, name); if (row == 0) { return 0; }
+        base = constant_value(ct_binding(row).value).ty;
+    } else {
+        let row = storage_local(name); if (row == 0) { return 0; }
+        base = value_type(binding_info(row).slot);
+    }
+    let ty = operator_place_type(base, 1, (groups + 1) * 4);
+    if (!is_string(ty) && !text_view_type(ty) && !string_ref_view(ty, STR)) { return 0; }
+    return groups;
+}
+fn grouped_text_operand(groups: i32, constant: bool = false) -> i32 {
+    parser_state.cursor += groups * 4;
+    let value = if (constant) { ct_text_operand(1) } else { text_operand(1) };
+    var n = groups; while (n > 0) { vx_need(RPAREN); n -= 1; }
+    return value;
+}
+fn text_operand(minimum: i32) -> i32 {
+    let groups = grouped_text_place(minimum, true);
+    if (groups > 0) { return grouped_text_operand(groups); }
+    if (vx_peek() == NAME) {
+        let start = parser_state.cursor; let name = native_pack_place(vx_read_name());
+        let row = storage_local(name);
+        if (row != 0) {
+            let ty = operator_place_type(value_type(binding_info(row).slot), minimum, 0);
+            if (is_string(ty)) {
+                if (is_projection()) { return borrow_projection(name, 0, STR); }
+                return borrow_place(name, 0, STR);
+            }
+            if (!is_projection() && (ty == MUT_STR || string_ref_view(ty, STR))) {
+                return reborrow_argument(row, STR);
+            }
+        }
+        parser_state.cursor = start;
+    }
+    let value = expression_with_type(minimum, STR);
+    if (is_string(value_type(value))) { return temporary_borrow(value, 0, STR); }
+    if (value_type(value) == MUT_STR) { return string_view(value, 0); }
+    check_type(value_type(value), STR); return value;
+}
+fn text_cursor_method(name: i32) -> bool {
+    if (equals(name, "len") || equals(name, "is_empty") || equals(name, "as_ptr") || equals(name, "slice")) { return true; }
+    return equals(name, "chars") || equals(name, "iter") || equals(name, "get") || equals(name, "char_count")
+        || equals(name, "byte") || equals(name, "is_char_boundary") || equals(name, "get_slice") || equals(name, "slice_mut");
+}
+fn text_cursor_suffix(ty: i32) -> bool {
+    if (!text_view_type(ty)) { return false; }
+    return vx_peek() == LBRACKET || (method_dot() && text_cursor_method(current_token(4).value));
+}
+fn take_cursor_factory() -> bool {
+    if (vx_peek() != 46) { return false; }
+    let name = current_token(4).value;
+    if (!equals(name, "chars") && !equals(name, "iter")) { return false; }
+    vx_take(); vx_read_name(); vx_need(LPAREN); vx_need(RPAREN);
+    return true;
+}
+fn text_cursor(view: i32) -> i32 {
+    let shared = string_view(view, 0);
+    return construct_aggregate(types_state.string_chars, pair(shared, vx_literal(USIZE, 0)));
+}
+fn text_view_method(view: i32, wanted: i32) -> i32 {
+    if (text_range_ahead()) {
+        return borrow_text_range(view, 0);
+    }
+    if (vx_peek() == 46) {
+        let name = current_token(4).value;
+        if (direct_text_method(name)) {
+            vx_take(); vx_read_name(); vx_need(LPAREN);
+            return finish_text_call(name, view, true);
+        }
+    }
+    let cursor = text_cursor(view);
+    if (take_cursor_factory()) { return cursor; }
+    return value_method(cursor, wanted);
+}
+fn text_owner(ty: i32) -> bool { return is_string(ty); }
 fn string_ref_view(actual: i32, wanted: i32) -> bool {
     if (wanted != STR && wanted != MUT_STR) { return false; }
     if (actual == scalar_ref(types_state.string_record, 1)) { return true; }
@@ -90,12 +201,12 @@ fn coerce_borrow(value: i32, wanted: i32) -> i32 {
     }
     return class_base_borrow(value, wanted);
 }
-fn owned_text(buffer: i32) -> i32 {
-    return construct_aggregate(types_state.string_record, sdk_one(buffer));
-}
-fn text_buffer(value: i32) -> i32 {
-    if (is_string(value_type(value))) { return extract_member(value, OWNER, 0); }
-    return value;
+// Formatting borrows temporary owners for just one call. The caller still
+// drops the original SSA value after using the result.
+fn formatted_view(value: i32) -> i32 {
+    if (!is_string(value_type(value))) { return value; }
+    let slot = allocate_slot(value_type(value)); store_slot(slot, value);
+    return string_view(slot, 0);
 }
 fn console_print_call(name: i32) -> i32 {
     var text = -1;
@@ -113,7 +224,8 @@ fn finish_console_print(name: i32, text: i32) -> i32 {
     if (!text_owner(ty) && ty != MUT_STR) { check_type(ty, STR); }
     vx_need(RPAREN);
     emission_state.console_used = 1;
-    let result = sdk_named_call("_Z16rt_console_printPv", VOID, sdk_one(text_buffer(text)));
+    let view = formatted_view(text);
+    let result = sdk_named_call("_Z16rt_console_printPvu9vyx_usize", VOID, pair(text_data(view), text_length(view)));
     ir_event("call", result, name, -1, -1);
     if (mir_record_facts) {
         let args = Buffers::create(); Buffers::push(args, text); ir_arguments(result, args);
@@ -121,43 +233,145 @@ fn finish_console_print(name: i32, text: i32) -> i32 {
     discard_value(text);
     return result;
 }
+// The SDK establishes the UTF-8 invariant and supplies a live owner as
+// the lifetime anchor. These constructors are private to the SDK.
+fn text_from_parts(mutable: i32) -> i32 {
+    let data = expression_with_type(1, pointer_type(U8)); check_type(value_type(data), pointer_type(U8));
+    vx_need(COMMA); let count = expression_with_type(1, USIZE); check_type(value_type(count), USIZE);
+    vx_need(COMMA); let ty = scalar_ref(types_state.string_record, mutable);
+    let owner = argument_expression(ty); check_type(value_type(owner), ty); vx_need(RPAREN);
+    let ptr = pointer_cast(data, RAWPTR);
+    // Empty Vec has no allocation. Keep a non-null, stable zero-length span
+    // even for foreign APIs that reject a null pointer with a zero count.
+    let absent = compare_pointers(EQ, ptr, zero_value(RAWPTR));
+    let empty = sdk_address(body(), string_global_name(intern_text_literal(Buffers::create())), RAWPTR);
+    let address = sdk_instruction(body(), "llvm.select", RAWPTR, sdk_three(absent, empty, ptr));
+    return make_text_view(if (mutable != 0) { MUT_STR } else { STR }, address, count, origin(owner));
+}
 fn text_call(name: i32) -> i32 {
+    if (equals(name, "str_view")) { return text_from_parts(0); }
+    if (equals(name, "str_view_mut")) { return text_from_parts(1); }
     if (equals(name, "print")) { return console_print_call(name); }
     return finish_text_call(name, argument_expression(text_call_input_type(name)));
 }
 fn text_call_input_type(name: i32) -> i32 {
     if (equals(name, "str_make_ascii_uppercase")) { return MUT_STR; } return STR;
 }
+fn direct_text_method(name: i32) -> bool {
+    return equals(name, "len") || equals(name, "is_empty") || equals(name, "as_ptr") || equals(name, "slice") || equals(name, "slice_mut");
+}
+// The delimiter inside a nested subscript belongs to that subscript.
+fn text_range_ahead() -> bool {
+    if (vx_peek() != LBRACKET) { return false; }
+    var depth = 1; var offset = 4;
+    while (depth != 0) {
+        let kind = current_token(offset).kind;
+        if (kind == 0) { return false; }
+        if (kind == TEXT_RANGE && depth == 1) { return true; }
+        if (kind == LBRACKET || kind == LPAREN || kind == LBRACE) { depth += 1; }
+        if (kind == RBRACKET || kind == RPAREN || kind == RBRACE) { depth -= 1; }
+        offset += 4;
+    }
+    return false;
+}
+fn text_slice_place(ty: i32) -> bool {
+    if (vx_peek() != LBRACKET || (!is_string(ty) && !text_view_type(ty) && !string_ref_view(ty, STR))) { return false; }
+    return text_range_ahead();
+}
+fn borrow_text_range(view: i32, mutable: i32) -> i32 {
+    vx_need(LBRACKET); return read_text_range(view, mutable);
+}
+fn read_text_range(view: i32, mutable: i32) -> i32 {
+    let mark = Buffers::len(ownership_state.temp_loans);
+    let kind = if (mutable != 0) { MUT_STR } else { STR };
+    OwnershipScope::active().track_loan(origin(view), kind);
+    let first = if (vx_peek() == TEXT_RANGE) { vx_literal(USIZE, 0) } else { expression_with_type(1, USIZE) };
+    vx_need(TEXT_RANGE);
+    let end = if (vx_peek() == RBRACKET) { text_length(view) } else { expression_with_type(1, USIZE) };
+    vx_need(RBRACKET); Buffers::truncate(ownership_state.temp_loans, mark);
+    return slice_text(view, first, end, kind);
+}
+fn check_text_condition(valid: i32) -> void {
+    let ok = next_label(); let bad = next_label();
+    choose(valid, ok, bad); label(bad); sdk_trap(); mir_unreachable(); label(ok);
+}
+fn check_text_boundary(data: i32, length: i32, offset: i32) -> void {
+    let ok = next_label(); let read = next_label();
+    choose(vx_binary(EQ, offset, length), ok, read); label(read);
+    let ptr = sdk_gep(body(), RAWPTR, -8, pair(data, offset), sdk_one(SDK_DYNAMIC_INDEX));
+    let byte = sdk_instruction(body(), "llvm.load", U8, sdk_one(ptr));
+    let prefix = sdk_instruction(body(), "arith.andi", U8, pair(byte, vx_literal(U8, 192)));
+    check_text_condition(vx_binary(NE, prefix, vx_literal(U8, 128)));
+    jump(ok); label(ok);
+}
+fn slice_text(view: i32, first: i32, end: i32, kind: i32 = STR) -> i32 {
+    if (kind == MUT_STR) { check_type(value_type(view), MUT_STR); }
+    check_type(value_type(first), USIZE); check_type(value_type(end), USIZE);
+    let data = text_data(view); let length = text_length(view);
+    check_text_condition(vx_binary(LE, first, end));
+    check_text_condition(vx_binary(LE, end, length));
+    check_text_boundary(data, length, first); check_text_boundary(data, length, end);
+    let ptr = sdk_gep(body(), RAWPTR, -8, pair(data, first), sdk_one(SDK_DYNAMIC_INDEX));
+    return make_text_view(kind, ptr, vx_binary(MINUS, end, first), origin(view));
+}
 fn finish_text_call(name: i32, s: i32, prefixed: bool = false) -> i32 {
     let ty = value_type(s);
     if (ty != MUT_STR) { check_type(ty, STR); }
-    let b: i32 = body();
+    if (equals(name, "str_slice") || equals(name, "slice") || equals(name, "slice_mut")) {
+        let kind = if (equals(name, "slice_mut")) { MUT_STR } else { STR };
+        if (!prefixed) { vx_need(COMMA); }
+        let mark = Buffers::len(ownership_state.temp_loans);
+        OwnershipScope::active().track_loan(origin(s), kind);
+        let first = expression_with_type(1, USIZE); vx_need(COMMA);
+        let end = expression_with_type(1, USIZE); vx_need(RPAREN);
+        Buffers::truncate(ownership_state.temp_loans, mark);
+        return slice_text(s, first, end, kind);
+    }
     if (equals(name, "str_byte")) {
         if (!prefixed) { vx_need(COMMA); }
-        let i: i32 = expression(1); check_type(value_type(i), I32); vx_need(RPAREN);
+        let i = expression(1); if (value_type(i) != USIZE) { check_type(value_type(i), I32); } vx_need(RPAREN);
         emission_state.byte_helper = 1;
-        let result = sdk_named_call("__vyx_str_byte", I32, pair(s, i));
+        let result = sdk_named_call("__vyx_str_byte", I32, sdk_three(text_data(s), text_length(s), cast_value(i, USIZE)));
         return result;
     }
     vx_need(RPAREN);
-    if (equals(name, "str_len")) {
-        return sdk_instruction(b, "llvm.load", I32, sdk_one(s));
+    if (equals(name, "str_len")) { return cast_value(text_length(s), I32); }
+    if (equals(name, "len")) { return text_length(s); }
+    if (equals(name, "is_empty")) { return vx_binary(EQ, text_length(s), vx_literal(USIZE, 0)); }
+    if (equals(name, "as_ptr")) {
+        return borrowed_text_pointer(pointer_cast(text_data(s), pointer_type(U8)), origin(s));
     }
     check_type(ty, MUT_STR); emission_state.upper_helper = 1;
-    return sdk_named_call("__vyx_ascii_upper", I32, sdk_one(s));
+    return cast_value(sdk_named_call("__vyx_ascii_upper", USIZE, pair(text_data(s), text_length(s))), I32);
 }
-fn string_receiver_type(ty: i32) -> bool {
-    return ty == OWNER || ty == STR || ty == MUT_STR || ty == scalar_ref(OWNER, 0) || ty == scalar_ref(OWNER, 1);
+// Both &str.as_ptr() and String.as_ptr() expose read-only bytes. The latter
+// crosses an ordinary method call, whose raw result carries no lifetime.
+fn borrowed_text_pointer(data: i32, source: i32) -> i32 {
+    if (source == 0) { ensure_pointer_origin(data, 1, PointerAccess::Shared); return data; }
+    return set_pointer_origin(data, project_loans(source, 0, PointerAccess::Shared, pointer_parents(source)));
 }
+fn string_receiver_type(ty: i32) -> bool { return text_view_type(ty); }
 fn string_view(ref: i32, mutable: i32) -> i32 {
     let ty = value_type(ref);
     var view = STR; if (mutable != 0) { view = MUT_STR; }
     if (ty == STR || ty == MUT_STR) {
         if (mutable != 0) { check_type(ty, MUT_STR); }
-        return set_origin(pointer_cast(ref, view), origin(ref));
+        return reborrow_text(ref, view);
     }
-    c_check_borrow(ref); let result = sdk_instruction(body(), "llvm.load", view, sdk_one(ref));
-    return set_origin(result, origin(ref));
+    return sdk_string_view(ref, mutable, origin(ref));
+}
+// Implicit &String -> &str reborrows use the SDK accessor as well. No
+// offset, member order or representation of Vec is part of this lowering.
+fn sdk_string_view(slot: i32, mutable: i32, sources: i32) -> i32 {
+    c_check_borrow(slot);
+    let name = if (mutable != 0) { text_bytes("as_mut_str") } else { text_bytes("as_str") };
+    let key = method_key(types_state.string_record, 0, name);
+    let f = find(declarations_state.functions, key);
+    if (f == 0) { return fail("missing SDK String view accessor"); }
+    require_version_body(f);
+    let view = if (mutable != 0) { MUT_STR } else { STR };
+    let result = sdk_call(function_info(f).symbol, view, sdk_one(slot));
+    return set_origin(result, sources);
 }
 fn temporary_borrow(value: i32, mutable: i32, wanted: i32) -> i32 {
     let ty = value_type(value); let ref_ty = scalar_ref(ty, mutable);
@@ -168,123 +382,52 @@ fn temporary_borrow(value: i32, mutable: i32, wanted: i32) -> i32 {
     if (text_owner(ty) && wanted != ref_ty && !(type_id(wanted).is_dynamic())) { return string_view(ref, mutable); }
     return ref;
 }
-fn string_method(receiver: i32, row: i32, path: i32) -> i32 {
-    vx_need(46); let method = vx_read_name(); vx_need(LPAREN);
-    let mark = Buffers::len(ownership_state.temp_loans);
-    let grow = equals(method, "push_str") || equals(method, "push");
-    let mutable = grow || equals(method, "as_mut_str");
-    var write = 0; if (mutable) { write = 1; }
-    let ty = value_type(receiver); let ref_ty = scalar_ref(OWNER, write); var ref = receiver;
-    if (row == 0) {
-        if (ty == OWNER) { ref = temporary_borrow(receiver, write, ref_ty); }
-    } elif (ty == OWNER) {
-        if (path == 0) { ref = borrow_place(binding_info(row).name, write, ref_ty); }
+fn string_method(input: i32, row: i32, path: i32, wanted: i32 = 0) -> i32 {
+    var receiver = input;
+    var write = 0;
+    if (vx_peek() == 46 && (equals(current_token(4).value, "as_mut_str") || equals(current_token(4).value, "slice_mut"))) { write = 1; }
+    if (row != 0) {
+        if (path == 0) { receiver = projection_access(row, write); }
         else {
-            check_path(row, path, 0);
-            let base = value_type(binding_info(row).slot);
-            var source = binding_info(row).origin;
-            if (type_id(base).is_view()) { projection_access(row, write, path); source = project_loans(source, path); }
-            else {
-                if (mutable && binding_info(row).kind != VAR) { return fail("mutable receiver requires var"); }
-                OwnershipScope::active().check_conflict(row, write, path);
-                source = union_origins(project_loans(static_loan(row), path), source);
-            }
-            ref = method_address(receiver, ref_ty, source);
+            check_path(row, path, 0); check_field_receiver(row, write != 0);
+            receiver = load_place(input); assign_node(receiver, row_field_node(row, path));
         }
-    } elif (path == 0) {
-        ref = projection_access(row, write);
-    } else {
-        check_path(row, path, 0);
-        let base = value_type(binding_info(row).slot);
-        if (type_id(base).is_view()) { projection_access(row, write, path); }
-        else { OwnershipScope::active().check_conflict(row, write, path); }
-        ref = load_place(receiver);
-        assign_node(ref, row_field_node(row, path));
     }
-    if (mutable && !(type_id(value_type(ref)).is_exclusive())) { return fail("mutable receiver requires exclusive borrow"); }
-    if (grow) {
-        check_type(value_type(ref), ref_ty);
-        OwnershipScope::active().track_loan(origin(ref), ref_ty);
-        let result = grow_string(ref, equals(method, "push"));
-        Buffers::truncate(ownership_state.temp_loans, mark); return result;
-    }
-    vx_need(RPAREN);
-    let view = string_view(ref, write);
-    Buffers::truncate(ownership_state.temp_loans, mark);
-    if (equals(method, "clone")) {
-        let copy = clone_text(view);
-        if (ty == STR || ty == MUT_STR) { return owned_text(copy); }
-        return copy;
-    }
-    OwnershipScope::active().track_loan(origin(view), value_type(view)); return view;
+    if (text_cursor_suffix(value_type(receiver))) { return text_view_method(receiver, wanted); }
+    vx_need(46); let method = vx_read_name(); vx_need(LPAREN); vx_need(RPAREN);
+    if (equals(method, "clone")) { return clone_text(receiver); }
+    if (equals(method, "as_mut_str")) { return string_view(receiver, 1); }
+    if (equals(method, "as_str")) { return string_view(receiver, 0); }
+    return fail("string growth requires String");
 }
 fn clone_text(s: i32) -> i32 {
-    if (value_type(s) != MUT_STR) { check_type(value_type(s), STR); }
-    emission_state.text_helpers = 1;
-    return sdk_named_call("__vyx_string_clone", OWNER, sdk_one(s));
-}
-
-// Vyx functions have mangled names; only C declarations share libc symbols.
-fn declared_allocator(name: &str, release: bool) -> bool {
-    let f = find(declarations_state.functions, text_bytes(name));
-    if (f == 0) { return false; } if (function_info(f).native == 0) { return false; }
-    let params = function_info(f).params;
-    if (Buffers::len(params) == 1) {
-        let parameter = parameter_info(Buffers::get(params, 0)).ty;
-        let result = function_info(f).result;
-        if (release) { if (result == VOID) { if (type_id(parameter).is_address()) { return true; } } }
-        else { if (parameter == USIZE) { if (type_id(result).is_address()) { return true; } } }
-    }
-    fail("incompatible C allocator declaration for String"); return false;
+    let key = method_key(types_state.string_record, 0, text_bytes("from"));
+    vx_call_start(key, 0, 0); vx_call_arg(string_view(s, 0)); return vx_call_end();
 }
 fn emit_text_byte(out: i32) -> void {
-    let region = Buffers::create(); let params = pair(SDK_PTR, -32);
+    let region = Buffers::create(); let size = sdk_type(USIZE); let params = sdk_three(SDK_PTR, size, size);
     let entry = SdkCode::entry(region, params);
-    let text = entry.arg(0); let index = entry.arg(1);
-    let length = entry.op("llvm.load", -32, sdk_one(text));
+    let data = entry.arg(0); let length = entry.arg(1); let index = entry.arg(2);
     let in_bounds = entry.op("arith.cmpi", -1, pair(index, length), sdk_one(sdk_int_attribute("predicate", 6)));
     sdk_choose(entry.operations, in_bounds, 1, 0);
     let bounds = SdkCode::in_block(region, 0, 0, entry.counter);
     bounds.op("llvm.intr.trap", 0, 0); bounds.op("llvm.unreachable", 0, 0);
     let read = SdkCode::in_block(region, 1, 0, entry.counter);
-    let data = read.gep(-32, text, sdk_one(1));
     let address = read.gep(-8, data, sdk_one(SDK_DYNAMIC_INDEX), index);
     let byte = read.op("llvm.load", -8, sdk_one(address));
     read.ret(read.op("arith.extui", -32, sdk_one(byte)));
     sdk_function(out, text_bytes("__vyx_str_byte"), params, -32, region, true, sdk_linkage(false));
 }
 
-fn emit_text_clone(out: i32) -> void {
-    let size = sdk_type(USIZE);
-    if (!declared_allocator("malloc", false)) { sdk_declaration(out, "malloc", sdk_one(size), SDK_PTR); }
-    if (!declared_allocator("free", true)) { sdk_declaration(out, "free", sdk_one(SDK_PTR), 0); }
-    let region = Buffers::create(); let params = sdk_one(SDK_PTR);
-    let entry = SdkCode::entry(region, params); let text = entry.arg(0);
-    var length = entry.op("llvm.load", -32, sdk_one(text));
-    let header = entry.constant(size, 4);
-    if (size != -32) { length = entry.op("arith.extui", size, sdk_one(length)); }
-    let bytes = entry.op("arith.addi", size, pair(length, header));
-    let address = entry.call(text_bytes("malloc"), SDK_PTR, sdk_one(bytes));
-    let empty = entry.op("llvm.mlir.zero", SDK_PTR, 0);
-    let failed = entry.op("llvm.icmp", -1, pair(address, empty), sdk_one(sdk_int_attribute("predicate", 0)));
-    sdk_choose(entry.operations, failed, 0, 1);
-    let oom = SdkCode::in_block(region, 0, 0, entry.counter);
-    oom.op("llvm.intr.trap", 0, 0); oom.op("llvm.unreachable", 0, 0);
-    let copy = SdkCode::in_block(region, 1, 0, entry.counter);
-    copy.op("llvm.intr.memcpy", 0, sdk_three(address, text, bytes), sdk_memory_intrinsic()); copy.ret(address);
-    sdk_function(out, text_bytes("__vyx_string_clone"), params, SDK_PTR, region, true, sdk_linkage(false));
-}
-
 fn emit_ascii_upper(out: i32) -> void {
-    let region = Buffers::create(); let params = sdk_one(SDK_PTR);
+    let region = Buffers::create(); let size = sdk_type(USIZE); let params = pair(SDK_PTR, size);
     let entry = SdkCode::entry(region, params);
-    let text = entry.arg(0); let length = entry.op("llvm.load", -32, sdk_one(text));
-    let data = entry.gep(-32, text, sdk_one(1));
-    let zero = entry.constant(-32, 0); let one = entry.constant(-32, 1);
+    let data = entry.arg(0); let length = entry.arg(1);
+    let zero = entry.constant(size, 0); let one = entry.constant(size, 1);
     let first = entry.constant(-8, 97); let last_letter = entry.constant(-8, 122);
     let delta = entry.constant(-8, 32);
     sdk_jump(entry.operations, 0, sdk_one(zero));
-    let loop = SdkCode::in_block(region, 0, sdk_one(-32), entry.counter); let index = loop.arg(0);
+    let loop = SdkCode::in_block(region, 0, sdk_one(size), entry.counter); let index = loop.arg(0);
     let more = loop.op("arith.cmpi", -1, pair(index, length), sdk_one(sdk_int_attribute("predicate", 6)));
     sdk_choose(loop.operations, more, 1, 2);
     let item = SdkCode::in_block(region, 1, 0, entry.counter);
@@ -296,29 +439,14 @@ fn emit_ascii_upper(out: i32) -> void {
     let upper = item.op("arith.subi", -8, pair(byte, delta));
     let value = item.op("arith.select", -8, sdk_three(lower, upper, byte));
     item.op("llvm.store", 0, pair(value, address));
-    let next = item.op("arith.addi", -32, pair(index, one)); sdk_jump(item.operations, 0, sdk_one(next));
+    let next = item.op("arith.addi", size, pair(index, one)); sdk_jump(item.operations, 0, sdk_one(next));
     let end = SdkCode::in_block(region, 2, 0, entry.counter); end.ret(length);
-    sdk_function(out, text_bytes("__vyx_ascii_upper"), params, -32, region, true, sdk_linkage(false));
+    sdk_function(out, text_bytes("__vyx_ascii_upper"), params, size, region, true, sdk_linkage(false));
 }
 
 fn emit_text_helpers(dst: i32) -> i32 {
-    if (emission_state.console_used != 0) { sdk_declaration(dst, "_Z16rt_console_printPv", sdk_one(SDK_PTR), 0); }
+    if (emission_state.console_used != 0) { sdk_declaration(dst, "_Z16rt_console_printPvu9vyx_usize", pair(SDK_PTR, sdk_type(USIZE)), 0); }
     if (emission_state.byte_helper != 0) { emit_text_byte(dst); }
-    if (emission_state.text_helpers != 0) { emit_text_clone(dst); }
     if (emission_state.upper_helper != 0) { emit_ascii_upper(dst); }
     return 0;
-}
-
-fn grow_string(slot: i32, character: bool) -> i32 {
-    var tail = 0;
-    if (character) {
-        let c = expression_with_type(1, CHAR); check_type(value_type(c), CHAR); tail = formatted(c);
-    } else {
-        tail = argument_expression(STR); if (value_type(tail) != MUT_STR) { check_type(value_type(tail), STR); }
-    }
-    vx_need(RPAREN); emission_state.interpolation_used = 1;
-    let old = sdk_instruction(body(), "llvm.load", OWNER, sdk_one(slot));
-    let next = sdk_named_call("_Z14rt_string_growPvS_", OWNER, pair(old, tail));
-    sdk_operation(body(), "llvm.store", -1, 0, pair(next, slot)); discard_value(tail);
-    return new_value(VOID);
 }

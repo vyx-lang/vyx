@@ -22,7 +22,7 @@ fn member_property(ty: i32, property: i32) -> bool {
         let info = array_info(ty); if (info.length == 0) { return false; }
         return member_property(info.element, property);
     }
-    if (property == PROPERTY_DROP) { return ty == OWNER; }
+    if (property == PROPERTY_DROP) { return false; }
     if (property == PROPERTY_LOAN) { return descriptor.is_view(); }
     return descriptor.is_exclusive();
 }
@@ -234,6 +234,11 @@ fn field_assignment_value(row: i32, path: i32, cell: i32, hooks: i32) -> i32 {
     }
     return convert_field_value(writer, assignment_rhs(op, historical, prior));
 }
+fn reject_text_write(ty: i32, write: i32) -> void {
+    if (write != 0 && vx_peek() == LBRACKET && (is_string(ty) || text_view_type(ty))) {
+        fail("string indices are read-only; use slice_mut on UTF-8 byte boundaries for in-place edits");
+    }
+}
 fn assign_index_result(result: i32) -> i32 {
     if (!(type_id(value_type(result)).is_exclusive())) { return fail("index assignment requires an exclusive reference result"); }
     return assign_referent(result);
@@ -254,6 +259,7 @@ fn projected(row: i32, slot: i32, write: i32, source: i32, pending: *PendingUnar
         }
     }
     let ty = value_type(cell);
+    reject_text_write(ty, write);
     if (conversion == 0) {
         if (pointer_index_follows(ty)) {
             Buffers::truncate(ownership_state.temp_loans, mark);
@@ -425,6 +431,7 @@ fn borrowed_field_cell(row: i32, path: i32, allow_conversion: bool = false) -> F
 fn borrowed_field_value(row: i32, write: i32, pending: *PendingUnary = null, wanted: i32 = 0) -> i32 {
     let path = Buffers::create(); let projection = borrowed_field_cell(row, path, true);
     let cell = projection.address; let conversion = projection.conversion; let ty = value_type(cell);
+    reject_text_write(ty, write);
     if (conversion == 0 && pointer_index_follows(ty)) {
         return pointer_projection(read_borrowed_field(row, cell, path), write, pending, wanted);
     }
@@ -503,6 +510,7 @@ fn local_projection(name: i32, write: i32, pending: *PendingUnary = null, wanted
     let row = storage_local(name); if (row == 0) { return fail("unknown aggregate"); }
     let slot = binding_info(row).slot; if (borrowed_aggregate(value_type(slot))) { return borrowed_field_value(row, write, pending, wanted); }
     if (pointer_index_follows(value_type(slot))) { return pointer_projection(take_local(row), write, pending, wanted); }
+    reject_text_write(value_type(slot), write);
     if (!(type_id(value_type(slot)).is_aggregate())) { return fail("expected an aggregate"); }
     return projected(row, slot, write, binding_info(row).origin, pending, wanted);
 }
@@ -510,6 +518,15 @@ fn local_projection(name: i32, write: i32, pending: *PendingUnary = null, wanted
 fn borrow_projection(name: i32, mutable: i32, wanted: i32) -> i32 {
     let row = storage_local(name); if (row == 0) { return fail("unknown aggregate"); }
     let raw = binding_info(row).slot; var source = binding_info(row).origin; var cell = raw; let path = Buffers::create();
+    if (text_range_ahead()) {
+        let ty = value_type(raw);
+        let view_ty = if (mutable != 0) { MUT_STR } else { STR };
+        if (is_string(ty) || text_view_type(ty) || string_ref_view(ty, view_ty)) {
+            let view = if (is_string(ty)) { borrow_place(name, mutable, view_ty) }
+                else { string_view(projection_access(row, mutable), mutable) };
+            return borrow_text_range(view, mutable);
+        }
+    }
     if (pointer_index_follows(value_type(raw))) { return borrow_indexed_pointer(take_local(row), mutable, wanted); }
     if (borrowed_aggregate(value_type(raw))) {
         cell = borrowed_field_cell(row, path).address;
@@ -522,7 +539,9 @@ fn borrow_projection(name: i32, mutable: i32, wanted: i32) -> i32 {
         if (binding_info(row).initialized != 1) { return fail("borrow of moved aggregate"); }
         let storage = static_loan(row);
         let mark = Buffers::len(ownership_state.temp_loans); OwnershipScope::active().track_loan(union_origins(storage, source), STR);
-        while (is_projection() && !pointer_index_follows(value_type(cell))) { cell = index_address(cell, path).address; }
+        while (is_projection() && !pointer_index_follows(value_type(cell)) && !text_slice_place(value_type(cell))) {
+            cell = index_address(cell, path).address;
+        }
         check_path(row, path, 0); Buffers::truncate(ownership_state.temp_loans, mark);
         if (pointer_index_follows(value_type(cell))) {
             OwnershipScope::active().check_conflict(row, 0, path);
@@ -536,12 +555,26 @@ fn borrow_projection(name: i32, mutable: i32, wanted: i32) -> i32 {
     return borrow_projected_cell(row, cell, path, source, mutable, wanted);
 }
 fn borrow_projected_cell(row: i32, cell: i32, path: i32, source: i32, mutable: i32, wanted: i32) -> i32 {
-    c_check_borrow(cell); let base = value_type(cell); let b = body(); let ref = scalar_ref(base, mutable);
+    c_check_borrow(cell); let base = value_type(cell);
+    if (text_slice_place(base)) {
+        // Stop the ordinary field walk before the range. This keeps the
+        // field's ownership path and evaluates array indices only once.
+        let kind = if (mutable != 0) { MUT_STR } else { STR };
+        if (!is_string(base) && base != kind && base != MUT_STR && !string_ref_view(base, kind)) {
+            return fail("write requires exclusive borrow");
+        }
+        let view = if (is_string(base)) { sdk_string_view(cell, mutable, source) }
+            else { string_view(set_origin(load_place(cell), source), mutable) };
+        let slice = borrow_text_range(view, mutable);
+        OwnershipScope::active().track_loan(source, kind);
+        return slice;
+    }
+    let b = body(); let ref = scalar_ref(base, mutable);
     var ty = ref; var load = false;
     if (text_owner(base)) { if (wanted != ref) { ty = STR; if (mutable != 0) { ty = MUT_STR; } load = true; } }
     var id = 0;
     if (load) {
-        id = sdk_instruction(b, "llvm.load", ty, sdk_one(cell));
+        id = sdk_string_view(cell, mutable, source);
     } else {
         id = sdk_gep_at(b, ty, -8, cell, 0);
     }
