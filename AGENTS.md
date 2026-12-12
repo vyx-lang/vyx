@@ -40,6 +40,8 @@
 
 标准库的标量工具在 `stdlib/math/math.vyx`。项目使用 `std:math` 即可编译基础数学运算。按需加入 `std:numerics` 使用 GSL、LP64 OpenBLAS 和 SLEEF，`std:fft` 使用 FFTW，`std:ode` 使用 SUNDIALS 6。原生调用放在库内的非泛型函数中，公开接口用定形状类型检查维度。详见[数学库用法](stdlib/math/README.md)。设置 `VYX_NUMERIC_TESTS=numerics,fft,ode` 后运行 `build.numeric_sdk` 可以验收三个独立项目的链接和执行。
 
+`stdlib/math/libm.vyx` 直接绑定系统数学库。`std.math` 用公开别名提供 `sin`、`cos`、`tan`、`acos`、`exp`、`log` 等函数的 `f32` 和 `f64` 重载。`std.numerics` 通过 `ElementwiseMath` 为定形状类型实现 SIMD 运算，并重新导出相同的函数声明。用 `tests/stdlib_math.vyx` 验收基础包独立使用，用 `tests/stdlib_numerics.vyx` 验收组合导入。
+
 内建 `vector<T,N>`、`matrix<T,M,N>` 和 `tensor<T,D0,D1,...>` 支持 64 位及以下的整数和浮点元素。形状在编译期确定，可以使用常量形参。按行主序布局的值可用嵌套数组字面量初始化和索引。例如 `let m: matrix<f32,2,2> = [[1,2],[3,4]];`。相同形状和元素类型的值支持逐元素 `+`、`-`、`*`、`/` 和 `%`。
 
 `data_zeros::<matrix<f32,2,2>>()` 构造全零存储，`shape_of(&m)` 返回各维长度的定长数组。`reshape::<vector<f32,4>>(&m)` 按行主序重新解释形状并返回独立的值。元素类型和总数都必须一致。维度包声明为 `const D:usize...`，可在 `tensor<T,D...>` 或 `tensor<T,D...,M,N>` 中展开。下标、秩、维度和批次形状由类型系统检查。
