@@ -53,14 +53,14 @@ def cpu(root, compiler, env):
         ("const BAD = 170141183460469231731687303715884105727i128 + 1i128;", "constant overflow"),
         ("const BAD = 1u128 / 0u128;", "division by zero"),
         ("const BAD = -1i128 + 1u128;", "explicit cast"),
-        ("fn bad(a: Matrix<f32,2,3>, b: Matrix<f32,4,2>) -> void { matmul(a,b); }", "inner dimensions"),
-        ("fn bad(a: Tensor<f32,2,2,3>, b: Tensor<f32,3,3,2>) -> void { matmul(a,b); }", "batch dimensions"),
-        ("fn bad(a: Vector<i32,3>) -> void { softmax(a); }", "floating-point elements"),
-        ("fn bad(a: Vector<f32,0>) -> void {}", "positive"),
-        ("fn bad(a: Matrix<f32,3>) -> void {}", "Matrix requires two"),
-        ("fn bad() -> void { let x: Vector<i32,2> = [1,2,3]; }", "length mismatch"),
-        ("fn bad(a: Vector<f32,2>, b: Vector<f32,3>) -> void { a + b; }", "length mismatch"),
-        ("fn bad(a: Tensor<String,2,2>) -> void {}", "numeric element type"),
+        ("fn bad(a: matrix<f32,2,3>, b: matrix<f32,4,2>) -> void { matmul(a,b); }", "inner dimensions"),
+        ("fn bad(a: tensor<f32,2,2,3>, b: tensor<f32,3,3,2>) -> void { matmul(a,b); }", "batch dimensions"),
+        ("fn bad(a: vector<i32,3>) -> void { softmax(a); }", "floating-point elements"),
+        ("fn bad(a: vector<f32,0>) -> void {}", "positive"),
+        ("fn bad(a: matrix<f32,3>) -> void {}", "matrix requires two"),
+        ("fn bad() -> void { let x: vector<i32,2> = [1,2,3]; }", "length mismatch"),
+        ("fn bad(a: vector<f32,2>, b: vector<f32,3>) -> void { a + b; }", "length mismatch"),
+        ("fn bad(a: tensor<String,2,2>) -> void {}", "numeric element type"),
     ):
         source.write_text(code, encoding="utf-8")
         error = run([compiler, source, "--emit=mir", "-o", root / "invalid.mir"], root, env, status=1)

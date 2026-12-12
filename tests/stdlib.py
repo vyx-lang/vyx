@@ -23,6 +23,7 @@ io_sdk = "std:io"
 delegates = "std:delegate"
 parallel = "std:sync"
 core = "std:core"
+math_sdk = "std:math"
 regex_sdk = "std:regex"
 image_sdk = "std:stb_image"
 serde_sdk = "std:serde"
@@ -42,7 +43,7 @@ serde_sdk = "std:serde"
                "borrow_iter": ["collections", "algorithms"],
                "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"],
                "delegate": ["delegates"], "jobs": ["parallel"], "sync": ["parallel", "collections"],
-               "pointer": ["core"], "regex": ["regex_sdk"], "stb_image": ["image_sdk", "collections"],
+               "pointer": ["core"], "math": ["math_sdk"], "regex": ["regex_sdk"], "stb_image": ["image_sdk", "collections"],
                "serde": ["serde_sdk"], "serde_derive": ["serde_sdk", "collections", "serde_model"]}
     for target, deps in targets.items():
         file = f"stdlib_{target}.vyx"
@@ -61,7 +62,7 @@ serde_sdk = "std:serde"
     graph = json.loads(run("metadata"))
     assert {edge["sdk"] for edge in graph["edges"]} == {
         "std:algorithm", "std:collections", "std:core", "std:delegate", "std:io", "std:regex", "std:stb_image",
-        "std:serde", "std:std", "std:sync", "std:tasks"}
+        "std:math", "std:serde", "std:std", "std:sync", "std:tasks"}
     lock = (root / "Vyx.lock").read_bytes()
     assert str(tests.parent).encode() not in lock
     # A moved SDK can consume the same lockfile.
@@ -89,6 +90,21 @@ serde_sdk = "std:serde"
             run("run", "--target", target, "--locked", status=42)
     serde_interfaces = next(path for path in root.glob(".vyx/build/*/*/work/vyx/modules/interfaces")
                             if (path / "std" / "serde.vyi").is_file())
+    math_interfaces = next(path for path in root.glob(".vyx/build/*/*/work/vyx/modules/interfaces")
+                           if (path / "std" / "math.vyi").is_file())
+    math_case = root / "math_diagnostic.vyx"
+    for definition, diagnostic in (
+        ("fn bad(x:matrix<f32,2,2>) -> Matrix<f32,2,2> { x }", "struct type mismatch"),
+        ("fn bad(a:Matrix<i32,2,3>, b:Matrix<i32,2,4>) -> void { a.matmul(&b); }", "expected 3, found 2"),
+        ("fn bad(a:Vector<i32,3>) -> void { a.reshape::<2,2>(); }", "same number of elements"),
+        ("fn bad(a:Vector<i32,3>) -> void { var v=a.slice(0,2); v[0]=4; }", "exclusive reference result"),
+        ("fn bad() -> i32 { var a=Vector<i32,3>::zeros(); let v=a.slice(0,2); a[0]=4; *v[0] }", "owner is borrowed"),
+        ("fn bad() -> i32 { var a=Matrix<i32,2,2>::zeros(); var v=a.column_mut(0); let y=a[1][1]; *v[0]+y }", "exclusively borrowed"),
+        ("fn bad() -> Slice<i32,Vector<i32,2>> { let a=Vector<i32,2>::zeros(); a.slice(0,2) }", "borrow outlives its owner"),
+    ):
+        math_case.write_text("module invalid; use std.math;\n" + definition + "\n", encoding="utf-8")
+        error = run(math_case, "--interface-root", math_interfaces, "--emit=mir", status=1)
+        assert diagnostic in error, error
     serde_case = root / "serde_diagnostic.vyx"
     for protocol, definition in (
         ("Serialize", "struct Invalid { value: Opaque }"),

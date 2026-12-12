@@ -38,7 +38,15 @@
 
 ### 定形状数值运算
 
-`Vector<T,N>`、`Matrix<T,M,N>` 和 `Tensor<T,D0,D1,...>` 支持 64 位及以下的整数和浮点元素。形状在编译期确定，可以使用常量形参。按行主序布局的值可用嵌套数组字面量初始化和索引。例如 `let m: Matrix<f32,2,2> = [[1,2],[3,4]];`。相同形状和元素类型的值支持逐元素 `+`、`-`、`*`、`/` 和 `%`。
+内建 `vector<T,N>`、`matrix<T,M,N>` 和 `tensor<T,D0,D1,...>` 支持 64 位及以下的整数和浮点元素。形状在编译期确定，可以使用常量形参。按行主序布局的值可用嵌套数组字面量初始化和索引。例如 `let m: matrix<f32,2,2> = [[1,2],[3,4]];`。相同形状和元素类型的值支持逐元素 `+`、`-`、`*`、`/` 和 `%`。
+
+`data_zeros::<matrix<f32,2,2>>()` 构造全零存储，`shape_of(&m)` 返回各维长度的定长数组。`reshape::<vector<f32,4>>(&m)` 按行主序重新解释形状并返回独立的值。元素类型和总数都必须一致。维度包声明为 `const D:usize...`，可在 `tensor<T,D...>` 或 `tensor<T,D...,M,N>` 中展开。下标、秩、维度和批次形状由类型系统检查。
+
+项目依赖 `std:math` 后用 `use std.math;` 导入标准库记录 `Vector`、`Matrix` 和 `Tensor`。例如 `let a = Matrix<f32,2,3>::from([[1,2,3],[4,5,6]]);`。每个记录只存放一个同形状的内建值。用 `as_raw()`、`as_raw_mut()` 借用，`into_raw()` 取出值。记录可通过普通 `impl` 扩展。
+
+`a.transpose()` 返回转置矩阵，`a.matmul(&b)` 调用内建矩阵乘法。张量的这两个操作保留批次维度。向量转置得到单行矩阵。`dot(&rhs)` 对同形状的值按行主序求内积，`norm()` 返回用缩放平方和计算的 `f64` 欧氏范数。向量和矩阵用 `reshape::<R,C>()` 得到矩阵，张量用 `reshape::<D...>()` 得到张量。跨类别可用 `to_vector`、`to_matrix` 或 `to_tensor`。
+
+`slice(start,end)` 和 `slice_mut(start,end)` 是左闭右开的借用视图。矩阵还提供 `row`、`column` 及其可变版本，列视图的步长等于列数。视图索引检查边界。`for x in a`、`for x in &a`、`for x in &mut a` 分别按行主序给出元素、共享借用和独占借用。用 `tests/stdlib_math.vyx` 和 `build.stdlib` 验收。
 
 `matmul(a,b)` 检查内维度，张量以最后两个维度相乘，前导批维度须相同。`relu(a)` 逐元素取零与输入的较大值。`softmax(a)` 按最后一维先减最大值，再计算指数和归一化。`fma(a,b,c)` 为浮点标量或同型数据逐元素执行一次舍入的融合乘加。宿主目标用 MLIR Linalg、MemRef 和 Math 降低，可通过 `--emit=mlir` 检查。
 
