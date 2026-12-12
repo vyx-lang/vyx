@@ -20,6 +20,7 @@ collections = "std:collections"
 algorithms = "std:algorithm"
 reflection = { sdk = "std:std", version = "0.1.0" }
 io_sdk = "std:io"
+args_sdk = "std:args"
 delegates = "std:delegate"
 parallel = "std:sync"
 core = "std:core"
@@ -42,6 +43,7 @@ serde_sdk = "std:serde"
                "containers": ["collections"], "algorithm": ["algorithms", "collections"],
                "borrow_iter": ["collections", "algorithms"],
                "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"],
+               "args": ["args_sdk", "parallel"],
                "delegate": ["delegates"], "jobs": ["parallel"], "sync": ["parallel", "collections"],
                "pointer": ["core"], "math": ["math_sdk"], "regex": ["regex_sdk"], "stb_image": ["image_sdk", "collections"],
                "serde": ["serde_sdk"], "serde_derive": ["serde_sdk", "collections", "serde_model"]}
@@ -49,6 +51,10 @@ serde_sdk = "std:serde"
         file = f"stdlib_{target}.vyx"
         shutil.copyfile(tests / file, root / file)
         inputs = [file]
+        if target == "args":
+            helper = "stdlib_args_helper.vyx"
+            shutil.copyfile(tests / helper, root / helper)
+            inputs.append(helper)
         if target in ("jobs", "pointer", "containers"):
             native = "stdlib_jobs.c" if target == "jobs" else "stdlib_pointer.c"
             shutil.copyfile(tests / native, root / native)
@@ -61,7 +67,7 @@ serde_sdk = "std:serde"
     manifest.write_text(config, encoding="utf-8")
     graph = json.loads(run("metadata"))
     assert {edge["sdk"] for edge in graph["edges"]} == {
-        "std:algorithm", "std:collections", "std:core", "std:delegate", "std:io", "std:regex", "std:stb_image",
+        "std:algorithm", "std:args", "std:collections", "std:core", "std:delegate", "std:io", "std:regex", "std:stb_image",
         "std:math", "std:serde", "std:std", "std:sync", "std:tasks"}
     lock = (root / "Vyx.lock").read_bytes()
     assert str(tests.parent).encode() not in lock
@@ -70,7 +76,21 @@ serde_sdk = "std:serde"
     shutil.copytree(tests.parent / "stdlib", relocated)
     env["VYX_STDLIB"] = str(relocated)
     for target in targets:
-        if target == "io":
+        if target == "args":
+            receipt = root / "args-artifact.txt"
+            run("build", "--target", target, "--locked", "--artifact-file", receipt)
+            executable = Path(receipt.read_text(encoding="utf-8").strip())
+            options = ["--verbose", "输入 文件", "--name=张三🌱", "--name", "新名字", "--empty=",
+                       "--expr=a=b", "-o", "out file", "--limit", "-12", "-v", "--missing", "--",
+                       "--name=hidden", "", "-", "a;b", 'space "quoted" tail\\', "--"]
+            cases = [([], 42), (options, 42)]
+            if os.name == "posix":
+                cases.append(([b"--valid=first", b"\xff"], 43))
+            for arguments, expected in cases:
+                result = subprocess.run([executable, *arguments], cwd=root, env=env, timeout=15)
+                assert result.returncode == expected, result
+            run("run", "--target", target, "--locked", "--", *options, status=42)
+        elif target == "io":
             receipt = root / "io-artifact.txt"
             run("build", "--target", target, "--locked", "--artifact-file", receipt)
             executable = Path(receipt.read_text(encoding="utf-8").strip())
@@ -88,6 +108,17 @@ serde_sdk = "std:serde"
             assert result.returncode == 42, result
         else:
             run("run", "--target", target, "--locked", status=42)
+    args_interfaces = next(path for path in root.glob(".vyx/build/*/*/work/vyx/modules/interfaces")
+                           if (path / "std" / "args.vyi").is_file())
+    args_case = root / "args_diagnostic.vyx"
+    for definition, diagnostic in (
+        ("fn bad() -> void { let all = Args::all(); all.clear(); }", "write requires exclusive borrow"),
+        ("fn bad() -> ArgIter<'static> { let tmp = String::from(\"out\"); return Args::values(tmp.as_str()); }",
+         "borrow outlives its owner"),
+    ):
+        args_case.write_text("module invalid; use std.args;\n" + definition + "\n", encoding="utf-8")
+        error = run(args_case, "--interface-root", args_interfaces, "--emit=mir", status=1)
+        assert diagnostic in error, error
     serde_interfaces = next(path for path in root.glob(".vyx/build/*/*/work/vyx/modules/interfaces")
                             if (path / "std" / "serde.vyi").is_file())
     math_interfaces = next(path for path in root.glob(".vyx/build/*/*/work/vyx/modules/interfaces")

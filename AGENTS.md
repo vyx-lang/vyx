@@ -287,6 +287,8 @@ fn run_pair(first: fn<'static>() -> void, second: fn<'static>() -> void) -> Resu
 
 进入 Vyx 的 `main` 后，任一函数可调用 `getArgs() -> (i32, **u8)`。元组的 `.0` 是含程序名的参数数量，`.1` 指向宿主提供的参数表。每个参数以零字节结尾，最后一个参数之后还有一个空指针。程序可在运行期间读取这块存储，释放由宿主管理。静态初始化器运行时入口尚未接收参数。
 
+应用可通过 `std:args` 包的 `Args` 静态接口读取共享的 UTF-8 参数和解析选项，见下文「SDK 命令行参数」。
+
 `print(text)` 接受 UTF-8 字面量、字符串视图和 `String`，按长度写入标准输出，保留内嵌零字节。需要换行时在文本中写 `\n`。原生测试位于 `tests/console.py` 和 `tests/check_process_args.cmake`。
 
 `runtime/console.vyx` 实现输出，`runtime/streams.vyx` 通过目标 C ABI 获取标准流，`runtime/panic.vyx` 提供诊断和闭包内存管理。当前两代编译器共用由母本编译的 Vyx 运行库。发布版编译器由 Stage 2 生成。`runtime/host/` 直接绑定系统文件、进程、文件锁和动态加载接口，用 `Buffers` 分块读写字节。宿主头文件提供结构偏移与标志值，供构建期生成 Vyx 常量。
@@ -645,6 +647,29 @@ Vyx 源文件用 `use std.collections;`、`use std.algorithm;` 和 `use std.refl
 JSON 在 Vyx 里直接绑定 cJSON。整数精确表示到 `i64` 或 `u64` 的范围，浮点使用 `f64`，文本和键保留转义的零字节。TOML 用 tomlc17 解码，数组表可逐项查询，日期时间保留微秒和时区偏移。YAML 用 libyaml 读取采用 1.2 核心标量规则的单文档，映射键为文本，别名展开为拥有型值。循环别名和超出展开上限的文档会返回错误。
 
 CSV 通过 `csv_decode(text, delimiter)` 与 `csv_encode(&table, delimiter)` 读写 `Csv.records`，默认分隔符为逗号，支持双引号字段和字段内换行。INI 的全局键与区段都位于根对象，区段包含文本值。全行注释以 `#` 或 `;` 开头，键和值可用 `=` 或 `:` 分隔。用 `tests/stdlib_serde.vyx` 和 `build.stdlib` 验收解码、往返编码、错误和 SDK 分离编译。
+
+## SDK 命令行参数
+
+在 `[dependencies]` 声明 `args = "std:args"`，把 `"args"` 加入目标的 `deps`。源码中用 `use std.args;` 导入。进入 `main` 后，首次调用 `Args` 的静态方法时从 `std.io.args()` 建立只读快照。后续调用在各模块和线程共享这份存储，不需要初始化或手工释放。
+
+```vyx
+module app;
+use std.args;
+
+fn main() -> i32 {
+    let verbose = Args::has("verbose") || Args::has("-v");
+    let output = Args::value("output");
+    for input in Args::positionals("--verbose -v") {
+        if (verbose) { print("${input}\n"); }
+    }
+    return match output { case Some(path) => 0, case None => 1 };
+}
+```
+
+- `count()` 和 `len()` 包含程序名。原始序列用 `all()` 共享借用或用 `iter()` 迭代。`program()` 等价于 `get(0)`，下标越界时 `get(i)` 返回 `None`。
+- `has("name")` 匹配 `--name`。带前缀时按完整名称匹配，例如 `has("-v")`。不拆分 `-abc`。`value("name")` 取最后一次出现的值，支持 `--name=value` 和 `--name value`。无值返回 `None`，显式空值 `--name=` 返回 `Some("")`。`values("name")` 按输入顺序迭代所有有值的同名选项。
+- `positionals()` 和 `positional(i)` 跳过程序名、选项和对应的值，下标从零开始。选项后紧跟的普通参数默认作为其值。用空格或制表符列出无值开关，例如 `positionals("--verbose -v")` 会把 `-v input.txt` 中的 `input.txt` 保留为位置参数。负数和单个 `-` 视作普通参数，第一个 `--` 终止选项解析，此后所有输入都是位置参数。
+- `error()` 成功时返回 `None`。入口尚未收到参数时返回 `Some(ArgsError::NotReady)`，之后进入 `main` 仍可正常加载。解码或系统调用失败时返回 `InvalidUtf8` 或 `System(code)`，不暴露部分参数。用 `tests/stdlib_args.vyx`、`tests/stdlib_args_helper.vyx` 和 `build.stdlib` 验收。
 
 ## SDK 输入输出
 
