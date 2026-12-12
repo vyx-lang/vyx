@@ -1,0 +1,275 @@
+module std.sqlite;
+use std.collections;
+
+extern "C" {
+    fn sqlite3_open_v2(name: *u8, db: *rawptr, flags: i32, vfs: rawptr) -> i32;
+    fn sqlite3_close_v2(db: rawptr) -> i32;
+    fn sqlite3_errmsg(db: rawptr) -> *u8;
+    fn sqlite3_busy_timeout(db: rawptr, ms: i32) -> i32;
+    fn sqlite3_last_insert_rowid(db: rawptr) -> i64;
+    fn sqlite3_changes(db: rawptr) -> i32;
+    fn sqlite3_get_autocommit(db: rawptr) -> i32;
+    fn sqlite3_prepare_v2(db: rawptr, sql: *u8, size: i32, stmt: *rawptr, tail: **u8) -> i32;
+    fn sqlite3_step(stmt: rawptr) -> i32;
+    fn sqlite3_finalize(stmt: rawptr) -> i32;
+    fn sqlite3_reset(stmt: rawptr) -> i32;
+    fn sqlite3_clear_bindings(stmt: rawptr) -> i32;
+    fn sqlite3_bind_parameter_count(stmt: rawptr) -> i32;
+    fn sqlite3_bind_parameter_index(stmt: rawptr, name: *u8) -> i32;
+    fn sqlite3_bind_null(stmt: rawptr, i: i32) -> i32;
+    fn sqlite3_bind_int64(stmt: rawptr, i: i32, n: i64) -> i32;
+    fn sqlite3_bind_double(stmt: rawptr, i: i32, n: f64) -> i32;
+    fn sqlite3_bind_text(stmt: rawptr, i: i32, data: *u8, n: i32, release: rawptr) -> i32;
+    fn sqlite3_bind_blob(stmt: rawptr, i: i32, data: *u8, n: i32, release: rawptr) -> i32;
+    fn sqlite3_bind_zeroblob(stmt: rawptr, i: i32, n: i32) -> i32;
+    fn sqlite3_column_count(stmt: rawptr) -> i32;
+    fn sqlite3_column_name(stmt: rawptr, i: i32) -> *u8;
+    fn sqlite3_column_type(stmt: rawptr, i: i32) -> i32;
+    fn sqlite3_column_int64(stmt: rawptr, i: i32) -> i64;
+    fn sqlite3_column_double(stmt: rawptr, i: i32) -> f64;
+    fn sqlite3_column_text(stmt: rawptr, i: i32) -> *u8;
+    fn sqlite3_column_blob(stmt: rawptr, i: i32) -> *u8;
+    fn sqlite3_column_bytes(stmt: rawptr, i: i32) -> i32;
+}
+
+pub struct SqlError { pub code: i32, pub message: String }
+pub enum SqlValue { Null, Integer(i64), Real(f64), Text(String), Blob(Vec<u8>) }
+pub struct Column { pub name: String, pub value: SqlValue }
+pub struct Row { pub columns: Vec<Column> }
+pub struct Database { handle: rawptr }
+pub struct Statement<'db> { db: &'db Database, handle: rawptr, done: bool }
+
+impl SqlValue {
+    pub fn as_i64(&self) -> Option<i64> {
+        match self { case Integer(n) => Some(*n), default => None }
+    }
+    pub fn as_f64(&self) -> Option<f64> {
+        match self { case Real(n) => Some(*n), default => None }
+    }
+    pub fn as_str<'a>(&'a self) -> Option<&'a str> {
+        match self { case Text(s) => Some(s.as_str()), default => None }
+    }
+    pub fn as_blob<'a>(&'a self) -> Option<&'a Vec<u8>> {
+        match self { case Blob(b) => Some(b), default => None }
+    }
+    pub fn is_null(&self) -> bool { match self { case Null => true, default => false } }
+}
+
+impl Row {
+    pub fn get<'a>(&'a self, name: &str) -> Option<&'a SqlValue> {
+        var i = 0usize;
+        while (i < self.columns.len()) {
+            let field = self.columns.at(i);
+            if (field.name.as_str() == name) { return Some(&field.value); }
+            i += 1;
+        }
+        return None;
+    }
+    pub fn at<'a>(&'a self, index: usize) -> Option<&'a SqlValue> {
+        if (index >= self.columns.len()) { return None; }
+        let field = self.columns.at(index);
+        return Some(&field.value);
+    }
+}
+
+fn sql_error(code: i32, message: &str) -> SqlError {
+    return SqlError { code: code, message: String::from(message) };
+}
+fn copy_bytes(ptr: *u8, count: usize) -> Vec<u8> {
+    var out = Vec<u8>::with_capacity(count);
+    if (count != 0) { out.extend_from_ptr(ptr, count); }
+    return out;
+}
+fn utf8(ptr: *u8, count: usize) -> Result<String,SqlError> {
+    if (ptr_is_null(ptr)) { return Err(sql_error(7, "SQLite allocation failed")); }
+    return match String::from_utf8(copy_bytes(ptr, count)) {
+        case Ok(s) => Ok(s), case Err(_) => Err(sql_error(20, "invalid UTF-8 in SQLite text")),
+    };
+}
+fn c_text(ptr: *u8) -> Result<String,SqlError> {
+    if (ptr_is_null(ptr)) { return Err(sql_error(7, "SQLite allocation failed")); }
+    var n = 0usize;
+    while (ptr[n] != 0) { n += 1; }
+    return utf8(ptr, n);
+}
+fn failure(db: rawptr, code: i32) -> SqlError {
+    if (ptr_is_null(db)) { return sql_error(code, "cannot open SQLite database"); }
+    return match c_text(sqlite3_errmsg(db)) {
+        case Ok(s) => SqlError { code: code, message: s }, case Err(e) => e,
+    };
+}
+fn terminated(text: &str) -> Result<String,SqlError> {
+    if (text.len() >= 2147483647usize) { return Err(sql_error(18, "SQLite input too large")); }
+    let p = text.as_ptr();
+    var i = 0usize;
+    while (i < text.len()) {
+        if (p[i] == 0) { return Err(sql_error(21, "embedded NUL in name or SQL")); }
+        i += 1;
+    }
+    var s = String::from(text);
+    s.push('\0');
+    return Ok(s);
+}
+fn open_db(path: &str, flags: i32) -> Result<Database,SqlError> {
+    let name = terminated(path)?;
+    var db: rawptr = null;
+    let code = sqlite3_open_v2(name.as_ptr(), ptr_from_ref(&mut db), flags, null);
+    if (code != 0) {
+        let e = failure(db, code);
+        if (!ptr_is_null(db)) { sqlite3_close_v2(db); }
+        return Err(e);
+    }
+    return Ok(Database { handle: db });
+}
+
+impl Database {
+    pub fn open(path: &str) -> Result<Self,SqlError> { return open_db(path, 65542); }
+    pub fn open_readonly(path: &str) -> Result<Self,SqlError> { return open_db(path, 65537); }
+    pub fn memory() -> Result<Self,SqlError> { return Database::open(":memory:"); }
+    fn raw_handle(&self) -> rawptr { return self.handle; }
+    pub fn last_insert_id(&self) -> i64 { return sqlite3_last_insert_rowid(self.handle); }
+    pub fn busy_timeout(&self, ms: i32) -> Result<(), SqlError> {
+        let code = sqlite3_busy_timeout(self.handle, ms);
+        if (code != 0) { return Err(failure(self.handle, code)); }
+        return Ok(());
+    }
+    pub fn prepare<'a>(&'a self, sql: &str) -> Result<Statement<'a>,SqlError> {
+        let text = terminated(sql)?;
+        var stmt: rawptr = null;
+        var tail: *u8 = null;
+        let code = sqlite3_prepare_v2(self.handle, text.as_ptr(), text.len() as i32, ptr_from_ref(&mut stmt), ptr_from_ref(&mut tail));
+        if (code != 0) { return Err(failure(self.handle, code)); }
+        if (ptr_is_null(stmt)) { return Err(sql_error(21, "empty SQL statement")); }
+        let result = Statement { db: self, handle: stmt, done: false };
+        var i = 0usize;
+        while (tail[i] != 0) {
+            let c = tail[i];
+            if (c != 32 && c != 9 && c != 13 && c != 10) {
+                return Err(sql_error(21, "expected one SQL statement"));
+            }
+            i += 1;
+        }
+        return Ok(result);
+    }
+    pub fn execute(&self, sql: &str) -> Result<i32,SqlError> {
+        var stmt = self.prepare(sql)?;
+        return stmt.execute();
+    }
+    pub fn query(&self, sql: &str) -> Result<Vec<Row>,SqlError> {
+        var stmt = self.prepare(sql)?;
+        return stmt.all();
+    }
+    pub fn in_transaction(&self) -> bool { return sqlite3_get_autocommit(self.handle) == 0; }
+    pub fn transaction<T>(&self, work: fn_once(&Database) -> Result<T,SqlError>) -> Result<T,SqlError> {
+        self.execute("BEGIN IMMEDIATE")?;
+        let guard = Rollback { db: self };
+        let result = work(self)?;
+        self.execute("COMMIT")?;
+        return Ok(result);
+    }
+    fn drop(&mut self) -> void { sqlite3_close_v2(self.handle); }
+}
+struct Rollback<'a> { db: &'a Database }
+impl<'a> Rollback<'a> {
+    fn drop(&mut self) -> void {
+        if (self.db.in_transaction()) { self.db.execute("ROLLBACK"); }
+    }
+}
+
+// SQLITE_TRANSIENT makes SQLite take its own copy before bind returns.
+fn transient() -> rawptr {
+    let bits = 0usize - 1usize;
+    return ptr_read((ptr_from_ref(&bits) as rawptr) as *rawptr);
+}
+fn bind_text(stmt: rawptr, index: i32, s: &str) -> i32 {
+    if (s.len() > 2147483647usize) { return 18; }
+    return sqlite3_bind_text(stmt, index, s.as_ptr(), s.len() as i32, transient());
+}
+fn bind_blob(stmt: rawptr, index: i32, b: &Vec<u8>) -> i32 {
+    if (b.is_empty()) { return sqlite3_bind_zeroblob(stmt, index, 0); }
+    if (b.len() > 2147483647usize) { return 18; }
+    return sqlite3_bind_blob(stmt, index, b.as_ptr(), b.len() as i32, transient());
+}
+fn column(stmt: rawptr, i: i32) -> Result<SqlValue,SqlError> {
+    let kind = sqlite3_column_type(stmt, i);
+    if (kind == 1) { return Ok(SqlValue::Integer(sqlite3_column_int64(stmt, i))); }
+    if (kind == 2) { return Ok(SqlValue::Real(sqlite3_column_double(stmt, i))); }
+    if (kind == 3) {
+        let ptr = sqlite3_column_text(stmt, i);
+        let text = utf8(ptr, sqlite3_column_bytes(stmt, i) as usize)?;
+        return Ok(SqlValue::Text(text));
+    }
+    if (kind == 4) {
+        let ptr = sqlite3_column_blob(stmt, i);
+        let n = sqlite3_column_bytes(stmt, i) as usize;
+        if (n != 0 && ptr_is_null(ptr)) { return Err(sql_error(7, "SQLite allocation failed")); }
+        return Ok(SqlValue::Blob(copy_bytes(ptr, n)));
+    }
+    return Ok(SqlValue::Null);
+}
+
+impl<'db> Statement<'db> {
+    pub fn parameter_count(&self) -> i32 { return sqlite3_bind_parameter_count(self.handle); }
+    pub fn bind(&mut self, index: i32, value: &SqlValue) -> Result<(),SqlError> {
+        if (index < 1 || index > self.parameter_count()) { return Err(sql_error(25, "parameter index out of range")); }
+        let stmt = self.handle;
+        let code = match value {
+            case Null => sqlite3_bind_null(stmt, index),
+            case Integer(n) => sqlite3_bind_int64(stmt, index, *n),
+            case Real(n) => sqlite3_bind_double(stmt, index, *n),
+            case Text(s) => bind_text(stmt, index, s.as_str()),
+            case Blob(b) => bind_blob(stmt, index, b),
+        };
+        if (code != 0) { return Err(failure(self.db.raw_handle(), code)); }
+        return Ok(());
+    }
+    pub fn bind_named(&mut self, name: &str, value: &SqlValue) -> Result<(),SqlError> {
+        let text = terminated(name)?;
+        let index = sqlite3_bind_parameter_index(self.handle, text.as_ptr());
+        return self.bind(index, value);
+    }
+    pub fn reset(&mut self) -> Result<(),SqlError> {
+        let code = sqlite3_reset(self.handle);
+        self.done = false;
+        let clear = sqlite3_clear_bindings(self.handle);
+        if (code != 0) { return Err(failure(self.db.raw_handle(), code)); }
+        if (clear != 0) { return Err(failure(self.db.raw_handle(), clear)); }
+        return Ok(());
+    }
+    fn step(&mut self) -> Result<bool,SqlError> {
+        if (self.done) { return Ok(false); }
+        let code = sqlite3_step(self.handle);
+        if (code == 100) { return Ok(true); }
+        self.done = true;
+        if (code == 101) { return Ok(false); }
+        return Err(failure(self.db.raw_handle(), code));
+    }
+    pub fn next(&mut self) -> Result<Option<Row>,SqlError> {
+        if (!self.step()?) { return Ok(None); }
+        return Ok(Some(self.read_row()?));
+    }
+    fn read_row(&self) -> Result<Row,SqlError> {
+        let count = sqlite3_column_count(self.handle);
+        var fields = Vec<Column>::with_capacity(count as usize);
+        var i = 0;
+        while (i < count) {
+            let name = c_text(sqlite3_column_name(self.handle, i))?;
+            let value = column(self.handle, i)?;
+            fields.push(Column { name: name, value: value });
+            i += 1;
+        }
+        return Ok(Row { columns: fields });
+    }
+    pub fn all(&mut self) -> Result<Vec<Row>,SqlError> {
+        var rows = Vec<Row>::new();
+        while (self.step()?) { rows.push(self.read_row()?); }
+        return Ok(rows);
+    }
+    pub fn execute(&mut self) -> Result<i32,SqlError> {
+        if (sqlite3_column_count(self.handle) != 0) { return Err(sql_error(21, "use query for a statement returning rows")); }
+        if (self.done) { return Err(sql_error(21, "reset the statement before reuse")); }
+        self.step()?;
+        return Ok(sqlite3_changes(self.db.raw_handle()));
+    }
+    fn drop(&mut self) -> void { sqlite3_finalize(self.handle); }
+}
