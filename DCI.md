@@ -1,0 +1,383 @@
+# DCI（声明式编译器接口）
+
+[语言设计](设计文档.md) · [Effect 与事实语义所有权](Effect.md) · [独立工具链](tools/dci/README.zh-CN.md) · [契约 Schema](tools/dci/schema/dci-1.0.schema.json)
+
+本文对照 2026-12-12 的仓库实现。前半部分说明怎样构建、调用和验证，后半部分列出 DCI Core 1.0 的契约要求与 Vyxc 当前支持的子集。二进制容器版本为 DCIB v1。工具发布版本、容器版本和契约版本各自独立。
+
+DCI 让编译器在**编译期**根据生产端提供的事实生成原生调用。`.dcib` 说明“调用哪个符号、怎样传值、谁负责释放、异常能否越界”。链接器仍然需要实现这些符号的对象或库。部署时保留程序依赖的动态库和运行库，使用者无需分发 `.dcib`、Converter 或 Python。
+
+## 1. 先选构建路径
+
+| 需求 | 生成契约或实现 | Vyx 侧 |
+| --- | --- | --- |
+| 调用已有的 C ABI | 使用库已有的头文件和二进制 | 直接写 `extern "C"` 并链接库即可 |
+| 发布 Vyx 接口 | `export "dci"`，分别发射 `.dcib` 和目标文件 | 消费方导入契约，链接同一构建的实现 |
+| 调用 C++、Rust、Zig 的已闭合接口 | 独立 Adapter 提取事实，Converter 生成 Vyx 声明 | 编译生成的模块或手写完整声明，链接生产端库 |
+| 按使用点实例化外部泛型和记录方法 | 用 `--emit=dci-requests` 收集请求，`close-functions` 交生产端编译 | 声明完整字段及方法，链接闭合后的对象 |
+| 用 Vyx 覆写外部虚方法或实现外部 trait 回调 | `class-stub` 或 `rust-trait-stub` 生成生产端实现与 Vyx 接口 | 实现生成的协议，遵守回调和状态寿命 |
+
+### 参与者和产物
+
+- **生产端**拥有外部源码、编译参数、工具链和最终二进制。Vyx 也能充当生产端。
+- **Adapter** 从生产端编译器或制品取得目标相关事实。C++ 的重载、模板与类 ABI，Rust 的类型和 trait，Zig 的布局与资源规则，都在生产端解决。
+- **Converter** 把已测得的契约投影为 Vyx 模块。允许改本地名字或增加类型安全的包装。它不能凭空补出缺失的布局、释放操作或异常承诺。
+- **Consumer** 位于 [compiler/dci](compiler/dci)。Vyxc 直接解码 `.dcib`，将 Vyx 声明与契约配对，检查目标、签名、ABI、所有权和清理要求，经 MIR 和 MLIR 生成调用。消费已有契约的编译过程不启动 Python，不解析生产端源码。
+- **Stub** 由匹配的生产端工具链编译，承担真实子类、trait 实现或回调等需要生产端语义的操作。构建脚本显式选择相应工具。普通直接调用无需额外的 C 转发层。
+
+`source.language` 只记录来源。相同的规范化 ABI 和生命周期事实应给出相同的消费结果。编译器按契约中的链接名、目标约定和操作生成代码，不从源语言名推断调用方式。
+
+## 2. 用 Vyx 导出并调用两个函数
+
+下列命令使用 Linux 原生 SDK 和 POSIX shell，`vyxc` 指向已构建的编译器。在同一目录保存三个文件。示例用进程退出码 42 表示结果，最后一行检查这个值。
+
+**`provider.vyx`** 定义两个导出入口。
+
+```vyx
+module arithmetic;
+
+export "dci" {
+    @[dci_export("arithmetic_add")]
+    pub fn add(a: i32, b: i32) -> i32 { return a + b; }
+    pub fn base() -> i32 { return 40; }
+}
+```
+
+**`api.vyx`** 给 `arithmetic_add` 起本地名 `add`，`base` 直接同名导入。
+
+```vyx
+module math_api;
+
+@[dcib_import("arithmetic.dcib")]
+extern "dci" {
+    @[dci_open("arithmetic_add")]
+    pub fn add(a: i32, b: i32) -> i32;
+    pub fn base() -> i32;
+}
+```
+
+**`main.vyx`** 只使用普通 Vyx 模块。
+
+```vyx
+module app;
+use math_api;
+
+fn main() -> i32 {
+    return add(base(), 2);
+}
+```
+
+```sh
+vyxc provider.vyx --emit=dcib -o arithmetic.dcib
+vyxc provider.vyx --emit=obj -o arithmetic.o
+vyxc api.vyx --emit=deps
+vyxc api.vyx --emit=vyi -o math_api.vyi
+vyxc main.vyx --interface math_api.vyi --link-obj arithmetic.o --emit=exe -o app
+rc=0; ./app || rc=$?
+test "$rc" = 42
+```
+
+`--emit=deps` 会列出 `dci arithmetic.dcib`。`--emit=vyi` 发布可复用的模块接口，导入路径随接口输出位置重写。同一模块也能用 `--module-source api.vyx` 从源码提供。导入端编译时需要能找到契约。完成链接后，即使把契约移走，现有程序仍能运行。重新编译消费方则需要恢复契约。
+
+### 导出与绑定规则
+
+1. `export "dci"` 内可以直接定义函数，也可以写以分号结束的完整签名，引用本模块已有的唯一定义。重名时要匹配参数和返回类型。缺失定义、歧义、重复导出符号、把导入函数再次作为本地定义导出都会失败。
+2. 省略 `@[dci_export(...)]` 时用函数名导出。`@[dci_export("arithmetic_add")]` 指定导出名和链接名。也可写 `@[dci_export(symbol="arithmetic_add")]`。`pub` 管理 Vyx 模块可见性，跨语言发布另由 DCI 导出声明控制。
+3. `@[dcib_import("路径")]` 贴在 `extern "dci"` 块上。相对路径从声明文件解析。一个块对应一个契约。旧拼写 `@[dci_import(...)]` 仍兼容，同一块不能同时写两种拼法。
+4. `@[dci_open("生产端名称")]` 可省略。显式指定时，右侧 Vyx 声明仍须写出完整类型。记录必须写字段名、类型、顺序，方法可与字段同体声明。`public math.Pair<T>;` 缺少记录签名，会在解析阶段失败。
+5. `.vyi` 提供声明，`.dcib` 提供外部 ABI 事实，`.o`、静态库或动态库提供实现。若 Converter 生成的模块带有实际函数体，还要编译并链接那些定义。单独发布接口不会自动把实现嵌进去。
+
+### 查看契约与自动生成声明
+
+独立工具使用 Python 3.10+ 和 `jsonschema>=4.18`，Python 3.10 还需要 `tomli`。运行以下工具命令前，先在仓库根目录执行 `export DCI_TOOL="$PWD/tools/dci/dci.py"`，下文在示例目录运行的工具命令都使用这个路径。
+
+```sh
+python3 "$DCI_TOOL" validate --strict arithmetic.dcib
+python3 "$DCI_TOOL" decode arithmetic.dcib arithmetic.json
+python3 "$DCI_TOOL" convert arithmetic.dcib --module generated_api -o generated.vyx
+```
+
+这里生成的 `generated.vyx` 提供 `arithmetic_add` 与 `base`，可另行使用。保留手写的 `api.vyx` 时，无需再导入这份生成文件。`convert` 重新生成已有文件时可显式使用 `--force`，手写扩展宜放到另一个源文件。可用 `inspect` 快速查看摘要，`decode` 用于审阅 JSON，`encode` 把诊断表示编码回二进制。Vyxc 的导入输入是 `.dcib`。
+
+## 3. 用生产端 Adapter 接入 C++ 与开放泛型
+
+下面在一个新目录中完成另一个例子。沿用上节的 `DCI_TOOL`，准备与目标匹配的 Clang++。示例分两步。先从公开头提取已编译的 `math::base`，再根据 Vyx 调用点请求 `Pair<int>` 与其方法。两步共享同一份上游声明。
+
+### 3.1 提取普通函数
+
+**`math.hpp`**
+
+```cpp
+#pragma once
+namespace math {
+int base() noexcept;
+
+template<class T> struct Pair {
+    T first, second;
+    T sum() const { return first + second; }
+    void set(T n) { second = n; }
+};
+template<class T> Pair<T> make(T a, T b) { return {a, b}; }
+}
+```
+
+**`math.cpp`**
+
+```cpp
+#include "math.hpp"
+int math::base() noexcept { return 40; }
+```
+
+```sh
+target=$(clang++ -dumpmachine)
+clang++ -std=c++17 -c math.cpp -o math.o
+python3 "$DCI_TOOL" adapter --language cpp math.hpp \
+    --toolchain clang --compiler clang++ --extractor clang++ \
+    --std c++17 --target "$target" --implementation math.cpp \
+    --artifact math.o --export-function "math::*" -o math.dcib
+python3 "$DCI_TOOL" validate --strict math.dcib
+python3 "$DCI_TOOL" convert math.dcib --module native.math -o native.vyx
+```
+
+`native.vyx` 中的 `native.math` 模块提供 `base()`。无需给 `math::base` 添加 `extern "C"`、地址变量或额外导出函数。Adapter 解析生产端的真实链接符号。
+
+- `--export-function "math::*"` 枚举显式输入头文件中该命名空间的直接成员，适用于受支持的非内联、非变参、标量值传递自由函数。它不递归导入所有依赖头、模板和类方法。
+- 指定 `名称(实参类型,...)` 时，Clang 用给定类型执行重载和模板选择。`--instantiate-out` 可写出选中的显式模板实例化，随后用生产端相同的选项编译该文件并链接。
+- `--implementation` 可重复指定。Adapter 在同一配置下核对定义、符号和异常边界。`--artifact` 指向本次构建的原生制品。目标、语言标准、宏、包含目录、异常开关和标准库 ABI 都应与实际构建一致。
+
+### 3.2 在 Vyx 中声明记录和方法
+
+**`pairs.vyx`** 声明开放部分。生产端的 `math::Pair` 在 Vyx 中用 `math.Pair` 标识。方法的 `@[dci_open("sum")]` 相对于外层记录，完整路径也必须指向这个记录。
+
+```vyx
+module pairs;
+
+@[dcib_import("math.dcib")]
+extern "dci" {
+    public math.Pair<T> {
+        pub first: T, pub second: T,
+        @[dci_open("sum")] pub fn total(&self) -> T;
+        @[dci_open("math.Pair.set")] pub fn update(&mut self, next: T) -> void;
+    }
+    @[dci_open("math.make")]
+    pub fn make<T>(a: T, b: T) -> Pair<T>;
+}
+```
+
+**`pair_app.vyx`**
+
+```vyx
+module pair_app;
+use pairs;
+use native.math;
+
+fn main() -> i32 {
+    var pair = make::<i32>(base(), 0);
+    pair.update(2);
+    return pair.total();
+}
+```
+
+`base` 来自上一节生成的模块。继续在同一个 shell 中运行以下命令，沿用 `target`。本例选用 Linux 的 libstdc++，其他工具链应链接与生产端一致的 C++ 运行库。
+
+```sh
+vyxc pair_app.vyx --module-source pairs.vyx --module-source native.vyx \
+    --emit=dci-requests -o calls.tsv
+python3 "$DCI_TOOL" close-functions --requests calls.tsv --lang cpp \
+    --provider math.hpp --compiler clang++ --target "$target" -o methods.o
+vyxc pair_app.vyx --module-source pairs.vyx --module-source native.vyx \
+    --link-obj math.o --link-obj methods.o -l stdc++ --emit=exe -o pair_app
+rc=0; ./pair_app || rc=$?
+test "$rc" = 42
+```
+
+`calls.tsv` 中有一条 `@layout` 行，记录本地类型编码、生产端名、实参、大小、对齐和字段偏移。这里包含 `first:i32:0` 与 `second:i32:4`。另三行分别请求 `math.make`、`math.Pair.set` 和 `math.Pair.sum`。借用方向来自 `&self` 和 `&mut self`，不可通过共享借用调用 `update`。
+
+### 3.3 谁完成实例化
+
+Vyxc 只做 Vyx 侧类型推导、单态实例选择和请求收集。`.dcib` 描述已经确定的 ABI 事实，`--emit=dci-requests` 记录本次用到的具体实参、参数、结果、目标符号和布局。`close-functions` 让生产端编译器检查约束、选择重载、实例化并核对实际布局。请求清单不能单独证明某个外部模板成立。拒绝实例化或布局对不上时，修正绑定或生产端配置，再重新生成调用对象。
+
+- 多个模块可分别生成清单，在同一次 `close-functions` 调用中重复传 `--requests`。同一请求可去重。嵌套记录需要完整的布局依赖。
+- C++ 支持类型参数包，包括零参数实例。Rust 路径使用 `--lang rust` 和 rustc。具体入口见 [开放泛型用例](tests/dci_open_functions.py)。
+- Vyx 自己的 `@[repr(C)]` 结构体可充当开放泛型的实参，也可作为另一个泛型记录的字段。允许定宽标量、`isize`、`usize`、`rawptr`、正长度定长数组和符合相同约束的嵌套记录。必须有字段、无借用和拥有型成员且可平凡析构。
+- 按值输入、返回与借用分别检查。借用要求内存表示能直接共享。生产端复核大小、对齐和字段偏移。`repr(C)` 只约束表示，不能证明复制、所有权转移和销毁合法。
+
+### 3.4 标准库实战
+
+[`std:logger`](stdlib/logger/README.md) 用 [Vyx 构建钩子](stdlib/logger/build/prepare.vyx) 调用[生产端构建脚本](stdlib/logger/build/CMakeLists.txt)。项目声明依赖后，`vyxc build` 自动完成以下操作。
+
+1. 准备固定版本 spdlog v1.15.3，校验源码包 SHA-256，按当前目标构建静态库。离线时可设置 `VYX_SPDLOG_ARCHIVE`。
+2. 从公开头选择 `spdlog::*` 与 `spdlog::log(spdlog::level::level_enum,spdlog::string_view_t)`。Adapter 让 Clang 确定具体重载，生成的 `instances.cpp` 只放必要的头文件和显式模板实例化。
+3. 检查定义并输出 `spdlog.dcib`，Converter 生成 `std.logger.native`。对满足契约的只读字符串视图，使用借用的 `&str`，按数据地址与字节长度调用。子串、花括号和内嵌零字节均保留。
+4. 编译并链接静态库与模板实例。使用者通过 `use std.logger;` 调用。该包目前验收的是 Windows x86-64 MSVC 与 Linux x86-64 本机构建，交叉构建会报错。
+
+这里的依赖获取、CMake 调用和工具定位属于包自己的构建钩子。`VYX_PYTHON` 和 `VYX_DCI_TOOL` 可为该钩子选择外部工具。普通 `extern "dci"` 导入不会自动下载源码或重新运行 Adapter。
+
+## 4. 原生对象、运算符与反向调用
+
+对于普通记录，可在 Vyx 一侧写 `impl`，包括来自 Rust 的实测记录。方法只扩展 Vyx 模块。跨边界调用生产端自己的方法仍需要已验证的入口。私有布局、析构或外部 trait 实现不能靠增加一个本地方法获得。
+
+| 生产端机制 | 构建入口与公开接口 | 约束 |
+| --- | --- | --- |
+| C++ 对象与虚方法 | `class-stub` 配合 `--class Dual --virtual Dual.value --virtual Dual.bump`，生成 `DualOverrides` 和 `override_Dual_with` | 需要可访问的构造和虚析构，按契约选择可覆写的签名，必须实现所有要求的方法 |
+| C++ 固定入口覆写 | `--override Meter.value=vyx_callback` | 指向已导出的匹配符号，由生产端编译真实子类 |
+| C++ 运算符 | 由生产端工具把已测量的算术、一元、位、复合赋值、比较和下标操作映射到 Vyx 方法 | 接收者的可变性、返回值与实际签名必须能表达，不能按符号名猜测可写下标 |
+| Rust trait 对象 | `rust-trait-stub` 选择参数含 `&dyn Trait` 或 `&mut dyn Trait` 的函数，如 `--function dispatch` | 生成 Vyx 协议及 `dispatch_with`，用 `impl Trait for State` 或 `class State : Trait` 实现，原生侧由 rustc 编译 |
+| Rust 借用视图、Zig 资源 | `adapter --language rust` 的 `--emit-views`，`adapter --language zig` 的 `--resource acquire=recycle` | 共享与独占访问分别验证，资源释放使用生产端提供的配对操作 |
+
+C++ 的带状态覆写通过工厂移交 Vyx 状态。成功后由原生对象管理，销毁基类句柄时释放状态。构造失败返回 `None` 并回收状态。同一实例的回调须串行。Rust 的上述 trait Stub 只在调用期间借用 Vyx 对象，不得把回调环境保存到借用结束以后。
+
+Vyx 自身的 `class` 仍按 `struct`、`impl` 与 trait 组合处理。外部对象的继承、虚表和接收者调整属于生产端对象模型。某个操作可直接调用，不代表对应类型的所有构造、逆向覆写、虚继承、协变返回或运行时转型都可用。
+
+完整的生产端命令、生成物列表、链接与反例见 [C++ 类](tests/dci_classes.py)、[运算符](tests/dci_operators.py)、[Rust 记录扩展](tests/dci_rust_impl.py)和 [Rust、Zig 联合测试](tests/dci_multilanguage.py)。
+
+## 5. 契约模型与实现边界
+
+### 5.1 事实充分性
+
+对实体 `e`、操作 `o` 和目标 `T`，令 `R` 为执行操作所需的事实，`K_C` 为消费端在当前有效范围内验证过的事实。允许操作的必要条件为
+
+```text
+R(e, o, T) ⊆ K_C(e)
+```
+
+例如两个结构体大小相同，只能证明大小这一项。按值调用还需要字段布局、寄存器或栈传递、接收者、所有权、临时量清理与控制流等事实。Adapter 能提取一个属性、Schema 能表达它、Converter 能生成声明、Consumer 能执行它是四件需要分别验收的事。
+
+下文中的“必须”描述协议约束。标为“当前”的内容说明仓库实现。完整逻辑字段见 [DCI 1.0 Schema](tools/dci/schema/dci-1.0.schema.json) 与[独立校验器](tools/dci/dci_validate.py)。校验器通过后，Vyxc 仍会按具体使用点检查自己的支持范围。
+
+### 5.2 DCIB 容器与目标身份
+
+[编译器读取器](compiler/dci/reader.vyx)、[写入器](compiler/dci/binary.vyx)和[独立编解码器](tools/dci/dcib.py)共享下列格式。固定头 20 字节，多字节数字按小端排列。目标程序的端序另存于契约。
+
+| 字节偏移 | 字段 | v1 约束 |
+| --- | --- | --- |
+| 0 | 4 字节魔数 | ASCII `DCIB` |
+| 4 | `u16` 版本 | `1` |
+| 6 | `u16` 标志 | `0` |
+| 8 | `u64` 载荷长度 | 等于文件字节数减 20 |
+| 16 | `u32` 校验值 | 载荷的 CRC-32 |
+
+载荷按标签编码空值、布尔、带符号与无符号 64 位整数、有限浮点、UTF-8 字符串、数组和映射。映射键为严格递增的 UTF-8 字节串。Vyxc 拒绝截断、尾随数据、重复或乱序的键、未知标签、无效文本、非有限浮点和超过 128 层的嵌套。整数 ABI 字段必须可精确表示，不可用布尔或小数代替。CRC 检测内容损坏，不能认证制品来源。
+
+| 逻辑字段 | 当前直接消费条件 |
+| --- | --- |
+| `dci`、`kind` | `"1.0"`、`"abi"` |
+| `profile.consumer_modes` | 包含 `"direct"`。需要 Stub 的能力先由生产端落实为可调用的实现 |
+| `target` | 校验规范化目标三元组、架构、指针位宽、端序，以及给出的对象格式、ABI 家族与 ABI |
+| `exports.layouts`、`exports.symbols` | 都是数组。用到的记录和调用必须有能唯一匹配的描述 |
+| `control_flow` | 默认禁止传播。共享展开必须由契约和编译选项共同启用 |
+| `obligations` | 当前直接消费拒绝非空义务图及 `profile.obligation_mode = "required"`。独立工具支持的图验证不能替代这一检查 |
+
+构建系统要保证契约和最终链接制品来自匹配的构建。缓存键应覆盖源文件与头文件、工具链版本、目标、宏、标准库 ABI、packing、异常选项、Profile、导出选择和制品身份。生产端提供的摘要、构建 ID 和依赖应随制品保留。Vyxc 的签名核对无法证明任意传给 `--link-obj` 的文件就是被测量的那一份。
+
+### 5.3 符号与调用帧
+
+一个调用需要逻辑身份、参数和结果、最终 `link_name`、可见性、链接属性、调用约定及完整的物理传递方案。生产端负责解决重载、别名与名称修饰。Vyx 自身符号使用 Itanium 编码，外部符号按契约原样链接。多个候选不可按数组顺序任选其一。相同链接身份下冲突的调用约定、参数、返回、生命周期或异常策略必须在生成或验证时解决。
+
+当前普通自由函数路径要求公开、外部链接、固定签名，使用 `c`、`cdecl` 或目标匹配的 `win64`、`sysv64`、`aapcs64` 等受支持约定。普通路径不接受额外接收者、非零 `this` 调整或任意隐藏参数。源级按值与物理传递分开处理。
+
+| 物理方式 | 应核对的事实 |
+| --- | --- |
+| `direct` | 标量类型、大小及需要的 `signext`、`zeroext` 等属性 |
+| `coerce` | 聚合类型、尺寸、承载类型或寄存器信息 |
+| `split` | 分片数、承载类型、各片偏移与目标计算结果 |
+| `indirect`、`byval` | 临时存储大小和对齐、地址传递与按值属性 |
+| `sret` | 返回存储、隐藏地址及其调用位置 |
+| `ignore` | 只用于允许忽略的结果等明确情形 |
+
+`abi.parameters` 应覆盖每一个源参数，索引要与源声明一致，隐藏参数单独处理。尺寸、偏移、寄存器和对齐必须相容，对齐须为正的二次幂。声明端和调用点使用同一套核验结果。无法表达的参数帧、变参或 ABI 属性不能静默退化为普通调用。详见 [ABI 事实核验](compiler/dci/abi_facts.vyx)和[目标分类](compiler/codegen/c_abi_layout.vyx)。
+
+### 5.4 类型、表示与借用
+
+**普通直接签名**支持 `bool`、`i8/i16/i32/i64`、`u8/u16/u32/u64`、`f32/f64`、`rawptr`、契约匹配的类型化指针、按值记录和 `void` 结果。`void *` 写作 `rawptr`。指向外部记录的指针需要对应的资源契约。任意 Vyx `String`、闭包、`i128` 或 `u128` 都不能直接当作这个集合中的 ABI 标量。
+
+**按值记录**需要具体、非空的具名结构体，字段公开，允许的嵌套记录递归检查。直接路径核对 POD、平凡析构、大小、对齐、字段类型、顺序、名字、偏移和访问条件。生产端有 packing 时必须复现相同布局。普通按值记录不接受基类、虚表、位域或只读字段。带资源对象使用独立的生命周期调用方案。
+
+**借用视图**需要核对数据地址、元素类型、长度类型、两个字段的次序与对齐、引用形式和借用方向。Converter 可将满足条件的只读字节视图包装成 `&str` 入口，按字节长度传递，保持原分配的寿命。`@[dci_native(...)]` 是生成绑定所用的物理入口描述，编译器仍会复核契约。不能用它跳过验证或把任意外部指针当作有效的 UTF-8 借用。
+
+### 5.5 生命周期与所有权
+
+三组事实必须一同成立。
+
+1. 类型级 `lifecycle` 描述复制、移动、销毁、移后状态和分配域。稳定表示或同样的字节数不能推出可以按位复制。
+2. 操作级事实把构造、复制、移动、赋值、销毁、`retain`、`release` 等能力关联到可执行的符号、派发槽或受支持的内在操作。未声明的能力不可用。每个必需操作必须能唯一解析。
+3. 调用级 `ownership` 描述本次参数或返回的方向，如 `borrow`、`borrow_mut`、`copy`、`move`、`owned`。完整协议还可表达共享或输出方向，具体调用须走已实现的路径。
+
+普通参数主要使用 `copy` 和满足条件的指针借用。非平凡对象需额外核对存储、构造来源、隐藏参数、间接传参以及由调用方还是被调方清理。移动后源对象可能只可销毁，不能默认已清零。创建、复制或接管的每份所有权都要对应一次有效释放。释放器必须与分配域配对，借用方不得擅自接管资源。
+
+[原生值测试](tests/dci_native_values.py)中，`read_token(&t)` 为生产端按值参数执行一次复制，`take_token(t)` 转移所有权并执行一次移动。用计数器验证三次析构、零存活对象，也检查移后使用和伪造清理责任被拒绝。布局可传递和资源可正确释放要分别验证。
+
+### 5.6 异常与非本地控制流
+
+默认边界为 `no_unwind`，传播模式为 `forbidden`。外部异常、panic、`longjmp` 等不得擅自越界。生产端可以在边界内部捕获、终止或转换为显式结果。对默认策略下无法证明安全的外部、间接或递归调用，Vyx 导出检查可能拒绝生成契约。
+
+共同展开要求生产端声明 `shared_abi`、传播标识一致、运行库兼容，并在相关编译和发布接口时使用匹配的 `--dci-unwind`。C++ Adapter 对应选项是 `--boundary shared_abi`。
+
+| 已有的展开目标 | Vyxc 选项 |
+| --- | --- |
+| Windows x86-64 MSVC | `--dci-unwind dci.eh.msvc-cxx.v1` |
+| Linux x86-64 | `--dci-unwind dci.eh.itanium-cxx.v1` |
+
+`.vyi` 保留展开约定，消费方必须匹配。共享展开路径检查跨栈传播、局部析构顺序和函数局部静态初始化失败后的重试。对其他目标不得复用上述标识。详见[原生展开实现](runtime/mlir/unwind.vyx)和[异常测试](tests/dci_unwind.py)。
+
+## 6. Core 的扩展契约
+
+本节保留协议设计，方便编写 Adapter 和审查新后端。某种信息出现在 Schema 或生产端描述中，只表明存在表达方式。当前可用的 Vyx 操作以第 2 至 5 节和对应测试为准。
+
+### 6.1 能力层级
+
+层级按能力累积。`profile.level` 描述触及的最高类别。`conformance = "feature_subset"` 只承诺列出的能力，缺少符合性字段也不能视作 `full`。完整符合性要逐级满足要求，并说明目标、Profile、调用方向、直接与 Stub 范围和异常策略。
+
+| 层级 | 能力类别 | 验收需要包含 |
+| --- | --- | --- |
+| L0 | 基础 ABI | C ABI、标量、指针、简单聚合、自由函数 |
+| L1 | 高级 ABI | 修饰符号、具体实例、复杂聚合和目标调用帧 |
+| L2 | 对象与资源 | 构造、析构、方法、基类偏移、所有权和 RAII |
+| L3 | 虚表多态 | 虚调用、虚析构、槽、跳板、多继承、接收者调整和反向覆写 |
+
+直接调用与 Stub 是逐操作选择的实现方式。某个对象可以用原生符号调用普通方法，同时需要 Stub 生成反向回调。单项能力通过验收仍不足以声明完整 L3。RTTI、异常传播、协程等能力独立声明。
+
+### 6.2 位域、基类和运行时类型
+
+- **位域**需要存储单元的字节偏移和大小、位偏移、位宽、符号性、位序、读写策略。读操作须按位序提取并在必要时符号扩展。写操作须保留相邻位。不得对位域生成普通可寻址借用。跨单元、volatile、atomic 等语义不完整时应调用声明的操作或拒绝。
+- **基类调整**可使用 `constant` 的固定偏移、`table` 的表驱动位移或 `operation` 指向的已验证操作。虚基不能当作固定偏移。表方式必须给出表指针位置、入口位置、宽度、符号性和位移基准。多级调整逐步验证，不靠简单累加推测菱形继承中的地址。
+- **派发**由 `exports.dispatch_tables` 表达。兼容字段 `vtables` 若与主字段并存，内容必须一致。每个调用要能确定接收者、地址点、槽、签名和必要的跳板或返回值调整。
+- **运行时类型**通过 `runtime_type_operations` 显式表达。查询、实例判断、上下转型和名称查询分别声明。受检指针向下转型须给出源和目标类型、空值、失败表示、指针调整、借用与控制流条件。消费方不得解析生产语言私有 RTTI，也不能以强制转换代替受检操作。
+
+构建 Stub 时要验证可用的生产端工具链、目标、对象模型、构造销毁、完整回调签名、线程附着、再入与状态所有权。缺少操作或后端能力时应停止生成。生产端插件接入见[扩展说明](tools/dci/EXTENDING.md)。
+
+### 6.3 信任与范围
+
+DCI 保证的是在契约真实、完整且实现匹配时按已验证的规则生成代码。它无法证明外部实现没有越界、悬垂指针、数据竞争或错误的分配释放配对。
+
+Core 面向有稳定原生 ABI 的端点。JIT 只有在调用前已产生可验证的原生实体时才能按此方式接入。动态对象、移动 GC、解释器句柄、运行时锁、线程附着和动态异常传播需要单独定义。原设计中的 `DCI-Interp` 仍是独立方向，不计入当前的 Core 能力。
+
+## 7. 排错与回归
+
+| 现象 | 优先检查 |
+| --- | --- |
+| `expected {`、`expected :` | 检查记录体、字段类型和方法签名，补齐每个字段 |
+| `DCI contract target mismatch` | 比较编译目标和 `decode` 所示的 `target`，用相同目标重新提取 |
+| `DCI signature missing or unsupported in contract` | 对照 `exports.symbols` 的逻辑名、参数、结果、所有权、可见性和异常边界 |
+| `DCI record layout mismatch` 或 `DCI aggregate ABI lowering mismatch` | 核对字段顺序、packing、对齐和本次构建的参数传递方案 |
+| `DCI contract requires unsupported obligations or calling mode` | 检查 `consumer_modes` 与义务图，选择已实现的生产端路径，不能直接删除必要的义务 |
+| 未定义链接符号 | 检查原始库、实例对象、生成模块的目标文件和生产端运行库是否一起参与链接 |
+| 找不到相对路径下的契约 | 用 `--emit=deps` 查看实际依赖，核对发布的 `.vyi` 与契约的相对位置 |
+
+可用 `--emit=mir`、`--emit=mlir`、`--emit=lowered-mlir` 和 `--emit=llvm` 比较语义调用、目标调用帧和最终符号。提交新绑定前，既要验证正常链接与运行，也要修改一项事实，确认错误契约无法通过。
+
+| 验收入口 | 重点 |
+| --- | --- |
+| [dci_blocks.py](tests/dci_blocks.py) | 批量声明、完整签名、接口迁移、契约移走后的独立运行 |
+| [dci_direct.py](tests/dci_direct.py) | 二进制解析、指针和直接调用、无 Python 消费 |
+| [dci_records.py](tests/dci_records.py)、[dci_packed_records.py](tests/dci_packed_records.py) | 聚合、嵌套、packing 与独立生产端双向调用 |
+| [dci_native_values.py](tests/dci_native_values.py)、[dci_unwind.py](tests/dci_unwind.py) | 非平凡值、清理责任、异常传播与重试 |
+| [dci_open_functions.py](tests/dci_open_functions.py) | 类型包、方法、`repr(C)` 实参、请求合并和布局反例 |
+| [dci_classes.py](tests/dci_classes.py)、[dci_operators.py](tests/dci_operators.py) | 子类覆写、状态回收、运算符与下标 |
+| [dci_rust_impl.py](tests/dci_rust_impl.py)、[dci_multilanguage.py](tests/dci_multilanguage.py) | 导入记录上的 `impl`、trait 回调、借用视图和资源 |
+| [logger.py](tests/logger.py) | 下载或离线构建、自动提取、模板选择、增量构建和直接链接 |
+
+在已配置的 CMake 构建目录运行下列命令，把 `build` 换成本地目录。可用 `ctest -N` 核对实际注册项。部分用例依赖 rustc、Zig 等外部工具链。日志用例需启用 `VYX_LOGGER_TESTS=1` 或设置 `VYX_SPDLOG_ARCHIVE`。
+
+```sh
+ctest --test-dir build --output-on-failure -R '^(language[.]dci_|build[.]logger$)'
+```
