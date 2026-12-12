@@ -2,8 +2,8 @@ module vyxc.core;
 use vyxc.types;
 use vyxc.buffers;
 
-// A callable owns its environment. Calling a local borrows it for the call.
-// The environment stores a destructor pointer followed by the captured values.
+// Repeatable calls borrow the environment. A consuming call transfers it
+// into a temporary which is released even on argument propagation edges.
 const CAPTURE: i32 = 291;
 
 struct ClosureCapture { name: i32, ty: i32, value: i32, pattern: i32 }
@@ -13,6 +13,13 @@ struct ClosureJob {
     type_names: i32, type_arguments: i32, lifetime_names: i32, owner: i32, protocol: i32, implementation: i32,
     bounds: i32, parameter_patterns: i32, track_patterns: bool, callback: i32, static_scope: LocalStaticScope,
     inferred_module: i32, inferred_functions: i32,
+    consumption: i32, flags: i32,
+}
+fn check_capture_move(row: i32) -> void {
+    if (binding_info(row).kind != CAPTURE) { return; }
+    let marker = binding_info(row).capture_consumption;
+    if (marker == 0) { fail("cannot move out of a closure capture in a repeatable fn; use fn_once"); }
+    Buffers::set(marker, 0, 1);
 }
 
 fn capture_exists(captures: CompilerTable<ClosureCapture>, name: i32) -> bool {
@@ -49,11 +56,20 @@ fn release_closure(value: i32) -> i32 {
     let env = extract_member(value, RAWPTR, 1);
     return sdk_named_call("__vyx_env_release", VOID, sdk_one(env));
 }
+fn consuming_callee(value: i32) -> i32 {
+    let slot = allocate_slot(value_type(value)); store_slot(slot, value);
+    retain_temporary(slot, origin(value)); return value;
+}
+fn local_callee(row: i32) -> i32 {
+    if (once_callable(value_type(binding_info(row).slot))) { return consuming_callee(take_local(row)); }
+    OwnershipScope::active().check_conflict(row, 0);
+    OwnershipScope::active().track_loan(single_origin(row), STR);
+    return load_local(row);
+}
 fn invoke_local(row: i32) -> i32 {
     if (binding_info(row).initialized != 1) { return fail("call of moved function value"); }
-    OwnershipScope::active().check_conflict(row, 0);
-    let mark = Buffers::len(ownership_state.temp_loans); OwnershipScope::active().track_loan(single_origin(row), STR);
-    let result = invoke(load_local(row)); Buffers::truncate(ownership_state.temp_loans, mark);
+    let mark = Buffers::len(ownership_state.temp_loans);
+    let result = invoke(local_callee(row)); Buffers::truncate(ownership_state.temp_loans, mark);
     if (has_loan(value_type(result))) { OwnershipScope::active().track_loan(origin(result), value_type(result)); }
     return result;
 }
@@ -64,7 +80,17 @@ fn closure_symbol(index: i32, destructor: i32) -> i32 {
 fn environment_slot(env: i32, layout: i32) -> i32 {
     return sdk_gep_at(body(), layout, -8, env, 0);
 }
-fn build_environment(layout: i32, captures: CompilerTable<ClosureCapture>, drop_name: i32) -> i32 {
+// A projection can move on just one control-flow path. Persist the ordinary
+// aggregate drop flags until the environment destructor runs in the caller.
+fn capture_storage(env: i32, layout: i32, flags: i32) -> i32 {
+    let slot = environment_slot(env, layout);
+    if (flags != 0) {
+        let tail = Buffers::len(tuple_info(layout)) - 1;
+        attach_drop_flags(slot, field_address(slot, flags, tail, 0));
+    }
+    return slot;
+}
+fn build_environment(layout: i32, captures: CompilerTable<ClosureCapture>, drop_name: i32, flags: i32 = 0) -> i32 {
     if (captures.len() == 0) { return zero_value(RAWPTR); }
     types_state.closure_abi = 1; let nil = zero_value(RAWPTR); let b = body();
     let end = sdk_gep_at(b, RAWPTR, sdk_type(layout), nil, 1);
@@ -72,7 +98,8 @@ fn build_environment(layout: i32, captures: CompilerTable<ClosureCapture>, drop_
     let env = sdk_named_call("__vyx_env_alloc", RAWPTR, sdk_one(bytes));
     let code = sdk_func_value(b, drop_name, sdk_one(SDK_PTR), 0);
     let ptr = sdk_conversion(b, code, RAWPTR, SDK_PTR);
-    let slot = environment_slot(env, layout); store_slot(field_address(slot, RAWPTR, 0, 0), ptr);
+    let slot = capture_storage(env, layout, flags); mark_drop_flags(slot, 1);
+    store_slot(field_address(slot, RAWPTR, 0, 0), ptr);
     var i = 0; while (i < captures.len()) {
         let capture = captures.get(i);
         store_slot(field_address(slot, capture.ty, i + 1, 0), capture.value); i = i + 1;
@@ -92,7 +119,7 @@ fn starts_lambda_at(start: i32) -> bool {
     }
     return tokens.at(pos + 4).kind == LPAREN;
 }
-fn closure_literal(expected: i32, input_context: i32 = 0, infer_c: bool = false) -> i32 {
+fn closure_literal(expected: i32, input_context: i32 = 0, infer_c: bool = false, infer_once: bool = false) -> i32 {
     let c_abi = infer_c || type_id(expected).is_cfn();
     let captures = CompilerTable<ClosureCapture>::new(); let members = Buffers::create(); Buffers::push(members, RAWPTR);
     var safe_drop = 1; var sources = 0; var writes = 0; let mark = Buffers::len(ownership_state.temp_loans);
@@ -145,6 +172,15 @@ fn closure_literal(expected: i32, input_context: i32 = 0, infer_c: bool = false)
     elif (type_id(expected).is_callable()) {
         let signature = callable_info(expected); result = function_info(signature).result; life = function_info(signature).lifetime;
     }
+    let once = infer_once || once_callable(expected);
+    var consumption = 0; var flags = 0;
+    if (captures.len() > 0 && (once || !type_id(expected).is_callable())) {
+        consumption = sdk_one(0);
+        let payload = tuple_type(overload_copy(members));
+        if (contains_destructor(payload)) {
+            flags = flag_layout(payload); Buffers::push(members, flags);
+        }
+    }
     let layout = tuple_type(members); let jobs = types_state.closures;
     let index = Buffers::len(jobs); let symbol = closure_symbol(index, 0); let drop_name = closure_symbol(index, 1);
     var callback = 0;
@@ -156,22 +192,23 @@ fn closure_literal(expected: i32, input_context: i32 = 0, infer_c: bool = false)
         owner: declarations_state.method_owner, protocol: declarations_state.method_trait, implementation: protocols_state.active_trait_impl,
         bounds: generics_state.fn_bounds, parameter_patterns: patterns, track_patterns: generics_state.receiver_parameters != 0,
         callback: callback, static_scope: scope, inferred_module: 0, inferred_functions: 0,
+        consumption: consumption, flags: flags,
     }, CompilerRecordKind::Closure);
     Buffers::push(jobs, job);
     skip_body();
-    if (result == 0) { result = infer_closure_body(job); }
+    if (result == 0 || (consumption != 0 && !once)) { result = infer_closure_body(job); }
     if (c_abi) {
         let ty = cfn_type(callable_type(params, result, life, true));
         if (expected != 0) { check_type(ty, expected); }
         return c_callback_address(callback, ty);
     }
-    let ty = callable_type(params, result, life);
+    let ty = callable_type(params, result, life, false, once || (consumption != 0 && Buffers::get(consumption, 0) != 0));
     if (statics_state.used != 0 && captures.len() > 0) {
         let summary = effect_summary(closure_release_effect(ty));
         let edges = static_effect_summary(summary).callees; let target = effect_summary(drop_name);
         if (!has_atom(edges, target)) { Buffers::push(edges, target); }
     }
-    let env = build_environment(layout, captures, drop_name); let value = bind_code(ty, symbol, env);
+    let env = build_environment(layout, captures, drop_name, flags); let value = bind_code(ty, symbol, env);
     Buffers::set(ownership_state.trivial_cleanup, value, safe_drop);
     Buffers::truncate(ownership_state.temp_loans, mark); Buffers::set(ownership_state.capture_writes, value, writes); track_value_loans(value, sources); return set_origin(value, sources);
 }
@@ -188,10 +225,10 @@ fn emit_closure(job: i32) -> i32 {
         let next_params = closure_params();
         declarations_state.params = next_params;
         ownership_state.parsed_lifetime = 0;
-        vx_signature(VOID, 0); let slot = environment_slot(0, info.layout); var i = captures.len();
+        vx_signature(VOID, 0); let slot = capture_storage(0, info.layout, info.flags); var i = captures.len();
         while (i > 0) {
             let ty = captures.get(i - 1).ty;
-            if (has_drop(ty)) { discard_value(load_place(field_address(slot, ty, i, 0))); }
+            if (has_drop(ty)) { destroy_place(field_address(slot, ty, i, 0)); }
             i = i - 1;
         }
         vx_function_end();
@@ -253,11 +290,15 @@ fn emit_closure_body(job: ClosureJob) -> i32 {
         remember_local(Buffers::get(ownership_state.locals, p + environment), Buffers::get(patterns, p)); p = p + 1;
     }
     if (captures.len() != 0) {
-        let slot = environment_slot(0, layout); let guard = single_origin(Buffers::get(ownership_state.locals, 0)); var i = 0;
+        let slot = capture_storage(0, layout, job.flags); let guard = single_origin(Buffers::get(ownership_state.locals, 0)); var i = 0;
         while (i < captures.len()) {
             let capture = captures.get(i); let ty = capture.ty; let field = field_address(slot, ty, i + 1, 0);
             if (has_loan(ty)) { set_origin(field, guard); }
-            local(capture.name, field, CAPTURE); remember_local(Buffers::last(ownership_state.locals), capture.pattern); i = i + 1;
+            local(capture.name, field, CAPTURE);
+            let row = Buffers::last(ownership_state.locals);
+            var address = binding_address(row); let binding = ptr_borrow_mut(address, &mut address);
+            binding.capture_consumption = job.consumption;
+            remember_local(row, capture.pattern); i = i + 1;
         }
     }
     parser_state.cursor = job.body; block(true);
