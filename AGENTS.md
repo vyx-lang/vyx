@@ -36,7 +36,9 @@
 
 数值实参仅在形参能表示其整个值域时自动拓宽。`func(1i32)` 可以调用接受 `i64` 的函数。若同时重载 `func(i32)` 和 `func(i64)`，`func(1)` 选 `i32`，`func(1.0)` 得到无匹配重载的诊断。重载先比较精确匹配，再比较需转换的实参数量，非零且持平时报告歧义。没有后缀的可表示字面量也可按选中形参定型。用 `language.numeric_data` 验收运行时和编译期选择。
 
-### 定形状数值运算
+### 数学库与定形状数值运算
+
+标准库的标量工具在 `stdlib/math/math.vyx`。项目使用 `std:math` 即可编译基础数学运算。按需加入 `std:numerics` 使用 GSL、LP64 OpenBLAS 和 SLEEF，`std:fft` 使用 FFTW，`std:ode` 使用 SUNDIALS 6。原生调用放在库内的非泛型函数中，公开接口用定形状类型检查维度。详见[数学库用法](stdlib/math/README.md)。设置 `VYX_NUMERIC_TESTS=numerics,fft,ode` 后运行 `build.numeric_sdk` 可以验收三个独立项目的链接和执行。
 
 内建 `vector<T,N>`、`matrix<T,M,N>` 和 `tensor<T,D0,D1,...>` 支持 64 位及以下的整数和浮点元素。形状在编译期确定，可以使用常量形参。按行主序布局的值可用嵌套数组字面量初始化和索引。例如 `let m: matrix<f32,2,2> = [[1,2],[3,4]];`。相同形状和元素类型的值支持逐元素 `+`、`-`、`*`、`/` 和 `%`。
 

@@ -407,6 +407,11 @@ if(BUILD_TESTING)
         set_tests_properties(language.combinations PROPERTIES FIXTURES_REQUIRED bootstrapped)
     endif()
     add_test(NAME bootstrap.fixed_point COMMAND "${CMAKE_COMMAND}" --build "${bin}" --target bootstrap)
+    if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64|ARM64)$")
+        add_test(NAME build.numeric_sdk COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_numerics.cmake")
+        set_tests_properties(build.numeric_sdk PROPERTIES FIXTURES_REQUIRED bootstrapped)
+    endif()
     add_test(NAME bootstrap.vec COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${compiler}"
         "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}" "-DEXE=${exe}" "-DBUFFERS=${buffer_interface}"
         "-DCOLLECTIONS=${collection_interface}" "-DRUNTIME=${VYX_RUNTIME}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_vec.cmake")
