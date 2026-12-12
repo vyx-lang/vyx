@@ -142,7 +142,7 @@ reject("fn pick<'a,T>(a: &'a T) -> &'a T { return a; } fn f(s: String) -> &str {
 
 function(run_example filename)
     execute_process(COMMAND "${COMPILER}" "${SOURCE}/${filename}.vyx" --emit=exe -o "${exe}" COMMAND_ERROR_IS_FATAL ANY)
-    execute_process(COMMAND "${exe}" RESULT_VARIABLE status)
+    execute_process(COMMAND "${exe}" ${ARGN} RESULT_VARIABLE status)
     if(NOT status STREQUAL "42")
         message(FATAL_ERROR "${filename} returned ${status}, expected 42")
     endif()
@@ -324,11 +324,18 @@ reject("fn f() -> i32 { let n = 1; let g = [n]() -> i32 { return n; }; let h = g
 
 run_example(layout)
 run_example(pointers)
+run_example(pointers second-slot)
 run_example(heap)
 run_example(heap_owned)
 reject("const A = sizeof::<void>();" "void has no object layout")
 reject("fn f(a: *i32) -> *u32 { return a; }" "pointer target type mismatch")
 reject("fn f(p: *void) -> i32 { return *p; }" "void pointer")
+reject("fn f(p: rawptr, i: usize) -> i32 { return p[i]; }" "pointer indexing requires a typed pointer")
+reject("fn f(p: *void, i: usize) -> void { p[i] = 1; }" "pointer indexing requires a sized element")
+reject("fn f(p: *i32, i: i32) -> i32 { return p[i]; }" "expected usize, found i32")
+reject("fn f(p: *i32, i: usize) -> void { p[i] = true; }" "expected i32, found bool")
+reject("fn f(p: *String, i: usize) -> String { return p[i]; }" "cannot move owner out")
+reject("fn f(p: *i32, i: usize) -> i32 { let r = &p[i]; return *r; }" "requires ptr_borrow")
 reject("fn f(p: rawptr) -> void { delete(p); }" "delete requires a typed pointer")
 reject("fn f(x: i32) -> *&i32 { return new(&x); }" "static borrows")
 
