@@ -18,6 +18,8 @@ int32_t vyx_async_ready(void *handle);
 void vyx_async_yield(void);
 void vyx_async_sleep(uint64_t milliseconds);
 void *vyx_async_current(void);
+/* Feed unscheduled entries to this worker without migrating live stacks. */
+void vyx_async_worker_run(void *queue, void (*entry)(void *), void *first, void *(*take)(void *));
 #ifdef __cplusplus
 }
 #endif

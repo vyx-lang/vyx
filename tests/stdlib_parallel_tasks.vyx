@@ -1,0 +1,129 @@
+module sdk_parallel_tasks;
+use std.tasks;
+
+extern "C" {
+    fn rt_local_thread_id() -> u64;
+    fn vyx_sync_yield() -> void;
+}
+
+struct Payload { drops: *i32, data: String }
+impl Payload {
+    fn drop(&mut self) -> void { ptr_atomic_fetch_add(self.drops, 1); }
+}
+
+async fn local_id() -> u64 {
+    yieldNow();
+    return rt_local_thread_id();
+}
+parallel async fn worker_id(text: String) -> u64 {
+    let here = rt_local_thread_id();
+    let child = local_id();
+    await delay(1);
+    if (text != "thread" || here != rt_local_thread_id() || here != await child) { return 0; }
+    return here;
+}
+parallel async fn publish(p: Promise<Payload>, value: Payload) -> void {
+    await delay(1);
+    p.resolve(value);
+}
+async fn send_local(p: Promise<i32>) -> void { yieldNow(); p.resolve(42); }
+fn receive(f: Future<i32>) -> i32 {
+    return match await f { case Some(n) => n, case None => -1 };
+}
+fn close(p: Promise<i32>) -> void {}
+fn forget(f: Future<Payload>) -> void {}
+fn meet(counter: *i32) -> u64 {
+    ptr_atomic_fetch_add(counter, 1);
+    // Yield the OS thread without suspending the Vyx task. Both entries
+    // must really be executing concurrently on separate workers.
+    var budget = 4000000;
+    while (ptr_atomic_load(counter) < 2 && budget > 0) {
+        vyx_sync_yield();
+        budget -= 1;
+    }
+    if (budget == 0) { return 0; }
+    return rt_local_thread_id();
+}
+fn nested(depth: i32) -> Task<i32> {
+    static let serial = TaskPool::new(1);
+    return serial.spawn([depth]() -> i32 {
+        if (depth == 0) { return 40; }
+        return 1 + await nested(depth - 1);
+    });
+}
+fn leave_pool() -> Task<String> {
+    let pool = TaskPool::new(1);
+    let data = String::from("outside");
+    return pool.spawn([data]() { data });
+}
+fn same_worker() -> bool {
+    let pool = TaskPool::new(1);
+    let (tx, rx) = promise::<i32>();
+    let entered = new(0);
+    let reader = pool.spawn([rx, entered]() {
+        ptr_atomic_store(entered, 1);
+        return receive(rx);
+    });
+    while (ptr_atomic_load(entered) == 0) { sleepMillis(1); }
+    let writer = pool.spawn_void([tx]() { tx.resolve(42); });
+    let n = await reader;
+    await writer;
+    delete(entered);
+    return n == 42;
+}
+fn main() -> i32 {
+    let main_id = rt_local_thread_id();
+    let local = local_id();
+    let remote = worker_id(String::from("thread"));
+    let id = await remote;
+    if (id == 0 || id == main_id || await local != main_id) { return 1; }
+    let pool = TaskPool::new(2);
+    if (task_parallelism() > 2) {
+        let counter = new(0);
+        let a = pool.spawn([counter]() { meet(counter) });
+        let b = pool.spawn([counter]() { meet(counter) });
+        let first = await a;
+        let second = await b;
+        if (first == 0 || second == 0 || first == second || first == main_id || second == main_id) { return 2; }
+        delete(counter);
+    }
+    if (await nested(2) != 42) { return 3; }
+    if (!same_worker()) { return 10; }
+    let outside = await leave_pool();
+    if (outside != "outside") { return 4; }
+    let drops = new(0);
+    {
+        let (p, f) = promise::<Payload>();
+        let task = publish(p, Payload { drops: drops, data: String::from("sent") });
+        let valid = match await f { case Some(value) => value.data == "sent", case None => false };
+        await task;
+        if (!valid || ptr_atomic_load(drops) != 1) { return 5; }
+    }
+    let (sender, receiver) = promise::<i32>();
+    let incoming = spawn_parallel([receiver]() { receive(receiver) });
+    let sending = send_local(sender);
+    if (await incoming != 42) { return 6; }
+    await sending;
+    let (p, f) = promise::<i32>();
+    let cancelled = spawn_parallel_void([p]() { close(p); });
+    if (receive(f) != -1) { return 7; }
+    await cancelled;
+    {
+        let payload = Payload { drops: drops, data: String::from("discard") };
+        let abandoned = pool.spawn([payload]() { payload });
+    }
+    if (ptr_atomic_load(drops) != 2) { return 8; }
+    var i = 0;
+    while (i < 32) {
+        let (tx, rx) = promise::<Payload>();
+        let producer = publish(tx, Payload { drops: drops, data: String::from("race") });
+        let consumer = pool.spawn_void([rx]() { forget(rx); });
+        await consumer;
+        await producer;
+        i += 1;
+    }
+    let valid = ptr_atomic_load(drops) == 34;
+    delete(drops);
+    if (!valid) { return 9; }
+    return 42;
+}

@@ -14,6 +14,8 @@ VYX_PARALLEL_API void vyx_sync_yield(void);
 VYX_PARALLEL_API void *vyx_sync_spawn(vyx_sync_entry entry, void *context);
 VYX_PARALLEL_API void *vyx_sync_pool_new(int32_t workers);
 VYX_PARALLEL_API void vyx_sync_pool_release(void *pool);
+/* Submit a dispatcher whose context and completion are owned by the caller. */
+VYX_PARALLEL_API int32_t vyx_sync_enqueue(void *pool, vyx_sync_entry entry, void *context);
 VYX_PARALLEL_API void *vyx_sync_submit(void *pool, vyx_sync_entry entry, void *context);
 VYX_PARALLEL_API int32_t vyx_sync_join(void *handle);
 VYX_PARALLEL_API void vyx_sync_join_release(void *handle);

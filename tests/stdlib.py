@@ -39,7 +39,8 @@ serde_sdk = "std:serde"
             raise AssertionError(f"{args} returned {result.returncode}\n{result.stdout}")
         return result.stdout
 
-    targets = {"tasks": ["scheduler"], "vec": ["collections"], "dict": ["collections"], "reflect": ["reflection"],
+    targets = {"tasks": ["scheduler"], "parallel_tasks": ["scheduler"],
+               "vec": ["collections"], "dict": ["collections"], "reflect": ["reflection"],
                "containers": ["collections"], "algorithm": ["algorithms", "collections"],
                "borrow_iter": ["collections", "algorithms"],
                "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"],
@@ -118,7 +119,7 @@ serde_sdk = "std:serde"
             process = subprocess.run([executable, "测试参数"], cwd=root, env=env,
                                      text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             assert (process.returncode, process.stdout) == (42, "std.io\n"), process
-        elif target in ("jobs", "sync"):
+        elif target in ("jobs", "sync", "parallel_tasks"):
             receipt = root / f"{target}-artifact.txt"
             run("build", "--target", target, "--locked", "--artifact-file", receipt)
             executable = Path(receipt.read_text(encoding="utf-8").strip())
@@ -311,6 +312,20 @@ fn invalid(v: &mut Vec<{element}>) -> i32 {{
         error = run(invalid, *sources, "--emit=mlir", status=1)
         assert diagnostic in error, error
     task_source = relocated / "tasks" / "tasks.vyx"
+    parallel_source = relocated / "tasks" / "platform" / "parallel.vyx"
+    for body, diagnostic in (
+        ("fn bad() -> void { let n=1; spawn_parallel([&n](){ *n }); }", "static borrow"),
+        ("fn bad(pool: &TaskPool) -> void { let n=1; let f=[&n](){*n}; pool.spawn(f); }", "static borrow"),
+        ("parallel async fn read(s:&str) -> i32 { str_len(s) } "
+         "fn bad() -> i32 { let s=String::from(\"temp\"); return await read(&s); }", "static borrow"),
+        ("fn bad() -> Task<&str> { let s=String::from(\"temp\"); "
+         "return spawn_parallel([s](){ s.as_str() }); }", "borrow outlives"),
+        ("fn bad() -> i32 { let t=spawn_parallel([](){42}); let x=await t; return await t; }", "moved"),
+    ):
+        invalid.write_text("module invalid; use std.tasks; " + body, encoding="utf-8")
+        error = run(invalid, "--module-source", task_source, "--module-source", parallel_source,
+                    "--emit=mlir", status=1)
+        assert diagnostic in error, error
     for body, diagnostic in (
         ("async fn f(v: &mut i32)->i32 { yieldNow(); return *v; } "
          "fn main()->i32 { var x=1; return await f(&mut x); }", "borrow"),

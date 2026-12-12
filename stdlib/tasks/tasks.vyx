@@ -1,8 +1,6 @@
 module std.tasks;
 
 extern "C" {
-    fn vyx_async_event() -> rawptr;
-    fn vyx_async_signal(handle: rawptr) -> void;
     fn vyx_async_spawn(entry: cfn(rawptr) -> void, context: rawptr) -> rawptr;
     fn vyx_async_ready(handle: rawptr) -> i32;
     fn vyx_async_wait(handle: rawptr) -> void;
@@ -15,22 +13,25 @@ extern "C" {
 pub fn yieldNow() -> void { vyx_async_yield(); }
 pub fn sleepMillis(milliseconds: u64) -> void { vyx_async_sleep(milliseconds); }
 
-fn taskReady(handle: rawptr) -> bool { return vyx_async_ready(handle) != 0; }
-fn waitHandle(handle: rawptr) -> void { vyx_async_wait(handle); }
-fn releaseHandle(handle: rawptr) -> void { vyx_async_release(handle); }
+fn taskReady(handle: rawptr) -> i32 { return vyx_async_ready(handle); }
 fn startHandle(entry: cfn(rawptr) -> void, context: rawptr) -> rawptr {
     return vyx_async_spawn(entry, context);
 }
-fn newEvent() -> rawptr { return vyx_async_event(); }
-fn signalEvent(handle: rawptr) -> void { vyx_async_signal(handle); }
+fn waitHandle(handle: rawptr) -> void { vyx_async_wait(handle); }
+fn releaseHandle(handle: rawptr) -> void { vyx_async_release(handle); }
 fn abortTask() -> void { abort(); }
 
-pub struct Task<T> { handle: rawptr, result: *Option<T> }
+struct TaskDriver {
+    ready: cfn(rawptr) -> i32,
+    wait: cfn(rawptr) -> void,
+    release: cfn(rawptr) -> void,
+}
+pub struct Task<T> { handle: rawptr, result: *Option<T>, driver: TaskDriver }
 
 impl<T> Task<T> {
-    pub fn ready(&self) -> bool { return taskReady(self.handle); }
+    pub fn ready(&self) -> bool { return self.driver.ready(self.handle) != 0; }
     pub fn wait(self) -> T {
-        waitHandle(self.handle);
+        self.driver.wait(self.handle);
         let result = ptr_read(self.result);
         ptr_write(self.result, None);
         return match result {
@@ -39,7 +40,7 @@ impl<T> Task<T> {
         };
     }
     fn drop(&mut self) -> void {
-        releaseHandle(self.handle);
+        self.driver.release(self.handle);
         delete(self.result);
     }
 }
@@ -87,13 +88,17 @@ fn completeVoid<A,F>(context: rawptr) -> void {
 // which incoming references have a static lifetime.
 pub fn taskInput<A>(value: A) -> Option<A> { return Some(value); }
 
+fn invocation<A,T>(input: *Option<A>, entry: rawptr, slot: *Option<T>) -> rawptr {
+    return new::<Invocation<A,T>>(Invocation<A,T> {
+        input: input, entry: entry, result: slot
+    }) as rawptr;
+}
+
 fn schedule<A,T>(input: *Option<A>, entry: rawptr, run: cfn(rawptr) -> void) -> Task<T> {
     let slot = new::<Option<T>>(None);
-    let frame = new::<Invocation<A,T>>(Invocation<A,T> {
-        input: input, entry: entry, result: slot
-    });
-    let handle = startHandle(run, frame as rawptr);
-    return Task<T> { handle: handle, result: slot };
+    let handle = startHandle(run, invocation::<A,T>(input, entry, slot));
+    let driver = TaskDriver { ready: taskReady, wait: waitHandle, release: releaseHandle };
+    return Task<T> { handle: handle, result: slot, driver: driver };
 }
 
 pub fn spawn_with<A,T,F>(arg: *Option<A>, entry: *F) -> Task<T> {
@@ -106,23 +111,21 @@ pub fn spawn_void_with<A,F>(arg: *Option<A>, entry: *F) -> Task<()> {
     return schedule::<A,()>(arg, entry as rawptr, run);
 }
 
-// Both endpoints are move-only and share the same thread-affine event.
-// Dropping the producer wakes the consumer with None.
-struct Shared<T> { event: rawptr, slot: *Option<T>, endpoints: *i32 }
+// A single producer publishes the slot before setting done. Both endpoints
+// own a reference, so either end may disappear first on another thread.
+struct Shared<T> { done: *i32, slot: *Option<T>, endpoints: *i32 }
 pub struct Promise<T> { shared: Shared<T> }
 pub struct Future<T> { shared: Shared<T> }
 
 pub fn promise<T>() -> (Promise<T>, Future<T>) {
-    let shared = Shared<T> { event: newEvent(), slot: new::<Option<T>>(None), endpoints: new(2) };
+    let shared = Shared<T> { done: new(0), slot: new::<Option<T>>(None), endpoints: new(2) };
     return (Promise<T> { shared: shared }, Future<T> { shared: shared });
 }
 fn releaseEndpoint<T>(shared: Shared<T>) -> void {
-    let count = shared.endpoints;
-    *count = *count - 1;
-    if (*count == 0) {
-        releaseHandle(shared.event);
+    if (ptr_atomic_fetch_add(shared.endpoints, -1) == 1) {
+        delete(shared.done);
         delete(shared.slot);
-        delete(count);
+        delete(shared.endpoints);
     }
 }
 impl<T> Promise<T> {
@@ -131,14 +134,15 @@ impl<T> Promise<T> {
         *slot = Some(value);
     }
     fn drop(&mut self) -> void {
-        signalEvent(self.shared.event);
+        ptr_atomic_store(self.shared.done, 1);
         releaseEndpoint::<T>(self.shared);
     }
 }
 impl<T> Future<T> {
-    pub fn ready(&self) -> bool { return taskReady(self.shared.event); }
+    pub fn ready(&self) -> bool { return ptr_atomic_load(self.shared.done) != 0; }
     pub fn wait(self) -> Option<T> {
-        waitHandle(self.shared.event);
+        if (!self.ready()) { yieldNow(); }
+        while (!self.ready()) { sleepMillis(1); }
         let slot = self.shared.slot;
         let value = ptr_read(slot);
         ptr_write(slot, None);

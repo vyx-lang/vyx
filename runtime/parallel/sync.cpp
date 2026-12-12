@@ -114,6 +114,12 @@ void* vyx_sync_pool_new(int32_t workers) try {
 
 void vyx_sync_pool_release(void* handle) { delete static_cast<pool_handle*>(handle); }
 
+int32_t vyx_sync_enqueue(void* pool, vyx_sync_entry entry, void* context) try {
+    auto arena = *static_cast<pool_handle*>(pool);
+    arena->enqueue([arena, entry, context] { entry(context); });
+    return 0;
+} catch (...) { return VYX_PARALLEL_RUNTIME_ERROR; }
+
 void* vyx_sync_submit(void* pool, vyx_sync_entry entry, void* context) try {
     auto handle = std::make_unique<join_handle>(entry, context);
     handle->pool = *static_cast<pool_handle*>(pool);

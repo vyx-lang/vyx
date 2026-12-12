@@ -273,9 +273,26 @@ C 回调类型写作 `cfn(i32) -> i32`，存储大小和对齐与目标平台指
 
 项目在 `[dependencies]` 中声明 `scheduler = "std:tasks"`，在目标的 `deps` 中加入 `"scheduler"`，源码导入 `use std.tasks;`。`async fn f(...) -> T` 在调用时排入当前线程的就绪队列，并交付拥有型 `Task<T>`。普通入口和异步任务都可用 `await f(...)` 取得结果。无返回值的任务交付空元组。丢弃任务句柄会等待任务结束并清理结果，因此其析构也可能运行其他已就绪任务。
 
-Vyx 调度器维护就绪队列、等待者和定时器。Windows 直接调用 Fiber API，Linux 直接调用 `ucontext` 和 `mmap`，目标头文件提供 ABI 大小和偏移。挂起时任务保留局部对象与其借用。传入新任务的拥有型参数按值移动，借用参数须有静态寿命。调度器在创建任务的线程上运行。同步阻塞调用会阻塞该线程。`yieldNow()` 主动让出执行，`await delay(ms)` 等待单调时钟定时器。
+Vyx 调度器维护就绪队列、等待者和定时器。Windows 直接调用 Fiber API，Linux 直接调用 `ucontext` 和 `mmap`，目标头文件提供 ABI 大小和偏移。挂起时任务保留局部对象与其借用。传入新任务的拥有型参数按值移动，借用参数须有静态寿命。普通 `async fn` 及其句柄留在创建线程。同步阻塞调用会阻塞该线程。`yieldNow()` 主动让出执行，`await delay(ms)` 等待单调时钟定时器。
 
-`promise::<T>()` 返回一对各自只能消费一次的 `(Promise<T>, Future<T>)`。`resolve(value)` 发布结果并唤醒等待者，`await future` 返回 `Some(value)`。生产端提前析构时返回 `None`。运行时队列和唤醒用 `tests/async_runtime.c` 验收，发布接口、嵌套等待、借用、移动和析构用 `tests/stdlib_tasks.vyx` 和 `tests/stdlib.py` 验收。
+Windows、Linux、macOS 和 FreeBSD 的 `std:tasks` 项目接入 oneTBB。`parallel async fn`、`spawn_parallel(work)`、`spawn_parallel_void(work)` 使用默认线程池，返回可跨线程等待的 `Task<T>`。也可用 `TaskPool::new(n)` 限制工作线程数，调用 `pool.spawn(work)` 或 `pool.spawn_void(work)`。任务开始后始终在同一工作线程恢复。等待期间可调度尚未开始的工作，即使单线程池里的生产者后提交也能唤醒先等待的消费者。销毁池后已有任务继续运行，丢弃任务句柄时仍会等待并清理结果。
+
+```vyx
+parallel async fn size(text: String) -> usize {
+    await delay(1);
+    return text.len();
+}
+fn main() -> i32 {
+    let s = String::from("hello");
+    let owned = spawn_parallel([s]() { s });
+    let n = await size(await owned);
+    return n as i32;
+}
+```
+
+任务入口和 `std.sync` 的线程及线程池入口接受 `fn_once<'static>`，可以消费拥有型捕获。静态寿命检查不保证任意对象可跨线程访问。不要把普通本地任务、`Rc`、`Weak` 等绑定创建线程的对象交给工作线程。裸指针的有效性和共享数据同步由调用者保证。用 `tests/stdlib_parallel_tasks.vyx` 验收并行执行、嵌套等待、释放及跨线程完成。
+
+`promise::<T>()` 返回一对各自只能消费一次的 `(Promise<T>, Future<T>)`。端点可以分属不同线程。`resolve(value)` 发布结果，`await future` 返回 `Some(value)`。生产端提前析构时返回 `None`。两端通过原子引用计数共享结果槽，先丢弃消费端也只析构载荷一次。运行时队列和唤醒用 `tests/async_runtime.c` 验收，发布接口、嵌套等待、借用、移动和析构用 `tests/stdlib_tasks.vyx` 和 `tests/stdlib.py` 验收。
 
 Android 项目沿用 `std:tasks` 和同线程调度语义。`runtime/android/context.S` 分别保存 arm64-v8a、armeabi-v7a、x86_64 和 x86 的 ABI 寄存器及浮点控制状态。栈使用设备实际页大小布置保护页，arm64 任务另有独立的影子调用栈。任务依靠 `await`、`yieldNow()` 和定时器推进。在 Android 主线程从同步代码等待任务期间，系统 Looper 需要等该调用返回才能继续分发消息。
 
