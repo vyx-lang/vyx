@@ -35,6 +35,8 @@ fn run() -> Result<(),NetError> {
 
 `serve_http_with(stream, &settings, handler)` 使用可配置的 `HttpSettings::new()`。默认每连接至多 1000 次请求，空闲 15 秒，请求头 10 秒，正文 30 秒，单次写超时 30 秒。头部和正文各自使用总时限，部分数据到达不会重置时钟。默认请求头限 32 KiB，正文限 16 MiB。可设 `max_requests = 1` 或 `keep_alive_ms = 0` 禁用复用。单次读取或写入可以直接调用 `HttpRequest::read` 和 `response.send`，后者发送关闭标头。
 
+需要使用 HTTP/2 或在一个 TLS 端口上同时提供 HTTP/1.1 和 HTTP/2 时，加入 [std:http2](../http2/README.md)，在握手前用 `tls.enable_http2()?` 开启协议协商，然后使用 `serve_negotiated` 分派。
+
 ## WebSocket
 
 服务端使用 `WebSocket::accept(stream)?` 升级 HTTP/1.1 连接。客户端用 `WebSocket::connect(host, port, "/chat")?` 或将 TLS 流交给 `WebSocket::upgrade(stream, host, port, "/chat")?` 使用 WSS。服务端部署时自行授权访问和选择允许的来源。

@@ -214,6 +214,135 @@ def ws_checks(app, root):
             thread.join(5)
 
 
+def h2_checks(app, root):
+    from h2.config import H2Configuration
+    from h2.connection import H2Connection
+    from h2.events import (ResponseReceived, StreamEnded, StreamReset, DataReceived,
+                           ConnectionTerminated, RemoteSettingsChanged)
+    from h2.settings import SettingCodes
+
+    class Peer:
+        def __init__(self, conn):
+            self.conn = conn
+            self.h2 = H2Connection(config=H2Configuration(client_side=True, header_encoding="utf8"))
+            self.h2.initiate_connection()
+            self.headers = {}
+            self.bodies = {}
+            self.completed = []
+            self.resets = {}
+            self.goaway = None
+            self.max_streams = 0
+            self.flush()
+
+        def flush(self):
+            data = self.h2.data_to_send()
+            if data:
+                self.conn.sendall(data)
+
+        def request(self, stream, method, path, end=True, extra=()):
+            scheme = "https" if isinstance(self.conn, ssl.SSLSocket) else "http"
+            self.h2.send_headers(stream, [(":method", method), (":scheme", scheme),
+                                          (":authority", "localhost"), (":path", path), *extra],
+                                 end_stream=end)
+
+        def until(self, done):
+            self.flush()
+            while not done():
+                packet = self.conn.recv(65535)
+                assert packet, (self.completed, self.resets, self.goaway)
+                for event in self.h2.receive_data(packet):
+                    if isinstance(event, ResponseReceived):
+                        self.headers[event.stream_id] = dict(event.headers)
+                    elif isinstance(event, DataReceived):
+                        self.bodies.setdefault(event.stream_id, bytearray()).extend(event.data)
+                        self.h2.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                    elif isinstance(event, StreamEnded):
+                        self.completed.append(event.stream_id)
+                    elif isinstance(event, StreamReset):
+                        self.resets[event.stream_id] = event.error_code
+                    elif isinstance(event, ConnectionTerminated):
+                        self.goaway = event.last_stream_id
+                    elif isinstance(event, RemoteSettingsChanged):
+                        self.max_streams = self.h2.remote_settings[SettingCodes.MAX_CONCURRENT_STREAMS]
+                if self.goaway is None:
+                    self.flush()
+
+    for mode in ("h2c", "tls"):
+        if mode == "tls" and not (root / "cert.pem").exists():
+            continue
+        with server(app, root, mode) as port, socket.create_connection(("127.0.0.1", port), 5) as sock:
+            conn = sock
+            if mode == "tls":
+                trust = ssl.create_default_context(cafile=str(root / "cert.pem"))
+                trust.set_alpn_protocols(["http/1.1", "h2"])
+                conn = trust.wrap_socket(sock, server_hostname="localhost")
+                assert conn.selected_alpn_protocol() == "h2"
+            with conn:
+                peer = Peer(conn)
+                peer.request(1, "POST", "/echo", False, [("x-value", "first")])
+                peer.h2.send_data(1, b"part")
+                peer.request(3, "POST", "/echo", False, [("x-value", "second")])
+                peer.h2.send_data(3, b"fast\0", end_stream=True)
+                peer.until(lambda: 3 in peer.completed)
+                assert peer.max_streams == 32 and peer.completed == [3]
+                assert peer.bodies[3] == b"fast\0" and peer.headers[3]["x-value"] == "second"
+                assert peer.headers[3]["x-host"] == "localhost" and "connection" not in peer.headers[3]
+                peer.h2.send_data(1, b"2")
+                peer.h2.send_headers(1, [("x-end", "yes")], end_stream=True)
+                peer.request(5, "HEAD", "/head")
+                peer.request(7, "GET", "/empty")
+                peer.request(9, "POST", "/echo", False)
+                peer.h2.reset_stream(9)
+                peer.request(11, "GET", "/large")
+                peer.until(lambda: len(peer.completed) == 5 or bool(peer.resets))
+                assert not peer.resets and set(peer.completed) == {1, 3, 5, 7, 11}
+                assert peer.bodies[1] == b"part2" and peer.headers[1]["x-value"] == "first"
+                assert peer.headers[5]["content-length"] == "4" and not peer.bodies.get(5)
+                assert peer.headers[7][":status"] == "204" and not peer.bodies.get(7)
+                assert peer.bodies[11] == b"Z" * 195000
+                # A stalled response must not block a different stream.
+                peer.h2.update_settings({SettingCodes.INITIAL_WINDOW_SIZE: 0})
+                peer.request(13, "GET", "/large")
+                peer.request(15, "HEAD", "/head")
+                peer.until(lambda: 15 in peer.completed)
+                assert 13 in peer.headers and 13 not in peer.completed
+                peer.h2.reset_stream(13)
+                peer.h2.close_connection()
+                peer.flush()
+
+    if (root / "cert.pem").exists():
+        with server(app, root, "tls") as port, socket.create_connection(("127.0.0.1", port), 5) as sock:
+            trust = ssl.create_default_context(cafile=str(root / "cert.pem"))
+            trust.set_alpn_protocols(["http/1.1"])
+            with trust.wrap_socket(sock, server_hostname="localhost") as conn:
+                assert conn.selected_alpn_protocol() == "http/1.1"
+                conn.sendall(b"GET /head HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                res = http.client.HTTPResponse(conn)
+                res.begin()
+                assert res.read() == b"body"
+
+    with server(app, root, "limited") as port, socket.create_connection(("127.0.0.1", port), 5) as sock:
+        peer = Peer(sock)
+        peer.request(1, "POST", "/echo", False)
+        peer.h2.send_data(1, b"012345678", end_stream=True)
+        peer.request(3, "GET", "/head")
+        peer.until(lambda: 3 in peer.completed and 1 in peer.resets)
+        assert peer.bodies[3] == b"body" and peer.resets[1] == 11
+        peer.request(5, "GET", "/head")
+        peer.until(lambda: peer.goaway is not None)
+        assert peer.goaway == 5 and 5 in peer.completed, peer.completed
+
+    with server(app, root, "limited") as port, socket.create_connection(("127.0.0.1", port), 5) as sock:
+        peer = Peer(sock)
+        peer.request(1, "POST", "/echo", False)
+        peer.request(3, "GET", "/head", extra=[("x-big", "x" * 600)])
+        peer.until(lambda: len(peer.resets) == 2)
+        assert peer.resets[1] == 8 and peer.resets[3] == 11, peer.resets
+        peer.request(5, "GET", "/large")
+        peer.until(lambda: peer.goaway is not None)
+        assert peer.goaway == 5 and peer.bodies[5] == b"Z" * 195000
+
+
 def grpc_checks(app, root):
     import grpc
     from concurrent.futures import ThreadPoolExecutor
@@ -306,13 +435,17 @@ def test(compiler, root):
     persistence_checks(app, root)
     if importlib.util.find_spec("websockets"):
         ws_checks(app, root)
-    if importlib.util.find_spec("grpc") and not os.environ.get("VYX_NGHTTP2_LIBRARY", "").endswith("-NOTFOUND"):
+    if not os.environ.get("VYX_NGHTTP2_LIBRARY", "").endswith("-NOTFOUND"):
         lib = os.environ.get("VYX_NGHTTP2_LIBRARY", "")
         if lib.endswith(".so.14"):
             (root / "libnghttp2.so").symlink_to(lib)
             os.environ["LIBRARY_PATH"] = os.pathsep.join([str(root), os.environ.get("LIBRARY_PATH", "")])
-        rpc = build(compiler, root, "grpc", ["grpc", "network", "collections", "args"])
-        grpc_checks(rpc, root)
+        if importlib.util.find_spec("h2"):
+            http2 = build(compiler, root, "http2", ["http2", "network", "collections", "args"])
+            h2_checks(http2, root)
+        if importlib.util.find_spec("grpc"):
+            rpc = build(compiler, root, "grpc", ["grpc", "network", "collections", "args"])
+            grpc_checks(rpc, root)
     if os.name == "nt" or not os.environ.get("VYX_SQLITE_LIBRARY", "").endswith("-NOTFOUND"):
         sqlite_library(root)
         service = build(compiler, root, "service", ["network", "collections", "sqlite", "orm", "serde"])

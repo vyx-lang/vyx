@@ -1,6 +1,6 @@
 # std.grpc
 
-在项目中加入 `std:grpc`、`std:network` 和 `std:collections`，提供 nghttp2 开发库。Vyx 直接调用 nghttp2 的 HTTP/2 会话 API，处理 gRPC 消息长度、状态尾部和错误消息。请求体和响应体为应用自行编码的 Protobuf 字节，无需手工添加五字节前缀。
+在项目中加入 `std:grpc`、`std:network` 和 `std:collections`，提供 nghttp2 开发库。本包通过 [std.http2](../http2/README.md) 使用共享 HTTP/2 会话，负责 gRPC 消息长度、状态尾部和错误消息。请求体和响应体为应用自行编码的 Protobuf 字节，无需手工添加五字节前缀。
 
 ```vyx
 use std.network;

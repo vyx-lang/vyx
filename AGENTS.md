@@ -698,9 +698,9 @@ Vyx 源文件用 `use std.collections;`、`use std.algorithm;` 和 `use std.refl
 
 `std:sqlite` 提供数据库连接、带连接借用的预编译语句、拥有型结果行和事务。`std:orm` 用 serde 派生的模型映射单主键表。参考 [SQLite](stdlib/sqlite/README.md) 和 [ORM](stdlib/orm/README.md)，用 `build.database` 验收实际读写、回滚和语句借用诊断。
 
-Windows 和 Linux 上的 `std:network` 提供 TCP、UDP、TLS、HTTP 和 WebSocket。`NetworkLoop` 使用 oneTBB 分派连接，`runtime/async/scheduler.vyx` 在每个执行线程批量等待套接字。SDK 传入 poll 或 WSAPoll 回调，其他程序无需链接套接字库。更新该运行时时需同时重建 SDK。参考[网络库](stdlib/network/README.md)和[独立的 std:grpc 包](stdlib/grpc/README.md)。
+Windows 和 Linux 上的 `std:network` 提供 TCP、UDP、TLS、HTTP 和 WebSocket。`NetworkLoop` 使用 oneTBB 分派连接，`runtime/async/scheduler.vyx` 在每个执行线程批量等待套接字。SDK 传入 poll 或 WSAPoll 回调，其他程序无需链接套接字库。更新该运行时时需同时重建 SDK。参考[网络库](stdlib/network/README.md)、[HTTP/2](stdlib/http2/README.md) 和 [gRPC](stdlib/grpc/README.md)。
 
-`build.network` 验收多线程并发、同一线程多路等待、超时和协议互通。完整测试使用 OpenSSL、libcurl、nghttp2 及独立测试对端 websockets、grpcio。Python 只参与测试。CI 安装这些依赖，用本机回环地址和临时测试证书运行。
+`build.network` 验收多线程并发、同一线程多路等待、超时和协议互通。完整测试使用 OpenSSL、libcurl、nghttp2 及独立测试对端 websockets、h2、grpcio。Python 只参与测试。CI 安装这些依赖，用本机回环地址和临时测试证书运行。
 
 ## SDK 序列化
 

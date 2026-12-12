@@ -1,0 +1,239 @@
+module std.http2;
+use std.network;
+use std.collections;
+
+pub struct Http2Settings {
+    pub http: HttpSettings, pub max_streams: usize, pub max_buffered_bytes: usize,
+}
+impl Http2Settings {
+    pub fn new() -> Self {
+        return Self { http: HttpSettings::new(), max_streams: 32, max_buffered_bytes: 33554432 };
+    }
+    fn validate(&self) -> Result<(),NetError> {
+        self.http.validate()?;
+        if (self.max_streams == 0 || self.max_streams > 1024 || self.max_buffered_bytes == 0 ||
+            self.max_buffered_bytes > 1073741824) { return Err(protocol("invalid HTTP/2 stream or buffer limit")); }
+        return Ok(());
+    }
+}
+
+struct Stream {
+    id: i32, method: String, target: String, authority: String, status: i32,
+    headers: Headers, trailers: Headers, header_size: usize,
+    body: Vec<u8>, output: Vec<u8>, offset: usize, final_fields: Headers,
+    deadline: u64, initial: bool, ended: bool, dispatched: bool, responded: bool,
+    closed: bool, cancelled: bool, head_only: bool,
+}
+fn new_stream(id: i32, deadline: u64) -> Stream {
+    return Stream { id: id, method: String::new(), target: String::new(), authority: String::new(),
+        status: 0, headers: Headers::new(), trailers: Headers::new(), header_size: 0,
+        body: Vec<u8>::new(), output: Vec<u8>::new(), offset: 0, final_fields: Headers::new(),
+        deadline: deadline, initial: true, ended: false, dispatched: false, responded: false,
+        closed: false, cancelled: false, head_only: false };
+}
+struct State {
+    server: bool, limits: Http2Settings, streams: Vec<Stream>, buffered: usize,
+    accepted: usize, last: i32, draining: bool, goaway_sent: bool, idle_deadline: u64,
+}
+impl State {
+    fn find(&self, id: i32) -> usize {
+        var i = 0usize;
+        while (i < self.streams.len()) {
+            if (self.streams.at(i).id == id) { return i; }
+            i += 1;
+        }
+        return i;
+    }
+    fn remove(&mut self, index: usize) -> Result<Stream,NetError> {
+        let s = self.streams.at(index);
+        self.buffered -= s.body.len() + s.output.len();
+        return match self.streams.remove(index) {
+            case Some(item) => Ok(item), default => Err(protocol("missing HTTP/2 stream")),
+        };
+    }
+    fn reap(&mut self) -> void {
+        if (!self.server) { return; }
+        var n = self.streams.len();
+        while (n > 0) {
+            n -= 1;
+            if (self.streams.at(n).closed) {
+                self.remove(n);
+                self.idle_deadline = monotonic_ms() + self.limits.http.keep_alive_ms as u64;
+            }
+        }
+    }
+    fn remaining(&self, now: u64) -> u32 {
+        var until = self.idle_deadline;
+        if (!self.streams.is_empty()) {
+            until = self.streams.at(0).deadline;
+            var i = 1usize;
+            while (i < self.streams.len()) {
+                let end = self.streams.at(i).deadline;
+                if (end < until) { until = end; }
+                i += 1;
+            }
+        }
+        if (until <= now) { return 0; }
+        return (until - now) as u32;
+    }
+    fn expire(&mut self, session: rawptr, now: u64) -> Result<(),NetError> {
+        if (self.streams.is_empty() && now >= self.idle_deadline) { self.draining = true; }
+        var i = 0usize;
+        while (i < self.streams.len()) {
+            let s = self.streams.at_mut(i);
+            if (now >= s.deadline && !s.closed && !s.cancelled) {
+                if (reset(session,s,8) != 0) { return Err(protocol("HTTP/2 timeout reset")); }
+            }
+            i += 1;
+        }
+        return Ok(());
+    }
+}
+
+// Only a failing nghttp2 operation aborts the connection. A malformed stream
+// is marked immediately so callbacks later in the same input batch ignore it.
+fn reset(session: rawptr, s: &mut Stream, error: u32) -> i32 {
+    if (s.cancelled) { return 0; }
+    s.cancelled = true;
+    if (nghttp2_submit_rst_stream(session,0,s.id,error) != 0) { return -902; }
+    return 0;
+}
+fn on_begin(session: rawptr, frame: *FrameHead, ctx: rawptr) -> i32 {
+    var p = ctx as *State;
+    let q = ptr_borrow_mut(p,&mut p);
+    let id = (*frame).id;
+    if (q.find(id) < q.streams.len()) { return 0; }
+    if (!q.server || q.draining || q.streams.len() >= q.limits.max_streams) {
+        if (nghttp2_submit_rst_stream(session,0,id,7) != 0) { return -902; }
+        return 0;
+    }
+    let deadline = monotonic_ms() + q.limits.http.header_timeout_ms as u64;
+    q.streams.push(new_stream(id,deadline));
+    q.accepted += 1;
+    q.last = id;
+    if (q.accepted >= q.limits.http.max_requests || q.limits.http.keep_alive_ms == 0) { q.draining = true; }
+    return 0;
+}
+fn status_number(text: &str) -> i32 {
+    if (text.len() != 3) { return 0; }
+    var n = 0;
+    var i = 0;
+    while (i < 3) {
+        let digit = str_byte(text,i) - 48;
+        if (digit < 0 || digit > 9) { return 0; }
+        n = n * 10 + digit;
+        i += 1;
+    }
+    return n;
+}
+fn on_header(session: rawptr, frame: *FrameHead, name: *u8, n: usize, value: *u8, len: usize, flags: u8, ctx: rawptr) -> i32 {
+    var p = ctx as *State;
+    let q = ptr_borrow_mut(p,&mut p);
+    let index = q.find((*frame).id);
+    if (index == q.streams.len()) { return 0; }
+    let limit = q.limits.http.max_header_bytes;
+    let s = q.streams.at_mut(index);
+    if (s.cancelled) { return 0; }
+    if (s.header_size + n + len + 32 > limit) { return reset(session,s,11); }
+    s.header_size += n + len + 32;
+    let key = copy_text(name,n);
+    let text = copy_text(value,len);
+    if (key.len() != n || text.len() != len) { return reset(session,s,1); }
+    if (!s.initial) {
+        if (key == "content-length" || key == "host" || key == "te") { return reset(session,s,1); }
+        if (match s.trailers.add(&key,&text) { case Err(_) => true, default => false }) { return reset(session,s,1); }
+    } elif (key == ":method") { s.method = text; }
+    elif (key == ":path") { s.target = text; }
+    elif (key == ":authority") { s.authority = text; }
+    elif (key == ":status") { s.status = status_number(&text); }
+    elif (key != ":scheme") {
+        if ((key == "host" || key == "content-length") && s.headers.has(&key)) { return reset(session,s,1); }
+        if (match s.headers.add(&key,&text) { case Err(_) => true, default => false }) { return reset(session,s,1); }
+    }
+    return 0;
+}
+fn on_data(session: rawptr, flags: u8, id: i32, bytes: *u8, n: usize, ctx: rawptr) -> i32 {
+    var p = ctx as *State;
+    let q = ptr_borrow_mut(p,&mut p);
+    let index = q.find(id);
+    if (index == q.streams.len()) { return 0; }
+    let room = q.limits.max_buffered_bytes - q.buffered;
+    let limit = q.limits.http.max_body_bytes;
+    let s = q.streams.at_mut(index);
+    if (s.cancelled) { return 0; }
+    if (n > room || s.body.len() + n > limit) { return reset(session,s,11); }
+    if (n > 0) { s.body.extend_from_ptr(bytes,n); }
+    q.buffered += n;
+    return 0;
+}
+fn on_frame(session: rawptr, frame: *FrameHead, ctx: rawptr) -> i32 {
+    var p = ctx as *State;
+    let q = ptr_borrow_mut(p,&mut p);
+    let kind = (*frame).kind;
+    if (kind == 7) { q.draining = true; return 0; }
+    if (kind > 1) { return 0; }
+    let index = q.find((*frame).id);
+    if (index == q.streams.len()) { return 0; }
+    let server = q.server;
+    let timeout = q.limits.http.body_timeout_ms;
+    let s = q.streams.at_mut(index);
+    if (s.cancelled) { return 0; }
+    let last = ((*frame).flags & 1u8) != 0;
+    if (kind == 1 && s.initial) {
+        if (!server && s.status >= 100 && s.status < 200 && !last) {
+            s.headers = Headers::new();
+            s.status = 0;
+            return 0;
+        }
+        s.initial = false;
+        s.deadline = monotonic_ms() + timeout as u64;
+        if (server) {
+            if (s.headers.has("host")) {
+                if (s.authority.len() > 0 && s.authority != s.headers.value("host")) { return reset(session,s,1); }
+            } elif (s.authority.len() > 0) {
+                if (match s.headers.add("host",s.authority.as_str()) { case Err(_) => true, default => false }) { return reset(session,s,1); }
+            }
+            if (s.target.len() == 0 || s.headers.value("host").len() == 0) { return reset(session,s,1); }
+            if (!last && s.headers.includes("expect","100-continue")) {
+                let interim = field(":status","100");
+                if (nghttp2_submit_headers(session,0,s.id,null,ptr_from_ref(&interim),1,null) < 0) { return -902; }
+            }
+        }
+    }
+    if (last) { s.ended = true; }
+    return 0;
+}
+fn on_close(session: rawptr, id: i32, error: u32, ctx: rawptr) -> i32 {
+    var p = ctx as *State;
+    let q = ptr_borrow_mut(p,&mut p);
+    let index = q.find(id);
+    if (index < q.streams.len()) {
+        let s = q.streams.at_mut(index);
+        s.closed = true;
+        if (error != 0) { s.cancelled = true; }
+    }
+    return 0;
+}
+fn feed(session: rawptr, id: i32, dst: *u8, limit: usize, flags: *u32, source: rawptr, ctx: rawptr) -> isize {
+    var p = ctx as *State;
+    let q = ptr_borrow_mut(p,&mut p);
+    let index = q.find(id);
+    if (index == q.streams.len()) { return -521; }
+    let s = q.streams.at_mut(index);
+    var count = s.output.len() - s.offset;
+    if (count > limit) { count = limit; }
+    if (count > 0) {
+        memcpy(dst as rawptr,ptr_offset(s.output.as_ptr(),s.offset) as rawptr,count);
+        s.offset += count;
+    }
+    if (s.offset == s.output.len()) {
+        *flags = 1;
+        if (s.final_fields.len() != 0) {
+            *flags = 3;
+            var trailers = Vec<Nv>::new();
+            push_fields(&mut trailers,&s.final_fields);
+            if (nghttp2_submit_trailer(session,id,trailers.as_ptr(),trailers.len()) != 0) { return -902; }
+        }
+    }
+    return count as isize;
+}

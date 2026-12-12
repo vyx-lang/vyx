@@ -1,0 +1,243 @@
+module std.http2;
+use std.network;
+use std.collections;
+
+pub struct Http2Connection { socket: TcpStream, session: rawptr, state: *State, authority: String, server: bool }
+pub struct Http2Request { pub id: i32, pub request: HttpRequest, pub trailers: Headers }
+pub struct Http2Response { pub response: HttpResponse, pub trailers: Headers }
+
+impl Http2Connection {
+    fn drop(&mut self) -> void {
+        nghttp2_session_del(self.session);
+        delete(self.state);
+    }
+    pub fn server(stream: TcpStream, settings: Http2Settings) -> Result<Self,NetError> {
+        return Self::create(stream,"",true,settings);
+    }
+    pub fn client(stream: TcpStream, authority: &str) -> Result<Self,NetError> {
+        return Self::create(stream,authority,false,Http2Settings::new());
+    }
+    fn create(stream: TcpStream, authority: &str, server: bool, settings: Http2Settings) -> Result<Self,NetError> {
+        settings.validate()?;
+        if (stream.encrypted() && !stream.negotiated_h2()) { return Err(protocol("HTTP/2 requires ALPN h2 on TLS")); }
+        if (!server && authority.len() == 0) { return Err(protocol("empty HTTP/2 authority")); }
+        var callbacks: rawptr = null;
+        if (nghttp2_session_callbacks_new(ptr_from_ref(&mut callbacks)) != 0) { return Err(protocol("HTTP/2 callbacks")); }
+        defer [callbacks]() -> void { nghttp2_session_callbacks_del(callbacks); };
+        nghttp2_session_callbacks_set_on_begin_headers_callback(callbacks,on_begin);
+        nghttp2_session_callbacks_set_on_header_callback(callbacks,on_header);
+        nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks,on_data);
+        nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks,on_frame);
+        nghttp2_session_callbacks_set_on_stream_close_callback(callbacks,on_close);
+        let state = new(State { server: server, limits: settings, streams: Vec<Stream>::new(),
+            buffered: 0, accepted: 0, last: 0, draining: false, goaway_sent: false,
+            idle_deadline: monotonic_ms() + settings.http.header_timeout_ms as u64 });
+        var session: rawptr = null;
+        var code = 0;
+        if (server) { code = nghttp2_session_server_new(ptr_from_ref(&mut session),callbacks,state as rawptr); }
+        else { code = nghttp2_session_client_new(ptr_from_ref(&mut session),callbacks,state as rawptr); }
+        if (code != 0) { delete(state); return Err(protocol("HTTP/2 session")); }
+        let out = Self { socket: stream, session: session, state: state, authority: String::from(authority), server: server };
+        var values = Vec<Setting>::new();
+        if (!server) { values.push(Setting { id: 2, value: 0 }); }
+        values.push(Setting { id: 3, value: settings.max_streams as u32 });
+        values.push(Setting { id: 6, value: settings.http.max_header_bytes as u32 });
+        if (nghttp2_submit_settings(session,0,values.as_ptr(),values.len()) != 0) { return Err(protocol("HTTP/2 settings")); }
+        return Ok(out);
+    }
+    fn flush(&mut self) -> Result<(),NetError> {
+        let p = self.state;
+        self.socket.set_timeout(p[0].limits.http.write_timeout_ms);
+        while (true) {
+            p[0].reap();
+            // Send the final GOAWAY only after the last accepted response has
+            // cleared its stream window and all DATA has been written.
+            if (self.server && p[0].draining && !p[0].goaway_sent && p[0].streams.is_empty()) {
+                if (nghttp2_submit_goaway(self.session,0,p[0].last,0,null,0) != 0) { return Err(protocol("HTTP/2 GOAWAY")); }
+                p[0].goaway_sent = true;
+            }
+            var packet: *u8 = null;
+            let n = nghttp2_session_mem_send(self.session,ptr_from_ref(&mut packet));
+            if (n < 0) { return Err(protocol("HTTP/2 serialization")); }
+            if (n == 0) {
+                p[0].reap();
+                if (self.server && p[0].draining && !p[0].goaway_sent && p[0].streams.is_empty()) { continue; }
+                break;
+            }
+            var bytes = Vec<u8>::with_capacity(n as usize);
+            bytes.extend_from_ptr(packet,n as usize);
+            self.socket.write_all(&bytes)?;
+        }
+        if (p[0].goaway_sent) { self.socket.close_gracefully(250); }
+        return Ok(());
+    }
+    pub fn drain(&mut self) -> Result<(),NetError> {
+        if (!self.server) { return Err(protocol("expected server")); }
+        let p = self.state;
+        p[0].draining = true;
+        return self.flush();
+    }
+    fn read_frames(&mut self) -> Result<bool,NetError> {
+        let p = self.state;
+        if (nghttp2_session_want_read(self.session) == 0) { return Ok(false); }
+        let wait = p[0].remaining(monotonic_ms());
+        if (wait == 0) { return Ok(true); }
+        self.socket.set_timeout(wait);
+        let input = self.socket.read(32768);
+        if (match &input { case Err(e) => e.timeout(), default => false }) { return Ok(true); }
+        if (p[0].streams.is_empty() && match &input { case Err(_) => true, default => false }) { return Ok(false); }
+        let bytes = input?;
+        if (bytes.is_empty()) { return Ok(false); }
+        let n = nghttp2_session_mem_recv(self.session,bytes.as_ptr(),bytes.len());
+        if (n < 0 || n as usize != bytes.len()) { return Err(protocol("invalid HTTP/2 frames")); }
+        return Ok(true);
+    }
+    fn progress(&mut self) -> Result<(),NetError> {
+        let p = self.state;
+        let handle = self.session;
+        let now = monotonic_ms();
+        p[0].expire(handle,now)?;
+        return self.flush();
+    }
+    // Remove a complete inbound message and leave a separate response slot.
+    // No application callback runs on an nghttp2 callback stack.
+    pub fn next_request(&mut self) -> Result<Option<Http2Request>,NetError> {
+        if (!self.server) { return Err(protocol("expected server")); }
+        let p = self.state;
+        while (true) {
+            self.progress()?;
+            if (p[0].draining && p[0].streams.is_empty()) { return Ok(None); }
+            var i = 0usize;
+            while (i < p[0].streams.len()) {
+                let s = p[0].streams.at(i);
+                if (s.ended && !s.dispatched && !s.cancelled) {
+                    let inbound = p[0].remove(i)?;
+                    let end = monotonic_ms() + p[0].limits.http.write_timeout_ms as u64;
+                    var slot = new_stream(inbound.id,end);
+                    slot.dispatched = true;
+                    slot.head_only = inbound.method == "HEAD";
+                    p[0].streams.push(slot);
+                    let request = HttpRequest { method: inbound.method, target: inbound.target,
+                        headers: inbound.headers, body: inbound.body };
+                    return Ok(Some(Http2Request { id: inbound.id, request: request, trailers: inbound.trailers }));
+                }
+                i += 1;
+            }
+            if (!self.read_frames()?) {
+                if (!p[0].streams.is_empty()) { return Err(protocol("incomplete HTTP/2 request")); }
+                return Ok(None);
+            }
+        }
+        return Ok(None);
+    }
+    // Queue all immediately writable response data. Streams waiting for a
+    // WINDOW_UPDATE stay live while the next request is dispatched.
+    pub fn respond(&mut self, id: i32, response: HttpResponse, trailers: Headers) -> Result<(),NetError> {
+        if (!self.server) { return Err(protocol("expected server")); }
+        let p = self.state;
+        let index = p[0].find(id);
+        if (index == p[0].streams.len()) { return Err(protocol("unknown stream")); }
+        let head = p[0].streams.at(index).head_only;
+        if (!p[0].streams.at(index).dispatched || p[0].streams.at(index).responded) {
+            return Err(protocol("unexpected HTTP/2 response"));
+        }
+        let status = response.status;
+        let no_body = head || status == 204 || status == 205 || status == 304;
+        let len = response.body.len();
+        if (status < 200 || status > 599 || !allowed(&response.headers) || !allowed(&trailers) ||
+            response.headers.has("te") || trailers.has("te") || trailers.has("Host") ||
+            (!no_body && len > p[0].limits.max_buffered_bytes - p[0].buffered)) {
+            return self.cancel(id,2);
+        }
+        let code = "${status}";
+        let length = "${len}";
+        var headers = Vec<Nv>::new();
+        headers.push(field(":status",&code));
+        if (status == 205) { headers.push(field("content-length","0")); }
+        elif (status != 204 && status != 304) { headers.push(field("content-length",&length)); }
+        push_fields(&mut headers,&response.headers);
+        let provider = Provider { source: null, read: feed };
+        var data: *Provider = null;
+        let end = monotonic_ms() + p[0].limits.http.write_timeout_ms as u64;
+        if (!no_body && (len != 0 || trailers.len() != 0)) {
+            p[0].buffered += len;
+            let slot = p[0].streams.at_mut(index);
+            slot.output = response.body;
+            slot.final_fields = trailers;
+            data = ptr_from_ref(&provider);
+        }
+        let slot = p[0].streams.at_mut(index);
+        slot.responded = true;
+        slot.deadline = end;
+        if (nghttp2_submit_response(self.session,id,headers.as_ptr(),headers.len(),data) != 0) {
+            return self.cancel(id,2);
+        }
+        return self.flush();
+    }
+    pub fn cancel(&mut self, id: i32, reason: u32) -> Result<(),NetError> {
+        let p = self.state;
+        let index = p[0].find(id);
+        if (index == p[0].streams.len()) { return Err(protocol("unknown stream")); }
+        if (reset(self.session,p[0].streams.at_mut(index),reason) != 0) { return Err(protocol("HTTP/2 reset")); }
+        return self.flush();
+    }
+    pub fn finish(&mut self, id: i32) -> Result<(),NetError> {
+        if (!self.server) { return Err(protocol("expected server")); }
+        let p = self.state;
+        while (p[0].find(id) < p[0].streams.len()) {
+            if (!self.read_frames()?) { return Err(protocol("incomplete HTTP/2 response")); }
+            self.progress()?;
+        }
+        return Ok(());
+    }
+    pub fn request(&mut self, req: HttpRequest) -> Result<Http2Response,NetError> {
+        let p = self.state;
+        if (self.server || p[0].draining || !p[0].streams.is_empty() || !allowed(&req.headers) ||
+            req.body.len() > p[0].limits.http.max_body_bytes) { return Err(protocol("invalid HTTP/2 request")); }
+        let scheme = if (self.socket.encrypted()) { "https" } else { "http" };
+        var headers = Vec<Nv>::new();
+        headers.push(field(":method",req.method.as_str()));
+        headers.push(field(":scheme",scheme));
+        headers.push(field(":path",req.target.as_str()));
+        headers.push(field(":authority",self.authority.as_str()));
+        push_fields(&mut headers,&req.headers);
+        let provider = Provider { source: null, read: feed };
+        var data: *Provider = null;
+        if (!req.body.is_empty()) { data = ptr_from_ref(&provider); }
+        let id = nghttp2_submit_request(self.session,null,headers.as_ptr(),headers.len(),data,null);
+        if (id < 0) { return Err(protocol("HTTP/2 request rejected")); }
+        var s = new_stream(id,monotonic_ms() + p[0].limits.http.header_timeout_ms as u64);
+        p[0].buffered += req.body.len();
+        s.output = req.body;
+        p[0].streams.push(s);
+        while (true) {
+            self.progress()?;
+            if (p[0].streams.at(0).closed) { break; }
+            if (!self.read_frames()?) { return Err(protocol("HTTP/2 response EOF")); }
+        }
+        let result = p[0].remove(0)?;
+        if (result.cancelled || !result.ended || result.status < 200) { return Err(protocol("HTTP/2 stream cancelled")); }
+        let message = HttpResponse { status: result.status, headers: result.headers, body: result.body };
+        return Ok(Http2Response { response: message, trailers: result.trailers });
+    }
+}
+
+pub fn serve_http2_with(socket: TcpStream, settings: Http2Settings, handler: fn(HttpRequest) -> HttpResponse) -> Result<(),NetError> {
+    var conn = Http2Connection::server(socket,settings)?;
+    while (true) {
+        let next = conn.next_request()?;
+        if (match &next { case None => true, default => false }) { break; }
+        match next {
+            case Some(item) => conn.respond(item.id,handler(item.request),Headers::new())?,
+            case None => (),
+        };
+    }
+    return Ok(());
+}
+pub fn serve_http2(socket: TcpStream, handler: fn(HttpRequest) -> HttpResponse) -> Result<(),NetError> {
+    return serve_http2_with(socket,Http2Settings::new(),handler);
+}
+pub fn serve_negotiated(socket: TcpStream, settings: Http2Settings, handler: fn(HttpRequest) -> HttpResponse) -> Result<(),NetError> {
+    if (socket.negotiated_h2()) { return serve_http2_with(socket,settings,handler); }
+    return serve_http_with(socket,&settings.http,handler);
+}
