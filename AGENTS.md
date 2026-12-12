@@ -7,6 +7,14 @@
 
 默认构建读取当前提交的 `bootstrap/lineage.txt`。空清单从冻结的 C++20 种子启动；有过渡提交时，按完整 Git SHA 从旧到新提取源码，逐代构建并检查固定点，最后用最近母本的 Stage 2 编译当前工作树。根提交使用自己的 `bootstrap/cpp/` 和 `bootstrap/handoff/`，每代链接该代源码中的运行库。获取仓库时保留完整历史。
 
+### 编译器版本
+
+`vyxc version`、`vyxc --version` 和 `vyxc -V` 显示构建时的版本、完整 Git 提交哈希、基准标签、宿主三元组及 LLVM、MLIR、Clang、CMake 的版本。查询不需要源码仓库或外部工具。切换项目目标不会改变宿主信息。
+
+版本为 `0.N.D`。由 `git describe` 选择当前提交可达的最近大版本标签 `transition/vN`、`VN` 或 `vN`，`D` 是该标签之后到当前提交的提交数。例如 `transition/v3` 本身为 `0.3.0`，其后第 82 个提交为 `0.3.82`。版本只计提交，未提交的修改不会递增。获取完整历史和标签才能得到完整版本。找不到基准标签时显示 `0.0.0`，无法取得的标签或哈希显示 `unknown`。
+
+CMake 自举和两个 `Vyx.toml` 项目共用 `cmake/CompilerVersion.cmake`，在构建目录内从 `compiler/driver/version.vyx.in` 生成 `compiler-version.vyx`。构建时重新检查提交和标签，信息相同则保留文件时间戳。用 `driver.version` 和 `bootstrap.project_fixed_point` 验收。
+
 ### 分支和过渡提交
 
 - `bootstrap/v1` 收录冻结 C++ 路径能够从源码引导的变更，清单为空。`transition/v1` 标记经这条路径验证、可作为下一阶段母本的提交。首个母本为 `4c67393d5f82c825b50b5d872ba2dc2bc7579960`。
@@ -615,7 +623,7 @@ post-build = ["verify", "build/finish.vyx"]
 
 简单的单文件钩子可以直接写文件路径。需要模块导入、静态库、动态库或原生链接参数时，用 `[scripts.名称]` 声明普通宿主程序的源文件、`deps`、`libs` 和 `link_args`，也可用 `target` 复用已有可执行目标。多文件 Vyx 脚本使用普通项目模块声明。脚本可使用普通包和构建依赖，交叉编译时按宿主 ABI 选择脚本的系统配置。
 
-在 `sources`、`libs`、`libraries` 和预构建目标的 `artifact` 中，`@build/` 表示本次构建的 `VYX_BUILD_DIR`。脚本可在其中按包名创建子目录，写入生成的源码、契约和原生库。使用 `VYX_CMAKE`、`VYX_NINJA`、`VYX_BUILD_CLANG`、`VYX_BUILD_HOST` 和 `VYX_BUILD_JOBS` 取得驱动选择的工具、宿主三元组和任务数。
+在 `sources`、`libs`、`libraries` 和预构建目标的 `artifact` 中，`@build/` 表示本次构建的 `VYX_BUILD_DIR`。脚本可在其中按包名创建子目录，写入生成的源码、契约和原生库。使用 `VYX_CMAKE`、`VYX_NINJA`、`VYX_BUILD_CLANG`、`VYX_BUILD_MLIR_OPT`、`VYX_BUILD_HOST` 和 `VYX_BUILD_JOBS` 取得驱动选择的工具、宿主三元组和任务数。
 
 [std:logger](stdlib/logger/README.md) 的 Vyx 脚本使用独立的 DCI C++ Adapter 与 Converter。上游头文件、命名空间和模板调用类型决定提取范围。包中不维护 C++ 导出探针、转发器和手写的链接名。用 `language.dci_records` 验收自动实例化和借用视图，用 `build.logger` 验收真实 spdlog 构建。
 

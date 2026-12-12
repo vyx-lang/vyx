@@ -16,7 +16,9 @@ set(compiler_inputs)
 foreach(part IN LISTS vyx_compiler_sources)
     list(APPEND source "${CMAKE_CURRENT_SOURCE_DIR}/compiler/${part}")
 endforeach()
-set(compiler_inputs ${source})
+set(version_source "${bin}/compiler-version.vyx")
+list(APPEND source "${version_source}")
+set(compiler_inputs ${source} vyx_compiler_version)
 foreach(part IN LISTS vyx_import_sources)
     set(path "${CMAKE_CURRENT_SOURCE_DIR}/compiler/${part}")
     list(APPEND source --module-source "${path}")
@@ -34,6 +36,13 @@ set(VYX_RUNTIME "${bin}/vyx_runtime.a")
 enable_language(CXX)
 include(cmake/MlirSdk.cmake)
 include(cmake/NativeAsync.cmake)
+# Recheck Git even after a commit that changed no compiler files. configure_file
+# keeps the generated input's timestamp stable when the identity is unchanged.
+add_custom_target(vyx_compiler_version
+    COMMAND "${CMAKE_COMMAND}" "-DOUTPUT=${version_source}" "-DCLANG=${VYX_CLANG}"
+        "-DLLVM_VERSION=${LLVM_PACKAGE_VERSION}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CompilerVersion.cmake"
+    BYPRODUCTS "${version_source}" VERBATIM)
 execute_process(COMMAND "${VYX_CLANG}" -print-target-triple OUTPUT_VARIABLE VYX_HOST_TRIPLE
     OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 set(host_target_probe "${bin}/host-target.c")
@@ -280,6 +289,11 @@ if(BUILD_TESTING)
     add_test(NAME build.memory_gate COMMAND vyx_memory_gate_test)
     set_tests_properties(build.memory_gate PROPERTIES TIMEOUT 10)
     add_dependencies(bootstrap vyx_memory_gate_test)
+    add_test(NAME driver.version COMMAND "${CMAKE_COMMAND}"
+        "-DSTAGE1=${compiler}" "-DSTAGE2=${stage2}" "-DHOST=${VYX_HOST_TRIPLE}"
+        "-DLLVM_VERSION=${LLVM_PACKAGE_VERSION}" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_version.cmake")
+    set_tests_properties(driver.version PROPERTIES FIXTURES_REQUIRED bootstrapped)
     if(IS_ABSOLUTE "${VYX_LLI}")
         add_test(NAME driver.interactive COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
             "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_interactive.cmake")

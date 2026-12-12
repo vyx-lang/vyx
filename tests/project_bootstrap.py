@@ -36,6 +36,10 @@ def verify(seed, temp, env):
     stage2 = temp / "stage2"
     first = build(seed, root / "compiler", stage1, env)
     second = build(first, root / "compiler", stage2, env)
+    identities = [subprocess.check_output([cc, "version"], cwd=temp, env=env).splitlines()
+                  for cc in (seed, first, second)]
+    if identities[0][:4] != identities[1][:4] or identities[1] != identities[2]:
+        raise RuntimeError(f"project compiler identity mismatch: {identities}")
     before, after = module_outputs(stage1), module_outputs(stage2)
     if before.keys() != after.keys():
         raise RuntimeError(f"module output sets differ: {before.keys() ^ after.keys()}")
