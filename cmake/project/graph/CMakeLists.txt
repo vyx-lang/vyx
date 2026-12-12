@@ -350,8 +350,10 @@ foreach(k IN LISTS selected)
                 list(APPEND dependency_libraries "vyx_${d}")
             endforeach()
             if(abi MATCHES "-windows-msvc" AND NOT kind STREQUAL "static")
-                # LLVM IR has no C frontend to insert a COFF default CRT library.
-                list(APPEND libs libcmt)
+                # LLVM IR lacks the frontend's COFF default library directive.
+                # Leave the CRT as a fallback so native archives built with /MD
+                # can resolve their import symbols without forcing two CRTs.
+                target_link_options("${label}" PRIVATE LINKER:/defaultlib:libcmt)
             endif()
             if(runtime)
                 list(APPEND libs "${runtime}")
