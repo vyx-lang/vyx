@@ -97,13 +97,35 @@ static_assert(method_probe() == 42);
 """
 
 
+def text_reborrow_case(seed):
+    # Every twenty consecutive seeds cover all owner/view combinations.
+    references = ("&mut s", "s.as_mut_str()", "&mut s[1..]", "s.slice_mut(1, 9)")
+    views = ("r", "(r)", "pass_text(r)", "r |> pass_text()", "r[1..]")
+    i = seed % len(references)
+    j = seed // len(references) % len(views)
+    prefix = "x" if i >= 2 else ""
+    expected = "界🌱" if views[j] == "r[1..]" else "a界🌱"
+    return f"""
+fn pass_text<'a>(s: &'a str) -> &'a str {{ return s; }}
+fn text_probe() -> bool {{
+    var s = String::from("{prefix}a界🌱");
+    let r = {references[i]};
+    let view: &str = {views[j]};
+    let valid = view == "{expected}" && view.char_count() == {len(expected)};
+    str_make_ascii_uppercase(r);
+    return valid && s == "{prefix}A界🌱";
+}}
+static_assert(text_probe());
+"""
+
+
 def generate(seed, steps):
     rng = random.Random(seed)
     fixture = Path(__file__).with_name("container_foundation.vyx").read_text(encoding="utf-8")
     library, marker, _ = fixture.partition("fn main()")
     if not marker:
         raise ValueError("container fixture has no main entry point")
-    lines = [library, SUPPORT, comptime_method_case(seed),
+    lines = [library, SUPPORT, comptime_method_case(seed), text_reborrow_case(seed),
              "fn retained<'a,'b>(x: &'a str, y: &'b str, writer: &dyn Writer) -> &'a str {",
              '    var d = Views { keep: x, change: y };',
              '    let callback = set_view;']
@@ -142,6 +164,7 @@ def generate(seed, steps):
                      "return Views {keep:env.views.keep, change:y}.kept();")))
     lines.extend(["}", "fn main() -> i32 {", "    let setter = Setter {};"])
     check("method_probe() != 42")
+    check("!text_probe()")
     emit("var v = Vec<String>::create();")
     emit("var d = Dict<Id, String>::create();")
     for n in range(steps):

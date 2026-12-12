@@ -62,7 +62,7 @@
 
 `String` 是 `stdlib/prelude/String.vyx` 中的普通记录，私有字段 `storage` 使用 `stdlib/collections/vec.vyx` 的 `Vec<u8>`。编译器从 SDK 源码自动导入 `std.prelude` 的字符串类型。它们可以使用普通 `impl` 扩展。显式导入 `std.collections` 时共享同一个 `Vec<T>` 定义。用户模块里的其他名字不受隐式依赖影响。
 
-对拥有型变量 `s`，`let r = &s` 推导为 `&String`，`let w = &mut s` 推导为 `&mut String`。这两种引用都只占一个指针。需要 `&str` 或 `&mut str` 时按借用权限转换为零拷贝视图。形参为 `&T` 时，传入 `&s` 会推导出 `T = String`，传入字面量时 `T = str` 只能通过引用使用。对裸 `str` 进行布局查询或按值返回会产生编译错误。
+对拥有型变量 `s`，`let r = &s` 推导为 `&String`，`let w = &mut s` 推导为 `&mut String`。这两种引用都只占一个指针。需要 `&str` 或 `&mut str` 时按借用权限转换为零拷贝视图。从 `&mut String` 或 `&mut str` 取得 `&str` 时会临时共享借用原内容。共享视图最后一次使用前，不能通过原引用写入，也不能把它移进另一个容器。形参为 `&T` 时，传入 `&s` 会推导出 `T = String`，传入字面量时 `T = str` 只能通过引用使用。对裸 `str` 进行布局查询或按值返回会产生编译错误。
 
 字面量产生静态共享借用，含 `${表达式}` 的插值从左至右求值并生成独立的 `String`。文本、Unicode 字符、布尔和数字均可插值。比较和 `+` 共享借用具名文本，按 UTF-8 字节顺序比较或生成新字符串。`+=` 追加到可变的左操作数。
 

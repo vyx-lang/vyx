@@ -640,6 +640,51 @@ reject([[fn keep<'a,T>(v:&'a T) -> &'a T { v }
 fn f() -> &String { let x = String::new(); keep(&x) }]] "outlives")
 reject([[fn f() -> usize { var x=String::from("ab"); let r=&mut x; let part=r[1..]; r.clear(); return part.len(); }]] "borrowed")
 reject([[static_assert(comptime {var x = String::from("a界"); let r=&mut x; let v=r[1..];str_make_ascii_uppercase(r);v=="界"});]] "borrowed")
+reject([[fn read<'a>(s: &'a str) -> &'a str { s[1..] }
+fn f() -> usize {
+    var s = String::from("ab");
+    let write = &mut s;
+    let view = read(write);
+    write.clear();
+    return view.len();
+}]] "borrowed")
+reject([[fn f() -> usize {
+    var s = String::from("ab");
+    let write = &mut s;
+    let view: &str = write;
+    let moved = (write, 42);
+    str_make_ascii_uppercase(moved.0);
+    return view.len();
+}]] "borrowed")
+reject([[fn f() -> usize {
+    var s = String::from("ab");
+    let pair = (&mut s, 42);
+    let view = pair.0.as_str();
+    pair.0.clear();
+    return view.len();
+}]] "borrowed")
+reject([[fn f() -> usize {
+    var s = String::from("ab");
+    let pair = (&mut s, 42);
+    let view = pair.0[..];
+    let moved = pair;
+    str_make_ascii_uppercase(moved.0);
+    return view.len();
+}]] "borrowed")
+reject([[static_assert(comptime {
+    var s = String::from("ab");
+    let pair = (&mut s, 42);
+    let view = pair.0.as_str();
+    str_make_ascii_uppercase(pair.0);
+    view == "ab"
+});]] "borrowed")
+reject([[static_assert(comptime {
+    var s = String::from("ab");
+    let write = s.as_mut_str();
+    let view: &str = write;
+    str_make_ascii_uppercase(write);
+    view == "ab"
+});]] "borrowed")
 reject([[const X = "a界"[2..4];]] "UTF-8 character boundaries")
 reject([[const X = "abc"[2..1];]] "string slice out of bounds")
 reject([[const X = "abc"[1..4];]] "string slice out of bounds")
