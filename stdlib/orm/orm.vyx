@@ -1,0 +1,206 @@
+module std.orm;
+use std.collections;
+use std.sqlite;
+use std.serde;
+
+// A table uses the field names produced by Serialize, including renamed fields.
+// Direct scalar columns stay queryable. Structured values use UTF-8 JSON blobs.
+pub struct Table<T> { name: String, key: String }
+
+fn mapping_error(message: &str) -> SqlError {
+    return SqlError { code: 20, message: String::from(message) };
+}
+fn quote_name(name: &str) -> Result<String, SqlError> {
+    if (name.len() == 0) { return Err(mapping_error("empty identifier")); }
+    var out = String::from("\"");
+    for c in name {
+        if (c == '\0') { return Err(mapping_error("NUL in identifier")); }
+        if (c == '"') { out.push('"'); }
+        out.push(c);
+    }
+    out.push('"');
+    return Ok(out);
+}
+fn json_column(item: &Value) -> Result<SqlValue,SqlError> {
+    return match json_encode(item) {
+        case Ok(s) => Ok(SqlValue::Blob(s.into_bytes())),
+        case Err(_) => Err(mapping_error("field cannot be encoded as JSON")),
+    };
+}
+fn parameter(item: &Value) -> Result<SqlValue,SqlError> {
+    return match item {
+        case Null => Ok(SqlValue::Null),
+        case Integer(n) => Ok(SqlValue::Integer(*n)),
+        case Unsigned(n) if *n <= 9223372036854775807u64 => Ok(SqlValue::Integer(*n as i64)),
+        case Float(n) => Ok(SqlValue::Real(*n)),
+        case Text(text) => Ok(SqlValue::Text(text.clone())),
+        default => json_column(item),
+    };
+}
+fn decode_json(bytes: &Vec<u8>) -> Result<Value,SqlError> {
+    var data = Vec<u8>::new();
+    data.extend_from(bytes);
+    return match String::from_utf8(data) {
+        case Ok(s) => match json_decode(s.as_str()) {
+            case Ok(v) => Ok(v),
+            case Err(_) => Err(mapping_error("invalid JSON column")),
+        },
+        case Err(_) => Err(mapping_error("invalid UTF-8 in JSON column")),
+    };
+}
+fn decode_column(item: &SqlValue) -> Result<Value,SqlError> {
+    return match item {
+        case Null => Ok(Value::Null),
+        case Integer(n) => Ok(Value::Integer(*n)),
+        case Real(n) => Ok(Value::Float(*n)),
+        case Text(text) => Ok(Value::Text(text.clone())),
+        case Blob(bytes) => decode_json(bytes),
+    };
+}
+fn decode_record(row: &Row) -> Result<Value,SqlError> {
+    var fields = Vec<Field>::new();
+    var i = 0usize;
+    while (i < row.columns.len()) {
+        let column = row.columns.at(i);
+        let item = decode_column(&column.value)?;
+        fields.push(Field { name: column.name.clone(), value: item });
+        i += 1;
+    }
+    return Ok(Value::object(fields));
+}
+
+fn member_list(item: &Value) -> Result<&Vec<Field>,SqlError> {
+    return match item.as_object() {
+        case Some(fields) => Ok(fields),
+        default => Err(mapping_error("table model must serialize as a struct")),
+    };
+}
+fn key_index(fields: &Vec<Field>, key: &str) -> Result<usize,SqlError> {
+    var i = 0usize;
+    while (i < fields.len()) {
+        let field = fields.at(i);
+        if (field.name.as_str() == key) { return Ok(i); }
+        i += 1;
+    }
+    return Err(mapping_error("key field missing from model"));
+}
+fn column_type(value: &Value) -> String {
+    return match value {
+        case Integer(_) => String::from(" INTEGER"),
+        case Unsigned(_) => String::from(" INTEGER"),
+        case Float(_) => String::from(" REAL"),
+        case Text(_) => String::from(" TEXT"),
+        default => String::from(" BLOB"),
+    };
+}
+fn write_model(db: &Database, table: &str, key: &str, item: &Value, op: i32) -> Result<i32,SqlError> {
+    let fields = member_list(item)?;
+    let primary = key_index(fields, key)?;
+    let quoted = quote_name(key)?;
+    var sql = String::new();
+    if (op == 0) { sql += "CREATE TABLE IF NOT EXISTS "; }
+    elif (op == 1) { sql += "INSERT INTO "; }
+    else { sql += "UPDATE "; }
+    sql += table;
+    if (op == 2) { sql += " SET "; }
+    else { sql += " ("; }
+    var args = Vec<SqlValue>::new();
+    var placeholders = String::new();
+    var i = 0usize;
+    while (i < fields.len()) {
+        let field = fields.at(i);
+        if (op != 2 || primary != i) {
+            if (op == 0 && i > 0 || op != 0 && args.len() > 0) { sql += ", "; }
+            let name = quote_name(field.name.as_str())?;
+            sql += name.as_str();
+            if (op == 0) {
+                let ty = column_type(&field.value);
+                sql += ty.as_str();
+                if (i == primary) { sql += " PRIMARY KEY NOT NULL"; }
+            } else {
+                if (op == 2) { sql += " = ?"; }
+                else {
+                    if (i > 0) { placeholders += ","; }
+                    placeholders += "?";
+                }
+                args.push(parameter(&field.value)?);
+            }
+        }
+        i += 1;
+    }
+    if (op == 0) { sql += ")"; return db.execute(sql.as_str()); }
+    if (op == 1) { sql += ") VALUES ("; sql += placeholders.as_str(); sql += ")"; }
+    else {
+        if (args.is_empty()) { return Err(mapping_error("no fields to update")); }
+        sql += " WHERE "; sql += quoted.as_str(); sql += " = ?";
+        let field = fields.at(primary);
+        args.push(parameter(&field.value)?);
+    }
+    var stmt = db.prepare(sql.as_str())?;
+    i = 0;
+    while (i < args.len()) {
+        stmt.bind(i as i32 + 1, args.at(i))?;
+        i += 1;
+    }
+    return stmt.execute();
+}
+fn serialized<T>(model: &T) -> Result<Value,SqlError> where T: Serialize {
+    return match model.serialize() {
+        case Ok(value) => Ok(value), case Err(_) => Err(mapping_error("cannot serialize model")),
+    };
+}
+fn records<T>(rows: Vec<Row>) -> Result<Vec<T>,SqlError> where T: Deserialize {
+    var out = Vec<T>::with_capacity(rows.len());
+    for row in rows {
+        let obj = decode_record(&row)?;
+        let record: Result<T,SqlError> = match T::deserialize(&obj) {
+            case Ok(v) => Ok(v), case Err(_) => Err(mapping_error("row does not match model")),
+        };
+        out.push(record?);
+    }
+    return Ok(out);
+}
+
+impl<T> Table<T> {
+    pub fn new(table: &str, key: &str) -> Result<Self,SqlError> {
+        let name = quote_name(table)?;
+        quote_name(key)?;
+        return Ok(Self { name: name, key: String::from(key) });
+    }
+    pub fn create(&self, db: &Database, sample: &T) -> Result<(),SqlError> where T: Serialize {
+        let item = serialized(sample)?;
+        write_model(db, self.name.as_str(), self.key.as_str(), &item, 0)?;
+        return Ok(());
+    }
+    pub fn insert(&self, db: &Database, model: &T) -> Result<i32,SqlError> where T: Serialize {
+        let item = serialized(model)?;
+        return write_model(db, self.name.as_str(), self.key.as_str(), &item, 1);
+    }
+    pub fn update(&self, db: &Database, model: &T) -> Result<i32,SqlError> where T: Serialize {
+        let item = serialized(model)?;
+        return write_model(db, self.name.as_str(), self.key.as_str(), &item, 2);
+    }
+    pub fn all(&self, db: &Database) -> Result<Vec<T>,SqlError> where T: Deserialize {
+        let sql = "SELECT * FROM " + self.name.as_str();
+        return records::<T>(db.query(sql.as_str())?);
+    }
+    pub fn filter(&self, db: &Database, field: &str, value: &SqlValue) -> Result<Vec<T>,SqlError> where T: Deserialize {
+        let column = quote_name(field)?;
+        let sql = "SELECT * FROM " + self.name.as_str() + " WHERE " + self.name.as_str() + "." + column.as_str() + " IS ?";
+        var stmt = db.prepare(sql.as_str())?;
+        stmt.bind(1, value)?;
+        return records::<T>(stmt.all()?);
+    }
+    pub fn find(&self, db: &Database, key: &SqlValue) -> Result<Option<T>,SqlError> where T: Deserialize {
+        var rows = self.filter(db, self.key.as_str(), key)?;
+        if (rows.len() > 1) { return Err(mapping_error("key matched multiple rows")); }
+        return Ok(rows.pop());
+    }
+    pub fn delete(&self, db: &Database, key: &SqlValue) -> Result<i32,SqlError> {
+        let column = quote_name(self.key.as_str())?;
+        let sql = "DELETE FROM " + self.name.as_str() + " WHERE " + self.name.as_str() + "." + column.as_str() + " = ?";
+        var stmt = db.prepare(sql.as_str())?;
+        stmt.bind(1, key)?;
+        return stmt.execute();
+    }
+}

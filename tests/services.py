@@ -41,6 +41,7 @@ def database(compiler, root):
         os.environ["LIBRARY_PATH"] = os.pathsep.join([str(root), os.environ.get("LIBRARY_PATH", "")])
     app = build(compiler, root, "sqlite", ["sqlite", "collections"])
     check(app)
+    check(build(compiler, root, "orm", ["orm", "sqlite", "collections", "serde"]))
     source = root / "escape.vyx"
     source.write_text("module invalid; use std.sqlite;\n"
                       "fn bad() -> Result<Statement<'static>,SqlError> { "
