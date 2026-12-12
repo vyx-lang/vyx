@@ -82,6 +82,31 @@ def verify(compiler, root):
     write("syntax.vyx", "fn f() -> i32 {\n    return 1;\n}\n")
     assert not run("syntax.vyx", status=0)
 
+    # A character access goes through StringChars.width in the SDK. The
+    # user-facing diagnostic must still point to the original expression.
+    text_errors = [
+        ('const S = "🌱";\nconst C = S[1];', "[1]", "0304", b"character index", b"char_count()"),
+        ('const C = str_byte("x", 1);', "1);", "0304", b"byte index", b"len()"),
+        ('const C = "a界"[2..4];', "[2", "0305", b"UTF-8 character boundaries", b"is_char_boundary"),
+        ('const C = "x".slice(1, 2);', "slice", "0305", b"out of bounds", b"start <= end"),
+        ('static_assert(comptime {\n    let s = String::from("界");\n    s[1] == \'a\'\n});',
+         "[1]", "0304", b"character index", b"char_count()"),
+        ('static_assert(comptime {\n    let s = String::from("界");\n    s.slice(0, 1) == ""\n});',
+         "slice", "0305", b"UTF-8 character boundaries", b"is_char_boundary"),
+        ('fn first(s: &str) -> char {\n    s[1]\n}\nconst C = first("🌱");',
+         "[1]", "0304", b"character index", b"char_count()"),
+        ('const C = "a界"[str_byte("x", 1) as usize];', "1)", "0304", b"byte index", b"len()"),
+    ]
+    for source, marker, code, problem, suggestion in text_errors:
+        write("text.vyx", source + "\n")
+        prefix = source[:source.index(marker)]
+        line = 1 + prefix.count("\n")
+        column = 1 + len(prefix.split("\n")[-1].encode("utf-8"))
+        detail = run("text.vyx")
+        assert detail.startswith(f"text.vyx:{line}:{column}: error[E{code}]: ".encode()), detail
+        assert problem in detail.splitlines()[0] and b"help: " in detail and suggestion in detail, detail
+        assert b"String.vyx" not in detail, detail
+
     write("lex.vyx", "// header\n  /* unclosed\n")
     lex = run("lex.vyx")
     assert b"lex.vyx:2:3: error[E0100]: unterminated comment" in lex, lex

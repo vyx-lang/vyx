@@ -6,6 +6,31 @@ const bytes = await readFile(path);
 if (mode === "webgpu") {
     const {instance} = await WebAssembly.instantiate(bytes, {});
     assert.equal(instance.exports.main(0, 0), 0);
+} else if (mode === "text_views") {
+    const {module, instance} = await WebAssembly.instantiate(bytes, {});
+    assert.deepEqual(WebAssembly.Module.imports(module), []);
+    const {scalar, checked_count} = instance.exports;
+    const input = "A界🌱Z";
+    const boundaries = [0, 1, 4, 8, 9];
+    const chars = Array.from(input);
+    for (let start = 0; start <= 10; ++start) {
+        for (let end = 0; end <= 10; ++end) {
+            const i = boundaries.indexOf(start);
+            const j = boundaries.indexOf(end);
+            const valid = i >= 0 && j >= i;
+            assert.equal(checked_count(start, end), valid ? j - i : -1);
+            if (valid) {
+                for (let n = 0; n < j - i; ++n) {
+                    assert.equal(scalar(start, end, n), chars[i + n].codePointAt(0));
+                }
+            }
+            // An invalid range traps before indexing. On a valid range,
+            // the first character beyond the end must trap too.
+            assert.throws(() => scalar(start, end, valid ? j - i : 0), WebAssembly.RuntimeError);
+        }
+    }
+    assert.throws(() => scalar(0, -1, 0), WebAssembly.RuntimeError);
+    assert.throws(() => scalar(0, 9, -1), WebAssembly.RuntimeError);
 } else if (mode === "local_statics") {
     const {module, instance} = await WebAssembly.instantiate(bytes, {});
     assert.deepEqual(WebAssembly.Module.imports(module), []);

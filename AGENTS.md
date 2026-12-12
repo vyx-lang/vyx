@@ -81,7 +81,7 @@ str_make_ascii_uppercase(&mut s[..1]);
 s += "!";                      // "A界🌱!"
 ```
 
-用 `tests/string_record.vyx`、`tests/string_borrows.vyx`、`tests/string_container.vyx`、`tests/string_slices.vyx`、`tests/comptime_text.vyx` 和 `tests/stdlib_vec.vyx` 验收。
+用 `tests/string_record.vyx`、`tests/string_borrows.vyx`、`tests/string_container.vyx`、`tests/string_slices.vyx`、`tests/comptime_text.vyx` 和 `tests/stdlib_vec.vyx` 验收。`build.web.text_views` 在裸 Wasm32 上检查指针和长度的布局、字节范围、字符下标以及非法访问的陷阱。
 
 数组支持动态索引与边界检查，元组使用位置投影。编译器逐成员跟踪静态投影的移动、析构和借用来源。类型别名可以前向引用，解析后保留借用的生命周期。
 
@@ -212,7 +212,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 
 编译诊断写入标准错误。源码问题以 `文件:行:列` 开头，随后给出严重度、问题和源码位置。行和 UTF-8 字节列从 1 开始。能定位相关声明时附上 `note`，能给出具体修复时附上 `help`。类型不匹配显示期望类型和实际类型。模块合并和异步降低后的错误仍定位到对应源文件。
 
-诊断编号由严重度前缀和四位十进制数字组成，分别显示为 `info[IXXXX]`、`warning[WXXXX]`、`error[EXXXX]`。同一类诊断的数字保持稳定，例如 `E0301` 表示类型不匹配。`@[discard]` 使用编号 `0501`，前缀由 `logLevel` 决定。`note` 和 `help` 附属于上一条主诊断。
+诊断编号由严重度前缀和四位十进制数字组成，分别显示为 `info[IXXXX]`、`warning[WXXXX]`、`error[EXXXX]`。同一类诊断的数字保持稳定，例如 `E0301` 表示类型不匹配。编译期文本下标越界使用 `E0304` 并区分字符与字节，切片范围或 UTF-8 边界错误使用 `E0305`。诊断定位在用户源码里使用下标或切片的位置。`@[discard]` 使用编号 `0501`，前缀由 `logLevel` 决定。`note` 和 `help` 附属于上一条主诊断。
 
 在 `compiler/support/diagnostics.vyx` 的 `DiagnosticCode` 和 `diagnostic_number` 中分配编号。`00xx` 用于通用诊断，`01xx` 用于词法和语法，`02xx` 用于声明和名称解析，`03xx` 用于类型和签名，`04xx` 用于所有权和借用，`05xx` 用于属性和语义事实。
 
