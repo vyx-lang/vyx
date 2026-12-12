@@ -1,0 +1,152 @@
+module std.network;
+use std.collections;
+use std.tasks;
+
+@[repr(C)]
+struct Watch { fd: Fd, events: i16, returned: i16 }
+// sockaddr_in and sockaddr_in6 share the port offset.
+@[repr(C)]
+pub struct SocketAddr { family: u16, service: u16, word: u32, high: u64, low: u64, scope: u32, pad: u32 }
+fn blank_address() -> SocketAddr {
+    return SocketAddr { family: 0, service: 0, word: 0, high: 0, low: 0, scope: 0, pad: 0 };
+}
+impl SocketAddr {
+    pub fn port(&self) -> u16 { return ntohs(self.service); }
+    pub fn ipv4(&self) -> bool { return self.family == 2; }
+    fn size(&self) -> i32 { if (self.ipv4()) { return 16; } return 28; }
+}
+
+extern "system" {
+    fn getaddrinfo(name: *u8, service: *u8, hints: *AddrInfo, result: **AddrInfo) -> i32;
+    fn freeaddrinfo(addresses: *AddrInfo) -> void;
+    fn ntohs(port: u16) -> u16;
+    fn socket(family: i32, kind: i32, protocol: i32) -> Fd;
+    fn connect(fd: Fd, address: *SocketAddr, size: i32) -> i32;
+    fn bind(fd: Fd, address: *SocketAddr, size: i32) -> i32;
+    fn getsockname(fd: Fd, address: *SocketAddr, size: *i32) -> i32;
+    fn getsockopt(fd: Fd, level: i32, option: i32, data: *i32, length: *i32) -> i32;
+    fn listen(fd: Fd, backlog: i32) -> i32;
+    fn accept(fd: Fd, address: rawptr, length: rawptr) -> Fd;
+    fn recv(fd: Fd, data: *u8, size: Size, flags: i32) -> Count;
+    fn send(fd: Fd, data: *u8, size: Size, flags: i32) -> Count;
+    fn recvfrom(fd: Fd, data: *u8, size: Size, flags: i32, address: *SocketAddr, length: *i32) -> Count;
+    fn sendto(fd: Fd, data: *u8, size: Size, flags: i32, address: *SocketAddr, length: i32) -> Count;
+}
+extern "C" {
+    fn vyx_async_current() -> rawptr;
+    fn memcpy(dst: rawptr, src: rawptr, count: usize) -> rawptr;
+}
+
+pub struct NetError { pub code: i32, pub message: String }
+impl NetError {
+    pub fn timeout(&self) -> bool { return self.code == -1; }
+}
+fn failure(code: i32, text: &str) -> NetError { return NetError { code: code, message: String::from(text) }; }
+fn bad(text: &str) -> NetError { return failure(-2, text); }
+fn expired() -> NetError { return failure(-1, "network timeout"); }
+fn terminated(text: &str) -> Result<String,NetError> {
+    for c in text { if (c == '\0') { return Err(bad("NUL in native string")); } }
+    var out = String::from(text);
+    out.push('\0');
+    return Ok(out);
+}
+fn wait_fd(fd: Fd, writing: bool, until: u64) -> Result<(),NetError> {
+    var watch = Watch { fd: fd, events: events(writing), returned: 0 };
+    let task = !ptr_is_null(vyx_async_current());
+    while (true) {
+        let now = now_ms();
+        if (now >= until) { return Err(expired()); }
+        var delay = (until - now) as i32;
+        if (delay < 0) { delay = 2147483647; }
+        if (task) { delay = 0; }
+        let n = readiness(ptr_from_ref(&mut watch), 1, delay);
+        if (n > 0) { return Ok(()); }
+        if (n < 0) {
+            let code = os_error();
+            if (!interrupted(code)) { return Err(failure(code, "poll")); }
+        } elif (task) { sleepMillis(1); }
+    }
+    return Err(expired());
+}
+fn retry(fd: Fd, writing: bool, until: u64, label: &str) -> Result<(),NetError> {
+    let code = os_error();
+    if (interrupted(code)) { return Ok(()); }
+    if (!pending(code)) { return Err(failure(code, label)); }
+    return wait_fd(fd, writing, until);
+}
+
+struct Addresses { head: *AddrInfo }
+impl Addresses { fn drop(&mut self) -> void { freeaddrinfo(self.head); } }
+fn lookup(host: &str, port: u16, kind: i32) -> Result<Addresses,NetError> {
+    let status = initialize();
+    if (status != 0) { return Err(failure(status, "socket startup")); }
+    if (host.len() == 0) { return Err(bad("empty host")); }
+    let name = terminated(host)?;
+    var service = "${port}";
+    service.push('\0');
+    var hints = AddrInfo { flags: 0, family: 0, kind: kind, protocol: 0, length: 0, address: null, canonical: null, next: null };
+    var out: *AddrInfo = null;
+    let code = getaddrinfo(name.as_ptr(), service.as_ptr(), ptr_from_ref(&mut hints), ptr_from_ref(&mut out));
+    if (code != 0) { return Err(failure(code, "resolve host")); }
+    return Ok(Addresses { head: out });
+}
+pub fn resolve(host: &str, port: u16) -> Result<SocketAddr,NetError> {
+    let addresses = lookup(host, port, 2)?;
+    let info = addresses.head;
+    var address = blank_address();
+    if ((*info).length as usize > sizeof::<SocketAddr>()) { return Err(bad("unsupported address")); }
+    memcpy(ptr_from_ref(&mut address) as rawptr, (*info).address as rawptr, (*info).length as usize);
+    return Ok(address);
+}
+struct Socket { fd: Fd, timeout: u32 }
+impl Socket {
+    fn drop(&mut self) -> void { close_fd(self.fd); }
+    fn deadline(&self) -> u64 { return now_ms() + self.timeout as u64; }
+    fn local(&self) -> Result<SocketAddr,NetError> {
+        var out = blank_address();
+        var n = 32;
+        if (getsockname(self.fd, ptr_from_ref(&mut out), ptr_from_ref(&mut n)) != 0) {
+            return Err(failure(os_error(), "getsockname"));
+        }
+        return Ok(out);
+    }
+}
+fn take_socket(fd: Fd, timeout: u32) -> Result<Socket,NetError> {
+    if (invalid(fd)) { return Err(failure(os_error(), "socket")); }
+    let sock = Socket { fd: fd, timeout: timeout };
+    if (!nonblocking(fd)) { return Err(failure(os_error(), "set nonblocking")); }
+    return Ok(sock);
+}
+fn attempt(info: *AddrInfo, local: bool, until: u64, timeout: u32) -> Result<Socket,NetError> {
+    let fd = socket((*info).family, (*info).kind, (*info).protocol);
+    let owner = take_socket(fd, timeout)?;
+    let address = (*info).address;
+    let size = (*info).length as i32;
+    if (local) {
+        if (bind(fd, address, size) != 0) { return Err(failure(os_error(), "bind")); }
+    } elif (connect(fd, address, size) != 0) {
+        let code = os_error();
+        if (!pending(code) && !interrupted(code)) { return Err(failure(code, "connect")); }
+        wait_fd(fd, true, until)?;
+        var error = 0;
+        var length = 4;
+        if (getsockopt(fd, socket_level(), error_option(), ptr_from_ref(&mut error), ptr_from_ref(&mut length)) != 0) {
+            return Err(failure(os_error(), "connect status"));
+        }
+        if (error != 0) { return Err(failure(error, "connect")); }
+    }
+    return Ok(owner);
+}
+fn open_socket(host: &str, port: u16, kind: i32, local: bool, timeout: u32) -> Result<Socket,NetError> {
+    let addresses = lookup(host, port, kind)?;
+    var current = addresses.head;
+    let until = now_ms() + timeout as u64;
+    var result = attempt(current, local, until, timeout);
+    current = (*current).next;
+    while (!ptr_is_null(current)) {
+        if (match &result { case Ok(_) => true, default => false }) { break; }
+        result = attempt(current, local, until, timeout);
+        current = (*current).next;
+    }
+    return result;
+}

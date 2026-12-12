@@ -406,6 +406,12 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib.py" --compiler "${stage2}")
             set_tests_properties(build.stdlib PROPERTIES FIXTURES_REQUIRED bootstrapped
                 ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
+            if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                add_test(NAME build.network COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/network.py" --compiler "${stage2}")
+                set_tests_properties(build.network PROPERTIES FIXTURES_REQUIRED bootstrapped
+                    ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
+            endif()
             find_library(VYX_TEST_SQLITE NAMES sqlite3 winsqlite3 libsqlite3.so.0)
             if(VYX_TEST_SQLITE OR WIN32)
                 add_test(NAME build.database COMMAND "${Python3_EXECUTABLE}"
