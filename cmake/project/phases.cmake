@@ -60,6 +60,8 @@ function(phase event)
             get(ver "${pkg_${owner}}" version)
             set(env "VYX_BUILD_PHASE=${event}" "VYX_PROJECT_ROOT=${dir_${owner}}" "VYX_PROJECT_NAME=${owner}"
                 "VYX_BUILD_DIR=${work}" "VYX_PROJECT_VERSION=${ver}" "VYX_TARGET_TRIPLE=${t}"
+                "VYX_CMAKE=${CMAKE_COMMAND}" "VYX_NINJA=${ninja}" "VYX_BUILD_CLANG=${clang}"
+                "VYX_BUILD_HOST=${host}" "VYX_BUILD_JOBS=${workers}"
                 "VYX_BUILD_TRIPLET=${t}" "VYX_BUILD_SYSTEM=${system}" "VYX_BUILD_TARGETS=${names}" "VYX_PROJECT_METADATA=${pkg_${owner}}"
                 "VYX_HOOK_PROJECTS=${parents}" "VYX_ARTIFACTS=${artifacts}")
             if(count EQUAL 1)

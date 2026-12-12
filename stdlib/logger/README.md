@@ -1,0 +1,45 @@
+# std:logger
+
+在项目中声明一次依赖，执行 `vyxc build` 即可构建。
+
+```toml
+[project]
+name = "hello"
+default = "app"
+
+[dependencies]
+logs = "std:logger"
+
+[targets.app]
+sources = ["main.vyx"]
+deps = ["logs"]
+```
+
+```vyx
+module hello;
+use std.logger;
+
+fn main() -> i32 {
+    set_level(Level::Info);
+    flush_on(Level::Warn);
+    info("服务就绪");
+    if (enabled(Level::Debug)) {
+        debug("调试信息");
+    }
+    return 0;
+}
+```
+
+`trace`、`debug`、`info`、`warn`、`error`、`critical` 和 `log(Level, &str)` 使用 spdlog 默认的同步日志器。`level()` 读取阈值，`set_level(Level::Off)` 关闭输出，`flush_on` 设置立即刷新的最低级别。配置作用于进程内的 spdlog 注册表。消息按长度借用，允许子串、花括号、百分号和内嵌零字节。需要插值时使用 Vyx 字符串插值。
+
+## 构建过程
+
+1. Vyx 的 `pre-build` 脚本在当前项目的构建目录内准备 [spdlog v1.15.3](https://github.com/gabime/spdlog/releases/tag/v1.15.3)。首次构建下载源码包并校验固定的 SHA-256，然后用 CMake、Ninja 与 Clang 构建关闭异常的静态库。
+2. 现有 DCI C++ Adapter 从上游公共头扫描 `spdlog::*` 的标量函数，并让 Clang 根据枚举与字符串视图实参选择日志模板。Adapter 生成的 `instances.cpp` 只包含头文件与选中模板的显式实例化。生产端核验定义、链接符号与异常边界，写入 `spdlog.dcib`。
+3. Converter 从契约生成 `std.logger.native` 及借用文本的接口。Vyxc 复核 ABI、借用方向、字段顺序、对齐和析构责任。最终程序直接链接 spdlog 与模板实例。部署可执行文件时不需要契约、DCI 工具或 Python。
+
+使用目标为本机的构建。Windows x86-64 MSVC 和 Linux x86-64 已验收。交叉构建会提前报错。将 `VYX_SPDLOG_ARCHIVE` 设为本地 v1.15.3 的 GitHub 源码 tar.gz 绝对路径可离线构建，校验规则不变。多次构建复用 `$VYX_BUILD_DIR/std.logger/` 下的产物。
+
+构建机需要 Clang++ 和配套 C++ 标准库。独立 DCI 工具使用 Python 3.10 或更高版本和 `jsonschema>=4.18`，Python 3.10 还需 `tomli`。可用 `VYX_PYTHON` 选择解释器，用 `VYX_DCI_TOOL` 指向外置 SDK 的 `dci.py`。仓库和发布包默认从 `tools/dci` 查找。
+
+用 `VYX_LOGGER_TESTS=1` 或指定 `VYX_SPDLOG_ARCHIVE` 运行 CTest 的 `build.logger`，验证依赖生成、增量构建、原生符号、错误契约拒绝和独立运行。

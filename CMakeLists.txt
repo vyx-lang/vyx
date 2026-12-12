@@ -406,6 +406,13 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib.py" --compiler "${stage2}")
             set_tests_properties(build.stdlib PROPERTIES FIXTURES_REQUIRED bootstrapped
                 ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
+            find_program(VYX_TEST_NM NAMES llvm-nm llvm-nm-18 nm HINTS "${VYX_LLVM_BIN}" "${clang_dir}")
+            if(VYX_TEST_NM AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+                add_test(NAME build.logger COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/logger.py" --compiler "${stage2}" --nm "${VYX_TEST_NM}")
+                set_tests_properties(build.logger PROPERTIES FIXTURES_REQUIRED bootstrapped SKIP_RETURN_CODE 77
+                    ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
+            endif()
             find_library(VYX_TEST_SQLITE NAMES sqlite3 winsqlite3 libsqlite3.so.0)
             find_library(VYX_TEST_SSL NAMES ssl libssl)
             find_library(VYX_TEST_CRYPTO NAMES crypto libcrypto)
