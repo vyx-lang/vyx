@@ -29,4 +29,4 @@ fn serve(stream: TcpStream) -> Result<(),NetError> {
 
 明文 TCP 使用 HTTP/2 prior knowledge。TLS 客户端和服务端均需在握手前调用 `require_h2()`。每条连接按顺序反复调用 `unary`、`call` 或 `serve_one`，跨连接可以用 `NetworkLoop` 并行。传输错误和协议错误返回 `Err(NetError)`，RPC 状态由 `GrpcReply.status`、`message` 提供。成功的一元调用在 `messages.at(0)` 返回载荷。
 
-`call(path, &messages)` 支持一次请求或响应包含多条消息。当前收齐一侧的所有消息才交给应用处理，不支持边收边回、单连接并发多流、消息压缩和从 .proto 生成类型。每侧最多 65,536 条消息，含长度前缀总计至多 16 MiB，解压后的头部限 64 KiB。
+`call(path, &messages)` 支持一次请求或响应包含多条消息。当前收齐一侧的所有消息才交给应用处理，不支持边收边回、单连接并发多流、消息压缩和从 .proto 生成类型。每侧最多 65,536 条消息，含长度前缀总计至多 16 MiB，解压后的头部和尾部合计限 64 KiB，空闲连接超时 30 秒。

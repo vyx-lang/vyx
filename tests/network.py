@@ -402,6 +402,13 @@ def grpc_checks(app, root):
     import grpc
     from concurrent.futures import ThreadPoolExecutor
 
+    # gRPC retains its own 64 KiB decoded metadata budget in both directions.
+    metadata = (("x-large", "z" * 35000),)
+
+    def echo(data, context):
+        context.send_initial_metadata(metadata)
+        return data
+
     def missing(request, context):
         context.abort(grpc.StatusCode.UNIMPLEMENTED, "缺少方法 %")
 
@@ -415,7 +422,7 @@ def grpc_checks(app, root):
         with ThreadPoolExecutor(max_workers=2) as pool:
             peer = grpc.server(pool)
             peer.add_generic_rpc_handlers((grpc.method_handlers_generic_handler("demo.Echo", {
-                "Echo": grpc.unary_unary_rpc_method_handler(lambda data, ctx: data),
+                "Echo": grpc.unary_unary_rpc_method_handler(echo),
                 "Missing": grpc.unary_unary_rpc_method_handler(missing),
             }),))
             if tls:
@@ -438,7 +445,7 @@ def grpc_checks(app, root):
                 channel = grpc.insecure_channel(addr)
             with channel:
                 payload = bytes(range(256)) * 550
-                assert channel.unary_unary("/demo.Echo/Echo")(payload, timeout=7) == payload
+                assert channel.unary_unary("/demo.Echo/Echo")(payload, metadata=metadata, timeout=7) == payload
                 chunks = [b"", b"abc\0", b"xyz"]
                 assert list(channel.stream_stream("/demo.Echo/Batch")(iter(chunks), timeout=7)) == chunks
                 try:
