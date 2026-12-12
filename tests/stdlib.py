@@ -206,7 +206,9 @@ serde_sdk = "std:serde"
         ("fn bad() -> Delegate<i32> { let n = 1; return Delegate<i32>::bind([&n](){ *n; }); }", "borrow"),
         ("fn bad() -> void { let n = 1; var e = Event<>::new(); e.subscribe([&n](){ *n; }); }", "static borrow"),
         ("fn bad() -> i32 { let d = Delegate<i32>::bind([](){ 1; }); let other = d; return d(); }", "moved"),
-        ("fn bad() -> void { var e = Event<String>::new(); e.emit(String::from(\"x\")); }", "required trait"),
+        ("struct Unique { value: String } fn bad() -> void { var e = Event<Unique>::new(); "
+         "e.emit(Unique { value: String::from(\"x\") }); }", "requires Copy or Clone"),
+        ("fn bad() -> void { var n = 1; var e = Event<&mut i32>::new(); e.emit(&mut n); }", "requires Copy or Clone"),
     ):
         invalid.write_text("module invalid; use std.delegate; " + body, encoding="utf-8")
         error = run(invalid, *callback_sources, "--emit=mlir", status=1)

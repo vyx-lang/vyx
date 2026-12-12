@@ -99,7 +99,9 @@ s += "!";                      // "A界🌱!"
 
 项目依赖 `std:delegate` 后可导入 `use std.delegate;`。`Delegate<R, Args...>::bind(target)` 绑定具名函数或闭包，实例可以直接写成 `d(args...)`，支持零参数和 `void` 结果。委托拥有其目标，移动委托会移交析构责任，借用捕获仍受原来源的寿命约束。
 
-`Event<Args...>::new()` 创建同步多播事件。`subscribe(handler)` 返回可复制的 `Subscription`，`emit(args...)` 按注册顺序各调用一次。通知参数要求 `Copy`，拥有型载荷可以共享借用传入。`unsubscribe(token)` 仅在实际移除监听器时返回 `true`，过期或其他事件的令牌返回 `false`。`clear()` 与事件析构都会释放监听器。签名中的 `fn<'static>(Args...) -> R` 要求闭包环境中的借用具有静态寿命，允许移动拥有型捕获。用 `tests/stdlib_delegate.vyx` 和 `build.stdlib` 验证委托、通知顺序及释放。
+`Event<Args...>::new()` 创建同步多播事件。`subscribe(handler)` 返回可复制的 `Subscription`，`emit(args...)` 按注册顺序各调用一次。参数包的 `args.clone()...` 逐项复制 `Copy` 值、共享引用或克隆实现 `Clone` 的拥有型值。最后一个监听器接收原值，单个监听器无需克隆。没有监听器时直接释放参数。多播不可复制的独占资源时可以传共享借用。只有一个接收者时可用 `try_emit_one(args...)` 直接移动任意载荷，成功返回 `None`，订阅数不等于一时返回 `Some((args...))` 并保留所有权。
+
+`unsubscribe(token)` 仅在实际移除监听器时返回 `true`，过期或其他事件的令牌返回 `false`。`clear()` 与事件析构都会释放监听器。签名中的 `fn<'static>(Args...) -> R` 要求闭包环境中的借用具有静态寿命，允许移动拥有型捕获。用 `tests/stdlib_delegate.vyx`、`tests/packs.vyx` 和 `build.stdlib` 验证委托、参数包、通知顺序及释放。
 
 ## 指针、布局与堆对象
 
