@@ -23,6 +23,8 @@ fn run() -> Result<(),NetError> {
 
 同步调用在 poll 或 WSAPoll 上等待。任务等待套接字时，调度器把描述符加入当前线程的等待集合。线程空闲时一次调用 poll 或 WSAPoll 等待整组就绪事件和最近的超时，恢复对应任务。工作线程还需接收其他线程入队的任务，因此单次系统等待最多 4 毫秒。`NetworkLoop` 用 oneTBB 的任务池并行处理连接。每个作业独占捕获的连接。达到上限后提交方等待可用位置。`serve` 接受指定数量的连接并等待完成，接收或任务失败向调用方返回错误。常驻服务可以自行循环 `accept_timeout` 和 `submit`，用 `reap` 收割完成任务，停止后用 `join` 等待剩余任务。
 
+常驻服务可用 `pool.serve_until(&listener, stop, make, completed)`。监听线程检查 `stop() -> bool`，每接收一个连接就调用 `make(TcpStream) -> ConnectionJob`。达到并发上限时先等待空位。每项作业的结果恰好一次交给监听线程上的 `completed(Result<(),NetError>)`，个别连接断开或握手失败不会中断监听。停止接收或监听器出错后，等待全部已提交作业并交付结果。已接收的长连接依照自己的时限结束。可参考 [TLS 混合协议服务测试](../../tests/stdlib_http2.vyx)。
+
 ## TLS
 
 用 `TlsConfig::server("chain.pem", "key.pem")?` 加载证书链和 PEM 私钥，`config.accept(listener.accept()?)?` 得到已握手的 `TcpStream`。客户端用 `TlsConfig::client("")?` 加载 OpenSSL 默认信任路径，或显式提供 CA 文件。用 `config.connect("example.org", 443)?` 连接，或用 `config.wrap(stream, "example.org")?` 给现有连接加密。后者的名字用于验证服务端身份。最低协议版本为 TLS 1.2。调用 `config.require_h2()` 后握手必须协商出 h2。

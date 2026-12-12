@@ -337,6 +337,28 @@ def h2_checks(app, root):
                 res.begin()
                 assert res.read() == b"body"
 
+        # Abort one handshake, then use both negotiated protocols on the
+        # same listener. Its stop predicate fires before the last job finishes.
+        with server(app, root, "listener") as port:
+            addr = ("127.0.0.1", port)
+            with socket.create_connection(addr, 5):
+                pass
+            with socket.create_connection(addr, 5) as sock, trust.wrap_socket(sock, server_hostname="localhost") as conn:
+                conn.sendall(b"GET /head HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                res = http.client.HTTPResponse(conn)
+                res.begin()
+                assert res.read() == b"body"
+            trust.set_alpn_protocols(["h2"])
+            with socket.create_connection(addr, 5) as sock, trust.wrap_socket(sock, server_hostname="localhost") as conn:
+                assert conn.selected_alpn_protocol() == "h2"
+                peer = Peer(conn)
+                peer.request(1, "GET", "/slow")
+                peer.request(3, "GET", "/head")
+                peer.until(lambda: len(peer.completed) == 2)
+                assert peer.completed == [3, 1]
+                peer.h2.close_connection()
+                peer.flush()
+
     with server(app, root, "limited") as port, socket.create_connection(("127.0.0.1", port), 5) as sock:
         peer = Peer(sock)
         peer.request(1, "POST", "/echo", False)
