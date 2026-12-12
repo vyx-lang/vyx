@@ -594,6 +594,7 @@ reject([[struct Empty {} const N = comptime { for item in Empty {} { return 0; }
 run_example(comptime_resources)
 run_example(comptime_text)
 run_example(string_record)
+run_example(string_borrows)
 run_example(string_container)
 run_example(string_slices)
 reject([[fn f(s: &mut str) -> void { s[0] = 'a'; }]] "string indices are read-only")
@@ -625,6 +626,20 @@ fn f() -> i32 {
     return keep(s[..], str_len(&s), str_make_ascii_uppercase(&mut s));
 }]] "borrow")
 reject([[fn f(s: str) -> void {}]] "bare str is unsized")
+reject([[fn width<T>(v: &T) -> usize { sizeof::<T>() }
+fn f() -> usize { width("a界") }]] "bare str is unsized")
+reject([[fn width<T>(v: &T) -> usize { alignof::<T>() }
+static_assert(width("a界") > 0);]] "bare str is unsized")
+reject([[fn width<Ts...>(vs: &Ts...) -> usize { bitsizeof::<Ts[0]>() }
+fn f() -> usize { width("a界") }]] "bare str is unsized")
+reject([[fn take<T>(v: &T) -> T { *v }
+fn f() -> void { let x = take("abc"); }]] "bare str is unsized")
+reject([[fn copy<T>(v: &T) -> T where T: Clone { v.clone() }
+fn f() -> void { let x = copy("a界"); }]] "type argument does not implement required trait")
+reject([[fn keep<'a,T>(v:&'a T) -> &'a T { v }
+fn f() -> &String { let x = String::new(); keep(&x) }]] "outlives")
+reject([[fn f() -> usize { var x=String::from("ab"); let r=&mut x; let part=r[1..]; r.clear(); return part.len(); }]] "borrowed")
+reject([[static_assert(comptime {var x = String::from("a界"); let r=&mut x; let v=r[1..];str_make_ascii_uppercase(r);v=="界"});]] "borrowed")
 reject([[const X = "a界"[2..4];]] "UTF-8 character boundaries")
 reject([[const X = "abc"[2..1];]] "string slice out of bounds")
 reject([[const X = "abc"[1..4];]] "string slice out of bounds")
