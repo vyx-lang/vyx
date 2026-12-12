@@ -107,6 +107,7 @@ def text_reborrow_case(seed):
     expected = "界🌱" if views[j] == "r[1..]" else "a界🌱"
     return f"""
 fn pass_text<'a>(s: &'a str) -> &'a str {{ return s; }}
+struct TextPair<'a, 'b> {{ first: &'a mut String, second: &'b mut String }}
 fn text_probe() -> bool {{
     var s = String::from("{prefix}a界🌱");
     let r = {references[i]};
@@ -165,6 +166,26 @@ def generate(seed, steps):
     lines.extend(["}", "fn main() -> i32 {", "    let setter = Setter {};"])
     check("method_probe() != 42")
     check("!text_probe()")
+    # Hold a shared text view through an exclusive aggregate. The paired
+    # mutation writes to the borrowed member while its view is still live.
+    shapes = (
+        ("(&mut a, &mut b)", "p.0", "p.1"),
+        ("[&mut a, &mut b]", "p[0]", "p[1]"),
+        ("((&mut a, 1), (&mut b, 2))", "p.0.0", "p.1.0"),
+        ("TextPair {first: &mut a, second: &mut b}", "p.first", "p.second"),
+    )
+    shape, left, right = shapes[seed % len(shapes)]
+    views = (left, f"{left}.as_str()", f"pass_text({left})", f"{left}.pass_text()", f"&{left}[..]")
+    emit("{")
+    emit('var a = String::from("a界"); var b = String::from("b");')
+    emit(f"var holder = {shape}; let p = &mut holder;")
+    emit(f"let snapshot: &str = {views[seed // len(shapes) % len(views)]};")
+    mutations.append((len(lines), f"{left}.clear();", "borrow"))
+    emit(f"{right}.push('c');")
+    check('snapshot != "a界"')
+    emit(f"{left}.push('d');")
+    check('a != "a界d" || b != "bc"')
+    emit("}")
     emit("var v = Vec<String>::create();")
     emit("var d = Dict<Id, String>::create();")
     for n in range(steps):

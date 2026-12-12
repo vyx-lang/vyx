@@ -685,6 +685,44 @@ reject([[static_assert(comptime {
     str_make_ascii_uppercase(write);
     view == "ab"
 });]] "borrowed")
+reject([[fn invalid() -> usize {
+    var s = String::from("ab");
+    var pair = (&mut s, 42);
+    let r = &mut pair;
+    let v: &str = r.0;
+    r.0.clear();
+    return v.len();
+}]] "borrowed")
+reject([[fn invalid(i: usize, j: usize) -> usize {
+    var a = String::from("a");
+    var b = String::from("b");
+    var pair = [&mut a, &mut b];
+    let r = &mut pair;
+    let v: &str = r[i];
+    r[j].push('!');
+    return v.len();
+}]] "borrowed")
+reject([[static_assert(comptime {
+    var s = String::from("ab");
+    let pair = (&mut s, 42);
+    let r = &pair;
+    r.0.push('c');
+    true
+});]] "mutable String method requires")
+reject([[static_assert(comptime {
+    var s = String::from("ab");
+    let pair = (&mut s, 42);
+    let r = &pair;
+    r.0 += "c";
+    true
+});]] "mutable receiver requires exclusive borrow")
+reject([[static_assert(comptime {
+    var s = String::from("ab");
+    let pair = (s.as_mut_str(), 42);
+    let r = &pair;
+    str_make_ascii_uppercase(r.0.slice_mut(0, 1));
+    true
+});]] "write requires exclusive borrow")
 reject([[const X = "a界"[2..4];]] "UTF-8 character boundaries")
 reject([[const X = "abc"[2..1];]] "string slice out of bounds")
 reject([[const X = "abc"[1..4];]] "string slice out of bounds")

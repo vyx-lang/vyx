@@ -81,7 +81,9 @@ str_make_ascii_uppercase(&mut s[..1]);
 s += "!";                      // "A界🌱!"
 ```
 
-用 `tests/string_record.vyx`、`tests/string_borrows.vyx`、`tests/string_container.vyx`、`tests/string_slices.vyx`、`tests/comptime_text.vyx` 和 `tests/stdlib_vec.vyx` 验收。`build.web.text_views` 在裸 Wasm32 上检查指针和长度的布局、字节范围、字符下标以及非法访问的陷阱。
+通过 `&mut` 访问存有字符串引用的记录、元组或数组时，借用一个字段仍可修改可区分的其他字段。运行时下标可能相同，按重叠处理。通过共享引用访问时，内部的独占引用只能用于读取。编译期求值遵守同样的权限。
+
+用 `tests/string_record.vyx`、`tests/string_borrows.vyx`、`tests/string_container.vyx`、`tests/string_slices.vyx`、`tests/comptime_text.vyx` 和 `tests/stdlib_vec.vyx` 验收。`tests/combinations.py` 连续 20 个种子覆盖四种聚合和五种取得共享文本视图的写法。`build.web.text_views` 在裸 Wasm32 上检查指针和长度的布局、字节范围、字符下标以及非法访问的陷阱。
 
 数组支持动态索引与边界检查，元组使用位置投影。编译器逐成员跟踪静态投影的移动、析构和借用来源。类型别名可以前向引用，解析后保留借用的生命周期。
 
