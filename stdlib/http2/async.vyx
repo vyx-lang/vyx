@@ -1,0 +1,77 @@
+module std.http2;
+use std.network;
+use std.collections;
+use std.tasks;
+
+// Only the connection owner calls nghttp2. Handlers get independent request
+// values, and their results are checked against the live stream IDs.
+struct PendingResponse { id: i32, bytes: usize, result: Task<HttpResponse> }
+
+fn complete(conn: &mut Http2Connection, job: PendingResponse) -> Result<(),NetError> {
+    let reply = job.result.wait();
+    let p = conn.state;
+    p[0].buffered -= job.bytes;
+    let index = p[0].find(job.id);
+    if (index == p[0].streams.len() || p[0].streams.at(index).cancelled) { return Ok(()); }
+    return conn.respond(job.id,reply,Headers::new());
+}
+
+fn ready_jobs(conn: &mut Http2Connection, jobs: &mut Vec<PendingResponse>) -> Result<(),NetError> {
+    var i = jobs.len();
+    while (i > 0) {
+        i -= 1;
+        if (jobs.at(i).result.ready()) {
+            match jobs.remove(i) {
+                case Some(job) => complete(conn,job)?,
+                default => (),
+            };
+        }
+    }
+    return Ok(());
+}
+fn launch(req: Http2Request, handler: &fn(HttpRequest) -> Task<HttpResponse>, jobs: &mut Vec<PendingResponse>) -> bool {
+    let size = req.request.body.len();
+    let job = handler(req.request);
+    jobs.push(PendingResponse { id: req.id, bytes: size, result: job });
+    return true;
+}
+
+pub fn serve_http2_async(socket: TcpStream, settings: Http2Settings, handler: fn(HttpRequest) -> Task<HttpResponse>) -> Result<(),NetError> {
+    var conn = Http2Connection::server(socket,settings)?;
+    var jobs = Vec<PendingResponse>::new();
+    let p = conn.state;
+    while (true) {
+        conn.progress()?;
+        ready_jobs(&mut conn,&mut jobs)?;
+        if (p[0].draining && p[0].streams.is_empty()) { break; }
+        while (jobs.len() < settings.max_streams) {
+            let request = conn.take_ready()?;
+            let started = match request {
+                case Some(req) => launch(req,&handler,&mut jobs), default => false,
+            };
+            if (!started) { break; }
+            let last = jobs.at(jobs.len() - 1);
+            p[0].buffered += last.bytes;
+        }
+        var wait = 0u32;
+        if (!jobs.is_empty()) {
+            // Task completion wakes the executor through a condition variable.
+            // Bound the socket wait when that second source of work is active.
+            yieldNow();
+            let before = jobs.len();
+            ready_jobs(&mut conn,&mut jobs)?;
+            if (jobs.len() != before) { continue; }
+            wait = 4;
+        }
+        if (!conn.read_frames(wait)?) { break; }
+    }
+    return Ok(());
+}
+
+pub fn serve_negotiated_async(socket: TcpStream, settings: Http2Settings, handler: fn(HttpRequest) -> Task<HttpResponse>) -> Result<(),NetError> {
+    if (socket.negotiated_h2()) { return serve_http2_async(socket,settings,handler); }
+    return serve_http_with(socket,&settings.http,[handler](req: HttpRequest) -> HttpResponse {
+        let task = handler(req);
+        return task.wait();
+    });
+}

@@ -310,8 +310,24 @@ def h2_checks(app, root):
                 peer.h2.close_connection()
                 peer.flush()
 
+    with server(app, root, "async") as port, socket.create_connection(("127.0.0.1", port), 5) as sock:
+        peer = Peer(sock)
+        peer.request(1, "GET", "/slow")
+        peer.request(3, "GET", "/head")
+        peer.until(lambda: len(peer.completed) == 2)
+        assert peer.completed == [3, 1] and peer.bodies[1] == b"slow"
+        peer.request(5, "GET", "/slow")
+        peer.request(7, "GET", "/head")
+        peer.until(lambda: 7 in peer.completed)
+        peer.h2.reset_stream(5)
+        peer.request(9, "GET", "/slow")
+        peer.until(lambda: 9 in peer.completed)
+        assert 5 not in peer.headers and peer.bodies[9] == b"slow"
+        peer.h2.close_connection()
+        peer.flush()
+
     if (root / "cert.pem").exists():
-        with server(app, root, "tls") as port, socket.create_connection(("127.0.0.1", port), 5) as sock:
+        with server(app, root, "async_tls") as port, socket.create_connection(("127.0.0.1", port), 5) as sock:
             trust = ssl.create_default_context(cafile=str(root / "cert.pem"))
             trust.set_alpn_protocols(["http/1.1"])
             with trust.wrap_socket(sock, server_hostname="localhost") as conn:
@@ -441,7 +457,7 @@ def test(compiler, root):
             (root / "libnghttp2.so").symlink_to(lib)
             os.environ["LIBRARY_PATH"] = os.pathsep.join([str(root), os.environ.get("LIBRARY_PATH", "")])
         if importlib.util.find_spec("h2"):
-            http2 = build(compiler, root, "http2", ["http2", "network", "collections", "args"])
+            http2 = build(compiler, root, "http2", ["http2", "network", "collections", "args", "tasks"])
             h2_checks(http2, root)
         if importlib.util.find_spec("grpc"):
             rpc = build(compiler, root, "grpc", ["grpc", "network", "collections", "args"])
