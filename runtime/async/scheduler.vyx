@@ -7,6 +7,12 @@ extern "C" {
     fn rt_stderr_stream() -> rawptr;
 }
 
+// pollfd and WSAPOLLFD differ in the width of their first member.
+// The SDK supplies the polling function so programs without networking
+// acquire no socket library dependency.
+struct Descriptor { fd: NativeSocket, events: i16, returned: i16 }
+type PollBatch = cfn(rawptr, usize, i32) -> i32;
+
 struct Executor {
     frame: NativeFrame,
     current: *ScheduledTask,
@@ -15,6 +21,12 @@ struct Executor {
     timers: *ScheduledTask,
     blocked: *ScheduledTask,
     handles: usize,
+    watches: *Descriptor,
+    watch_tasks: **ScheduledTask,
+    watch_count: usize,
+    watch_capacity: usize,
+    poll_batch: PollBatch,
+    io_turns: usize,
 }
 
 struct ScheduledTask {
@@ -31,6 +43,7 @@ struct ScheduledTask {
     started: bool,
     done: bool,
     worker_entry: bool,
+    io_result: i32,
 }
 
 static var executor_slot: usize = 0;
@@ -251,7 +264,80 @@ fn wake_flags(executor: *Executor) -> void {
     }
 }
 
+fn reserve_watches(state: &mut Executor) -> void {
+    if (state.watch_count < state.watch_capacity) { return; }
+    let capacity = state.watch_capacity * 2 + 8;
+    let watches = task_memory(capacity * sizeof::<Descriptor>()) as *Descriptor;
+    let watch_tasks = task_memory(capacity * sizeof::<*ScheduledTask>()) as **ScheduledTask;
+    var i = 0usize;
+    while (i < state.watch_count) {
+        *ptr_offset(watches, i) = *ptr_offset(state.watches, i);
+        *ptr_offset(watch_tasks, i) = *ptr_offset(state.watch_tasks, i);
+        i = i + 1;
+    }
+    free(state.watches as rawptr);
+    free(state.watch_tasks as rawptr);
+    state.watches = watches;
+    state.watch_tasks = watch_tasks;
+    state.watch_capacity = capacity;
+}
+
+fn poll_sockets(executor: *Executor, limit: u64, max_ms: i32) -> void {
+    var handle = executor;
+    let state = native_view(&mut handle);
+    state.io_turns = 0;
+    var wait = max_ms;
+    if (wait != 0) {
+        var until = next_deadline(executor, limit);
+        var i = 0usize;
+        while (i < state.watch_count) {
+            let task = *ptr_offset(state.watch_tasks, i);
+            let deadline = (*task).deadline;
+            if (until == 0 || deadline < until) { until = deadline; }
+            i = i + 1;
+        }
+        let now = monotonic_us();
+        if (until <= now) { wait = 0; }
+        elif (until - now < (wait as u64) * 1000) { wait = ((until - now + 999) / 1000) as i32; }
+    }
+    let poll = state.poll_batch;
+    let status = poll(state.watches as rawptr, state.watch_count, wait);
+    let now = monotonic_us();
+    var kept = 0usize;
+    var index = 0usize;
+    while (index < state.watch_count) {
+        let watch = *ptr_offset(state.watches, index);
+        var task = *ptr_offset(state.watch_tasks, index);
+        if (status < 0 || watch.returned != 0 || (*task).deadline <= now) {
+            let view = native_view(&mut task);
+            view.io_result = if (status < 0) { status } else { watch.returned as i32 };
+            enqueue(executor, task);
+        } else {
+            if (kept != index) {
+                *ptr_offset(state.watches, kept) = watch;
+                *ptr_offset(state.watch_tasks, kept) = task;
+            }
+            kept = kept + 1;
+        }
+        index = index + 1;
+    }
+    state.watch_count = kept;
+}
+
+fn idle_io(executor: *Executor, limit: u64, worker: bool) -> void {
+    // Queue and promise notifications use a condition variable, not a
+    // descriptor. Bound the poll only when those can also wake this root.
+    let cross_thread = worker || !ptr_is_null((*executor).blocked);
+    poll_sockets(executor, limit, if (cross_thread) { 4 } else { 2147483647 });
+}
+
 fn wake_ready(executor: *Executor) -> void {
+    if ((*executor).watch_count != 0 && !ptr_is_null((*executor).first)) {
+        var current = executor;
+        let owner = native_view(&mut current);
+        owner.io_turns = owner.io_turns + 1;
+        if (owner.io_turns >= 32) { poll_sockets(executor, 0, 0); }
+    }
     if (!ptr_is_null((*executor).blocked)) { wake_flags(executor); }
     if (ptr_is_null((*executor).timers)) { return; }
     let now = monotonic_us();
@@ -310,6 +396,7 @@ fn wait_task(task: *ScheduledTask) -> void {
         let epoch = progress();
         wake_ready(executor);
         if (!ptr_is_null((*executor).first)) { run_one(executor); }
+        elif ((*executor).watch_count != 0) { idle_io(executor, 0, false); }
         elif (!ptr_is_null((*executor).blocked)) { wait_progress(epoch, next_deadline(executor, 0)); }
         elif (!ptr_is_null((*executor).timers)) { sleep_until((*(*executor).timers).deadline); }
         else { task_error("no task can make progress"); }
@@ -325,6 +412,8 @@ fn release_task(task: *ScheduledTask) -> void {
     state.handles = state.handles - 1;
     if (state.handles == 0) {
         write_tls(get_tls_key(ptr_from_ref(&mut executor_slot)), null);
+        free(state.watches as rawptr);
+        free(state.watch_tasks as rawptr);
         free(executor as rawptr);
     }
 }
@@ -367,6 +456,7 @@ fn wait_delay(milliseconds: u64) -> void {
         let epoch = progress();
         wake_ready(executor);
         if (!ptr_is_null((*executor).first)) { run_one(executor); }
+        elif ((*executor).watch_count != 0) { idle_io(executor, until, false); }
         elif (!ptr_is_null((*executor).blocked)) { wait_progress(epoch, next_deadline(executor, until)); }
         else { sleep_until(next_deadline(executor, until)); }
     }
@@ -381,6 +471,23 @@ fn start_worker_entry(entry: rawptr, userdata: rawptr) -> void {
 
 export "C" {
     fn vyx_async_notify() -> void { notify_progress(); }
+    fn vyx_async_wait_socket(fd: usize, events: i32, timeout: i32, poll: PollBatch) -> i32 {
+        var executor = local_executor();
+        if (ptr_is_null(executor) || ptr_is_null((*executor).current)) { return -1; }
+        let state = native_view(&mut executor);
+        reserve_watches(state);
+        var task = state.current;
+        let view = native_view(&mut task);
+        view.deadline = monotonic_us() + (timeout as u64) * 1000;
+        let index = state.watch_count;
+        *ptr_offset(state.watches, index) = Descriptor { fd: fd as NativeSocket, events: events as i16, returned: 0 };
+        *ptr_offset(state.watch_tasks, index) = task;
+        state.poll_batch = poll;
+        state.watch_count = index + 1;
+        suspend_task(task);
+        return (*task).io_result;
+    }
+
     fn vyx_async_wait_flag(flag: *i32) -> void {
         if (ptr_atomic_load(flag) != 0) { return; }
         let executor = local_executor();
@@ -403,6 +510,7 @@ export "C" {
             if (ptr_atomic_load(flag) != 0) { break; }
             wake_ready(executor);
             if (!ptr_is_null((*executor).first)) { run_one(executor); }
+            elif ((*executor).watch_count != 0) { idle_io(executor, 0, true); }
             else { wait_progress(epoch, next_deadline(executor, 0)); }
         }
         leave_root(root);
@@ -433,6 +541,7 @@ export "C" {
                 start_worker_entry(entry, pending);
                 active = active + 1;
             } elif (ptr_is_null((*executor).first)) {
+                if ((*executor).watch_count != 0) { idle_io(executor, 0, true); continue; }
                 if (ptr_is_null((*executor).timers) && ptr_is_null((*executor).blocked)) {
                     task_error("no worker task can make progress");
                 }

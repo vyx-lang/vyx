@@ -21,7 +21,7 @@ fn run() -> Result<(),NetError> {
 
 `TcpStream::connect(host, port)` 或 `connect_timeout(host, port, ms)` 打开连接。`read(limit)` 返回一段字节，空向量表示 EOF。`read_exact(n)` 提前读到 EOF 会报错。单次读取上限为 16 MiB。`write_str` 接受 UTF-8，`write_all` 接受字节向量。`UdpSocket::bind` 返回数据报套接字，用 `resolve` 取得目的地址，再调用 `send_to`。用 `recv_from` 取得带来源地址的完整数据报，允许空报文。套接字随所有者释放，默认读写超时 30 秒，用 `set_timeout(ms)` 修改。超时可用 `NetError.timeout()` 区分。
 
-同步调用在 poll 或 WSAPoll 上等待。任务内共用非阻塞接口，未就绪时挂起当前任务，约每毫秒复查一次。`NetworkLoop` 用 oneTBB 的任务池并行处理连接。每个作业独占捕获的连接。达到上限后提交方等待可用位置。`serve` 接受指定数量的连接并等待完成，接收或任务失败向调用方返回错误。常驻服务可以自行循环 `accept_timeout` 和 `submit`，用 `reap` 收割完成任务，停止后用 `join` 等待剩余任务。
+同步调用在 poll 或 WSAPoll 上等待。任务等待套接字时，调度器把描述符加入当前线程的等待集合。线程空闲时一次调用 poll 或 WSAPoll 等待整组就绪事件和最近的超时，恢复对应任务。工作线程还需接收其他线程入队的任务，因此单次系统等待最多 4 毫秒。`NetworkLoop` 用 oneTBB 的任务池并行处理连接。每个作业独占捕获的连接。达到上限后提交方等待可用位置。`serve` 接受指定数量的连接并等待完成，接收或任务失败向调用方返回错误。常驻服务可以自行循环 `accept_timeout` 和 `submit`，用 `reap` 收割完成任务，停止后用 `join` 等待剩余任务。
 
 ## TLS
 
