@@ -5,6 +5,108 @@ use vyxc.buffers;
 fn callable_info(ty: i32) -> i32 {
     if (type_id(ty).is_cfn()) { return Buffers::get(types_state.callable_types, ty - CFN_BASE); }
     return Buffers::get(types_state.callable_types, ty - FUNCTION_BASE); }
+fn parameter_types(params: i32) -> i32 {
+    let result = Buffers::create(); var i = 0;
+    while (i < Buffers::len(params)) {
+        Buffers::push(result, parameter_info(Buffers::get(params, i)).ty);
+        i = i + 1;
+    }
+    return result;
+}
+fn match_callable_params(pattern: i32, actual: i32, types: i32, infer: i32) -> bool {
+    let expected = parameter_types(function_info(pattern).params);
+    let supplied = parameter_types(function_info(actual).params);
+    return match_tuple_members(expected, supplied, types, infer);
+}
+
+// Overload probing needs the written signature, before a candidate supplies
+// the omitted parameter types. Leave captures and the body for the real call.
+derive(Copy)
+struct CallbackHint {
+    name: i32, inputs: i32, result: i32, captures: bool, borrow: i32, end: i32,
+}
+fn callback_hint_info(id: i32) -> CallbackHint {
+    return ptr_read(Buffers::record::<CallbackHint>(id, CompilerRecordKind::CallbackHint));
+}
+fn callback_hint(end_at: i32) -> i32 {
+    let start = parser_state.cursor;
+    var borrow = 0;
+    if (vx_accept(AMP) != 0) { borrow = 1 + vx_accept(MUT); }
+    var name = 0; var inputs = 0; var result = 0; var captures = false;
+    if (vx_peek() == NAME && (current_token(4).kind == COMMA || current_token(4).kind == RPAREN || parser_state.cursor + 4 == end_at)) {
+        let spelling = vx_read_name();
+        if (storage_local(spelling) == 0) {
+            let key = module_lookup(spelling);
+            if (overload_group(key) != 0 || find(generics_state.templates, key) != 0) { name = key; }
+        }
+    } elif (vx_peek() == LBRACKET && starts_lambda()) {
+        let saved = CompilerSnapshot::capture();
+        vx_take(); captures = vx_peek() != RBRACKET;
+        while (vx_peek() != RBRACKET) { vx_take(); }
+        vx_take(); vx_need(LPAREN); inputs = Buffers::create();
+        while (vx_peek() != RPAREN) {
+            vx_read_name(); var ty = 0;
+            if (vx_accept(COLON) != 0) { ty = TypeParser::signature(); }
+            Buffers::push(inputs, ty);
+            if (vx_accept(COMMA) == 0) { break; }
+        }
+        vx_need(RPAREN);
+        if (vx_accept(ARROW) != 0) { result = TypeParser::signature(); }
+        skip_body();
+        let end = parser_state.cursor;
+        saved.restore(); parser_state.cursor = end;
+        if (!has_atom(inputs, 0)) { inputs = 0; }
+    }
+    let end = parser_state.cursor; let next = vx_peek(); parser_state.cursor = start;
+    if (inputs == 0 && name == 0) { return 0; }
+    if (end_at >= 0) { if (end != end_at) { return 0; } }
+    elif (next != COMMA && next != RPAREN) { return 0; }
+    return Buffers::new_record(CallbackHint { name: name, inputs: inputs, result: result, captures: captures,
+        borrow: borrow, end: end }, CompilerRecordKind::CallbackHint);
+}
+fn named_callback_matches(name: i32, target: i32) -> bool {
+    let entries = overload_group(name);
+    if (entries == 0) {
+        let template = find(generics_state.templates, name);
+        let args = initial_type_slots(template, 0);
+        return match_callable_params(template, target, args, 0)
+            && match_impl_type(function_info(template).result, function_info(target).result, args);
+    }
+    let inputs = parameter_types(function_info(target).params); var i = 0;
+    while (i < Buffers::len(entries)) {
+        let entry = overload_signature(Buffers::get(entries, i));
+        let args = type_argument_slots(entry.type_names, 0);
+        if (match_tuple_members(parameter_types(entry.params), inputs, args, 0)
+            && match_impl_type(entry.result, function_info(target).result, args)) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+fn callback_cost(formal: i32, hint: CallbackHint, types: i32) -> i32 {
+    var ty = formal;
+    if (hint.borrow != 0) {
+        if (!borrowed_callable(ty) || hint.borrow != 1 + ty % 2) { return -1; }
+        ty = referent_type(ty);
+    }
+    if (!(type_id(ty).is_callable()) || (hint.captures && type_id(ty).is_cfn())) { return -1; }
+    let f = callable_info(ty);
+    let generic = record_depends_on_parameter(ty);
+    if (hint.name != 0) {
+        let concrete = substitute_type(ty, types);
+        if (concrete != 0 && !named_callback_matches(hint.name, callable_info(concrete))) { return -1; }
+    } else {
+        let params = function_info(f).params;
+        if (Buffers::len(params) != Buffers::len(hint.inputs)) { return -1; }
+        var i = 0;
+        while (i < Buffers::len(params)) {
+            let declared = Buffers::get(hint.inputs, i);
+            if (declared != 0 && !match_impl_type(parameter_info(Buffers::get(params, i)).ty, declared, types)) { return -1; }
+            i = i + 1;
+        }
+        if (hint.result != 0 && !match_impl_type(function_info(f).result, hint.result, types)) { return -1; }
+    }
+    return if (generic) { 4 } else { 0 };
+}
 // Store descriptor contents in the signature key. Tuple descriptors are
 // allocated independently when a signature is parsed on the next pass.
 fn elided_signature_lifetime(desc: i32) -> bool {
@@ -139,25 +241,30 @@ fn bind_code(ty: i32, symbol: i32, env: i32) -> i32 {
     let part = sdk_insert(b, ty, empty, ptr, sdk_one(0));
     return sdk_insert(b, ty, part, env, sdk_one(1));
 }
-fn named_callable(base: i32, explicit: i32, wanted: i32) -> i32 {
+fn named_callable(base: i32, explicit: i32, wanted: i32, input_context: i32 = 0) -> i32 {
+    var inputs = input_context; var result = 0;
+    if (type_id(wanted).is_callable()) {
+        let target = callable_info(wanted);
+        inputs = function_info(target).params; result = function_info(target).result;
+    }
     var name = base; var entries = overload_group(base);
     if (entries != 0) { if (Buffers::len(entries) == 1) {
         name = overload_signature(Buffers::get(entries, 0)).key; entries = 0;
     } }
     if (entries != 0) {
-        if (!(type_id(wanted).is_callable())) { return fail("overloaded function value requires a function type"); }
-        let target = callable_info(wanted); let params = function_info(target).params; let actuals = Buffers::create();
-        var i = 0; while (i < Buffers::len(params)) {
-            let item = new_overload_argument(0, parameter_info(Buffers::get(params, i)).ty);
+        if (inputs == 0) { return fail("overloaded function value requires a function type"); }
+        let actuals = Buffers::create();
+        var i = 0; while (i < Buffers::len(inputs)) {
+            let item = new_overload_argument(0, parameter_info(Buffers::get(inputs, i)).ty);
             Buffers::push(actuals, item); i = i + 1;
         }
-        name = overload_choose(entries, actuals, explicit, 0, 0, function_info(target).result);
+        name = overload_choose(entries, actuals, explicit, 0, 0, result);
     }
     var f = find(declarations_state.functions, name); let t = find(generics_state.templates, name);
     if (t != 0) {
         let types = initial_types(t, explicit);
-        if (type_id(wanted).is_callable()) {
-            let target = callable_info(wanted); let formals = function_info(t).params; let actuals = function_info(target).params;
+        if (inputs != 0) {
+            let formals = function_info(t).params; let actuals = inputs;
             let pack = value_pack(formals); var fixed = Buffers::len(formals);
             if (pack >= 0) { fixed = pack; }
             if (Buffers::len(actuals) < fixed) { return fail("function signature mismatch"); }
@@ -172,7 +279,7 @@ fn named_callable(base: i32, explicit: i32, wanted: i32) -> i32 {
                 if (Buffers::last(types) != 0) { if (Buffers::last(types) != packed) { return fail("function signature mismatch"); } }
                 Buffers::set(types, Buffers::len(types) - 1, packed);
             }
-            infer_type(function_info(t).result, function_info(target).result, types);
+            if (result != 0) { infer_type(function_info(t).result, result, types); }
         }
         f = instantiate(t, types);
     } else { if (explicit != 0) { return fail("type arguments on ordinary function"); } }
