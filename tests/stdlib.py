@@ -47,6 +47,7 @@ serde_sdk = "std:serde"
                "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"],
                "args": ["args_sdk", "parallel"],
                "delegate": ["delegates"], "jobs": ["parallel"], "sync": ["parallel", "collections"],
+               "core_values": ["core"],
                "pointer": ["core"], "math": ["math_sdk"], "regex": ["regex_sdk"], "stb_image": ["image_sdk", "collections"],
                "serde": ["serde_sdk"], "serde_derive": ["serde_sdk", "collections", "serde_model"]}
     for target, deps in targets.items():
