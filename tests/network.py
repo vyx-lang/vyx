@@ -1,5 +1,6 @@
 """Integration checks for the native network SDK using loopback only."""
 import argparse
+import importlib.util
 from contextlib import contextmanager
 import http.client
 import http.server
@@ -122,6 +123,42 @@ def http_checks(app, root):
             assert conn.recv(64).startswith(b"HTTP/1.1 400 ")
 
 
+def ws_checks(app, root):
+    from websockets.sync.client import connect
+    from websockets.sync.server import serve
+
+    for mode in ("ws", "wss"):
+        options = {}
+        if mode == "wss":
+            if not (root / "cert.pem").exists():
+                continue
+            options["ssl"] = ssl.create_default_context(cafile=str(root / "cert.pem"))
+        with server(app, root, mode) as port:
+            with connect(f"{mode}://localhost:{port}/chat", proxy=None, open_timeout=10,
+                         sock=socket.create_connection(("127.0.0.1", port), 5),
+                         close_timeout=5, **options) as peer:
+                pong = peer.ping(b"id")
+                assert pong.wait(5)
+                peer.send(["你", "好"])
+                assert peer.recv(5) == "你好"
+                for payload in (bytes(range(256)), b"\x00" * 70000):
+                    peer.send(payload)
+                    assert peer.recv(5) == payload
+
+    def echo(peer):
+        for text in peer:
+            peer.send(text)
+
+    with serve(echo, "127.0.0.1", 0) as listener:
+        thread = Thread(target=listener.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client(app, root, "ws", listener.socket.getsockname()[1])
+        finally:
+            listener.shutdown()
+            thread.join(5)
+
+
 def test(compiler, root):
     check(build(compiler, root, "network", ["network", "collections", "tasks"]))
     app = build(compiler, root, "web", ["network", "collections", "args"])
@@ -129,6 +166,8 @@ def test(compiler, root):
         certificates(root)
         tls(app, root)
     http_checks(app, root)
+    if importlib.util.find_spec("websockets"):
+        ws_checks(app, root)
 
 
 if __name__ == "__main__":

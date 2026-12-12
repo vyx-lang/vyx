@@ -32,3 +32,9 @@ fn run() -> Result<(),NetError> {
 客户端直接链接 libcurl 7.85 或更高版本，Linux 链接 curl，Windows 链接 libcurl。用 `HttpClient::new()` 创建实例，`headers.add("Accept", "application/json")?` 添加请求头，支持 `get(url)`、`post(url, &bytes)` 和 `request(method, url, &bytes)`。连接超时和传输共用 `timeout_ms`。可在 `ca_file` 指定证书信任文件。只允许 HTTP 和 HTTPS，默认不跟随重定向。在 Vyx 任务内用 libcurl multi 驱动请求。响应状态、头和原始字节分别在 `status`、`headers`、`body`。
 
 服务端用 `serve_http(stream, handler)`，处理函数的类型为 `fn(HttpRequest) -> HttpResponse`。接入 TLS 时先调用 `config.accept(stream)?`。协议为 HTTP/1.1，每条连接处理一次请求后关闭。支持 Content-Length、分块请求和 100 Continue。请求头限 32 KiB，正文限 16 MiB。重复长度、冲突的传输编码、非法头和过长正文都会拒绝。需要自行控制响应时可分别调用 `HttpRequest::read` 和 `response.send`。
+
+## WebSocket
+
+服务端使用 `WebSocket::accept(stream)?` 升级 HTTP/1.1 连接。客户端用 `WebSocket::connect(host, port, "/chat")?` 或将 TLS 流交给 `WebSocket::upgrade(stream, host, port, "/chat")?` 使用 WSS。服务端部署时自行授权访问和选择允许的来源。
+
+`send_text` 和 `send_binary` 发送一条消息。`receive` 自动重组分片、校验 UTF-8、应答 Ping 和关闭帧，返回 `WsMessage::Text(String)`、`Binary(Vec<u8>)` 或 `Close(u16)`。单条消息上限 16 MiB。用 `close(1000)` 发起正常关闭。不协商压缩扩展和子协议。

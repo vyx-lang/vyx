@@ -1,0 +1,185 @@
+module std.network;
+use std.collections;
+
+extern "C" {
+    fn RAND_bytes(out: *u8, count: i32) -> i32;
+    fn SHA1(data: *u8, n: usize, digest: *u8) -> *u8;
+    fn EVP_EncodeBlock(dst: *u8, src: *u8, n: i32) -> i32;
+    fn EVP_DecodeBlock(dst: *u8, src: *u8, n: i32) -> i32;
+}
+fn random_bytes(n: usize) -> Result<Vec<u8>,NetError> {
+    var bytes = Vec<u8>::with_capacity(n);
+    bytes.resize(n,0);
+    if (RAND_bytes(bytes.as_mut_ptr(),n as i32) != 1) { return Err(bad("random generator failed")); }
+    return Ok(bytes);
+}
+fn base64(data: *u8, count: usize) -> Result<String,NetError> {
+    var out = Vec<u8>::new();
+    out.resize(4 * ((count + 2) / 3) + 1, 0);
+    let n = EVP_EncodeBlock(out.as_mut_ptr(), data, count as i32);
+    if (n < 0) { return Err(bad("base64 encoding")); }
+    out.truncate(n as usize);
+    return utf8(out);
+}
+fn challenge(key: &str) -> Result<String,NetError> {
+    if (key.len() != 24) { return Err(bad("invalid WebSocket key")); }
+    var data = Vec<u8>::new();
+    data.resize(20,0);
+    if (EVP_DecodeBlock(data.as_mut_ptr(),key.as_ptr(),24) != 18) { return Err(bad("invalid WebSocket key")); }
+    let standard = base64(data.as_ptr(),16)?;
+    if (standard != key) { return Err(bad("noncanonical WebSocket key")); }
+    let text = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    if (ptr_is_null(SHA1(text.as_ptr(),text.len(),data.as_mut_ptr()))) { return Err(bad("WebSocket digest")); }
+    return base64(data.as_ptr(),20);
+}
+fn upgrading(fields: &Headers) -> bool {
+    return fields.includes("Connection","Upgrade") && fields.includes("Upgrade","websocket") && !fields.framing();
+}
+pub enum WsMessage { Text(String), Binary(Vec<u8>), Close(u16) }
+pub struct WebSocket { stream: TcpStream, reader: HttpReader, client_side: bool, closed: bool, pub target: String }
+struct WsFrame { opcode: u8, last: bool, bytes: Vec<u8> }
+
+fn valid_close(code: u16) -> bool {
+    return code >= 3000 && code < 5000 || code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006;
+}
+fn apply_mask(bytes: &mut Vec<u8>, key: &Vec<u8>) -> void {
+    let n = bytes.len();
+    let p = bytes.as_mut_ptr();
+    let k = key.as_ptr();
+    var i = 0usize;
+    while (i < n) { p[i] = p[i] ^ k[i % 4]; i += 1; }
+}
+impl WebSocket {
+    pub fn accept(socket: TcpStream) -> Result<Self,NetError> {
+        var s = socket;
+        var reader = HttpReader::new();
+        let req = request_head(&mut reader, &mut s)?;
+        if (req.method != "GET" || !upgrading(&req.headers) || req.headers.value("Sec-WebSocket-Version") != "13") {
+            return Err(bad("invalid WebSocket upgrade"));
+        }
+        let accept = challenge(req.headers.value("Sec-WebSocket-Key"))?;
+        let reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept.as_str() + "\r\n\r\n";
+        s.write_str(&reply)?;
+        return Ok(Self { stream: s, reader: reader, client_side: false, closed: false, target: req.target });
+    }
+    pub fn connect(host: &str, port: u16, target: &str) -> Result<Self,NetError> {
+        let stream = TcpStream::connect(host,port)?;
+        return Self::upgrade(stream, host, port, target);
+    }
+    pub fn upgrade(socket: TcpStream, host: &str, port: u16, target: &str) -> Result<Self,NetError> {
+        if (host.len() == 0 || target.len() == 0 || str_byte(target,0) != 47 || !printable(host,false) || !printable(target,false)) {
+            return Err(bad("invalid WebSocket authority or path"));
+        }
+        var s = socket;
+        let nonce = random_bytes(16)?;
+        let key = base64(nonce.as_ptr(),16)?;
+        let expected = challenge(key.as_str())?;
+        var authority = String::from(host);
+        if (scan(host,0,58) < host.len()) { authority = "[" + host + "]"; }
+        let request = "GET " + target + " HTTP/1.1\r\nHost: " + authority.as_str() + ":${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + key.as_str() + "\r\n\r\n";
+        s.write_str(&request)?;
+        var reader = HttpReader::new();
+        let status = reader.line(&mut s)?;
+        if (status.len() < 13 || !status.is_char_boundary(13) || status.slice(0,13) != "HTTP/1.1 101 ") { return Err(bad("WebSocket upgrade refused")); }
+        let headers = reader.headers(&mut s)?;
+        if (!upgrading(&headers) || expected != headers.value("Sec-WebSocket-Accept") ||
+            headers.has("Sec-WebSocket-Extensions") || headers.has("Sec-WebSocket-Protocol")) {
+            return Err(bad("invalid WebSocket accept"));
+        }
+        return Ok(Self { stream: s, reader: reader, client_side: true, closed: false, target: String::from(target) });
+    }
+    fn frame(&mut self, opcode: u8, data: *u8, len: usize) -> Result<(),NetError> {
+        if (self.closed || len > 16777216 || opcode >= 8 && len > 125) { return Err(bad("closed or oversized WebSocket frame")); }
+        var wire = Vec<u8>::with_capacity(len + 14);
+        wire.push(128u8 | opcode);
+        var flag = 0u8;
+        if (self.client_side) { flag = 128; }
+        if (len < 126) { wire.push(flag | len as u8); }
+        else {
+            var width = 2usize;
+            if (len > 65535) { width = 8; wire.push(flag | 127u8); }
+            else { wire.push(flag | 126u8); }
+            while (width > 0) {
+                width -= 1;
+                wire.push((len as u64 >> (8 * width)) as u8);
+            }
+        }
+        if (self.client_side) {
+            let key = random_bytes(4)?;
+            wire.extend_from(&key);
+            let p = key.as_ptr();
+            var i = 0usize;
+            while (i < len) { wire.push(data[i] ^ p[i % 4]); i += 1; }
+        } elif (len > 0) { wire.extend_from_ptr(data,len); }
+        self.stream.write_all(&wire)?;
+        if (opcode == 8) { self.closed = true; }
+        return Ok(());
+    }
+    pub fn send_text(&mut self, text: &str) -> Result<(),NetError> { return self.frame(1,text.as_ptr(),text.len()); }
+    pub fn send_binary(&mut self, bytes: &Vec<u8>) -> Result<(),NetError> { return self.frame(2,bytes.as_ptr(),bytes.len()); }
+    pub fn ping(&mut self, data: &Vec<u8>) -> Result<(),NetError> { return self.frame(9,data.as_ptr(),data.len()); }
+    pub fn close(&mut self, code: u16) -> Result<(),NetError> {
+        if (self.closed) { return Ok(()); }
+        if (!valid_close(code)) { return Err(bad("invalid WebSocket close code")); }
+        let data: [u8;2] = [(code >> 8) as u8, code as u8];
+        return self.frame(8,ptr_from_ref(&data[0]),2);
+    }
+    fn next_frame(&mut self) -> Result<WsFrame,NetError> {
+        let head = self.reader.take(&mut self.stream,2)?;
+        let a = *head.at(0);
+        let b = *head.at(1);
+        let op = a & 15u8;
+        let last = a >= 128;
+        if ((a & 112u8) != 0 || (b >= 128) == self.client_side ||
+            (op > 2 && op < 8 || op > 10)) { return Err(bad("invalid WebSocket opcode, flags or masking")); }
+        var n = (b & 127u8) as u64;
+        if (op >= 8 && (!last || n > 125)) { return Err(bad("invalid WebSocket control frame")); }
+        if (n >= 126) {
+            var width = 2usize;
+            if (n == 127) { width = 8; }
+            let encoded = self.reader.take(&mut self.stream,width)?;
+            n = 0;
+            for byte in encoded { n = (n << 8) | byte as u64; }
+            if (n < 126 || width == 8 && n <= 65535) { return Err(bad("noncanonical WebSocket length")); }
+        }
+        if (n > 16777216) { return Err(bad("oversized WebSocket frame")); }
+        var key = Vec<u8>::new();
+        if (!self.client_side) { key = self.reader.take(&mut self.stream,4)?; }
+        var payload = self.reader.take(&mut self.stream,n as usize)?;
+        if (!self.client_side) { apply_mask(&mut payload,&key); }
+        return Ok(WsFrame { opcode: op, last: last, bytes: payload });
+    }
+    fn reply_close(&mut self, data: Vec<u8>) -> Result<WsMessage,NetError> {
+        if (data.len() == 1) { return Err(bad("invalid close payload")); }
+        var code = 1005u16;
+        if (data.len() > 1) {
+            code = ((*data.at(0) as u16) << 8) | *data.at(1) as u16;
+            if (!valid_close(code)) { return Err(bad("invalid close code")); }
+            var reason = Vec<u8>::new();
+            reason.extend_range(&data,2,data.len());
+            utf8(reason)?;
+        }
+        if (!self.closed) { self.frame(8,data.as_ptr(),data.len())?; }
+        return Ok(WsMessage::Close(code));
+    }
+    pub fn receive(&mut self) -> Result<WsMessage,NetError> {
+        var opcode = 0u8;
+        var bytes = Vec<u8>::new();
+        while (true) {
+            let frame = self.next_frame()?;
+            let op = frame.opcode;
+            if (op == 8) { return self.reply_close(frame.bytes); }
+            if (op == 9) { self.frame(10,frame.bytes.as_ptr(),frame.bytes.len())?; continue; }
+            if (op == 10) { continue; }
+            if ((opcode == 0) == (op == 0)) { return Err(bad("invalid WebSocket continuation")); }
+            if (op != 0) { opcode = op; }
+            if (frame.bytes.len() > 16777216 - bytes.len()) { return Err(bad("oversized WebSocket message")); }
+            bytes.extend_from(&frame.bytes);
+            if (frame.last) {
+                if (opcode == 1) { return Ok(WsMessage::Text(utf8(bytes)?)); }
+                return Ok(WsMessage::Binary(bytes));
+            }
+        }
+        return Err(bad("unexpected WebSocket EOF"));
+    }
+}
