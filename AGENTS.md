@@ -52,7 +52,9 @@
 
 `matmul_into(out,a,b)`、`relu_into(out,a)`、`softmax_into(out,a)` 和 `fma_into(out,a,b,c)` 接收指向定形状类型的裸指针。调用方保证缓冲区有效，输出与输入的存储互不重叠。`kind = "nvptx"` 下，在一维 CUDA 核函数中调用这些入口。矩阵乘法和逐元素运算各用一个线程写入一个输出元素，Softmax 各用一个线程处理最后一维上的一行，超出形状的线程直接跳过。调用方分配设备内存并部署 PTX。用 `build.gpu_data` 验收 PTX、启动器和可用的 CUDA 设备。
 
-普通文本字面量产生静态共享借用；含 `${表达式}` 的文本从左至右求值并生成独立的 `String`。文本、Unicode 字符、布尔和数字皆可插值。对具名拥有者插值借用其内容。`String::new()` 创建空文本，`push_str(&str)` 和 `push(char)` 通过可变接收者增长缓冲区，可通过 `&mut String` 跨函数更新。
+内建 `str` 是 UTF-8 文本，拥有型 `String` 在 `stdlib/prelude/String.vyx` 中以记录和普通 `impl` 定义，随编译器内置并自动导入。用户也可以为它写 `impl`。编译器只在预加载源码内识别底层缓冲区类型，按普通记录字段的规则析构。用 `tests/string_record.vyx` 和 `tests/comptime_text.vyx` 验收。
+
+普通文本字面量产生静态共享借用，含 `${表达式}` 的文本从左至右求值并生成独立的 `String`。文本、Unicode 字符、布尔和数字皆可插值。对具名拥有者插值借用其内容。`String::new()` 创建空文本，`push_str(&str)` 和 `push(char)` 通过可变接收者增长缓冲区，可通过 `&mut String` 跨函数更新。`len()` 和 `byte(i)` 使用字节计数，索引越界返回 `None`。
 
 数组支持动态索引与边界检查，元组使用位置投影。编译器逐成员跟踪静态投影的移动、析构和借用来源。类型别名可以前向引用，解析后保留借用的生命周期。
 

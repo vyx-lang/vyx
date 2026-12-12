@@ -117,6 +117,13 @@ else()
     set(host_platform posix)
     list(APPEND app_flags -fPIC)
 endif()
+# Keep the language prelude with each compiler, including standalone SDKs.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/stdlib/prelude/String.vyx")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/stdlib/prelude/String.vyx" VYX_STRING_PRELUDE)
+string(REPLACE "\\" "\\\\" VYX_STRING_PRELUDE "${VYX_STRING_PRELUDE}")
+string(REPLACE "\"" "\\\"" VYX_STRING_PRELUDE "${VYX_STRING_PRELUDE}")
+string(REPLACE "\r" "" VYX_STRING_PRELUDE "${VYX_STRING_PRELUDE}")
+string(REPLACE "\n" "\\n" VYX_STRING_PRELUDE "${VYX_STRING_PRELUDE}")
 configure_file(runtime/host/config.vyx.in host-config.vyx @ONLY)
 add_custom_command(OUTPUT "${bin}/host-layout.vyx" BYPRODUCTS "${bin}/host-layout.ll"
     COMMAND "${VYX_CLANG}" -std=c11 -S -emit-llvm "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/layout.c" -o "${bin}/host-layout.ll"
