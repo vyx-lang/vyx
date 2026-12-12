@@ -28,6 +28,13 @@ struct CallbackHint {
 fn callback_hint_info(id: i32) -> CallbackHint {
     return ptr_read(Buffers::record::<CallbackHint>(id, CompilerRecordKind::CallbackHint));
 }
+fn needs_callback_context(hint: CallbackHint) -> bool {
+    return hint.inputs == 0 || has_atom(hint.inputs, 0);
+}
+fn c_callback_target(ty: i32) -> bool {
+    if (borrowed_callable(ty)) { return type_id(referent_type(ty)).is_cfn(); }
+    return type_id(ty).is_cfn();
+}
 fn callback_hint(end_at: i32) -> i32 {
     let start = parser_state.cursor;
     var borrow = 0;
@@ -38,6 +45,12 @@ fn callback_hint(end_at: i32) -> i32 {
         if (storage_local(spelling) == 0) {
             let key = module_lookup(spelling);
             if (overload_group(key) != 0 || find(generics_state.templates, key) != 0) { name = key; }
+            else {
+                let f = find(declarations_state.functions, key);
+                if (f != 0) {
+                    name = key; inputs = parameter_types(function_info(f).params); result = function_info(f).result;
+                }
+            }
         }
     } elif (vx_peek() == LBRACKET && starts_lambda()) {
         let saved = CompilerSnapshot::capture();
@@ -55,7 +68,6 @@ fn callback_hint(end_at: i32) -> i32 {
         skip_body();
         let end = parser_state.cursor;
         saved.restore(); parser_state.cursor = end;
-        if (!has_atom(inputs, 0)) { inputs = 0; }
     }
     let end = parser_state.cursor; let next = vx_peek(); parser_state.cursor = start;
     if (inputs == 0 && name == 0) { return 0; }
@@ -82,7 +94,7 @@ fn named_callback_matches(name: i32, target: i32) -> bool {
     }
     return false;
 }
-fn callback_cost(formal: i32, hint: CallbackHint, types: i32) -> i32 {
+fn callback_cost(formal: i32, hint: CallbackHint, types: i32, observed: i32 = 0) -> i32 {
     var ty = formal;
     if (hint.borrow != 0) {
         if (!borrowed_callable(ty) || hint.borrow != 1 + ty % 2) { return -1; }
@@ -91,7 +103,7 @@ fn callback_cost(formal: i32, hint: CallbackHint, types: i32) -> i32 {
     if (!(type_id(ty).is_callable()) || (hint.captures && type_id(ty).is_cfn())) { return -1; }
     let f = callable_info(ty);
     let generic = record_depends_on_parameter(ty);
-    if (hint.name != 0) {
+    if (hint.inputs == 0) {
         let concrete = substitute_type(ty, types);
         if (concrete != 0 && !named_callback_matches(hint.name, callable_info(concrete))) { return -1; }
     } else {
@@ -103,7 +115,9 @@ fn callback_cost(formal: i32, hint: CallbackHint, types: i32) -> i32 {
             if (declared != 0 && !match_impl_type(parameter_info(Buffers::get(params, i)).ty, declared, types)) { return -1; }
             i = i + 1;
         }
-        if (hint.result != 0 && !match_impl_type(function_info(f).result, hint.result, types)) { return -1; }
+        var result = hint.result;
+        if (result == 0 && observed != 0) { result = function_info(callable_info(callable_target(observed))).result; }
+        if (result != 0 && !match_impl_type(function_info(f).result, result, types)) { return -1; }
     }
     return if (generic) { 4 } else { 0 };
 }
@@ -195,6 +209,10 @@ fn c_callback_component(ty: i32, record_abi: bool) -> bool {
     return cfn_component(ty) || (record_abi && (ty == BOOL || type_id(ty).is_record()));
 }
 fn cfn_type(signature: i32) -> i32 {
+    let ty = signature - FUNCTION_BASE + CFN_BASE;
+    // A generic argument can turn the whole signature into a record ABI.
+    // substitute_type calls back here once the signature is concrete.
+    if (record_depends_on_parameter(signature)) { return ty; }
     let f = callable_info(signature); let result = function_info(f).result;
     let record_abi = uses_c_value_record(f);
     if (result != VOID && !c_callback_component(result, record_abi)) { return fail("unsupported C callback result"); }
@@ -203,8 +221,7 @@ fn cfn_type(signature: i32) -> i32 {
         if (!c_callback_component(parameter_info(Buffers::get(params, i)).ty, record_abi)) { return fail("unsupported C callback parameter"); }
         i = i + 1;
     }
-    let ty = signature - FUNCTION_BASE + CFN_BASE;
-    if (record_abi && !record_depends_on_parameter(ty)) { remember_c_callback_type(ty); }
+    if (record_abi) { remember_c_callback_type(ty); }
     return ty;
 }
 fn adapter_name(name: i32) -> i32 { let s = Buffers::create(); append(s, "__vyx_adapter_"); Buffers::append(s, name); return s; }
@@ -241,7 +258,7 @@ fn bind_code(ty: i32, symbol: i32, env: i32) -> i32 {
     let part = sdk_insert(b, ty, empty, ptr, sdk_one(0));
     return sdk_insert(b, ty, part, env, sdk_one(1));
 }
-fn named_callable(base: i32, explicit: i32, wanted: i32, input_context: i32 = 0) -> i32 {
+fn named_callable(base: i32, explicit: i32, wanted: i32, input_context: i32 = 0, infer_c: bool = false) -> i32 {
     var inputs = input_context; var result = 0;
     if (type_id(wanted).is_callable()) {
         let target = callable_info(wanted);
@@ -286,16 +303,18 @@ fn named_callable(base: i32, explicit: i32, wanted: i32, input_context: i32 = 0)
     if (f == 0) { return fail("unknown function value"); }
     if (c_variadic(f)) { return fail("variadic C declarations require a direct call"); }
     if (c_call_abi(f) == C_X86_STDCALL) { return fail("stdcall declarations require a direct call"); }
-    let c_abi = type_id(wanted).is_cfn();
+    let c_abi = infer_c || type_id(wanted).is_cfn();
     let ty = callable_type(function_info(f).params, function_info(f).result, function_info(f).lifetime, c_abi);
     if (c_abi) {
-        check_type(cfn_type(ty), wanted); discard_use(f); require_version_body(f);
+        let callback = cfn_type(ty);
+        if (wanted != 0) { check_type(callback, wanted); }
+        discard_use(f); require_version_body(f);
         if (uses_c_value_record(f) || (function_info(f).native != 1 && c_callback_needs_lowering(f))) {
-            return bind_c_value_callback(f, wanted);
+            return bind_c_value_callback(f, callback);
         }
         let b = body();
         let code = sdk_func_value(b, function_info(f).symbol, sdk_function_types(function_info(f).params), sdk_type(function_info(f).result));
-        return sdk_conversion(b, code, wanted, SDK_PTR);
+        return sdk_conversion(b, code, callback, SDK_PTR);
     }
     return bind_code(ty, emit_adapter(f), zero_value(RAWPTR));
 }
