@@ -71,6 +71,8 @@ post-build = ["post.vyx"]
     assert subprocess.run([exe, "argument"]).returncode == 42
     run("run", "--", "argument", code=42)
     run("run", "-O2", "--", "argument", code=42)
+    # All five are application arguments, even if they look like build syntax.
+    run("run", "--", "", "a;b", "COMMAND", "TIMEOUT", "--", code=46)
     timestamp = exe.stat().st_mtime_ns
     assert "no work to do" in run("build", "-j2")
     assert exe.stat().st_mtime_ns == timestamp

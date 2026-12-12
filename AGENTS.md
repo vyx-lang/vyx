@@ -559,7 +559,7 @@ post-build = ["verify", "build/finish.vyx"]
 
 简单的单文件钩子可以直接写文件路径。需要模块导入、静态库、动态库或原生链接参数时，用 `[scripts.名称]` 声明普通宿主程序的源文件、`deps`、`libs` 和 `link_args`，也可用 `target` 复用已有可执行目标。多文件 Vyx 脚本使用普通项目模块声明。脚本可使用普通包和构建依赖，交叉编译时按宿主 ABI 选择脚本的系统配置。
 
-`vyxc build --target app -j8 --artifact-file product.txt` 选择目标、限制并行编译数并写出产物绝对路径。`vyxc run --target app -- arg1 arg2` 运行宿主可执行目标，保留程序退出状态。`--manifest` 可指定其他清单路径。每次构建按声明顺序在项目目录编译并运行 Vyx hook，前置 hook 可生成源文件，后置 hook 在所选产物构建成功后运行。hook 可读取 `VYX_PROJECT_ROOT`、`VYX_BUILD_DIR`、`VYX_BUILD_TRIPLET`、`VYX_BUILD_TARGETS`；单目标后置 hook 还可读取 `VYX_ARTIFACT`。
+`vyxc build --target app -j8 --artifact-file product.txt` 选择目标、限制并行编译数并写出产物绝对路径。`vyxc run --target app -- arg1 arg2` 在项目目录运行宿主可执行目标，保留程序退出状态。驱动直接向程序传递第一个 `--` 之后的参数，保留空字符串、分号和后续的 `--`。Windows 从原始宽字符命令行传递参数。`--manifest` 可指定其他清单路径。每次构建按声明顺序在项目目录编译并运行 Vyx hook，前置 hook 可生成源文件，后置 hook 在所选产物构建成功后运行。hook 可读取 `VYX_PROJECT_ROOT`、`VYX_BUILD_DIR`、`VYX_BUILD_TRIPLET`、`VYX_BUILD_TARGETS`。单目标后置 hook 还可读取 `VYX_ARTIFACT`。
 
 ### 原生库与系统配置
 
