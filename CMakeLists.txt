@@ -406,11 +406,15 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib.py" --compiler "${stage2}")
             set_tests_properties(build.stdlib PROPERTIES FIXTURES_REQUIRED bootstrapped
                 ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
-            if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            find_library(VYX_TEST_SSL NAMES ssl libssl)
+            find_library(VYX_TEST_CRYPTO NAMES crypto libcrypto)
+            find_library(VYX_TEST_CURL NAMES curl libcurl)
+            find_library(VYX_TEST_NGHTTP2 NAMES nghttp2 libnghttp2.so.14)
+            if((WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND VYX_TEST_SSL AND VYX_TEST_CRYPTO AND VYX_TEST_CURL)
                 add_test(NAME build.network COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/network.py" --compiler "${stage2}")
                 set_tests_properties(build.network PROPERTIES FIXTURES_REQUIRED bootstrapped
-                    ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
+                    ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA};VYX_NGHTTP2_LIBRARY=${VYX_TEST_NGHTTP2}")
             endif()
             find_library(VYX_TEST_SQLITE NAMES sqlite3 winsqlite3 libsqlite3.so.0)
             if(VYX_TEST_SQLITE OR WIN32)

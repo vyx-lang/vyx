@@ -1,0 +1,181 @@
+module std.grpc;
+use std.collections;
+use std.network;
+
+pub struct GrpcCall { pub path: String, pub messages: Vec<Vec<u8>> }
+pub struct GrpcReply { pub status: i32, pub message: String, pub messages: Vec<Vec<u8>> }
+impl GrpcReply {
+    pub fn ok(body: Vec<u8>) -> Self {
+        var messages = Vec<Vec<u8>>::new();
+        messages.push(body);
+        return Self { status: 0, message: String::new(), messages: messages };
+    }
+    pub fn error(code: i32, text: &str) -> Self {
+        return Self { status: code, message: String::from(text), messages: Vec<Vec<u8>>::new() };
+    }
+}
+fn mime_ok(mime: &str) -> bool {
+    return mime == "application/grpc" || mime == "application/grpc+proto";
+}
+fn encode(messages: &Vec<Vec<u8>>) -> Result<Vec<u8>,NetError> {
+    var data = Vec<u8>::new();
+    var i = 0usize;
+    while (i < messages.len()) {
+        let msg = messages.at(i);
+        let n = msg.len();
+        if (i >= 65536 || n > 16777211 || data.len() + n + 5 > 16777216) {
+            return Err(protocol("gRPC message limit exceeded"));
+        }
+        data.push(0);
+        data.push((n >> 24) as u8); data.push((n >> 16) as u8);
+        data.push((n >> 8) as u8); data.push(n as u8);
+        data.extend_from(msg);
+        i += 1;
+    }
+    return Ok(data);
+}
+fn decode(data: &Vec<u8>) -> Result<Vec<Vec<u8>>,NetError> {
+    var out = Vec<Vec<u8>>::new();
+    let p = data.as_ptr();
+    var i = 0usize;
+    while (i < data.len()) {
+        if (out.len() >= 65536 || data.len() - i < 5 || p[i] != 0) { return Err(protocol("invalid or compressed gRPC data")); }
+        i += 1;
+        var n = 0usize;
+        var j = 0;
+        while (j < 4) { n = (n << 8) | p[i] as usize; i += 1; j += 1; }
+        if (n > data.len() - i) { return Err(protocol("truncated gRPC data")); }
+        var msg = Vec<u8>::with_capacity(n);
+        msg.extend_range(data,i,i + n);
+        out.push(msg);
+        i += n;
+    }
+    return Ok(out);
+}
+fn parse_status(text: &str) -> Result<i32,NetError> {
+    if (text.len() == 0 || text.len() > 2) { return Err(protocol("missing or invalid grpc-status")); }
+    var code = 0;
+    var i = 0;
+    while (i < str_len(text)) {
+        let digit = str_byte(text,i) - 48;
+        if (digit < 0 || digit > 9) { return Err(protocol("invalid grpc-status")); }
+        code = code * 10 + digit;
+        i += 1;
+    }
+    if (code > 16) { return Err(protocol("unknown grpc-status")); }
+    return Ok(code);
+}
+fn escape_message(text: &str) -> String {
+    let hex = "0123456789ABCDEF";
+    var message = String::new();
+    var i = 0;
+    while (i < str_len(text)) {
+        let b = str_byte(text,i);
+        if (b >= 32 && b < 127 && b != 37) { message.push(b as u8 as char); }
+        else {
+            message.push('%');
+            message.push(str_byte(hex,b / 16) as u8 as char);
+            message.push(str_byte(hex,b % 16) as u8 as char);
+        }
+        i += 1;
+    }
+    return message;
+}
+fn nibble(c: i32) -> i32 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    return -1;
+}
+fn unescape_message(text: &str) -> String {
+    var bytes = Vec<u8>::new();
+    var i = 0;
+    while (i < str_len(text)) {
+        let b = str_byte(text,i);
+        if (b == 37 && i + 2 < str_len(text)) {
+            let a = nibble(str_byte(text,i + 1));
+            let c = nibble(str_byte(text,i + 2));
+            if (a >= 0 && c >= 0) { bytes.push((a * 16 + c) as u8); i += 3; continue; }
+        }
+        bytes.push(b as u8);
+        i += 1;
+    }
+    return match String::from_utf8(bytes) { case Ok(s) => s, default => String::from(text) };
+}
+fn valid_path(path: &str) -> bool {
+    var slashes = 0;
+    var i = 0;
+    while (i < str_len(path)) {
+        let c = str_byte(path,i);
+        if (c == 47) { slashes += 1; }
+        elif (c <= 32 || c >= 127) { return false; }
+        i += 1;
+    }
+    return slashes == 2 && str_byte(path,0) == 47 && str_byte(path,1) != 47 && str_byte(path,i - 1) != 47;
+}
+impl GrpcConnection {
+    pub fn client(stream: TcpStream, authority: &str) -> Result<Self,NetError> {
+        return Self::create(stream,authority,false);
+    }
+    pub fn server(stream: TcpStream) -> Result<Self,NetError> { return Self::create(stream,"",true); }
+    pub fn unary(&mut self, path: &str, body: Vec<u8>) -> Result<GrpcReply,NetError> {
+        var input = Vec<Vec<u8>>::new();
+        input.push(body);
+        let reply = self.call(path,&input)?;
+        if (reply.status == 0 && reply.messages.len() != 1) { return Err(protocol("expected a unary gRPC response")); }
+        return Ok(reply);
+    }
+    pub fn call(&mut self, path: &str, messages: &Vec<Vec<u8>>) -> Result<GrpcReply,NetError> {
+        if (self.server || !valid_path(path)) { return Err(protocol("expected client and /Service/Method")); }
+        let state = self.state;
+        *state = fresh(false);
+        let encoded = encode(messages)?;
+        state[0].outgoing = encoded;
+        let scheme = if (self.socket.encrypted()) { "https" } else { "http" };
+        var headers = Vec<Header>::new();
+        headers.push(field(":method","POST"));
+        headers.push(field(":scheme",scheme));
+        headers.push(field(":path",path));
+        headers.push(field(":authority",self.authority.as_str()));
+        headers.push(field("te","trailers"));
+        headers.push(field("content-type","application/grpc"));
+        headers.push(field("grpc-accept-encoding","identity"));
+        let data = Provider { source: null, read: feed };
+        let id = nghttp2_submit_request(self.session,null,headers.as_ptr(),headers.len(),ptr_from_ref(&data),null);
+        if (id < 0) { return Err(protocol("gRPC request rejected")); }
+        state[0].id = id;
+        self.pump(false)?;
+        if (state[0].http_status.as_str() != "200" || !mime_ok(state[0].mime.as_str())) {
+            return Err(protocol("invalid HTTP status or gRPC content type"));
+        }
+        let code = parse_status(state[0].status.as_str())?;
+        let incoming = decode(&state[0].bytes)?;
+        let text = unescape_message(state[0].message.as_str());
+        return Ok(GrpcReply { status: code, message: text, messages: incoming });
+    }
+    pub fn serve_one(&mut self, handler: fn(GrpcCall) -> GrpcReply) -> Result<(),NetError> {
+        if (!self.server) { return Err(protocol("expected gRPC server")); }
+        let state = self.state;
+        *state = fresh(true);
+        self.pump(false)?;
+        if (state[0].method.as_str() != "POST" || !valid_path(state[0].path.as_str()) || !mime_ok(state[0].mime.as_str())) {
+            return Err(protocol("invalid gRPC request"));
+        }
+        let incoming = decode(&state[0].bytes)?;
+        let request = GrpcCall { path: state[0].path.clone(), messages: incoming };
+        let reply = handler(request);
+        let status = reply.status;
+        if (status < 0 || status > 16 || reply.message.len() > 4096) { return Err(protocol("invalid gRPC status or message size")); }
+        state[0].status = "${status}";
+        state[0].message = escape_message(reply.message.as_str());
+        state[0].outgoing = encode(&reply.messages)?;
+        var headers = Vec<Header>::new();
+        headers.push(field(":status","200"));
+        headers.push(field("content-type","application/grpc"));
+        let data = Provider { source: null, read: feed };
+        if (nghttp2_submit_response(self.session,state[0].id,headers.as_ptr(),headers.len(),ptr_from_ref(&data)) != 0) {
+            return Err(protocol("gRPC response rejected"));
+        }
+        return self.pump(true);
+    }
+}

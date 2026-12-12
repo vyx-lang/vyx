@@ -38,3 +38,5 @@ fn run() -> Result<(),NetError> {
 服务端使用 `WebSocket::accept(stream)?` 升级 HTTP/1.1 连接。客户端用 `WebSocket::connect(host, port, "/chat")?` 或将 TLS 流交给 `WebSocket::upgrade(stream, host, port, "/chat")?` 使用 WSS。服务端部署时自行授权访问和选择允许的来源。
 
 `send_text` 和 `send_binary` 发送一条消息。`receive` 自动重组分片、校验 UTF-8、应答 Ping 和关闭帧，返回 `WsMessage::Text(String)`、`Binary(Vec<u8>)` 或 `Close(u16)`。单条消息上限 16 MiB。用 `close(1000)` 发起正常关闭。不协商压缩扩展和子协议。
+
+[std.grpc](../grpc/README.md) 通过独立的 `std:grpc` 包提供 gRPC 调用和服务端处理，按需链接 nghttp2。

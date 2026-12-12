@@ -1,0 +1,32 @@
+# std.grpc
+
+在项目中加入 `std:grpc`、`std:network` 和 `std:collections`，提供 nghttp2 开发库。Vyx 直接调用 nghttp2 的 HTTP/2 会话 API，处理 gRPC 消息长度、状态尾部和错误消息。请求体和响应体为应用自行编码的 Protobuf 字节，无需手工添加五字节前缀。
+
+```vyx
+use std.network;
+use std.grpc;
+use std.collections;
+
+fn send(body: Vec<u8>) -> Result<GrpcReply,NetError> {
+    var tls = TlsConfig::client("ca.pem")?;
+    tls.require_h2();
+    let stream = tls.connect("localhost", 8443)?;
+    var rpc = GrpcConnection::client(stream, "localhost:8443")?;
+    return rpc.unary("/demo.Echo/Echo", body);
+}
+
+fn echo(call: GrpcCall) -> GrpcReply {
+    if (call.path != "/demo.Echo/Echo") {
+        return GrpcReply::error(12, "unknown method");
+    }
+    return GrpcReply { status: 0, message: String::new(), messages: call.messages };
+}
+fn serve(stream: TcpStream) -> Result<(),NetError> {
+    var rpc = GrpcConnection::server(stream)?;
+    return rpc.serve_one(echo);
+}
+```
+
+明文 TCP 使用 HTTP/2 prior knowledge。TLS 客户端和服务端均需在握手前调用 `require_h2()`。每条连接按顺序反复调用 `unary`、`call` 或 `serve_one`，跨连接可以用 `NetworkLoop` 并行。传输错误和协议错误返回 `Err(NetError)`，RPC 状态由 `GrpcReply.status`、`message` 提供。成功的一元调用在 `messages.at(0)` 返回载荷。
+
+`call(path, &messages)` 支持一次请求或响应包含多条消息。当前收齐一侧的所有消息才交给应用处理，不支持边收边回、单连接并发多流、消息压缩和从 .proto 生成类型。每侧最多 65,536 条消息，含长度前缀总计至多 16 MiB，解压后的头部限 64 KiB。

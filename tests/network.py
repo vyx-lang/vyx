@@ -1,5 +1,6 @@
 """Integration checks for the native network SDK using loopback only."""
 import argparse
+import os
 import importlib.util
 from contextlib import contextmanager
 import http.client
@@ -159,6 +160,58 @@ def ws_checks(app, root):
             thread.join(5)
 
 
+def grpc_checks(app, root):
+    import grpc
+    from concurrent.futures import ThreadPoolExecutor
+
+    def missing(request, context):
+        context.abort(grpc.StatusCode.UNIMPLEMENTED, "缺少方法 %")
+
+    for mode in ("grpc", "grpcs"):
+        tls = mode == "grpcs"
+        if tls and not (root / "cert.pem").exists():
+            continue
+        if tls:
+            cert = (root / "cert.pem").read_bytes()
+            key = (root / "key.pem").read_bytes()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            peer = grpc.server(pool)
+            peer.add_generic_rpc_handlers((grpc.method_handlers_generic_handler("demo.Echo", {
+                "Echo": grpc.unary_unary_rpc_method_handler(lambda data, ctx: data),
+                "Missing": grpc.unary_unary_rpc_method_handler(missing),
+            }),))
+            if tls:
+                creds = grpc.ssl_server_credentials(((key, cert),))
+                port = peer.add_secure_port("127.0.0.1:0", creds)
+            else:
+                port = peer.add_insecure_port("127.0.0.1:0")
+            peer.start()
+            try:
+                client(app, root, mode, port)
+            finally:
+                peer.stop(0).wait(timeout=5)
+
+        with server(app, root, mode) as port:
+            addr = f"127.0.0.1:{port}"
+            if tls:
+                channel = grpc.secure_channel(addr, grpc.ssl_channel_credentials(cert),
+                    options=(("grpc.ssl_target_name_override", "localhost"),))
+            else:
+                channel = grpc.insecure_channel(addr)
+            with channel:
+                payload = bytes(range(256)) * 550
+                assert channel.unary_unary("/demo.Echo/Echo")(payload, timeout=7) == payload
+                chunks = [b"", b"abc\0", b"xyz"]
+                assert list(channel.stream_stream("/demo.Echo/Batch")(iter(chunks), timeout=7)) == chunks
+                try:
+                    channel.unary_unary("/demo.Echo/Missing")(b"", timeout=7)
+                except grpc.RpcError as exc:
+                    assert exc.code() == grpc.StatusCode.UNIMPLEMENTED, exc
+                    assert exc.details() == "缺少方法 %", exc
+                else:
+                    raise AssertionError("missing gRPC status")
+
+
 def test(compiler, root):
     check(build(compiler, root, "network", ["network", "collections", "tasks"]))
     app = build(compiler, root, "web", ["network", "collections", "args"])
@@ -168,6 +221,13 @@ def test(compiler, root):
     http_checks(app, root)
     if importlib.util.find_spec("websockets"):
         ws_checks(app, root)
+    if importlib.util.find_spec("grpc") and not os.environ.get("VYX_NGHTTP2_LIBRARY", "").endswith("-NOTFOUND"):
+        lib = os.environ.get("VYX_NGHTTP2_LIBRARY", "")
+        if lib.endswith(".so.14"):
+            (root / "libnghttp2.so").symlink_to(lib)
+            os.environ["LIBRARY_PATH"] = os.pathsep.join([str(root), os.environ.get("LIBRARY_PATH", "")])
+        rpc = build(compiler, root, "grpc", ["grpc", "network", "collections", "args"])
+        grpc_checks(rpc, root)
 
 
 if __name__ == "__main__":
