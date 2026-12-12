@@ -285,6 +285,85 @@ def emit_resources(exports):
     return wrappers
 
 
+def byte_view_shape(layout, word):
+    """Recognize a non-owning byte span by measured fields, in either order."""
+    life = layout.get("lifecycle", {})
+    if (layout.get("size") != 2 * word or layout.get("alignment") != word or layout.get("bases")
+            or layout.get("has_vtable") or not layout.get("is_trivially_destructible")
+            or life.get("destruction") != "trivial" or not life.get("copy_construct", {}).get("trivial")):
+        return None
+    parts = []
+    for index, field in enumerate(layout.get("fields", [])):
+        ty = field["type"]
+        if (field.get("offset") != index * word or field.get("bitfield")
+                or ty.get("kind") != "primitive" or ty.get("unsupported_reason")):
+            return None
+        if (ty.get("reference") == "pointer" and ty.get("pointee_const")
+                and ty["name"] in {"char", "u8", "i8"} and ty.get("pointee", {}).get("name") == ty["name"]):
+            parts.append("p")
+        elif ty.get("reference") == "value" and ty["name"] == f"u{8 * word}":
+            parts.append("n")
+        else:
+            return None
+    return "".join(parts) if sorted(parts) == ["n", "p"] else None
+
+
+def emit_borrowed_views(exports, word):
+    """Emit synchronous text borrows only for const lvalue, direct-address parameters."""
+    views = {layout["type_name"].replace("::", "."): shape for layout in exports["layouts"]
+             if layout.get("parameter_view") and layout.get("representation") == "stable"
+             and (shape := byte_view_shape(layout, word))}
+    if not views:
+        return []
+    generated, records = [], set()
+    for index, symbol in enumerate(exports["symbols"]):
+        name = symbol.get("member_name") or symbol["name"]
+        if (symbol.get("owner") or symbol["kind"] != "function" or not IDENT.fullmatch(name)
+                or name in VYX_RESERVED or "native_storage" in symbol or symbol.get("native_entry")):
+            continue
+        params = deepcopy(symbol["params"])
+        bindings, args, setup, actual = [], [], [], []
+        plans = symbol["abi"]["parameters"]
+        if len(plans) != len(params):
+            continue
+        for i, param in enumerate(params):
+            ty = param["type"]
+            var = f"arg{i}"
+            shape = views.get(ty["name"].replace("::", "."))
+            if (shape and param.get("ownership") == "borrow" and ty.get("reference") == "reference"
+                    and ty.get("reference_kind") == "lvalue" and ty.get("pointee_const")
+                    and plans[i].get("passing") == "direct"):
+                bindings.append((i, ty["name"].replace("::", "."), shape))
+                args.append(f"{var}: &str")
+                setup.append(f"    let view{i} = _DciBytes_{shape} {{ data: {var}.as_ptr(), count: {var}.len() }};")
+                actual.append(f"ptr_from_ref(&view{i}) as rawptr")
+                param["type"] = {"kind": "primitive", "name": "void", "reference": "pointer"}
+            elif ty.get("kind") == "primitive" and ty.get("reference") == "value" and param["ownership"] == "copy":
+                args.append(f"{var}: {type_shape(ty)}")
+                actual.append(var)
+            else:
+                bindings.clear()
+                break
+        if not bindings:
+            continue
+        result = symbol["return"]
+        if result and (result.get("ownership") != "copy" or result["type"].get("kind") != "primitive"
+                       or result["type"].get("reference") != "value"):
+            continue
+        for _, _, shape in bindings:
+            if shape not in records:
+                records.add(shape)
+                fields = ", ".join("data: *u8" if k == "p" else "count: usize" for k in shape)
+                generated.append(f"@[repr(C)] struct _DciBytes_{shape} {{ {fields} }}")
+        private = f"_dci_borrow_{index}"
+        claim = "".join(f"@{i}:view={owner}:{shape};" for i, owner, shape in bindings)
+        symbol.update(name=private, member_name=private, params=params, native_storage=claim)
+        action = "return " if result else ""
+        generated.extend([f"pub fn {name}({', '.join(args)}) -> {type_shape(result)} {{", *setup,
+                          f"    {action}{private}({', '.join(actual)});", "}"])
+    return generated
+
+
 def consumer_exports(document):
     """Project native ABI and ownership facts onto complete Vyx declarations."""
     if __package__:
@@ -293,8 +372,9 @@ def consumer_exports(document):
         from vyx_native_values import bind
     original = bind(document)
     exports = deepcopy(original) if original is document["exports"] else original
-    exports["layouts"] = [layout for layout in exports["layouts"] if not layout.get("parameter_view")]
     wrappers = exports.setdefault("vyx_wrappers", [])
+    wrappers.extend(emit_borrowed_views(exports, document["target"]["pointer_width"] // 8))
+    exports["layouts"] = [layout for layout in exports["layouts"] if not layout.get("parameter_view")]
     wrappers.extend(emit_native_entries(exports))
     wrappers.extend(emit_resources(exports))
     qualified = {}

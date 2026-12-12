@@ -186,6 +186,52 @@ void sink(Pair p,int* out) noexcept {*out=p.x;}
         (root / "native.dcib").write_bytes(dcib.encode(doc))
         run(cc, "api.vyx", result=1, error="layout")
 
+        # Public namespace selection and overload deduction from unmodified
+        # headers. Put the count FIRST to check that no fmt layout is assumed.
+        write("views.hpp", """
+#include <stddef.h>
+namespace api {
+template<class C> struct basic_string_view { size_t count; const C* bytes; };
+template<class T> int length(const T& v) { return int(v.count) + (v.bytes[1] == 0 ? 39 : 0); }
+template<class T> int length(int, const T&) { return 0; }
+bool ready(int value);
+}
+namespace unrelated { bool ready(int value); }
+""")
+        write("views.cpp", '#include "views.hpp"\nbool api::ready(int n) { return n == 42; }\n')
+        adapter = [*DCI_TOOL, "adapter", "--language", "cpp", "views.hpp",
+                   "--compiler", args.clang, "--extractor", args.clang, "--target", triple,
+                   "--compile-flags=-fno-exceptions", "--export-function", "api::*",
+                   "--export-function", "api::length(api::basic_string_view<char>)",
+                   "--instantiate-out", "selected.cpp", "-o", "views.dcib"]
+        run(*adapter, "--implementation", "views.cpp")
+        run(*DCI_TOOL, "convert", "views.dcib", "--module", "views", "-o", "views.vyx")
+        source = (root / "views.vyx").read_text()
+        assert "arg0: &str" in source and ":np;" in source, source
+        doc = dcib.decode((root / "views.dcib").read_bytes())
+        symbols = doc["exports"]["symbols"]
+        assert sorted(s["name"] for s in symbols) == ["length", "ready"]
+        assert not any("unrelated" in s["link_name"] for s in symbols)
+        write("use_views.vyx", r'''module client;
+use views;
+fn main() -> i32 { if (ready(length("a\0b"))) { return 42; } return 1; }''')
+        run(args.clang, "-std=c++17", "-fno-exceptions", "-c", "views.cpp", "-o", "views.o")
+        run(args.clang, "-std=c++17", "-fno-exceptions", "-c", "selected.cpp", "-o", "instances.o")
+        run(cc, "use_views.vyx", "--module-source", "views.vyx", "--emit=obj", "-o", "client.o")
+        run(args.clang, "client.o", "views.o", "instances.o", cc.parent / "vyx_runtime.a", "-o", "views.exe")
+        run(root / "views.exe", result=42)
+        layout = next(record for record in doc["exports"]["layouts"] if record.get("parameter_view"))
+        layout["parameter_view"] = False
+        (root / "views.dcib").write_bytes(dcib.encode(doc))
+        run(cc, "views.vyx", result=1, error="invalid DCI borrowed view layout")
+        layout["parameter_view"] = True
+        param = next(s for s in symbols if s["name"] == "length")["params"][0]
+        param["ownership"] = "borrow_mut"
+        (root / "views.dcib").write_bytes(dcib.encode(doc))
+        run(cc, "views.vyx", result=1, error="unsupported DCI native scalar parameter")
+        write("missing.cpp", '#include "views.hpp"\n')
+        run(*adapter, "--implementation", "missing.cpp", result=2, error="missing producer definition")
+
 
 if __name__ == "__main__":
     main()

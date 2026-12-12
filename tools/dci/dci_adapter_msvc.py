@@ -4122,6 +4122,119 @@ def clang_ast_dump_filter_texts(
                 pending.append(pool.submit(run, command))
 
 
+def free_function_symbol(decl, path):
+    spelling = decl["type"]["qualType"]
+    result, params, _ = split_function_type(spelling)
+    name = decl["name"]
+    return Symbol(
+        name=name, member_name=name, owner="", mangled=decl["mangledName"], kind="function",
+        calling_convention="cxx_free_function", params=parameters_from_ast(params, decl, path),
+        ret={"type": dci_type(result, path), "location": "abi"}, visibility="public",
+        native_calling_convention=declared_calling_convention(spelling),
+        unwind=function_unwind_contract(spelling), frame_type=spelling,
+    )
+
+
+def namespace_functions(selectors, clang, std, target, probe, extra, headers):
+    """Only immediate free functions in the selected public header scopes.
+    The wildcard admits direct scalar APIs, with templates resolved separately.
+    """
+    public = {Path(h).resolve() for h in headers}
+    selected = {}
+    groups = {}
+    for path in selectors:
+        scope, _, leaf = path.rpartition("::")
+        if not RE_PLAIN_SCOPED_IDENTIFIER.fullmatch(scope) or not re.fullmatch(r"[A-Za-z_]\w*|\*", leaf):
+            raise AdapterContractError(f"invalid namespace function selector: {path}")
+        groups.setdefault(scope, set()).add(leaf)
+    for scope, names in groups.items():
+        nodes = json_stream(run(clang_ast_dump_filter_command(clang, std, target, probe, extra, scope)))
+        found = set()
+        for node in nodes:
+            if node.get("kind") != "NamespaceDecl" or node.get("name") != last_cpp_component(scope):
+                continue
+            for decl in node.get("inner", []):
+                if decl.get("kind") != "FunctionDecl" or not decl.get("mangledName"):
+                    continue
+                name = decl["name"]
+                if name not in names and "*" not in names:
+                    continue
+                file = decl.get("loc", {}).get("file") or node.get("loc", {}).get("file")
+                if (not file or Path(file).resolve() not in public or decl.get("storageClass") == "static"
+                        or decl.get("isImplicit") or decl.get("explicitlyDeleted") or decl.get("variadic")):
+                    continue
+                if name not in names and (decl.get("inline") or operator_name(name)):
+                    continue
+                symbol = free_function_symbol(decl, f"{scope}::{name}")
+                if name not in names and any(slot["type"]["kind"] != "primitive"
+                        or slot["type"]["reference"] != "value" for slot in [*symbol.params, symbol.ret]):
+                    continue
+                selected[symbol.mangled] = symbol
+                found.update((name, "*"))
+        if names - found:
+            raise AdapterContractError(f"no matching public functions in {scope}: {sorted(names - found)}")
+    return list(selected.values())
+
+
+def measure_call_definitions(toolchain, std, target, sources, extra, selected):
+    """Match actual definitions. A potentially throwing declaration alone is
+    insufficient to assert that the linked implementation cannot unwind."""
+    if toolchain.family != "clang":
+        raise AdapterContractError("--implementation currently requires a Clang producer")
+    definitions = {}
+    for source in sources:
+        ir = run([_clang_codegen_driver(toolchain), f"-std={std}", "-target", target,
+                  *extra, "-S", "-emit-llvm", str(source), "-o", "-"])
+        attrs = dict(re.findall(r"^attributes #(\d+) = \{ (.*) \}$", ir, re.MULTILINE))
+        for name, group in re.findall(r'^define [^@\n]*@"?([^"(\n]+)"?\(.*?\).*? #(\d+)\b', ir, re.MULTILINE):
+            no_unwind = "nounwind" in attrs.get(group, "").split()
+            definitions[name] = definitions.get(name, True) and no_unwind
+    for symbol in selected:
+        if symbol.mangled not in definitions:
+            raise AdapterContractError(f"missing producer definition for {symbol.name}: {symbol.mangled}")
+        if definitions[symbol.mangled]:
+            symbol.unwind = "no_unwind"
+
+
+def resolve_function_calls(calls, clang, std, target, include_text, extra, workdir):
+    """Let Clang perform lookup, overload selection and template deduction.
+
+    The unevaluated expression and its target declaration must come from the
+    same filtered dump. Never pick a candidate by return type or mangling.
+    """
+    selected = {}
+    instances = {}
+    for index, query in enumerate(calls):
+        match = re.fullmatch(r"([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\(([\w:<>,*& ]*)\)", query)
+        if not match:
+            raise AdapterContractError(f"invalid free function call selector: {query}")
+        path, types = match.groups()
+        scope, _, leaf = path.rpartition("::")
+        alias = f"{leaf}_dci_selected_call_{index}"
+        arguments = ", ".join(f"std::declval<{t}>()" for t in split_top_level_template_args(types) if t)
+        expression = f"using {alias} = decltype(::{path}({arguments}));"
+        def in_scope(line):
+            return f"namespace {scope} {{ {line} }}" if scope else line
+        probe = workdir / f"call_{index}.cpp"
+        probe.write_text(include_text + "#include <utility>\n" + in_scope(expression) + "\n", encoding="utf-8")
+        nodes = json_stream(run(clang_ast_dump_filter_command(clang, std, target, probe, extra, path)))
+        declaration = next((n for n in nodes if n.get("kind") == "TypeAliasDecl" and n.get("name") == alias), None)
+        call = next((n for n in walk(declaration) if n.get("kind") == "CallExpr"), None)
+        ref = next((n for n in walk(call["inner"][0]) if n.get("kind") == "DeclRefExpr"), {}) if call else {}
+        identity = ref.get("referencedDecl", {}).get("id")
+        chosen = next((n for n in walk(nodes) if n.get("kind") == "FunctionDecl"
+                       and n.get("id") == identity and n.get("mangledName")), None)
+        if not chosen or chosen.get("storageClass") == "static" or chosen.get("variadic"):
+            raise AdapterContractError(f"no linkable free function selected for {query}")
+        spelling = chosen["type"]["qualType"]
+        result, params, _ = split_function_type(spelling)
+        link = chosen["mangledName"]
+        selected[link] = free_function_symbol(chosen, path)
+        if ref.get("foundReferencedDecl", {}).get("kind") == "FunctionTemplateDecl":
+            instances[link] = in_scope(f"template {result} {leaf}({', '.join(params)});")
+    return list(selected.values()), list(instances.values())
+
+
 def emit_ast_scan(
     clang: str,
     std: str,
@@ -5902,6 +6015,20 @@ def write_abi(
             "vtables": dispatch_tables,
         },
     }
+    # Recognize actual basic_string_view<char> specializations at borrowed
+    # call sites. Two unrelated fields with pointer/size layout are not
+    # evidence that an arbitrary record is a text view.
+    text_views = {
+        canonical_scoped_record_name(p["type"]["name"])
+        for symbol in exported_symbols for p in symbol["params"]
+        if p.get("ownership") == "borrow" and p["type"].get("reference") == "reference"
+        and p["type"].get("pointee_const") and p["type"].get("reference_kind") == "lvalue"
+    }
+    for layout in doc["exports"]["layouts"]:
+        name = canonical_scoped_record_name(layout["type_name"])
+        if (name in text_views and layout["representation"] == "stable"
+                and last_cpp_component(name) in {"basic_string_view<char>", "basic_string_view<char,std::char_traits<char>>"}):
+            layout["parameter_view"] = True
     artifact_entries = cpp_artifact_entries(artifacts or [], headers, target)
     source["boundary"] = boundary
     if boundary == "shared_abi":
@@ -6740,6 +6867,8 @@ def main(argv: list[str]) -> int:
             "provider-exported closed symbols; repeatable"
         ),
     )
+    parser.add_argument("--implementation", action="append", default=[], help="producer implementation source")
+    parser.add_argument("--instantiate-out", help="source containing the requested free template instantiations")
     parser.add_argument("clang_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     global ADAPTER_JOBS
@@ -6826,18 +6955,33 @@ def main(argv: list[str]) -> int:
         declared_functions = discover_free_function_names(project_headers)
         free_names = declared_functions
         selected_api = bool(args.export_type or args.export_function)
+        calls = [q for q in args.export_function if "(" in q and not operator_name(last_cpp_component(q))]
+        scoped = [q for q in args.export_function if "::" in q and q not in calls and not operator_name(last_cpp_component(q))]
         if selected_api:
             requested = unique_names([canonical_cpp_name(name) for name in args.export_type])
             missing = set(requested) - set(record_names)
             if missing:
                 raise AdapterContractError(f"requested C++ record identities were not declared: {sorted(missing)}")
             record_names = requested
-            requested_functions = unique_names(args.export_function)
+            requested_functions = unique_names([n for n in args.export_function if n not in calls and n not in scoped])
             missing_functions = set(requested_functions) - set(free_names)
             if missing_functions:
                 raise AdapterContractError(f"requested free functions were not declared: {sorted(missing_functions)}")
             free_names = requested_functions
         include_text = "".join(f'#include "{h}"\n' for h in args.include)
+        call_symbols, instantiations = resolve_function_calls(
+            calls, extractor.executable, args.std, target, include_text, extra, Path(td))
+        if scoped:
+            probe.write_text(include_text, encoding="utf-8")
+            discovered = namespace_functions(scoped, extractor.executable, args.std, target, probe, extra, args.include)
+            call_symbols = list({s.mangled: s for s in [*call_symbols, *discovered]}.values())
+        if instantiations and not args.instantiate_out:
+            raise AdapterContractError("template calls require --instantiate-out for the native definitions")
+        call_records = unique_names([
+            canonical_scoped_record_name(slot["type"]["name"])
+            for symbol in call_symbols for slot in [*symbol.params, symbol.ret]
+            if slot and slot["type"]["kind"] == "class"
+        ])
         record_names = filter_sizeofable_record_names(
             extractor.executable,
             args.std,
@@ -6869,7 +7013,7 @@ def main(argv: list[str]) -> int:
             )
         # Ordering categories are needed for return lowering, separate from the
         # selected public C++ classes and their exported methods.
-        measured_record_names = unique_names(record_names + measured_instance_names + ordering_types)
+        measured_record_names = unique_names(record_names + measured_instance_names + ordering_types + call_records)
         text = include_text
         for idx, name in enumerate(measured_record_names):
             # The alias and its specialization must be visible in the SAME
@@ -6923,6 +7067,11 @@ def main(argv: list[str]) -> int:
                 if selector.split("(", 1)[0] in free_names
                 or ("::" in selector.split("(", 1)[0] and selector.split("(", 1)[0].rsplit("::", 1)[0] in record_names)
             }
+        if call_records:
+            # Spelling a specialization by its leaf name can match unrelated
+            # types in other namespaces. Keep only the actual call's closure.
+            exact = {canonical_scoped_record_name(n) for n in _closure_record_names}
+            layouts = [l for l in layouts if canonical_scoped_record_name(l.type_name) in exact]
         # B. Discover enum underlying integers with the selected compiler (the
         #    ABI authority) from every not-yet-resolved class-like field type,
         #    before the AST scan turns symbol parameters into DCI types.
@@ -6948,6 +7097,7 @@ def main(argv: list[str]) -> int:
             project_headers,
             declared_functions,
         )
+        symbols.extend(call_symbols)
         # Methods of --export-instance instances describe a *request*, not a
         # provider export: the producer header never instantiated them, so
         # the definition does not exist in any artifact yet.  semantic_id is
@@ -7025,7 +7175,7 @@ def main(argv: list[str]) -> int:
         by_value_closure = [
             name
             for name in closure_only
-            if any(
+            if name in call_records or any(
                 names_match(aggregate, name)
                 for aggregate in collect_by_value_aggregate_names(symbols, layouts)
             )
@@ -7140,6 +7290,15 @@ def main(argv: list[str]) -> int:
             )
             probe_aggregate_call_frames(selected_toolchain, args.std, target, args.include,
                                         symbols, native_compiler_args)
+        if args.instantiate_out:
+            output = Path(args.instantiate_out)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(include_text + "\n".join(instantiations) + "\n", encoding="utf-8")
+        if args.implementation:
+            sources = list(args.implementation)
+            if instantiations:
+                sources.append(args.instantiate_out)
+            measure_call_definitions(selected_toolchain, args.std, target, sources, extra, call_symbols)
         write_abi(
             Path(args.out),
             target,

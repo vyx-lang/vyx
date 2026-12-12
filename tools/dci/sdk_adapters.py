@@ -109,7 +109,11 @@ _CPP_PARAMETERS: tuple[OptionSpec, ...] = (
     OptionSpec(dest="export_type", flags=("--export-type",), kind="append",
                metavar="TYPE", help="export exact C++ record identities and their base closure"),
     OptionSpec(dest="export_function", flags=("--export-function",), kind="append",
-               metavar="NAME", help="export exact free function identities in a selected API"),
+               metavar="NAME", help="select a free function or resolve a C++ call with name(argument types)"),
+    OptionSpec(dest="implementation", flags=("--implementation",), kind="append", metavar="PATH",
+               help="measure selected direct calls against a producer translation unit with Clang"),
+    OptionSpec(dest="instantiate_out", flags=("--instantiate-out",), metavar="PATH",
+               help="write explicit instantiations for the selected native function templates"),
     OptionSpec(dest="cmake_build_path", flags=("--cmake_build_path", "--cmake-build-path"),
                metavar="DIR", help="CMake build directory with compile_commands.json; "
                "real include dirs, defines, standard and layout flags are applied "
@@ -152,6 +156,10 @@ def _cpp_build_argv(request: AdapterRequest) -> list[str]:
         argv.extend(["--export-type", name])
     for name in request.many("export_function"):
         argv.extend(["--export-function", name])
+    for implementation in request.many("implementation"):
+        argv.extend(["--implementation", implementation])
+    if request.has("instantiate_out"):
+        argv.extend(["--instantiate-out", request.get("instantiate_out")])
 
     clang_args = list(request.extractor_args)
     for include_dir in request.many("include_dir"):

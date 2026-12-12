@@ -136,6 +136,23 @@ Qt 协议由 Adapter 的 SDK profile 提供。布局、继承偏移、虚表和 
 消费端调用、inline 定义不会选择或扩张范围。范围内可表达的实体全部输出，不能
 表达的实体记录诊断；布局和基类依赖由 Adapter 测量以验证所选 API。
 
+#### C++ 命名空间和函数模板
+
+`--export-function "math::scale"` 精确选择命名空间内的自由函数。
+`--export-function "math::*"` 扫描输入公共头中该命名空间直接声明的外部非内联标量函数。
+带实参类型的选择器让 Clang 在未求值的调用表达式上完成查找、重载选择和模板推导。
+
+```sh
+vyx-dci adapter --language cpp math.hpp --toolchain clang --std c++17 \
+    --export-function 'math::*' --export-function 'math::sum(int,int)' \
+    --implementation math.cpp --instantiate-out build/instances.cpp -o build/math.dcib
+vyx-dci convert build/math.dcib --module native.math -o build/math.vyx
+```
+
+`--implementation` 可重复指定生产端翻译单元。使用与实际构建一致的编译选项，Adapter 根据 Clang 输出的定义核对所选函数的链接名和异常边界。没有定义的调用会被拒绝。将生成的显式实例化源码同原库一起编译和链接。模板实例沿用其原生符号。
+
+借用 `basic_string_view<char>` 的参数会在契约中标记视图布局。Converter 只在只读直接借用、平凡复制和析构、数据地址与字节数的布局均经确认时生成 `&str` 接口。对应的验收在 `tests/dci_records.py` 和 `tests/logger.py`。
+
 #### C++ 运算符
 
 `class-stub` 根据契约生成带运算符方法的 Vyx 模块和配套对象。
