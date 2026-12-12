@@ -13,6 +13,7 @@ struct Executor {
     first: *ScheduledTask,
     last: *ScheduledTask,
     timers: *ScheduledTask,
+    blocked: *ScheduledTask,
     handles: usize,
 }
 
@@ -23,6 +24,7 @@ struct ScheduledTask {
     userdata: rawptr,
     next: *ScheduledTask,
     waiting_for: *ScheduledTask,
+    flag: *i32,
     first_waiter: *ScheduledTask,
     last_waiter: *ScheduledTask,
     deadline: u64,
@@ -32,6 +34,30 @@ struct ScheduledTask {
 }
 
 static var executor_slot: usize = 0;
+
+// Sample the epoch before checking the work queue or any completion flags.
+// A publisher either makes the recheck fail or wakes the sleeping executor.
+// The notifier never dereferences a task or a remote executor.
+static var progress_epoch: usize = 0;
+static var sleeping_roots: usize = 0;
+
+fn progress() -> usize { return ptr_atomic_load(ptr_from_ref(&progress_epoch)); }
+fn wait_progress(epoch: usize, deadline: u64) -> void {
+    let count = ptr_from_ref(&mut sleeping_roots);
+    ptr_atomic_fetch_add(count, 1);
+    lock_progress();
+    if (progress() == epoch) { platform_wait_progress(deadline); }
+    unlock_progress();
+    ptr_atomic_fetch_add(count, 0usize - 1usize);
+}
+
+fn notify_progress() -> void {
+    ptr_atomic_fetch_add(ptr_from_ref(&mut progress_epoch), 1);
+    if (ptr_atomic_load(ptr_from_ref(&sleeping_roots)) == 0) { return; }
+    lock_progress();
+    platform_notify_progress();
+    unlock_progress();
+}
 
 fn task_error_text(stream: rawptr, text: &str) -> void {
     var index = 0;
@@ -196,7 +222,37 @@ fn wait_in_task(current: *ScheduledTask, target: *ScheduledTask) -> void {
     view.last_waiter = current;
 }
 
-fn wake_timers(executor: *Executor) -> void {
+fn wait_on_flag(executor: *Executor, task: *ScheduledTask, flag: *i32) -> void {
+    var handle = executor;
+    let state = native_view(&mut handle);
+    var item = task;
+    let view = native_view(&mut item);
+    view.flag = flag;
+    view.next = state.blocked;
+    state.blocked = task;
+    suspend_task(task);
+}
+
+fn wake_flags(executor: *Executor) -> void {
+    var handle = executor;
+    let state = native_view(&mut handle);
+    var previous: *ScheduledTask = null;
+    var task = state.blocked;
+    while (!ptr_is_null(task)) {
+        let next = (*task).next;
+        if (ptr_atomic_load((*task).flag) != 0) {
+            if (ptr_is_null(previous)) { state.blocked = next; }
+            else { set_next(previous, next); }
+            let view = native_view(&mut task);
+            view.flag = null;
+            enqueue(executor, task);
+        } else { previous = task; }
+        task = next;
+    }
+}
+
+fn wake_ready(executor: *Executor) -> void {
+    if (!ptr_is_null((*executor).blocked)) { wake_flags(executor); }
     if (ptr_is_null((*executor).timers)) { return; }
     let now = monotonic_us();
     var handle = executor;
@@ -206,6 +262,12 @@ fn wake_timers(executor: *Executor) -> void {
         state.timers = (*task).next;
         enqueue(executor, task);
     }
+}
+
+fn next_deadline(executor: *Executor, limit: u64) -> u64 {
+    let timer = (*executor).timers;
+    if (!ptr_is_null(timer) && (limit == 0 || (*timer).deadline < limit)) { return (*timer).deadline; }
+    return limit;
 }
 
 fn sleep_until(deadline: u64) -> void {
@@ -245,8 +307,10 @@ fn wait_task(task: *ScheduledTask) -> void {
     let root = root_frame(executor);
     enter_root(root);
     while (!((*task).done)) {
-        wake_timers(executor);
+        let epoch = progress();
+        wake_ready(executor);
         if (!ptr_is_null((*executor).first)) { run_one(executor); }
+        elif (!ptr_is_null((*executor).blocked)) { wait_progress(epoch, next_deadline(executor, 0)); }
         elif (!ptr_is_null((*executor).timers)) { sleep_until((*(*executor).timers).deadline); }
         else { task_error("no task can make progress"); }
     }
@@ -269,7 +333,7 @@ fn yield_ready_task() -> void {
     let executor = local_executor();
     if (ptr_is_null(executor)) { return; }
     let current = (*executor).current;
-    wake_timers(executor);
+    wake_ready(executor);
     if (!ptr_is_null(current)) {
         enqueue(executor, current);
         suspend_task(current);
@@ -300,11 +364,11 @@ fn wait_delay(milliseconds: u64) -> void {
     let root = root_frame(executor);
     enter_root(root);
     while (monotonic_us() < until) {
-        wake_timers(executor);
-        let timer = (*executor).timers;
+        let epoch = progress();
+        wake_ready(executor);
         if (!ptr_is_null((*executor).first)) { run_one(executor); }
-        elif (!ptr_is_null(timer) && (*timer).deadline < until) { sleep_until((*timer).deadline); }
-        else { sleep_until(until); }
+        elif (!ptr_is_null((*executor).blocked)) { wait_progress(epoch, next_deadline(executor, until)); }
+        else { sleep_until(next_deadline(executor, until)); }
     }
     leave_root(root);
 }
@@ -316,6 +380,34 @@ fn start_worker_entry(entry: rawptr, userdata: rawptr) -> void {
 }
 
 export "C" {
+    fn vyx_async_notify() -> void { notify_progress(); }
+    fn vyx_async_wait_flag(flag: *i32) -> void {
+        if (ptr_atomic_load(flag) != 0) { return; }
+        let executor = local_executor();
+        if (ptr_is_null(executor)) {
+            while (true) {
+                let epoch = progress();
+                if (ptr_atomic_load(flag) != 0) { return; }
+                wait_progress(epoch, 0);
+            }
+        }
+        let current = (*executor).current;
+        if (!ptr_is_null(current)) {
+            wait_on_flag(executor, current, flag);
+            return;
+        }
+        let root = root_frame(executor);
+        enter_root(root);
+        while (true) {
+            let epoch = progress();
+            if (ptr_atomic_load(flag) != 0) { break; }
+            wake_ready(executor);
+            if (!ptr_is_null((*executor).first)) { run_one(executor); }
+            else { wait_progress(epoch, next_deadline(executor, 0)); }
+        }
+        leave_root(root);
+    }
+
     // Keep native stacks on their original worker. A suspended reader must
     // leave room for the producer, even with only one worker in the arena.
     fn vyx_async_worker_run(queue: rawptr, entry: rawptr, first: rawptr, take: cfn(rawptr) -> rawptr) -> void {
@@ -326,7 +418,8 @@ export "C" {
         start_worker_entry(entry, first);
         var active = 1usize;
         while (active != 0) {
-            wake_timers(executor);
+            let epoch = progress();
+            wake_ready(executor);
             if (!ptr_is_null((*executor).first)) {
                 let task = run_one(executor);
                 if ((*task).worker_entry && (*task).done) {
@@ -340,11 +433,10 @@ export "C" {
                 start_worker_entry(entry, pending);
                 active = active + 1;
             } elif (ptr_is_null((*executor).first)) {
-                let timer = (*executor).timers;
-                if (ptr_is_null(timer)) { task_error("no worker task can make progress"); }
-                let poll = monotonic_us() + 1000;
-                let deadline = (*timer).deadline;
-                sleep_until(if (deadline < poll) { deadline } else { poll });
+                if (ptr_is_null((*executor).timers) && ptr_is_null((*executor).blocked)) {
+                    task_error("no worker task can make progress");
+                }
+                wait_progress(epoch, next_deadline(executor, 0));
             }
         }
         leave_root(root);

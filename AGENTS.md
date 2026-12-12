@@ -189,7 +189,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | `compiler/declarations/statics.vyx`、`compiler/declarations/local_statics.vyx`、`compiler/declarations/wasm_statics.vyx`、`runtime/statics.vyx` | 静态存储、初始化与析构，以及函数局部静态量的并发初始化 |
 | `compiler/types/atomics.vyx` | 类型化裸指针的原子读写、交换、比较交换和取旧值加法 |
 | `runtime/tls.vyx` | 系统 TLS 键及进程内唯一的线程身份 |
-| `runtime/async/scheduler.vyx`、`runtime/async/` | 同线程任务调度、定时器、等待队列及本机上下文 |
+| `runtime/async/scheduler.vyx`、`runtime/async/`、`stdlib/tasks/platform/parallel.vyx` | 工作线程分派、本地就绪队列、定时器、跨线程唤醒及本机上下文 |
 | `compiler/declarations/classes/` | 将类、组合基类、嵌套声明及虚方法映射到记录和 trait |
 | `compiler/traits/derive/` | 按聚合字段生成 trait 方法及对应运算 |
 | `compiler/evaluation/` | 编译期求值、常量声明、模式匹配和循环 |
@@ -292,7 +292,9 @@ fn main() -> i32 {
 
 任务入口和 `std.sync` 的线程及线程池入口接受 `fn_once<'static>`，可以消费拥有型捕获。静态寿命检查不保证任意对象可跨线程访问。不要把普通本地任务、`Rc`、`Weak` 等绑定创建线程的对象交给工作线程。裸指针的有效性和共享数据同步由调用者保证。用 `tests/stdlib_parallel_tasks.vyx` 验收并行执行、嵌套等待、释放及跨线程完成。
 
-`promise::<T>()` 返回一对各自只能消费一次的 `(Promise<T>, Future<T>)`。端点可以分属不同线程。`resolve(value)` 发布结果，`await future` 返回 `Some(value)`。生产端提前析构时返回 `None`。两端通过原子引用计数共享结果槽，先丢弃消费端也只析构载荷一次。运行时队列和唤醒用 `tests/async_runtime.c` 验收，发布接口、嵌套等待、借用、移动和析构用 `tests/stdlib_tasks.vyx` 和 `tests/stdlib.py` 验收。
+`promise::<T>()` 返回一对各自只能消费一次的 `(Promise<T>, Future<T>)`。端点可以分属不同线程。`resolve(value)` 发布结果，`await future` 返回 `Some(value)`。生产端提前析构时返回 `None`。两端通过原子引用计数共享结果槽，先丢弃消费端也只析构载荷一次。
+
+工作入队或结果发布时，调度器递增通知序号。执行线程阻塞前会在锁内复核序号，防止错过已经到达的通知。Windows 使用 SRW 锁与条件变量，POSIX 使用 pthread 条件变量。挂起任务的栈和等待队列都由所属线程操作。用 `tests/async_runtime.c` 验收多等待者与定时器，用 `tests/stdlib_tasks.vyx`、`tests/stdlib_parallel_tasks.vyx` 和 `tests/stdlib.py` 验收跨线程唤醒、任务句柄转移、借用及析构。
 
 Android 项目沿用 `std:tasks` 和同线程调度语义。`runtime/android/context.S` 分别保存 arm64-v8a、armeabi-v7a、x86_64 和 x86 的 ABI 寄存器及浮点控制状态。栈使用设备实际页大小布置保护页，arm64 任务另有独立的影子调用栈。任务依靠 `await`、`yieldNow()` 和定时器推进。在 Android 主线程从同步代码等待任务期间，系统 Looper 需要等该调用返回才能继续分发消息。
 

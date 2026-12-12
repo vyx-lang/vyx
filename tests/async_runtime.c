@@ -63,6 +63,37 @@ static void observer(void *context) {
 
 static void increment(void *context) { ++*(int *)context; }
 
+static void wait_for_signal(void *flag) {
+    vyx_async_wait_flag(flag);
+    ++wait_count;
+}
+
+static void signal_after_timer(void *flag) {
+    vyx_async_sleep(2);
+    __atomic_store_n((int32_t *)flag, 1, __ATOMIC_SEQ_CST);
+    vyx_async_notify();
+}
+
+static void check_signals(void) {
+    int32_t a = 0, b = 0;
+    void *first = vyx_async_spawn(wait_for_signal, &a);
+    void *second = vyx_async_spawn(wait_for_signal, &b);
+    void *third = vyx_async_spawn(wait_for_signal, &a);
+    void *timer = vyx_async_spawn(signal_after_timer, &a);
+    vyx_async_wait(first);
+    vyx_async_wait(third);
+    assert(wait_count == 2 && !vyx_async_ready(second));
+    __atomic_store_n(&b, 1, __ATOMIC_SEQ_CST);
+    vyx_async_notify();
+    vyx_async_release(second);
+    assert(wait_count == 3);
+    vyx_async_release(third);
+    vyx_async_release(first);
+    vyx_async_release(timer);
+    vyx_async_wait_flag(&a);
+    wait_count = 0;
+}
+
 #ifdef _WIN32
 static void check_existing_fiber(void) {
     void *root = ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
@@ -91,6 +122,7 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     check_existing_fiber();
 #endif
+    check_signals();
     int result = 0;
     target = vyx_async_spawn(parent, &result);
     void *first = vyx_async_spawn(observer, 0);

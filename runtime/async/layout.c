@@ -8,6 +8,7 @@
 #endif
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/mman.h>
@@ -22,6 +23,10 @@ VYX_ABI(STACK_MAP_FLAGS, MAP_PRIVATE | MAP_ANONYMOUS);
 VYX_ABI(STACK_NO_ACCESS, PROT_NONE);
 VYX_ABI(STACK_READ_WRITE, PROT_READ | PROT_WRITE);
 VYX_ABI(MONOTONIC_CLOCK, CLOCK_MONOTONIC);
+VYX_ABI(REALTIME_CLOCK, CLOCK_REALTIME);
+VYX_ABI(MUTEX_SIZE, sizeof(pthread_mutex_t));
+VYX_ABI(CONDITION_SIZE, sizeof(pthread_cond_t));
+VYX_ABI(WAIT_TIMEOUT, ETIMEDOUT);
 VYX_ABI(SLEEP_INTERRUPTED, EINTR);
 VYX_ABI(TIMESPEC_SIZE, sizeof(struct timespec));
 VYX_ABI(TIMESPEC_ALIGN, _Alignof(struct timespec));
