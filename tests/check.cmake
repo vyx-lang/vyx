@@ -612,6 +612,18 @@ reject([[fn f() -> void { var s=String::from("abc"); for c in &s { s.push('x'); 
 reject([[fn f() -> void { var s=String::from("abc"); for c in &mut s { s.clear(); } }]] "borrow")
 reject([[struct Doc { text: String } fn f() -> &str { let d = Doc { text: String::from("hi") }; return &d.text[1..]; }]] "outlives")
 reject([[fn f() -> &mut str { return &mut "hello"[1..]; }]] "exclusive|expected")
+reject([[const TEXT="abc"; fn f() -> &mut str { return &mut TEXT[..]; }]] "exclusive|expected")
+reject([[const TEXT="abc"; const INVALID = &mut TEXT[..];]] "exclusive|expected")
+reject([[fn keep(a: &str, b: bool) -> bool { return b; }
+fn f() -> bool {
+    var s = String::from("ab");
+    return keep(s[..], s[..] == "ab" && str_make_ascii_uppercase(&mut s) == 2);
+}]] "borrow")
+reject([[fn keep(a: &str, b: i32, c: i32) -> i32 { return b + c; }
+fn f() -> i32 {
+    var s = String::from("ab");
+    return keep(s[..], str_len(&s), str_make_ascii_uppercase(&mut s));
+}]] "borrow")
 reject([[fn f(s: str) -> void {}]] "bare str is unsized")
 reject([[const X = "a界"[2..4];]] "UTF-8 character boundaries")
 reject([[const X = "abc"[2..1];]] "string slice out of bounds")
