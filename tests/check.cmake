@@ -304,6 +304,21 @@ reject("fn f() -> i32 { let g = []() { 42 }; let moved = (g); g() }" "call of mo
 reject("fn f(g: &fn() -> i32) -> fn() -> i32 { *g }" "cannot move owner")
 reject("fn f(g: &fn() -> i32) -> void { *g = []() { 42 }; }" "write requires exclusive borrow")
 reject("fn f(g: &fn(i32) -> i32) -> i32 { g(false) }" "expected i32, found bool")
+reject([[struct Handler { f: fn(i32) -> i32 }
+fn replace(cb: &mut fn(i32) -> i32) -> i32 { *cb = [](x) { x + 3 }; 40 }
+fn bad(h: &mut Handler) -> i32 { h.f(replace(&mut h.f)) }]] "owner is borrowed in this expression")
+reject([[struct Handler { f: fn(i32) -> i32 }
+impl Handler {
+    fn reset(&mut self) -> i32 { self.f = [](x) { x + 3 }; 40 }
+    fn bad(&mut self) -> i32 { self.f(self.reset()) }
+}]] "owner is borrowed in this expression")
+reject([[struct Handler { f: fn(i32) -> i32 }
+fn bad() -> i32 {
+    var n = 40;
+    let handler = Handler { f: [&mut n](x) { *n += 2; x + *n } };
+    let h = &handler;
+    h.f(n)
+}]] "owner is exclusively borrowed")
 reject("fn f() -> i32 { var x = 0; let g = [&mut x]() { *x += 1; }; let r = &g; let n = x; r(); n }" "exclusively borrowed")
 run_example(implicit_returns)
 reject("fn empty()->void {} fn f()->void { let g=[](b:bool){ if(b){empty();}else{2;} }; }" "void return")

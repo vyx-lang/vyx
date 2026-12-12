@@ -52,6 +52,8 @@
 
 高阶函数可以用 `&fn(i32) -> i32` 借用回调，或用 `&mut fn(i32) -> i32` 独占借用并通过 `*f = next` 替换回调。两种引用都支持 `f(x)` 和 `x |> f()`。闭包用 `[&f]` 或 `[&mut f]` 捕获已有函数值，其寿命受原函数值和环境中借用的约束。`(f)(x)` 与 `f(x)` 一样可以重复调用。用 `tests/borrowed_callables.vyx` 验收借用调用、替换及捕获析构。
 
+调用借用记录中的回调时，`self.callback(self.value)` 可以读取同一记录的其他字段。`&mut self` 方法也可以写 `self.callback(&mut self.value)`。从实参求值开始到调用结束，不能替换该回调或覆盖包含它的记录。
+
 对于 `fn map<T,R>(value:T, f:fn(T)->R)->R`，`map(40, [](x) { x as i64 })` 从实参推导出 `x: i32`，再从闭包体确定 `R` 为 `i64`。回调写在前面也能从后面的实参获取类型，运行时仍按书写顺序各求值一次。可直接传入签名匹配的泛型函数或重载函数。多项重载同样匹配时须显式标注参数或返回类型。用 `tests/callback_inference.vyx` 验收。
 
 项目依赖 `std:delegate` 后可导入 `use std.delegate;`。`Delegate<R, Args...>::bind(target)` 绑定具名函数或闭包，实例可以直接写成 `d(args...)`，支持零参数和 `void` 结果。委托拥有其目标，移动委托会移交析构责任，借用捕获仍受原来源的寿命约束。
