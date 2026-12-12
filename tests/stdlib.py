@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -313,6 +314,17 @@ fn invalid(v: &mut Vec<{element}>) -> i32 {{
         assert diagnostic in error, error
     task_source = relocated / "tasks" / "tasks.vyx"
     parallel_source = relocated / "tasks" / "platform" / "parallel.vyx"
+    tbb_source = relocated / "tasks" / "platform" / "tbb.vyx"
+    if sys.platform == "linux":
+        # The optional Android backend resolves precisely the same C ABI.
+        # Run that binding against the native oneTBB build as well.
+        dynamic = root / "dynamic_workers"
+        run(root / "stdlib_parallel_tasks.vyx", "--module-source", task_source,
+            "--module-source", parallel_source, "--module-source", tbb_source.with_name("tbb_dynamic.vyx"),
+            "--emit=exe", "-o", dynamic)
+        backend = root / "moved parallel_tasks application"
+        result = subprocess.run([dynamic], cwd=root, timeout=20, env=dict(env, LD_LIBRARY_PATH=str(backend)))
+        assert result.returncode == 42, result
     for body, diagnostic in (
         ("fn bad() -> void { let n=1; spawn_parallel([&n](){ *n }); }", "static borrow"),
         ("fn bad(pool: &TaskPool) -> void { let n=1; let f=[&n](){*n}; pool.spawn(f); }", "static borrow"),
@@ -324,7 +336,7 @@ fn invalid(v: &mut Vec<{element}>) -> i32 {{
     ):
         invalid.write_text("module invalid; use std.tasks; " + body, encoding="utf-8")
         error = run(invalid, "--module-source", task_source, "--module-source", parallel_source,
-                    "--emit=mlir", status=1)
+                    "--module-source", tbb_source, "--emit=mlir", status=1)
         assert diagnostic in error, error
     for body, diagnostic in (
         ("async fn f(v: &mut i32)->i32 { yieldNow(); return *v; } "

@@ -296,7 +296,9 @@ fn main() -> i32 {
 
 工作入队或结果发布时，调度器递增通知序号。执行线程阻塞前会在锁内复核序号，防止错过已经到达的通知。Windows 使用 SRW 锁与条件变量，POSIX 使用 pthread 条件变量。挂起任务的栈和等待队列都由所属线程操作。用 `tests/async_runtime.c` 验收多等待者与定时器，用 `tests/stdlib_tasks.vyx`、`tests/stdlib_parallel_tasks.vyx` 和 `tests/stdlib.py` 验收跨线程唤醒、任务句柄转移、借用及析构。
 
-Android 项目沿用 `std:tasks` 和同线程调度语义。`runtime/android/context.S` 分别保存 arm64-v8a、armeabi-v7a、x86_64 和 x86 的 ABI 寄存器及浮点控制状态。栈使用设备实际页大小布置保护页，arm64 任务另有独立的影子调用栈。任务依靠 `await`、`yieldNow()` 和定时器推进。在 Android 主线程从同步代码等待任务期间，系统 Looper 需要等该调用返回才能继续分发消息。
+Android 项目使用同一套 `std:tasks` 接口。本地 `async fn` 只依赖系统运行库。并行任务需要随应用打包相应 ABI 的 `libvyx_parallel.so`、oneTBB 及其动态依赖。使用 SDK 发布这些库时，在项目目标添加 `libs = ["sdk:parallel"]`，并为相应架构配置 `parallel_runtime`。Android 按需加载并行后端，调用 `parallel_available()` 可先检查是否可用。缺少后端时可选择本地任务，直接提交并行任务会给出运行时诊断。
+
+`runtime/android/context.S` 分别保存 arm64-v8a、armeabi-v7a、x86_64 和 x86 的 ABI 寄存器及浮点控制状态。栈使用设备实际页大小布置保护页，arm64 任务另有独立的影子调用栈。在 Android 主线程从同步代码等待任务期间，系统 Looper 需要等该调用返回才能继续分发消息。`build.android_async` 交叉构建本地和并行任务程序，Linux 的 `build.stdlib` 另外用实际的 oneTBB 动态库执行相同的动态绑定。
 
 将 `VYX_CLANG` 设为 NDK 自带的 `toolchains/llvm/prebuilt/<host>/bin/clang`（Windows 为 `clang.exe`），再运行 `vyxc build --triplet aarch64-linux-android24` 即可构建 ARM64、最低 API 24 的目标。项目构建会为可执行文件和共享库编译并链接同 ABI 的应用运行库，显式配置的 `platforms.<triplet>.runtime` 优先生效。运行 `python tests/android_async.py --compiler <vyxc> --ndk <NDK目录> --serial <adb设备号>` 可验证四个 ABI 的链接，并在指定设备上执行它支持的 ABI。
 

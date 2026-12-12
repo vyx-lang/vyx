@@ -42,6 +42,7 @@ def verify(compiler, ndk, serial, root):
     env = dict(os.environ, VYX_CLANG=str(clang.resolve(strict=True)), VYX_STDLIB=str(TESTS.parent / "stdlib"))
     env.update(VYX_MLIR_OPT=str(root / "unavailable-mlir-opt"), VYX_MLIR_TRANSLATE=str(root / "unavailable-mlir-translate"))
     shutil.copyfile(TESTS / "stdlib_tasks.vyx", root / "suite.vyx")
+    shutil.copyfile(TESTS / "stdlib_parallel_tasks.vyx", root / "workers.vyx")
     shutil.copyfile(TESTS / "stdlib_io.vyx", root / "io.vyx")
     (root / "native-probe.c").write_text(
         (TESTS / "async_runtime.c").read_text(encoding="utf-8").replace(
@@ -75,6 +76,9 @@ deps = ["scheduler"]
 [targets.suite]
 sources = ["suite.vyx"]
 deps = ["scheduler"]
+[targets.workers]
+sources = ["workers.vyx"]
+deps = ["scheduler"]
 [targets.streams]
 sources = ["streams.vyx"]
 [targets.io]
@@ -96,7 +100,7 @@ libs = ["m"]
     receipt = root / "artifact.txt"
     for abi, (target, machine) in TARGETS.items():
         products = {}
-        for name in ("client", "suite", "native-probe", "io"):
+        for name in ("client", "suite", "workers", "native-probe", "io"):
             subprocess.run([compiler, "build", "--target", name, "--triplet", target, "--artifact-file", receipt],
                            check=True, env=env, cwd=root)
             products[name] = Path(receipt.read_text().strip())
@@ -110,6 +114,8 @@ libs = ["m"]
         if abi in device_abis:
             run_on_device(adb, products["native-probe"], 0)
             run_on_device(adb, products["suite"], 42)
+            # The bare NDK fixture deliberately has no oneTBB runtime.
+            run_on_device(adb, products["workers"], 43)
             run_on_device(adb, products["client"], 42, [provider])
             run_on_device(adb, products["io"], 42, args=("测试参数",))
 
