@@ -156,6 +156,11 @@ def persistence_checks(app, root):
         assert b"not a message" not in data and data.count(b"\r\n\r\nHTTP/1.1 201") == 2, data
 
     req = b"GET /head HTTP/1.1\r\nHost: x\r\n\r\n"
+    with server(app, root, "http") as port, socket.create_connection(("127.0.0.1", port), 5) as conn:
+        conn.sendall(req * 1000)
+        data = read_all(conn)
+        assert data.count(b"HTTP/1.1 200") == 1000 and data.count(b"Connection: close") == 1
+        assert data.count(b"\r\n\r\nbody") == 1000
     with server(app, root, "limited") as port, socket.create_connection(("127.0.0.1", port), 4) as conn:
         conn.sendall(req * 3)
         data = read_all(conn)
@@ -309,6 +314,18 @@ def h2_checks(app, root):
                 peer.h2.reset_stream(13)
                 peer.h2.close_connection()
                 peer.flush()
+
+    # The default connection budget must survive repeated creation and
+    # retirement of stream state, and identify the final accepted stream.
+    with server(app, root, "h2c") as port, socket.create_connection(("127.0.0.1", port), 5) as sock:
+        peer = Peer(sock)
+        for start in range(0, 1000, 20):
+            for index in range(start, start + 20):
+                peer.request(index * 2 + 1, "GET", "/head")
+            peer.until(lambda: len(peer.completed) == start + 20)
+        peer.until(lambda: peer.goaway is not None)
+        assert peer.goaway == 1999 and not peer.resets
+        assert all(peer.bodies[stream] == b"body" for stream in range(1, 2000, 2))
 
     with server(app, root, "async") as port, socket.create_connection(("127.0.0.1", port), 5) as sock:
         peer = Peer(sock)
