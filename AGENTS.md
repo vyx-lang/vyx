@@ -498,7 +498,9 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 `vyxc opt input.ll --passes 'function(mem2reg,instcombine)' --emit=bc -o optimized.bc` 直接运行 LLVM SDK 流水线。输入也可为 bitcode，输出可选 `--emit=llvm`。用 `-O0` 至 `-O3` 选择 LLVM 预设流水线，省略时为 `-O2`。`.mlir` 输入使用 MLIR SDK，可以输出优化后的 MLIR，也可用 `--emit=llvm` 降低并翻译。Android 应用运行库用这一入口降低 `memory.mlir`。优化验证输入和结果，成功后交付产物。
 
-MLIR 18 的通用 `mem2reg` 在含大量栈槽和基本块的函数上可能耗时很长。任一函数的两者数量乘积超过一百万时，该编译单元跳过 MLIR 的通用栈槽提升，继续执行 MIR 优化、MLIR 常量传播、规范化及公共子表达式消除。可用 `python tests/combinations.py --compiler <vyxc> --seed 20261210 --cases 1 --steps 30 --mir-opt=2 --llvm-opt=0 --timeout 300` 重放大函数回归。
+多处提前返回可能为存活的 `String` 等所有者生成大量析构分支。MLIR 18 在提升栈槽后处理这些分支的开销很高。当任一函数超过 2,048 个 MIR 基本块，或基本块数与栈槽数的乘积超过 65,536 时，该编译单元保留 MIR 优化，MLIR 逐函数传播常量并在模块内消除公共子表达式。栈槽提升与控制流化简交给用户指定的 LLVM 优化级别。其余编译单元照常执行 MLIR 的 `mem2reg` 和 `canonicalize`。
+
+`language.combinations.optimized` 用种子 2 检查两级优化、原生运行和借用冲突诊断。可用 `python tests/combinations.py --compiler <vyxc> --seed 20261210 --cases 1 --steps 30 --mir-opt=2 --llvm-opt=0 --timeout 300` 重放大函数回归。
 
 `compiler/Vyx.toml` 将编译器源码树声明为可执行目标 `vyxc`。在 `compiler/` 下运行 `vyxc build -j4` 即可构建。仓库根目录的 `Vyx.toml` 也提供原有的根目录入口。
 

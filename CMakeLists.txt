@@ -396,6 +396,11 @@ if(BUILD_TESTING)
         add_test(NAME language.combinations COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/combinations.py" --compiler "${stage2}" --cases 4
             --out "${bin}/test-output/combinations")
+        # This seed generates thousands of cleanup blocks for String owners.
+        add_test(NAME language.combinations.optimized COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/combinations.py" --compiler "${stage2}"
+            --seed 2 --cases 1 --steps 1 --mir-opt=2 --llvm-opt=2
+            --out "${bin}/test-output/combinations-optimized")
         if(VYX_TEST_NINJA)
             add_test(NAME build.stdlib COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib.py" --compiler "${stage2}")
@@ -445,7 +450,7 @@ if(BUILD_TESTING)
                 set_tests_properties(bootstrap.project_fixed_point PROPERTIES FIXTURES_REQUIRED bootstrapped)
             endif()
         endif()
-        set_tests_properties(language.combinations PROPERTIES FIXTURES_REQUIRED bootstrapped)
+        set_tests_properties(language.combinations language.combinations.optimized PROPERTIES FIXTURES_REQUIRED bootstrapped)
     endif()
     add_test(NAME bootstrap.fixed_point COMMAND "${CMAKE_COMMAND}" --build "${bin}" --target bootstrap)
     if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64|ARM64)$")
