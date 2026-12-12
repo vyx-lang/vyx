@@ -33,12 +33,16 @@ def check(app, *args):
         raise RuntimeError(f"{app} exited with {child.returncode}")
 
 
-def database(compiler, root):
+def sqlite_library(root):
     if sys.platform == "linux" and not ctypes.util.find_library("sqlite3"):
         raise RuntimeError("SQLite SDK tests require libsqlite3")
     if sys.platform == "linux" and os.environ.get("VYX_SQLITE_LIBRARY", "").endswith(".so.0"):
         (root / "libsqlite3.so").symlink_to(os.environ["VYX_SQLITE_LIBRARY"])
         os.environ["LIBRARY_PATH"] = os.pathsep.join([str(root), os.environ.get("LIBRARY_PATH", "")])
+
+
+def database(compiler, root):
+    sqlite_library(root)
     app = build(compiler, root, "sqlite", ["sqlite", "collections"])
     check(app)
     check(build(compiler, root, "orm", ["orm", "sqlite", "collections", "serde"]))

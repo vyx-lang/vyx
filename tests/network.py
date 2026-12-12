@@ -3,6 +3,7 @@ import argparse
 import os
 import importlib.util
 from contextlib import contextmanager
+import json
 import http.client
 import http.server
 import shutil
@@ -13,7 +14,7 @@ from threading import Thread, Timer
 from pathlib import Path
 import tempfile
 
-from services import build, check
+from services import build, check, sqlite_library
 
 
 def certificates(root):
@@ -212,7 +213,37 @@ def grpc_checks(app, root):
                     raise AssertionError("missing gRPC status")
 
 
+def notes_service(app, root):
+    from concurrent.futures import ThreadPoolExecutor
+    import sqlite3
+
+    notes = [{"id": i, "body": f"note {i} ' ; --", "tags": ["中文", "shared"]} for i in range(8)]
+
+    def request(data=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+        try:
+            conn.request("GET" if data is None else "POST", "/notes", data, {"Content-Type": "application/json"})
+            res = conn.getresponse()
+            return res.status, res.read()
+        finally:
+            conn.close()
+
+    with server(app, root, "notes") as port, ThreadPoolExecutor(max_workers=8) as pool:
+        written = list(pool.map(request, (json.dumps(note, ensure_ascii=False).encode() for note in notes)))
+        assert all(status == 201 for status, _ in written), written
+        assert request(json.dumps(notes[0]).encode())[0] == 409
+        assert request(b"{broken")[0] == 400
+        status, body = request()
+        assert status == 200 and sorted(json.loads(body), key=lambda row: row["id"]) == notes
+    db = sqlite3.connect(root / "notes.db")
+    try:
+        assert db.execute("SELECT count(*) FROM notes").fetchone() == (8,)
+    finally:
+        db.close()
+
+
 def test(compiler, root):
+    os.environ["NO_PROXY"] = os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
     check(build(compiler, root, "network", ["network", "collections", "tasks"]))
     app = build(compiler, root, "web", ["network", "collections", "args"])
     if shutil.which("openssl"):
@@ -228,6 +259,10 @@ def test(compiler, root):
             os.environ["LIBRARY_PATH"] = os.pathsep.join([str(root), os.environ.get("LIBRARY_PATH", "")])
         rpc = build(compiler, root, "grpc", ["grpc", "network", "collections", "args"])
         grpc_checks(rpc, root)
+    if os.name == "nt" or not os.environ.get("VYX_SQLITE_LIBRARY", "").endswith("-NOTFOUND"):
+        sqlite_library(root)
+        service = build(compiler, root, "service", ["network", "collections", "sqlite", "orm", "serde"])
+        notes_service(service, root)
 
 
 if __name__ == "__main__":

@@ -40,3 +40,7 @@ fn run() -> Result<(),NetError> {
 `send_text` 和 `send_binary` 发送一条消息。`receive` 自动重组分片、校验 UTF-8、应答 Ping 和关闭帧，返回 `WsMessage::Text(String)`、`Binary(Vec<u8>)` 或 `Close(u16)`。单条消息上限 16 MiB。用 `close(1000)` 发起正常关闭。不协商压缩扩展和子协议。
 
 [std.grpc](../grpc/README.md) 通过独立的 `std:grpc` 包提供 gRPC 调用和服务端处理，按需链接 nghttp2。
+
+## 组合示例
+
+[笔记服务](../../tests/stdlib_service.vyx) 使用 `NetworkLoop` 在本机提供 `POST /notes` 与 `GET /notes`，通过 serde 派生和 `Table<Note>` 读写 SQLite。每个请求单独持有数据库连接。项目依赖 `std:network`、`std:collections`、`std:sqlite`、`std:orm`、`std:serde`。这个测试服务会在当前目录创建 `notes.db`，处理 11 个请求后退出。用 `build.network` 在临时目录中运行完整测试。
