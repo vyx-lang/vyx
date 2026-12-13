@@ -34,9 +34,6 @@ foreach(client IN LISTS clients)
     get_filename_component(bin "${program}" DIRECTORY)
     get_filename_component(work "${bin}" DIRECTORY)
     foreach(api IN LISTS backends)
-        if(client STREQUAL "buffer" AND api MATCHES "^(gl|wgpu)$")
-            continue()
-        endif()
         file(MAKE_DIRECTORY "${OUT}/run-${api}")
         execute_process(COMMAND "${program}" "${api}" "${tests}/cacao/triangle.slang"
             "${tests}/../stdlib/cacao/shaders/readback.slang" WORKING_DIRECTORY "${OUT}/run-${api}"

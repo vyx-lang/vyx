@@ -70,6 +70,7 @@ Windows 钩子将运行时 DLL 放在项目输出目录。Linux 在构建目录�
 
 - `adapters(backend)?` 返回拥有独立名称和硬件信息的列表。`Device::open(backend, index)?` 默认选择 `Backend::Auto` 和第 0 个设备。用 `backend()`、`info()?` 查询实际后端、厂商、显存等信息。`limits()?` 返回纹理尺寸、颜色附件数、缓冲区大小和采样数限制。`graphics_queue_family()` 和 `queue_family_indices()?` 取得图形队列族及所有已创建队列族的索引。
 - `gpu.buffer(size)?` 创建清零的 GPU 缓冲区，`gpu.buffer_from(&bytes)?` 上传已有数据。缓冲区长度必须大于零。通过 `write(offset, &bytes)?`、`read()?`、`read(offset, count)?` 和 `dst.copy_from(&src, from, to, count)?` 进行字节传输。超出范围或跨设备复制返回错误。
+- WebGPU 的物理缓冲区向上对齐到 4 字节，`size()` 和读写边界仍以用户指定的长度为准。局部写入只需取回首尾未覆盖的字。偏移和长度都按 4 字节对齐时直接在 GPU 上复制，否则经过 CPU 暂存。OpenGL 直接读取当前上下文中的原生缓冲区。
 - `gpu.render_target(width, height)?` 创建单采样 RGBA8 纹理。`clear(color)?` 清屏，`draw(&pipeline, vertices, clear_color, instances)?` 先清屏再绘制三角形列表。实例数默认为 1。`graphics_pipeline(path, vertex, fragment)?` 使用 Slang，默认入口为 `mainVS` 和 `mainPS`，顶点由 `SV_VertexID` 生成。
 - 在 Vulkan 或 D3D12 上，用 `var cache = gpu.pipeline_cache()?;` 创建缓存，调用 `gpu.graphics_pipeline_cached(&mut cache, "triangle.slang")?`。通过 `cache.get_data()?` 导出字节，使用 `gpu.pipeline_cache_from(bytes)?` 在兼容的设备和驱动上恢复。仅 Vulkan 支持 `cache.merge(&other)?`，两个缓存必须来自同一设备。
 - `Buffer`、`RenderTarget`、`GraphicsPipeline` 和 `PipelineCache` 借用所属 `Device`。编译器拒绝资源逃逸和借用期间移动设备。每次传输、绘制和读回都会等待队列完成，资源离开作用域自动释放。
@@ -81,8 +82,8 @@ Windows 钩子将运行时 DLL 放在项目输出目录。Linux 在构建目录�
 | Vulkan | 支持 | 支持 | 支持 | 计算着色器，单次最大 128 MiB |
 | D3D12 | 支持 | 支持 | 支持 | 原生复制到读回堆，按设备行距解包 |
 | D3D11 | 支持 | 支持 | 支持 | 原生暂存纹理，按映射行距解包 |
-| OpenGL 4.5 | 未开放 | 支持 | 支持 | 直接读取 Cacao 纹理 |
-| WebGPU（Dawn） | 未开放 | 支持 | 支持 | 等待异步映射，去掉行填充 |
+| OpenGL 4.5 | 支持 | 支持 | 支持 | 直接读取 Cacao 纹理 |
+| WebGPU（Dawn） | 支持 | 支持 | 支持 | 等待异步映射，去掉行填充 |
 
 D3D11 直接绑定资源，当前三角形管线使用 C++ 的空 `PipelineLayout` 描述无绑定布局。窗口呈现、其他原生后端和浏览器 WebGPU 尚未接入本包。
 
