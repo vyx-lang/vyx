@@ -1,0 +1,247 @@
+module std.miniz;
+use std.collections;
+
+const CASE_SENSITIVE: u32 = 0x0100;
+const DO_NOT_SORT_CENTRAL_DIRECTORY: u32 = 0x0800;
+
+// Mirror the vendored mz_zip_archive and mz_zip_archive_file_stat layouts.
+// The native stream holds a self-pointer, so keep its address stable even
+// when a Vyx owner is moved or returned through Result.
+@[repr(C)]
+struct ZipState {
+    archive_size: u64, directory_offset: u64, files: u32, mode: i32, kind: i32, last_error: i32,
+    alignment: u64, alloc_fn: rawptr, free_fn: rawptr, realloc_fn: rawptr, alloc_user: rawptr,
+    read_fn: rawptr, write_fn: rawptr, keepalive_fn: rawptr, io_user: rawptr, state: rawptr
+}
+@[repr(C)]
+struct FileStat {
+    index: u32, central_offset: u64, created_by: u16, needed: u16, flags: u16, method: u16,
+    checksum: u32, compressed: u64, size: u64, internal_attr: u16, external_attr: u32,
+    local_offset: u64, comment_size: u32, directory: i32, encrypted: i32, supported: i32,
+    short_name: [u8;512], comment: [u8;512], time_storage: u64
+}
+
+extern "C" {
+    fn calloc(count: usize, bytes: usize) -> rawptr;
+    // The vendored default allocator uses the same C runtime as calloc.
+    fn mz_free(data: rawptr) -> void;
+    fn mz_zip_get_last_error(zip: rawptr) -> i32;
+    fn mz_zip_writer_init_heap(zip: rawptr, front: usize, initial: usize) -> i32;
+    fn mz_zip_writer_add_mem(zip: rawptr, name: *u8, data: *u8, size: usize, flags: u32) -> i32;
+    fn mz_zip_writer_finalize_heap_archive(zip: rawptr, data: *rawptr, size: *usize) -> i32;
+    fn mz_zip_writer_end(zip: rawptr) -> i32;
+    fn mz_zip_reader_init_mem(zip: rawptr, src: *u8, size: usize, flags: u32) -> i32;
+    fn mz_zip_reader_get_num_files(zip: rawptr) -> u32;
+    fn mz_zip_reader_file_stat(zip: rawptr, index: u32, stat: *FileStat) -> i32;
+    fn mz_zip_reader_get_filename(zip: rawptr, index: u32, dst: *u8, capacity: u32) -> u32;
+    fn mz_zip_reader_locate_file_v2(zip: rawptr, name: *u8, comment: *u8, flags: u32, index: *u32) -> i32;
+    fn mz_zip_reader_extract_to_mem(zip: rawptr, index: u32, dst: *u8, size: usize, flags: u32) -> i32;
+    fn mz_zip_reader_end(zip: rawptr) -> i32;
+}
+
+fn zip_error(zip: rawptr) -> MinizError {
+    let e = mz_zip_get_last_error(zip);
+    if (e == 14) { return MinizError::ChecksumMismatch; }
+    if (e == 16) { return MinizError::OutOfMemory; }
+    if (e == 28) { return MinizError::NotFound; }
+    if (e == 2 || e == 3 || e == 15 || e == 29) { return MinizError::ArchiveTooLarge; }
+    if (e == 4 || e == 5 || e == 6 || e == 10) { return MinizError::Unsupported; }
+    if (e == 25) { return MinizError::InvalidName; }
+    if (e == 12) { return MinizError::CompressionFailed; }
+    return MinizError::InvalidArchive;
+}
+
+fn zip_name(name: &str) -> Result<Vec<u8>,MinizError> {
+    if (name.len() == 0 || name.len() > 65535) { return Err(MinizError::InvalidName); }
+    let bytes = name.as_ptr();
+    var i = 0usize;
+    while (i < name.len()) {
+        if (bytes[i] == 0) { return Err(MinizError::InvalidName); }
+        i += 1;
+    }
+    var terminated = Vec<u8>::with_capacity(name.len() + 1);
+    terminated.extend_from_ptr(bytes, name.len());
+    terminated.push(0u8);
+    return Ok(terminated);
+}
+
+// Writers only accept relative, slash-separated paths. Reading never
+// interprets names as filesystem paths and always returns in-memory bytes.
+fn relative_path(name: &str) -> bool {
+    let p = name.as_ptr();
+    var i = 0usize;
+    var start = 0usize;
+    while (i < name.len()) {
+        if (p[i] == 92 || p[i] == 58) { return false; }
+        if (p[i] == 47) {
+            let part = name.slice(start, i);
+            if (part == "" || part == "." || part == "..") { return false; }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let tail = name.slice(start, i);
+    return tail != "." && tail != "..";
+}
+
+pub struct ZipWriter { zip: rawptr, names: Set<String>, failed: bool }
+
+impl ZipWriter {
+    pub fn new() -> Result<Self,MinizError> {
+        let zip = calloc(1, sizeof::<ZipState>());
+        if (ptr_is_null(zip)) { return Err(MinizError::OutOfMemory); }
+        if (mz_zip_writer_init_heap(zip, 0, 0) == 0) {
+            let error = zip_error(zip);
+            mz_free(zip);
+            return Err(error);
+        }
+        return Ok(Self { zip: zip, names: Set<String>::new(), failed: false });
+    }
+    pub fn len(&self) -> usize { return self.names.len(); }
+    pub fn is_empty(&self) -> bool { return self.names.is_empty(); }
+    pub fn add(&mut self, name: &str, bytes: &Vec<u8>, level: i32 = 6) -> Result<(),MinizError> {
+        if (self.failed) { return Err(MinizError::WriterFailed); }
+        if (level < 0 || level > 10) { return Err(MinizError::InvalidLevel); }
+        let path = zip_name(name)?;
+        if (!relative_path(name)) { return Err(MinizError::InvalidName); }
+        if (name.as_ptr()[name.len() - 1] == 47 && !bytes.is_empty()) { return Err(MinizError::Directory); }
+        if (!self.names.insert(String::from(name))) { return Err(MinizError::DuplicateName); }
+        let src = if (bytes.is_empty()) { "".as_ptr() } else { bytes.as_ptr() };
+        if (mz_zip_writer_add_mem(self.zip, path.as_ptr(), src, bytes.len(), level as u32) == 0) {
+            self.failed = true;
+            return Err(zip_error(self.zip));
+        }
+        return Ok(());
+    }
+    pub fn add_directory(&mut self, name: &str) -> Result<(),MinizError> {
+        if (name.len() == 0 || name.len() > 65535) { return Err(MinizError::InvalidName); }
+        let empty = Vec<u8>::new();
+        if (name.as_ptr()[name.len() - 1] == 47) { return self.add(name, &empty, 0); }
+        let directory = name + "/";
+        return self.add(directory.as_str(), &empty, 0);
+    }
+    pub fn finish(self) -> Result<Vec<u8>,MinizError> {
+        if (self.failed) { return Err(MinizError::WriterFailed); }
+        var data: rawptr = null;
+        var size = 0usize;
+        if (mz_zip_writer_finalize_heap_archive(self.zip, ptr_from_ref(&mut data), ptr_from_ref(&mut size)) == 0) {
+            return Err(zip_error(self.zip));
+        }
+        defer [data]() -> void { mz_free(data); };
+        var out = Vec<u8>::new();
+        if (!out.try_reserve(size)) { return Err(MinizError::OutOfMemory); }
+        out.extend_from_ptr(data as *u8, size);
+        return Ok(out);
+    }
+    fn drop(&mut self) -> void {
+        mz_zip_writer_end(self.zip);
+        mz_free(self.zip);
+    }
+}
+
+pub struct ZipEntry {
+    pub name: String, pub index: usize, pub compressed_size: u64, pub size: u64,
+    pub crc32: u32, pub method: u16, pub is_directory: bool,
+    pub is_encrypted: bool, pub is_supported: bool
+}
+
+pub struct ZipReader<'a> { source: &'a Vec<u8>, zip: rawptr, stat: *FileStat }
+
+fn entry_name(zip: rawptr, index: u32) -> Result<String,MinizError> {
+    // The fixed-size name in mz_zip_archive_file_stat can be truncated.
+    let size = mz_zip_reader_get_filename(zip, index, null, 0);
+    if (size < 2 || size > 65536) { return Err(MinizError::InvalidName); }
+    var name = Vec<u8>::new();
+    if (!name.try_reserve(size as usize)) { return Err(MinizError::OutOfMemory); }
+    name.resize(size as usize, 0u8);
+    if (mz_zip_reader_get_filename(zip, index, name.as_mut_ptr(), size) != size) {
+        return Err(MinizError::InvalidName);
+    }
+    name.pop();
+    let chars = name.as_ptr();
+    var i = 0usize;
+    while (i < name.len()) {
+        if (chars[i] == 0) { return Err(MinizError::InvalidName); }
+        i += 1;
+    }
+    return match String::from_utf8(name) { case Ok(s) => Ok(s), case Err(_) => Err(MinizError::InvalidName), };
+}
+
+impl<'a> ZipReader<'a> {
+    pub fn open(bytes: &'a Vec<u8>) -> Result<Self,MinizError> {
+        if (bytes.len() < 22) { return Err(MinizError::InvalidArchive); }
+        let zip = calloc(1, sizeof::<ZipState>());
+        if (ptr_is_null(zip)) { return Err(MinizError::OutOfMemory); }
+        if (mz_zip_reader_init_mem(zip, bytes.as_ptr(), bytes.len(), DO_NOT_SORT_CENTRAL_DIRECTORY) == 0) {
+            let error = zip_error(zip);
+            mz_free(zip);
+            return Err(error);
+        }
+        let stat = calloc(1, sizeof::<FileStat>()) as *FileStat;
+        if (ptr_is_null(stat)) {
+            mz_zip_reader_end(zip);
+            mz_free(zip);
+            return Err(MinizError::OutOfMemory);
+        }
+        return Ok(Self { source: bytes, zip: zip, stat: stat });
+    }
+    pub fn len(&self) -> usize { return mz_zip_reader_get_num_files(self.zip) as usize; }
+    pub fn is_empty(&self) -> bool { return self.len() == 0; }
+    pub fn find(&mut self, name: &str) -> Result<usize,MinizError> {
+        let path = zip_name(name)?;
+        var index = 0u32;
+        if (mz_zip_reader_locate_file_v2(self.zip, path.as_ptr(), null, CASE_SENSITIVE, ptr_from_ref(&mut index)) == 0) {
+            return Err(zip_error(self.zip));
+        }
+        return Ok(index as usize);
+    }
+    fn metadata(&mut self, index: usize) -> Result<(),MinizError> {
+        if (index >= self.len()) { return Err(MinizError::NotFound); }
+        if (mz_zip_reader_file_stat(self.zip, index as u32, self.stat) == 0) { return Err(zip_error(self.zip)); }
+        return Ok(());
+    }
+    pub fn entry(&mut self, index: usize) -> Result<ZipEntry,MinizError> {
+        self.metadata(index)?;
+        let name = entry_name(self.zip, index as u32)?;
+        let s = self.stat;
+        return Ok(ZipEntry { name: name, index: index, compressed_size: s[0].compressed, size: s[0].size,
+            crc32: s[0].checksum, method: s[0].method, is_directory: s[0].directory != 0,
+            is_encrypted: s[0].encrypted != 0, is_supported: s[0].supported != 0 });
+    }
+    pub fn extract(&mut self, index: usize, limit: usize = 67108864) -> Result<Vec<u8>,MinizError> {
+        self.metadata(index)?;
+        let s = self.stat;
+        if (s[0].directory != 0) { return Err(MinizError::Directory); }
+        if (s[0].supported == 0) { return Err(MinizError::Unsupported); }
+        if (s[0].size > limit as u64) { return Err(MinizError::OutputLimit); }
+        if (s[0].size == 0 && s[0].checksum != 0) { return Err(MinizError::ChecksumMismatch); }
+        if (s[0].compressed == 0) {
+            // miniz short-circuits zero-byte entries without checking the
+            // local header. A DEFLATE stream, even an empty one, needs bytes.
+            if (s[0].size != 0 || s[0].method != 0) { return Err(MinizError::InvalidArchive); }
+            let size = self.source.len();
+            if (size < 30 || s[0].local_offset > (size - 30) as u64) { return Err(MinizError::InvalidArchive); }
+            let p = ptr_offset(self.source.as_ptr(), s[0].local_offset as usize);
+            if (p[0] != 80 || p[1] != 75 || p[2] != 3 || p[3] != 4) { return Err(MinizError::InvalidArchive); }
+            return Ok(Vec<u8>::new());
+        }
+        let n = s[0].size as usize;
+        var out = Vec<u8>::new();
+        // miniz still needs a non-null output pointer for compressed empty files.
+        if (!out.try_reserve(if (n == 0) { 1usize } else { n })) { return Err(MinizError::OutOfMemory); }
+        out.resize(n, 0u8);
+        if (mz_zip_reader_extract_to_mem(self.zip, index as u32, out.as_mut_ptr(), n, 0) == 0) {
+            return Err(zip_error(self.zip));
+        }
+        return Ok(out);
+    }
+    pub fn read(&mut self, name: &str, limit: usize = 67108864) -> Result<Vec<u8>,MinizError> {
+        let index = self.find(name)?;
+        return self.extract(index, limit);
+    }
+    fn drop(&mut self) -> void {
+        mz_zip_reader_end(self.zip);
+        mz_free(self.stat as rawptr);
+        mz_free(self.zip);
+    }
+}
