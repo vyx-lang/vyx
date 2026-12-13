@@ -46,7 +46,9 @@ fn main() -> i32 {
 
 Windows 钩子用 LLVM 的 `llvm-readobj` 检查 Cacao.dll 的原生导出，只为启用的后端生成 DCI 操作。D3D12 头文件引用 `D3D12MemAlloc.h`，默认从上游 `third_party/D3D12MA` 读取，独立安装的 SDK 可设置 `VYX_D3D12MA_INCLUDE`。
 
-Windows 的 OpenGL 4.5 后端用 `Device::open(Backend::OpenGL)?` 打开。源码构建时设置 `VYX_CACAO_OPENGL=ON` 启用上游 GL 和 GLAD。已有 SDK 可指定 `VYX_GLAD_INCLUDE`。设备持有隐藏的 WGL 表面，操作前切换到所属上下文。请在创建线程上使用并释放设备和资源。读回按 OpenGL 原生顺序从底行开始。
+Windows 的 OpenGL 4.5 后端用 `Device::open(Backend::OpenGL)?` 打开。源码构建时设置 `VYX_CACAO_OPENGL=ON` 启用上游 GL 和 GLAD。已有 SDK 可指定 `VYX_GLAD_INCLUDE`。设备持有隐藏的 WGL 表面，操作前切换到所属上下文。请在创建线程上使用并释放设备和资源。
+
+五个后端的离屏图像都以左上角为首像素，向右、向下依次排列。像素 `(x, y)` 的红色通道位于 `(y * width + x) * 4`。顶点着色器输出的正 Y 方向朝上。Vulkan 和 D3D12 在设置视口时统一方向，OpenGL 在创建私有上下文时设置裁剪原点。使用旧版本时自行翻转过图像或顶点 Y 的程序，升级后请去掉对应的补偿。
 
 原生 WebGPU 用 `Device::open(Backend::WebGPU)?` 打开。请指定启用了 WebGPU 的 Windows x64 Cacao SDK，配套提供 `dawn.dll`。DCI 从 `VYX_DAWN_SDK` 或 SDK 内 `_deps/dawn-src` 读取匹配的 `include/dawn/webgpu.h` 与 `lib/dawn.lib`。像素复制使用 Cacao 的编码器和队列，等待 Dawn 映射完成后再读取。浏览器 WebGPU 由独立的 Web 构建目标提供。
 
