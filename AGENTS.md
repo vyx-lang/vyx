@@ -670,6 +670,16 @@ sysroot = "sdk/android/sysroot"
 
 测试项目依赖 `std:testing` 后用 `use std.testing;` 导入。将测试作为普通可执行目标运行。`TestSuite` 注册具名函数和拥有静态捕获的闭包，`run(prefix, repeat)` 返回独立的报告。全部通过返回 0，断言失败返回 1，没有执行用例返回 2。可调用 `to_json()`、`to_junit()` 导出结果。`Mock<A,R>` 保存移入的实参并按顺序提供借用。`benchmark` 使用单调时钟，预热和校准都不计入样本。用 `tests/stdlib_testing.vyx` 和 `build.stdlib` 验收，详见 [std:testing](stdlib/testing/README.md)。
 
+## SDK 终端、密码学、压缩与 Windows 接口
+
+通过 `build.sdk_packages` 验收 [std:format](stdlib/format/README.md)、[std:miniz](stdlib/miniz/README.md) 和 [std:win32](stdlib/win32/README.md)。`tests/sdk_packages.py` 在构建目录生成客户端清单，使用当前工作树的 SDK 和 `tests/stdlib_包名.vyx`，检查锁文件、模块接口、原生链接、实际输出及非法借用的诊断。
+
+- 终端按标准输出和错误输出分别判断是否着色。验证管道重定向、强制着色、Unicode 文本和 POSIX 伪终端。
+- 压缩库直接绑定随包提供的 miniz C 源码。升级时同步核对 `ZipState`、`FileStat` 和错误码，运行独立 zlib、ZIP 读写及损坏输入测试。读取器借用压缩包，写入器由 `finish()` 消费。
+- Windows 动态库接口归入 `std.win32`。`Symbol` 的寿命不能超过所属 `Library`。非 Windows 目标用 `supported()` 检查平台，具体调用用 `@[platform(windows)]` 隔离。
+
+检测到 OpenSSL 3 时，另用 `build.security` 验收 [std:security](stdlib/security/README.md)。CMake 可通过 `OPENSSL_ROOT_DIR` 指定安装前缀。用已知结果检查摘要、HMAC、PBKDF2、认证加密和 Ed25519，逐字节篡改密文封装并确认认证失败后没有明文返回。标准库直接调用 `libcrypto`，Python 仅用于运行测试。
+
 ## SDK 分配器、位操作与语义版本
 
 项目依赖 `std:std` 后可以分别导入 `std.alloc`、`std.bits`、`std.semver` 和 `std.reflect`。用 `tests/stdlib_alloc.vyx` 检查超对齐、分配失败、扩缩容和释放，用 `tests/stdlib_bits.vyx` 及 `language.numeric_data` 对照有符号和无符号 128 位运算。用 `tests/stdlib_semver.vyx` 检查优先级、哈希和约束。语义版本组件按十进制文本比较，不受机器字长限制。详见 [std:std](stdlib/std/README.md)。

@@ -420,6 +420,18 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib.py" --compiler "${stage2}")
             set_tests_properties(build.stdlib PROPERTIES FIXTURES_REQUIRED bootstrapped
                 ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
+            add_test(NAME build.sdk_packages COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/sdk_packages.py" --compiler "${stage2}")
+            set_tests_properties(build.sdk_packages PROPERTIES FIXTURES_REQUIRED bootstrapped
+                ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
+            find_package(OpenSSL 3 QUIET COMPONENTS Crypto)
+            if(OpenSSL_FOUND)
+                add_test(NAME build.security COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/sdk_packages.py" --compiler "${stage2}"
+                    --crypto "${OPENSSL_CRYPTO_LIBRARY}")
+                set_tests_properties(build.security PROPERTIES FIXTURES_REQUIRED bootstrapped
+                    ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
+            endif()
             find_program(VYX_TEST_NM NAMES llvm-nm llvm-nm-18 nm HINTS "${VYX_LLVM_BIN}" "${clang_dir}")
             if(VYX_TEST_NM AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                 add_test(NAME build.logger COMMAND "${Python3_EXECUTABLE}"
