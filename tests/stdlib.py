@@ -70,7 +70,7 @@ testing_sdk = "std:testing"
                "binary_heap": ["collections"], "bitset": ["collections"],
                "btree": ["collections"], "slices": ["collections", "algorithms"],
                "alloc": ["std_sdk"], "bits": ["std_sdk"], "semver": ["std_sdk"],
-               "testing": ["testing_sdk"],
+               "testing": ["testing_sdk", "algorithms", "collections"],
                "containers": ["collections"], "algorithm": ["algorithms", "collections"],
                "borrow_iter": ["collections", "algorithms"],
                "inventory": ["collections", "std_sdk"], "io": ["io_sdk", "collections", "scheduler"],
