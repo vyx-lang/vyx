@@ -141,7 +141,7 @@ if(NOT sdk)
     set(sdk "${out}/built")
     execute_process(COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_LIST_DIR}" -B "${out}/native"
         "-DCACAO_SOURCE=${source}" "-DCACAO_OUTPUT=${sdk}" "-DSLANG_SDK=${slang}"
-        "-DCACAO_VULKAN=${vulkan}" COMMAND_ERROR_IS_FATAL ANY)
+        "-DCACAO_VULKAN=${vulkan}" "-DCACAO_OPENGL=$ENV{VYX_CACAO_OPENGL}" COMMAND_ERROR_IS_FATAL ANY)
     execute_process(COMMAND "${CMAKE_COMMAND}" --build "${out}/native" --target Cacao --config Release
                     --parallel "${jobs}" COMMAND_ERROR_IS_FATAL ANY)
 endif()
@@ -158,6 +158,20 @@ if(system STREQUAL "windows")
     endif()
     if(exports MATCHES "GetHandle@D3D12Texture@Cacao")
         list(APPEND backends d3d12)
+    endif()
+    if(exports MATCHES "GetHandle@GLTexture@Cacao")
+        list(APPEND backends opengl)
+    endif()
+    if(exports MATCHES "GetNativeTexture@WGPUTextureImpl@Cacao")
+        file(TO_CMAKE_PATH "$ENV{VYX_DAWN_SDK}" dawn)
+        if(NOT dawn)
+            set(dawn "${sdk}/_deps/dawn-src")
+        endif()
+        if(EXISTS "${dawn}/include/dawn/webgpu.h" AND EXISTS "${dawn}/lib/dawn.lib")
+            list(APPEND backends webgpu)
+        else()
+            message(STATUS "Set VYX_DAWN_SDK to the matching Dawn SDK to enable WebGPU readback")
+        endif()
     endif()
     deploy("${import}" "${out}")
     deploy("${library}" "${bin}")
@@ -187,15 +201,17 @@ else()
     endforeach()
 endif()
 
-foreach(backend IN ITEMS d3d11 d3d12)
+foreach(backend IN ITEMS d3d11 d3d12 webgpu opengl)
     if(backend IN_LIST backends)
         configure_file("${CMAKE_CURRENT_LIST_DIR}/${backend}.vyx" "${out}/${backend}.vyx" COPYONLY)
+    elseif(backend STREQUAL "opengl")
+        configure_file("${CMAKE_CURRENT_LIST_DIR}/no_opengl.vyx" "${out}/opengl.vyx" COPYONLY)
     else()
         configure_file("${CMAKE_CURRENT_LIST_DIR}/unsupported.vyx.in" "${out}/${backend}.vyx" @ONLY)
     endif()
 endforeach()
 execute_process(COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_LIST_DIR}/dci" -B "${out}/dci" -G Ninja
-    "-DBACKENDS=${backends}"
+    "-DBACKENDS=${backends}" "-DDAWN_SDK=${dawn}"
     "-DCMAKE_MAKE_PROGRAM=$ENV{VYX_NINJA}" "-DCMAKE_CXX_COMPILER=${compiler}"
     "-DCMAKE_BUILD_TYPE=Release" "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"
     "-DCACAO_HEADERS=${headers}" "-DSLANG_HEADERS=${slang}/include"

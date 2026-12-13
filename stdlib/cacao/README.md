@@ -42,9 +42,13 @@ fn main() -> i32 {
 }
 ```
 
-在 `draw` 或 `clear` 之后，D3D11 和 D3D12 可以直接调用 `let pixels = target.read_rgba8()?;`。Vulkan 需要传入计算着色器路径，如 `target.read_rgba8("readback.slang")?`，见 [readback.slang](shaders/readback.slang)。返回 `Vec<u8>`，每行连续存放 `width * 4` 个字节，通道顺序为 RGBA。单次读回上限为 128 MiB。显式引用 `Vec` 类型或调用其方法时，把 `std:collections` 也加入目标依赖并导入 `std.collections`。
+在 `draw` 或 `clear` 之后，D3D11、D3D12、OpenGL 和原生 WebGPU 可以直接调用 `let pixels = target.read_rgba8()?;`。Vulkan 需要传入计算着色器路径，如 `target.read_rgba8("readback.slang")?`，见 [readback.slang](shaders/readback.slang)。返回 `Vec<u8>`，每行连续存放 `width * 4` 个字节，通道顺序为 RGBA。单次读回上限为 128 MiB。显式引用 `Vec` 类型或调用其方法时，把 `std:collections` 也加入目标依赖并导入 `std.collections`。
 
 Windows 钩子用 LLVM 的 `llvm-readobj` 检查 Cacao.dll 的原生导出，只为启用的后端生成 DCI 操作。D3D12 头文件引用 `D3D12MemAlloc.h`，默认从上游 `third_party/D3D12MA` 读取，独立安装的 SDK 可设置 `VYX_D3D12MA_INCLUDE`。
+
+Windows 的 OpenGL 4.5 后端用 `Device::open(Backend::OpenGL)?` 打开。源码构建时设置 `VYX_CACAO_OPENGL=ON` 启用上游 GL 和 GLAD。已有 SDK 可指定 `VYX_GLAD_INCLUDE`。设备持有隐藏的 WGL 表面，操作前切换到所属上下文。请在创建线程上使用并释放设备和资源。读回按 OpenGL 原生顺序从底行开始。
+
+原生 WebGPU 用 `Device::open(Backend::WebGPU)?` 打开。请指定启用了 WebGPU 的 Windows x64 Cacao SDK，配套提供 `dawn.dll`。DCI 从 `VYX_DAWN_SDK` 或 SDK 内 `_deps/dawn-src` 读取匹配的 `include/dawn/webgpu.h` 与 `lib/dawn.lib`。像素复制使用 Cacao 的编码器和队列，等待 Dawn 映射完成后再读取。浏览器 WebGPU 由独立的 Web 构建目标提供。
 
 ## 构建与依赖
 
@@ -77,7 +81,9 @@ Windows 钩子将运行时 DLL 放在项目输出目录。Linux 在构建目录�
 | Vulkan | 支持 | 支持 | 支持 | 计算着色器，单次最大 128 MiB |
 | D3D12 | 支持 | 支持 | 支持 | 原生复制到读回堆，按设备行距解包 |
 | D3D11 | 支持 | 支持 | 支持 | 原生暂存纹理，按映射行距解包 |
+| OpenGL 4.5 | 未开放 | 支持 | 支持 | 直接读取 Cacao 纹理 |
+| WebGPU（Dawn） | 未开放 | 支持 | 支持 | 等待异步映射，去掉行填充 |
 
 D3D11 直接绑定资源，当前三角形管线使用 C++ 的空 `PipelineLayout` 描述无绑定布局。窗口呈现、其他原生后端和浏览器 WebGPU 尚未接入本包。
 
-运行 `build.cacao` 前设置 `VYX_CACAO_TESTS=vk`，或在具备对应后端的 Windows SDK 上设置 `VYX_CACAO_TESTS=vk,12,11`。未选择后端时该测试会跳过。另可运行 `language.dci_projection` 在无 GPU 环境下验证共享对象、虚方法和异常路径。
+运行 `build.cacao` 前设置 `VYX_CACAO_TESTS=vk`，或在 Windows 上从 `vk,12,11,gl,wgpu` 中选择 SDK 支持的后端。测试会核对三角形覆盖范围、清屏后每个像素的四个通道、非对齐行宽、再次绘制以及设备切换。未选择后端时该测试会跳过。另可运行 `language.dci_projection` 在无 GPU 环境下验证共享对象、虚方法和异常路径。

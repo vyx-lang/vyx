@@ -688,6 +688,8 @@ sysroot = "sdk/android/sysroot"
 
 图形资源借用设备，同步提交保留所需的资源直到队列完成。每个成功取得的原生对象句柄由 Vyx 的 `drop` 或 `defer` 调用一次对应的 `release_*`。设置 `VYX_CACAO_TESTS=vk` 后运行 `build.cacao`，具备完整 SDK 的 Windows 可指定 `vk,12,11`。测试包括契约签名反例、资源借用、跨设备拒绝、缓冲区读写、Slang 绘制、Vulkan 读回和管线缓存。无 GPU 时可用 `language.dci_projection` 验证生产端。升级上游时同时核对操作清单、原生枚举值和归档校验值。
 
+Windows 图形构建按 Cacao.dll 的实际导出选择 `d3d11`、`d3d12`、`opengl` 和 `webgpu` 对应的 DCI 清单与 Vyx 源码。测试用 `VYX_CACAO_TESTS=vk,12,11,wgpu` 检查含 Dawn 的 SDK，在开启 `VYX_CACAO_OPENGL=ON` 的源码构建上用 `gl,11`。所有后端都要检查绘制、清屏、非对齐行距、再次绘制和设备切换。Windows 原生 WebGPU 和浏览器构建单独验收。
+
 ## SDK 分配器、位操作与语义版本
 
 项目依赖 `std:std` 后可以分别导入 `std.alloc`、`std.bits`、`std.semver` 和 `std.reflect`。用 `tests/stdlib_alloc.vyx` 检查超对齐、分配失败、扩缩容和释放，用 `tests/stdlib_bits.vyx` 及 `language.numeric_data` 对照有符号和无符号 128 位运算。用 `tests/stdlib_semver.vyx` 检查优先级、哈希和约束。语义版本组件按十进制文本比较，不受机器字长限制。详见 [std:std](stdlib/std/README.md)。
