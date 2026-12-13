@@ -1,5 +1,6 @@
 #include "ownership.hpp"
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 #include <utility>
 
@@ -36,10 +37,7 @@ Parcel::Parcel(int n) : payload(std::make_unique<int>(n)) {
     if (n < 0) throw 6;
     ++made;
 }
-Parcel::Parcel(Parcel&& other) {
-    // Fail while moving the second completed output into its final allocation.
-    if (other.Read() == 99) throw 7;
-    payload = std::move(other.payload);
+Parcel::Parcel(Parcel&& other) : payload(std::move(other.payload)) {
     ++relocated;
     ++made;
 }
@@ -59,6 +57,29 @@ int Parcel::Made() { return made; }
 int Parcel::Moves() { return relocated; }
 int Parcel::Destroyed() { return destroyed; }
 int Parcel::Released() { return released; }
+
+static_assert(!std::is_default_constructible_v<Pinned> && !std::is_copy_constructible_v<Pinned>);
+static_assert(!std::is_move_constructible_v<Pinned> && !std::is_move_assignable_v<Pinned>);
+static int pins, unpins;
+Pinned::Pinned(int n) : original(this), payload(std::make_unique<int>(n)) {
+    if (n < 0) throw 14;
+    if (reinterpret_cast<std::uintptr_t>(this) % alignof(Pinned)) std::abort();
+    ++pins;
+}
+Pinned::~Pinned() {
+    ++unpins;
+    if (this != original || !payload || unpins > pins) std::abort();
+}
+int Pinned::Read() const {
+    if (this != original || !payload) throw 15;
+    return *payload;
+}
+void Pinned::Reset() {
+    if (pins != unpins) throw 16;
+    pins = unpins = 0;
+}
+int Pinned::Made() { return pins; }
+int Pinned::Destroyed() { return unpins; }
 
 Host::Host(int n) : value(n) { ++hosts; }
 Host::~Host() { --hosts; }
@@ -95,9 +116,8 @@ int Host::Pack(std::optional<Parcel>& first, std::optional<Parcel>& second,
     if (first || second || third) throw 10;
     first.emplace(10);
     if (mode == 1) throw 11;
-    // Mode 2 fails inside the second constructor. Mode 4 fails after Pack returns.
-    second.emplace(mode == 2 ? -1 : mode == 4 ? 99 : 11);
-    if (mode == 5) throw 12;
+    second.emplace(mode == 2 ? -1 : 11);
+    if (mode == 4) throw 12;
     if (mode != 3) third.emplace(12);
     return 9;
 }
@@ -105,6 +125,22 @@ void Host::Seed(Parcel& first, Parcel* second, int n) {
     if (first.Read() != n || second->Read() != 21 - n) throw 13;
     *first.payload += 21;
 }
+Pinned Host::Pin(std::optional<Pinned>& first, std::optional<Pinned>& second,
+                 std::optional<Pinned>& third, int mode) {
+    if (first || second || third) throw 17;
+    // Fill out of order so cleanup cannot rely on a constructed prefix.
+    third.emplace(12);
+    if (mode == 1) throw 18;
+    first.emplace(mode == 2 ? -1 : 10);
+    if (mode == 3) throw 19;
+    if (mode != 4) second.emplace(11);
+    return Pinned(mode == 5 ? -1 : 9);
+}
+void Host::Init(Pinned& item, int n) {
+    if (item.Read() != n) throw 20;
+    *item.payload += 1;
+}
+int Host::Finish(Pinned&& item) { return item.Read(); }
 Ticket Host::Split(Ticket& dst, Ticket item, int& code, std::shared_ptr<Host> peer,
                    std::shared_ptr<Host>& sibling, int mode) const {
     dst.value = item.Read() + 1;

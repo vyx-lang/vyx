@@ -387,7 +387,9 @@ python tools/dci/dci.py convert demo.dcib --module demo.native -o native.vyx
 
 默认同名调用将 `move` 和 `share` 参数用 `std::move` 传给 C++。手写表达式中可直接访问这些局部变量，需要右值时显式写 `std::move(item)`。非 `void` 返回值在前，输出按清单顺序追加。零个、一个和多个结果分别得到 `Result<(),i32>`、`Result<T,i32>` 和 `Result<(T,U,...),i32>`。所有输出就绪后再交付。异常返回 `Err(-3)`，共享指针输出或返回值为空时返回 `Err(-4)`。
 
-无默认构造函数的 `out T` 默认使用空的 `std::optional<T>&`。C++ 端调用 `emplace` 后，Adapter 通过移动构造取得独立所有权。正常返回时缺少任意输出会得到 `Err(-5)`。如果原生接口需要 `T&` 或 `T*`，可在清单中用 `out_init` 指定具名类输出的初值。例如 `"Host::Fill(dst:out Parcel, n:i32)" = { out_init = { dst = "test::Parcel(n)" } }`。也可用同一表中的 `expr` 指定调用表达式。构造表达式按输出声明顺序执行，可引用输入参数。任何一步失败都只清理已构造的对象。见 [Pack 与 Seed](../../tests/dci/ownership.toml)。
+无默认构造函数的 `out T` 默认接收指向最终存储的空 `std::optional<T>&`。C++ 端调用 `emplace` 原地构造对象。成功时 Adapter 只移交所有权指针，即使 `T` 同时删除了复制和移动构造函数也能使用。每个输出独立记录构造状态，允许乱序填充。正常返回时缺少任意输出会得到 `Err(-5)`。失败时回收所有已完成构造的结果，包括普通返回值。
+
+如果原生接口需要 `T&` 或 `T*`，可在清单中用 `out_init` 指定具名类输出的初值。不可移动类型可用同类型纯右值，例如 `"Host::Init(item:out Pinned, n:i32)" = { out_init = { item = "test::Pinned(n)" } }`。也可用同一表中的 `expr` 指定调用表达式。构造表达式按输出声明顺序执行，可引用输入参数。已有绑定需重新提取契约和配套位码并重新编译消费端。见 [Pin、Init、Pack 与 Seed](../../tests/dci/ownership.toml)。
 
 保持 `dci-demo.bc` 与 `demo.dcib` 相邻。Vyxc 按契约校验声明和位码，展开成员表达式，并链接原始库和 C++ 运行库。程序无需携带这两个文件。见 [独立对象测试](../../tests/dci_members.py) 和 [Cacao 清单](../../stdlib/cacao/build/device.toml)。
 

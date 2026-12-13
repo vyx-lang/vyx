@@ -823,7 +823,7 @@ Adapter、独立校验器和 Converter 通过 `python tools/dci/dci.py` 运行�
 
 `native-members-v1` 成员清单中的 `move T` 消费原生所有者，`share T` 从 `&T` 取得独立强引用，仅用于 `[shared]`。调用方省略 `out T`。成功值按非 `void` 返回值、各个 `out` 的声明顺序组合，单个结果直接返回。成员位码入口标识参数的所有权方向，改变传参方式时一并重建契约和位码。用 `language.dci_members` 验收原生类、借用与旧契约，用 `language.dci_member_ownership` 验收独立 C++ 对象、源码与接口导入、移后诊断、异常和输出清理。见 [成员清单](tests/dci/ownership.toml) 和 [Vyx 用例](tests/dci/ownership.vyx)。
 
-没有默认构造函数的 `out T` 可由生产端在 `std::optional<T>&` 中原地构造。现有 `T&` 或 `T*` 接口可用成员清单的 `out_init` 指定构造表达式。全部输出准备好后再交付。正常返回时未构造的可选输出得到 `Err(-5)`，构造或移动抛异常得到 `Err(-3)`。保持 `std::optional` 及构造细节在 C++ Adapter 内，Vyx 只接收已构造的拥有型值。
+没有默认构造函数的 `out T` 可由生产端在最终存储的 `std::optional<T>&` 中原地构造。现有 `T&` 或 `T*` 接口可用成员清单的 `out_init` 指定构造表达式。全部结果就绪后只移交所有权指针，支持不可复制且不可移动的类。同一类的普通返回、输出、借用、消费和析构须使用一致的私有存储。正常返回时缺少输出得到 `Err(-5)`，构造或调用抛异常得到 `Err(-3)`。用 `language.dci_member_ownership` 验收 `Parcel` 的零次移动和 `Pinned` 的地址稳定性、乱序构造及异常清理。
 
 `python tools/dci/dci.py class-stub api.dcib --header api.hpp --class Counter --compiler clang++ --module native.model --output-dir build/bridge` 生成拥有型 Vyx 记录、构造入口和生产端桥接对象。最终链接使用配套的 C++ 工具链、桥接对象和生产端实现。虚方法调用及基类接收者调整由生产端 C++ ABI 执行。`--override Counter.read=my_read` 绑定签名匹配的原生回调符号。对于标明所有权移交的指针，`--resource Chunk=recycle` 指定契约中的消费函数。返回空指针得到 `MaybeChunk::None`，返回对象可移动、可传回原生消费者，仍然拥有它的作用域负责释放。验收见 `tests/dci_classes.py`。
 

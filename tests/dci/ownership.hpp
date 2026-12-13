@@ -35,6 +35,22 @@ struct alignas(64) Parcel {
     std::unique_ptr<int> payload;
 };
 
+struct alignas(128) Pinned {
+    Pinned() = delete;
+    explicit Pinned(int n);
+    Pinned(const Pinned&) = delete;
+    Pinned(Pinned&&) = delete;
+    Pinned& operator=(const Pinned&) = delete;
+    Pinned& operator=(Pinned&&) = delete;
+    ~Pinned();
+    int Read() const;
+    static void Reset();
+    static int Made();
+    static int Destroyed();
+    const Pinned* const original;
+    std::unique_ptr<int> payload;
+};
+
 struct Host {
     explicit Host(int n);
     ~Host();
@@ -54,6 +70,10 @@ struct Host {
     static int Pack(std::optional<Parcel>& first, std::optional<Parcel>& second,
                     std::optional<Parcel>& third, int mode);
     static void Seed(Parcel& first, Parcel* second, int n);
+    static Pinned Pin(std::optional<Pinned>& first, std::optional<Pinned>& second,
+                      std::optional<Pinned>& third, int mode);
+    static void Init(Pinned& item, int n);
+    static int Finish(Pinned&& item);
     Ticket Split(Ticket& dst, Ticket item, int& code, std::shared_ptr<Host> peer,
                  std::shared_ptr<Host>& sibling, int mode) const;
     int Read() const;

@@ -40,12 +40,14 @@ def verify(root, compiler, clang):
     for signature in (split, "fn Give() -> Result<Ticket,i32>", "fn Pair() -> Result<(i32,Ticket),i32>",
                       "fn Pack(mode: i32) -> Result<(i32,Parcel,Parcel,Parcel),i32>",
                       "fn Seed(n: i32) -> Result<(Parcel,Parcel),i32>",
+                      "fn Pin(mode: i32) -> Result<(Pinned,Pinned,Pinned,Pinned),i32>",
+                      "fn Init(n: i32) -> Result<Pinned,i32>", "fn Finish(item: Pinned) -> Result<i32,i32>",
                       "fn Hold(peer: &Host, fail: i32)", "fn Consume(peer: Host)", "fn Take(item: Ticket,"):
         assert signature in binding, binding
     client = (compiler, src / "ownership.vyx", "--module-source", "api.vyx")
     run(*client, "--emit=llvm", "-O0", "-o", "debug.ll")
     ir = (root / "debug.ll").read_text()
-    assert "@__dci_expr_" not in ir and all(name in ir for name in ("Split", "Take", "Pack", "Seed"))
+    assert "@__dci_expr_" not in ir and all(name in ir for name in ("Split", "Take", "Pack", "Seed", "Pin", "Finish"))
     run(*client, "--emit=exe", "-O0", "--link-obj", "producer.o", "-o", "O0.exe")
     run(compiler, "api.vyx", "--emit=vyi", "-o", "api.vyi")
     run(compiler, src / "ownership.vyx", "--interface", "api.vyi", "--emit=exe", "-O2",
@@ -67,7 +69,7 @@ def verify(root, compiler, clang):
     contract = root / "api.dcib"
     original = contract.read_bytes()
     for name, index, flow in (("Hold", 0, "borrow"), ("Take", 0, "borrow_mut"), ("Split", 0, "share"),
-                              ("Split", 1, "move"), ("Split", 4, "borrow")):
+                              ("Split", 1, "move"), ("Split", 4, "borrow"), ("Pin", 1, "borrow")):
         doc = dcib.decode(original)
         host = next(c for c in doc["exports"]["classes"] if c["name"] == "Host")
         method = next(m for m in host["members"] if m["name"] == name)

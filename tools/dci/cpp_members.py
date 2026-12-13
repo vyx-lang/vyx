@@ -29,23 +29,41 @@ SCALAR = {"i32": "int", "u32": "unsigned int", "u64": "unsigned long long",
 ID = r"[A-Za-z_]\w*"
 
 
-# A T& must refer to a live object. Without a default constructor the
-# producer can emplace into an empty optional instead. Only a standalone
-# T allocation may cross the ABI because the matching destructor uses delete.
-OUT_STORAGE = r"""
+# A class has one opaque owner type across all members of its contract.
+# Only classes needing deferred construction use the larger owner. An
+# ordinary return or out_init must also work for the same immovable T.
+OWNER_STORAGE = r"""
 #include <optional>
 #include <type_traits>
-namespace {
-template<class T> auto dci_make_out() {
-    if constexpr (std::is_default_constructible_v<T>) return std::make_unique<T>();
-    else return std::optional<T>{};
-}
-template<class T> T& dci_out_arg(std::unique_ptr<T>& slot) noexcept { return *slot; }
-template<class T> auto& dci_out_arg(std::optional<T>& slot) noexcept { return slot; }
-template<class T> auto dci_stabilize_out(std::unique_ptr<T>& slot) noexcept { return std::move(slot); }
-template<class T> auto dci_stabilize_out(std::optional<T>& slot) {
-    return std::make_unique<T>(std::move(*slot));
-}
+namespace dci_native_members {
+template<class T, bool Deferred> struct dci_owner {
+    using storage = T;
+    static T& get(storage* p) noexcept { return *p; }
+    static T& output(storage* p) noexcept { return *p; }
+    static bool ready(storage*) noexcept { return true; }
+    template<class F> static auto make(F init) {
+        return std::unique_ptr<T>(new T(init()));
+    }
+};
+template<class T> struct dci_owner<T, true> {
+    // The active member never changes. Direct initialization from a prvalue
+    // preserves guaranteed copy elision even when T has no move constructor.
+    struct storage {
+        union { std::optional<T> pending; T direct; };
+        const bool deferred;
+        storage() : pending(), deferred(true) {}
+        template<class F> explicit storage(F init) : direct(init()), deferred(false) {}
+        storage(const storage&) = delete;
+        ~storage() {
+            if (deferred) std::destroy_at(std::addressof(pending));
+            else std::destroy_at(std::addressof(direct));
+        }
+    };
+    static T& get(storage* p) noexcept { return p->deferred ? *p->pending : p->direct; }
+    static auto& output(storage* p) noexcept { return p->pending; }
+    static bool ready(storage* p) noexcept { return p->pending.has_value(); }
+    template<class F> static auto make(F init) { return std::make_unique<storage>(init); }
+};
 }
 """
 
@@ -116,12 +134,13 @@ def read_api(paths):
 
 def emit(types, methods, namespace):
     headers = ["#include <memory>", "#include <utility>", "#include <span>", "#include <vector>",
-               "#include <string>", "#include <stdexcept>", "#include <cstdint>"]
+               "#include <string>", "#include <stdexcept>", "#include <cstdint>", OWNER_STORAGE]
     lines = []
+    deferred_candidates = set()
     for name, cls in types.items():
-        lines += [f"using Dci_{name} = {cls['native']};",
-                  f'extern const unsigned long long dci_size_{name} asm("dci_size_{name}") = sizeof(Dci_{name});',
-                  f'extern const unsigned long long dci_align_{name} asm("dci_align_{name}") = alignof(Dci_{name});']
+        headers += [f"using Dci_{name} = {cls['native']};",
+                    f'extern const unsigned long long dci_size_{name} asm("dci_size_{name}") = sizeof(Dci_{name});',
+                    f'extern const unsigned long long dci_align_{name} asm("dci_align_{name}") = alignof(Dci_{name});']
     selected = len(methods)
     operations = dict(methods)
     for name, cls in types.items():
@@ -142,7 +161,7 @@ def emit(types, methods, namespace):
         receiver = {"::": "static", ".": "borrow", "!": "borrow_mut"}[mode]
         drop = method == "drop"
         params, formals, setup, names = [], [], [], []
-        guards, outputs, prepare, checks, stabilize, publish = [], [], [], [], [], []
+        guards, outputs, prepare, checks, publish = [], [], [], [], []
 
         def param(name, ty, own):
             if not re.fullmatch(ID, name) or any(p["name"] == name for p in params):
@@ -153,29 +172,30 @@ def emit(types, methods, namespace):
                 if ty in types:
                     init = initializers.pop(name, None)
                     if init is None:
-                        prepare.append(f"auto dci_pending_{name} = dci_make_out<Dci_{ty}>();")
+                        deferred_candidates.add(ty)
+                        prepare.append(f"auto dci_out_{name} = std::make_unique<DciOwner_{ty}::storage>();")
+                        prepare.append(f"auto& {name} = DciOwner_{ty}::output(dci_out_{name}.get());")
+                        checks.append(f"if (!DciOwner_{ty}::ready(dci_out_{name}.get())) return -5;")
                     else:
-                        prepare.append(f"std::unique_ptr<Dci_{ty}> dci_pending_{name}(new Dci_{ty}(({init})));")
-                    prepare.append(f"auto& {name} = dci_out_arg(dci_pending_{name});")
-                    checks.append(f"if (!dci_pending_{name}) return -5;")
+                        prepare.append(f"auto dci_out_{name} = DciOwner_{ty}::make([&] {{ return Dci_{ty}(({init})); }});")
+                        prepare.append(f"auto& {name} = DciOwner_{ty}::get(dci_out_{name}.get());")
                     if types[ty]["shared"]:
                         checks.append(f"if (!{name}) return -4;")
-                    stabilize.append(f"auto dci_out_{name} = dci_stabilize_out(dci_pending_{name});")
                     publish.append(f"dci_slot_{name} = dci_out_{name}.release();")
                 else:
                     prepare.append(f"{SCALAR[ty]} {name}{{}};")
                     publish.append(f"dci_slot_{name} = {name};")
             elif ty in types:
-                formals.append(f"Dci_{ty}* const& dci_slot_{name}")
+                formals.append(f"DciOwner_{ty}::storage* const& dci_slot_{name}")
                 if own == "move":
                     # Take every consumed slot before a constructor or call can throw.
-                    guards.append(f"std::unique_ptr<Dci_{ty}> dci_take_{name}(dci_slot_{name});")
-                    setup.append(f"auto& {name} = *dci_take_{name};")
+                    guards.append(f"std::unique_ptr<DciOwner_{ty}::storage> dci_take_{name}(dci_slot_{name});")
+                    setup.append(f"auto& {name} = DciOwner_{ty}::get(dci_take_{name}.get());")
                 elif own == "share":
-                    setup.append(f"Dci_{ty} {name} = *dci_slot_{name};")
+                    setup.append(f"Dci_{ty} {name} = DciOwner_{ty}::get(dci_slot_{name});")
                 else:
                     qual = "const " if own == "borrow" else ""
-                    setup.append(f"{qual}Dci_{ty}& {name} = *dci_slot_{name};")
+                    setup.append(f"{qual}Dci_{ty}& {name} = DciOwner_{ty}::get(dci_slot_{name});")
             else:
                 formals.append(f"{SCALAR[ty]} {name}")
         if mode != "::":
@@ -186,8 +206,6 @@ def emit(types, methods, namespace):
             names.append(f"std::move({name})" if flow in ("move", "share") else name)
         if initializers:
             raise ValueError(f"out_init requires a class output parameter: {', '.join(initializers)}")
-        if stabilize and OUT_STORAGE not in headers:
-            headers.append(OUT_STORAGE)
         if not expr:
             if mode == "::":
                 prefix = cls["object"] + "::"
@@ -199,11 +217,11 @@ def emit(types, methods, namespace):
         plan = member_parameter_plan(params)
         intrinsic = f"__dci_expr_{plan}{namespace}_{len(cls['members'])}_{owner}"
         if result in types:
-            formals.append(f"Dci_{result}*& dci_result")
+            formals.append(f"DciOwner_{result}::storage*& dci_result")
         elif result != "void":
             formals.append(f"{SCALAR[result]}& dci_result")
         for name, ty in outputs:
-            carrier = f"Dci_{ty}*" if ty in types else SCALAR[ty]
+            carrier = f"DciOwner_{ty}::storage*" if ty in types else SCALAR[ty]
             formals.append(f"{carrier}& dci_slot_{name}")
         ret = dict(type=result, ownership="owned" if result in types else "copy")
         member = dict(name=method, receiver=receiver, params=params, kind="destructor" if drop else "member",
@@ -220,7 +238,7 @@ def emit(types, methods, namespace):
             continue
         lines += [*guards, "try {", *setup, *prepare]
         if result in types:
-            lines.append(f"std::unique_ptr<Dci_{result}> dci_return(new Dci_{result}({expr}));")
+            lines.append(f"auto dci_return = DciOwner_{result}::make([&] {{ return Dci_{result}({expr}); }});")
             if types[result]["shared"]:
                 checks.append("if (!*dci_return) return -4;")
             publish.insert(0, "dci_result = dci_return.release();")
@@ -229,9 +247,12 @@ def emit(types, methods, namespace):
         else:
             lines.append(f"auto dci_return = static_cast<{SCALAR[result]}>({expr});")
             publish.insert(0, "dci_result = dci_return;")
-        # A later allocation or move may throw. Keep every result guarded
-        # until all moves have succeeded, then publish with no-throw stores.
-        lines += [*checks, *stabilize, *publish, "return 0;", "} catch (...) { return -3; }", "}"]
+        # All results already occupy their final allocations. Only transfer
+        # the owner pointers once the whole payload has been validated.
+        lines += [*checks, *publish, "return 0;", "} catch (...) { return -3; }", "}"]
+    for name in types:
+        deferred = f"!std::is_default_constructible_v<Dci_{name}>" if name in deferred_candidates else "false"
+        headers.append(f"using DciOwner_{name} = dci_native_members::dci_owner<Dci_{name}, {deferred}>;")
     return "\n".join(headers + lines)
 
 
@@ -252,7 +273,9 @@ def extract(request):
     if not files or any('"' in f or "\n" in f for f in files):
         raise ValueError("expected original public headers")
     includes = "\n".join(f'#include "{f}"' for f in files)
-    namespace = hashlib.sha256(repr((types, methods, triple)).encode()).hexdigest()[:16]
+    # An older probe for the same manifest deletes a bare T*. Keep its
+    # intrinsics distinct when old and new bitcode are linked together.
+    namespace = hashlib.sha256(repr(("inplace-out-v1", types, methods, triple)).encode()).hexdigest()[:16]
     source = includes + "\n" + emit(types, methods, namespace)
     args = [compiler, "--target=" + triple, "-std=" + request.get("std"), "-x", "c++",
             "-O1", "-fPIC" if not windows else "-fms-runtime-lib=dll",
