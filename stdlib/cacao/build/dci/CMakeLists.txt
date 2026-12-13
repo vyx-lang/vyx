@@ -47,13 +47,23 @@ set(specs)
 foreach(part IN ITEMS device buffer render)
     list(APPEND specs "${CMAKE_CURRENT_LIST_DIR}/../${part}.toml")
 endforeach()
+set(headers --header Cacao.hpp)
+foreach(backend IN LISTS BACKENDS)
+    list(APPEND specs "${CMAKE_CURRENT_LIST_DIR}/../${backend}.toml")
+endforeach()
+if(d3d11 IN_LIST BACKENDS)
+    list(APPEND headers --header Impls/D3D11/D3D11Device.h --header Impls/D3D11/D3D11Texture.h)
+endif()
+if(d3d12 IN_LIST BACKENDS)
+    list(APPEND headers --header Impls/D3D12/D3D12Texture.h)
+endif()
 get_filename_component(dci_dir "${DCI_TOOL}" DIRECTORY)
 file(GLOB dci_sources CONFIGURE_DEPENDS "${dci_dir}/*.py" "${dci_dir}/schema/*.json")
 
 # Instantiate against the same native C++ headers as the producer. The
 # Clang adapter measures this archive, including its target name mangling.
 add_custom_command(OUTPUT "${api}" "${instances}"
-    COMMAND "${PYTHON}" "${DCI_TOOL}" project-cpp --header Cacao.hpp --namespace Cacao
+    COMMAND "${PYTHON}" "${DCI_TOOL}" project-cpp ${headers} --namespace Cacao
         --prefix vyx_cacao --output-dir "${generated}" ${specs}
     DEPENDS ${dci_sources} ${specs}
     COMMENT "Projecting Cacao C++ operations" VERBATIM)
@@ -61,6 +71,9 @@ add_library(cacao_instances STATIC "${instances}")
 set_target_properties(cacao_instances PROPERTIES ARCHIVE_OUTPUT_DIRECTORY "${OUTPUT_DIR}")
 target_compile_features(cacao_instances PRIVATE cxx_std_20)
 target_include_directories(cacao_instances PRIVATE "${CACAO_HEADERS}" "${SLANG_HEADERS}")
+if(WIN32)
+    target_include_directories(cacao_instances PRIVATE "${CACAO_HEADERS}/../third_party/D3D12MA" "$ENV{VYX_D3D12MA_INCLUDE}")
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Instance.h refers to XCB types before including the platform headers.
     target_compile_definitions(cacao_instances PRIVATE USE_XCB)

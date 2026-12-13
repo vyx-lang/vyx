@@ -384,6 +384,8 @@ python tools/dci/dci.py convert out/demo.dcib --module binding --deny-rejected -
 
 生产端以 C++ 链接名导出操作。返回值是状态码，零表示成功，非空结果写入最后一个输出指针。缺少输出位置、必需对象为空、标准异常、空共享结果和其他异常分别返回 `-1`、`-2`、`-3`、`-4` 和 `-100`。用 `last_dci_error()` 读取当前线程最近一次错误，下一次错误会覆盖内容。共享对象和按值结果由原生端分配，使用方对每个成功取得的句柄调用一次相应的 `release_类型名`。原始指针不携带动态类型，库应封装句柄并管理借用和释放。链接时加入实例对象和上游库。参见 [独立测试](../../tests/dci_projection.py)。
 
+可重复使用 `--header` 指定需要顺序包含的 C++ 头文件。`init` 可引用 `[values]` 中定义的类型别名。可选的 `before` 数组在字段赋值之后、`call` 之前依次执行各个表达式，适用于原生输出参数和错误检查。示例见 [D3D12 纹理读回](../../stdlib/cacao/build/d3d12.toml)。
+
 ## 开放泛型与 Active Adapter
 
 Active / Online Adapter 是 Adapter 的一种事实生产模式。

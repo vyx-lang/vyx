@@ -42,7 +42,9 @@ fn main() -> i32 {
 }
 ```
 
-在 `draw` 之后调用 `let pixels = target.read_rgba8("readback.slang")?;` 可读回颜色。将包内的 [readback.slang](shaders/readback.slang) 放在运行目录，或传入它的实际路径。返回 `Vec<u8>`，每行连续存放 `width * 4` 个字节，通道顺序为 RGBA。显式引用 `Vec` 类型或调用其方法时，把 `std:collections` 也加入目标依赖并导入 `std.collections`。
+在 `draw` 或 `clear` 之后，D3D11 和 D3D12 可以直接调用 `let pixels = target.read_rgba8()?;`。Vulkan 需要传入计算着色器路径，如 `target.read_rgba8("readback.slang")?`，见 [readback.slang](shaders/readback.slang)。返回 `Vec<u8>`，每行连续存放 `width * 4` 个字节，通道顺序为 RGBA。单次读回上限为 128 MiB。显式引用 `Vec` 类型或调用其方法时，把 `std:collections` 也加入目标依赖并导入 `std.collections`。
+
+Windows 钩子用 LLVM 的 `llvm-readobj` 检查 Cacao.dll 的原生导出，只为启用的后端生成 DCI 操作。D3D12 头文件引用 `D3D12MemAlloc.h`，默认从上游 `third_party/D3D12MA` 读取，独立安装的 SDK 可设置 `VYX_D3D12MA_INCLUDE`。
 
 ## 构建与依赖
 
@@ -73,8 +75,8 @@ Windows 钩子将运行时 DLL 放在项目输出目录。Linux 在构建目录�
 | 后端 | 缓冲区 | 离屏清屏 | 绘制 | 像素读回 |
 | --- | --- | --- | --- | --- |
 | Vulkan | 支持 | 支持 | 支持 | 计算着色器，单次最大 128 MiB |
-| D3D12 | 支持 | 支持 | 支持 | 未开放 |
-| D3D11 | 支持 | 支持 | 支持 | 未开放 |
+| D3D12 | 支持 | 支持 | 支持 | 原生复制到读回堆，按设备行距解包 |
+| D3D11 | 支持 | 支持 | 支持 | 原生暂存纹理，按映射行距解包 |
 
 D3D11 直接绑定资源，当前三角形管线使用 C++ 的空 `PipelineLayout` 描述无绑定布局。窗口呈现、其他原生后端和浏览器 WebGPU 尚未接入本包。
 

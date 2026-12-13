@@ -36,11 +36,13 @@ inline std::shared_ptr<Base> open(Options config) {
 SPEC = """
 [values]
 Numbers = "std::vector<int>"
+OptionsAlias = "demo::Options"
 
 [calls.create]
 args = ["seed:i32"]
-init = { opts = "Options" }
+init = { opts = "OptionsAlias" }
 fields = { "opts.seed" = "seed" }
+before = ["adjust(opts.seed)"]
 call = "demo::open(opts)"
 result = "Base"
 
@@ -73,7 +75,7 @@ fn main() -> i32 {
     if (create(0,ptr_from_ref(&mut obj)) != -4 || obj != null) { return 1; }
     if (share(null,ptr_from_ref(&mut alias)) != -4) { return 2; }
     if (items(null,1,ptr_from_ref(&mut values)) != -2) { return 3; }
-    if (create(40,ptr_from_ref(&mut obj)) != 0) { return 4; }
+    if (create(39,ptr_from_ref(&mut obj)) != 0) { return 4; }
     if (share(obj,ptr_from_ref(&mut alias)) != 0) { return 5; }
     release_Base(obj);
     if (drops(ptr_from_ref(&mut n)) != 0 || n != 0) { return 6; }
@@ -99,14 +101,16 @@ def verify(root, compiler, clang):
 
     triple = run(clang, "-dumpmachine").stdout.strip()
     (root / "demo.hpp").write_text(HEADER)
+    (root / "helper.hpp").write_text("inline void adjust(int& seed) { if (seed) ++seed; }\n")
     (root / "client.vyx").write_text(CLIENT)
     spec = root / "demo.toml"
-    project = (*TOOL, "project-cpp", "--header", "demo.hpp", "--namespace", "demo",
+    project = (*TOOL, "project-cpp", "--header", "demo.hpp", "--header", "helper.hpp", "--namespace", "demo",
                "--prefix", "demo_instances", "--output-dir", ".", spec)
     for original, typo, diagnostic in (
         ('"seed:i32"', '"seed:i32", "seed:i32"', "duplicate argument"),
         ('"seed:i32"', '"opts:i32"', "duplicate local"),
-        ('init = { opts = "Options" }', 'init = 0', "expected a TOML table"),
+        ('init = { opts = "OptionsAlias" }', 'init = 0', "expected a TOML table"),
+        ('["adjust(opts.seed)"]', '42', "expected an array"),
         ("opts.seed", "missing.seed", "no local descriptor"),
         ("base:Base?", "base:Numbers?", "only shared objects can be optional"),
     ):

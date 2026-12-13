@@ -419,7 +419,7 @@ def command_project_cpp(args):
 register_command(CommandPlugin(
     name="project-cpp", help="materialize native C++ shared-object and value operations for the C++ Adapter",
     add_arguments=lambda sub: (
-        sub.add_argument("--header", required=True),
+        sub.add_argument("--header", required=True, action="append"),
         sub.add_argument("--namespace", required=True),
         sub.add_argument("--prefix", required=True),
         sub.add_argument("--output-dir", required=True),

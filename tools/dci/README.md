@@ -401,6 +401,8 @@ Each `[calls.name]` specifies an expression in `call`, optional `args` such as `
 
 Operations return zero on success and write results through the final output argument. Copy the thread-local `last_dci_error()` message on failure. Keep raw handles internal and call the corresponding `release_Type` once for each successful object or value result. The [standalone test](../../tests/dci_projection.py) covers virtual dispatch, exceptions, shared lifetime and use after removing the contract.
 
+Repeat `--header` to include multiple headers in order. Locals declared in `init` can use types defined in `[values]`. The optional `before` array runs expressions after field assignments and before `call`, for example to check native status codes or populate output parameters.
+
 ## Open generics and Active Adapters
 
 An Active / Online Adapter is a fact-production mode of the Adapter.

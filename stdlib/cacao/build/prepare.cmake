@@ -146,9 +146,19 @@ if(NOT sdk)
                     --parallel "${jobs}" COMMAND_ERROR_IS_FATAL ANY)
 endif()
 
+set(backends)
 if(system STREQUAL "windows")
     find_file(import Cacao.lib PATHS "${sdk}" "${sdk}/lib" NO_DEFAULT_PATH REQUIRED)
     find_file(library Cacao.dll PATHS "${sdk}" "${sdk}/bin" NO_DEFAULT_PATH REQUIRED)
+    find_program(readobj NAMES llvm-readobj llvm-readobj-18 HINTS "${bindir}" REQUIRED)
+    execute_process(COMMAND "${readobj}" --coff-exports "${library}" OUTPUT_VARIABLE exports
+                    COMMAND_ERROR_IS_FATAL ANY)
+    if(exports MATCHES "GetNativeTexture@D3D11Texture@Cacao")
+        list(APPEND backends d3d11)
+    endif()
+    if(exports MATCHES "GetHandle@D3D12Texture@Cacao")
+        list(APPEND backends d3d12)
+    endif()
     deploy("${import}" "${out}")
     deploy("${library}" "${bin}")
     foreach(name IN ITEMS slang-compiler.dll slang.dll slang-glslang.dll dawn.dll)
@@ -177,7 +187,15 @@ else()
     endforeach()
 endif()
 
+foreach(backend IN ITEMS d3d11 d3d12)
+    if(backend IN_LIST backends)
+        configure_file("${CMAKE_CURRENT_LIST_DIR}/${backend}.vyx" "${out}/${backend}.vyx" COPYONLY)
+    else()
+        configure_file("${CMAKE_CURRENT_LIST_DIR}/unsupported.vyx.in" "${out}/${backend}.vyx" @ONLY)
+    endif()
+endforeach()
 execute_process(COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_LIST_DIR}/dci" -B "${out}/dci" -G Ninja
+    "-DBACKENDS=${backends}"
     "-DCMAKE_MAKE_PROGRAM=$ENV{VYX_NINJA}" "-DCMAKE_CXX_COMPILER=${compiler}"
     "-DCMAKE_BUILD_TYPE=Release" "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"
     "-DCACAO_HEADERS=${headers}" "-DSLANG_HEADERS=${slang}/include"

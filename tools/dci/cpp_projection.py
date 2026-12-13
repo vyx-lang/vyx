@@ -88,8 +88,8 @@ const char* text(const unsigned char* data) {
 
 
 class Projection:
-    def __init__(self, header, namespace, prefix, aliases):
-        if not re.fullmatch(r"[\w./+-]+", header):
+    def __init__(self, headers, namespace, prefix, aliases):
+        if not all(re.fullmatch(r"[\w./+-]+", name) for name in headers):
             raise ValueError("expected a C++ header name")
         if not re.fullmatch(rf"{IDENT}(?:::{IDENT})*", namespace):
             raise ValueError("expected a C++ namespace")
@@ -99,7 +99,7 @@ class Projection:
         self.rules = {}
         self.entries = set()
         self.interface = ["#pragma once", f"namespace {identifier(prefix)} {{"]
-        self.source = ['#include "api.hpp"', f"#include <{header}>", SUPPORT,
+        self.source = ['#include "api.hpp"', *(f"#include <{name}>" for name in headers), SUPPORT,
                        f"namespace {prefix} {{", f"using namespace {namespace};"]
         self.declare("last_dci_error", "unsigned char*", [], [],
                      ["return reinterpret_cast<unsigned char*>(dci_error);"], returned="borrow")
@@ -126,7 +126,7 @@ class Projection:
 
     def operation(self, name, op):
         table(op, name)
-        unknown = op.keys() - {"args", "init", "fields", "call", "result"}
+        unknown = op.keys() - {"args", "init", "fields", "before", "call", "result"}
         if unknown:
             raise ValueError(f"{name}: unexpected keys {sorted(unknown)}")
         params, owners, setup = [], [], []
@@ -153,11 +153,16 @@ class Projection:
                     setup += [f'if (!dci_{arg}) return dci_fail(-2, "{name}: null {arg}");',
                               f"const auto& {arg} = {ref};"]
         for local, ty in initial.items():
-            setup.append(f"{self.namespace}::{identifier(ty)} {identifier(local)}{{}};")
+            native = self.aliases.get(identifier(ty), f"{self.namespace}::{ty}")
+            setup.append(f"{native} {identifier(local)}{{}};")
         for field, expr in table(op.get("fields", {}), f"{name}.fields").items():
             if field.split(".")[0] not in initial or not re.fullmatch(rf"{IDENT}(?:\.{IDENT})+", field):
                 raise ValueError(f"{name}: field {field!r} has no local descriptor")
             setup.append(f"{field} = {expression(expr)};")
+        before = op.get("before", [])
+        if not isinstance(before, list):
+            raise ValueError(f"{name}.before: expected an array of expressions")
+        setup.extend(f"{expression(step)};" for step in before)
         call = expression(op.get("call"))
         result = expression(op.get("result", "void"))
         if result == "void":
