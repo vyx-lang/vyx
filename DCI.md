@@ -312,7 +312,14 @@ R(e, o, T) ⊆ K_C(e)
 
 1. 类型级 `lifecycle` 描述复制、移动、销毁、移后状态和分配域。稳定表示或同样的字节数不能推出可以按位复制。
 2. 操作级事实把构造、复制、移动、赋值、销毁、`retain`、`release` 等能力关联到可执行的符号、派发槽或受支持的内在操作。未声明的能力不可用。每个必需操作必须能唯一解析。
-3. 调用级 `ownership` 描述本次参数或返回的方向，如 `borrow`、`borrow_mut`、`copy`、`move`、`owned`。完整协议还可表达共享或输出方向，具体调用须走已实现的路径。
+3. 调用级 `ownership` 描述本次参数或返回值的所有权。自由函数和成员方法按传递方向共用 [DCI schema](tools/dci/schema/dci-1.0.schema.json) 中的定义。
+
+| 位置 | 共用定义 | 规范取值 |
+| --- | --- | --- |
+| `params[].ownership` | `parameterOwnership` | `borrow`、`borrow_mut`、`copy`、`move`、`share`、`out` |
+| `return.ownership` | `returnOwnership` | `borrow`、`copy`、`move`、`share`、`owned` |
+
+具体 ABI 配置决定可以执行的操作。`native-members-v1` 的类参数只支持 `borrow`、`borrow_mut`，类返回值使用 `owned`，由调用方负责析构。标量和 `void` 结果使用 `copy`。旧契约的 `own` 仅在类返回值上兼容。接收者仍为 `static`、`borrow` 或 `borrow_mut`。例如 `&mut Numbers` 传入一个已初始化的对象，不能据此推断它是 `out` 参数。
 
 普通参数主要使用 `copy` 和满足条件的指针借用。非平凡对象需额外核对存储、构造来源、隐藏参数、间接传参以及由调用方还是被调方清理。移动后源对象可能只可销毁，不能默认已清零。创建、复制或接管的每份所有权都要对应一次有效释放。释放器必须与分配域配对，借用方不得擅自接管资源。
 

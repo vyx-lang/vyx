@@ -117,7 +117,7 @@ def emit(types, methods, namespace):
             formals.append(f"Dci_{result}*& value")
         elif result != "void":
             formals.append(f"{SCALAR[result]}& value")
-        ret = dict(type=result, ownership="own" if result in types else "copy")
+        ret = dict(type=result, ownership="owned" if result in types else "copy")
         member = dict(name=method, receiver=receiver, params=params, kind="destructor" if drop else "member",
                       access="public", intrinsic=intrinsic, **{"return": ret},
                       boundary="no_unwind" if drop else "translate")

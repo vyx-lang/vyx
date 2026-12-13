@@ -409,6 +409,14 @@ shared loan. Use `out:&mut Type` for a mutable loan. Returned class values
 own their storage. Moves transfer destruction and an explicit `clone()`
 of a shared owner acquires a new reference.
 
+The [schema](schema/dci-1.0.schema.json) shares `parameterOwnership` and
+`returnOwnership` across functions and members. The validator also checks
+the selected profile. In `native-members-v1`, class arguments accept
+`borrow` and `borrow_mut`. The adapter emits `owned` for class results
+whose destruction passes to the caller. Readers accept the legacy spelling
+`own` only for these results. Scalars and void results use `copy`.
+The profile rejects `move`, `share` and `out` on class arguments.
+
 Keep the generated bitcode alongside the DCIB during compilation. Validate the
 contract and run the Converter to generate typed member declarations. Vyxc
 expands the expressions before object emission, including at `-O0`. Link the

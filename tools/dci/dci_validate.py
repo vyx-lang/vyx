@@ -586,14 +586,20 @@ def native_member_errors(document: dict[str, Any]) -> list[str]:
                 errors.append(f"{path}: incompatible receiver")
             for index, value in enumerate([*params, ret]):
                 out = index == len(params)
+                slot = f"{path}.return" if out else f"{path}.params[{index}]"
                 ty, flow = value.get("type"), value.get("ownership")
                 if not isinstance(ty, str) or (ty not in classes and ty not in scalars and not (out and ty == "void")):
-                    errors.append(f"{path}: unknown member type")
+                    errors.append(f"{slot}.type: unknown member type")
                 elif ty in classes:
-                    if (out and flow != "own") or (not out and flow not in ("borrow", "borrow_mut")):
-                        errors.append(f"{path}: invalid class ownership")
+                    # Only legacy class results use 'own'. A v1 class argument
+                    # always points at an existing owner for the call duration.
+                    if out and flow not in ("owned", "own"):
+                        errors.append(f"{slot}.ownership: invalid class ownership {flow!r}, expected owned")
+                    elif not out and flow not in ("borrow", "borrow_mut"):
+                        errors.append(f"{slot}.ownership: invalid class ownership {flow!r}, "
+                                      "native-members-v1 requires borrow or borrow_mut")
                 elif flow != "copy":
-                    errors.append(f"{path}: invalid scalar ownership")
+                    errors.append(f"{slot}.ownership: invalid scalar ownership {flow!r}, expected copy")
             if op.get("kind") == "destructor":
                 drops.append(site)
                 if (op.get("name") != "drop" or receiver != "borrow_mut" or len(params) != 1

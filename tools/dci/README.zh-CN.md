@@ -377,6 +377,8 @@ python tools/dci/dci.py convert demo.dcib --module demo.native -o native.vyx
 
 `::` 指定静态成员，`.` 借用所有者，`!` 独占借用所有者。类形参默认按共享借用传递，可显式写作 `dst:&mut Numbers`。空字符串表示直接调用同名成员。非空值是单个 C++ 表达式，可用于字段、描述符和原生常量，按可信生产端源码审阅。共享对象的显式克隆和所有类的析构由 Adapter 提供。
 
+[契约定义](schema/dci-1.0.schema.json) 中，自由函数和成员共用 `parameterOwnership` 和 `returnOwnership`。校验器再检查具体配置支持的操作。`native-members-v1` 的类参数只支持 `borrow` 和 `borrow_mut`，类返回值由调用方析构，Adapter 输出 `owned`。旧写法 `own` 仅兼容类返回值。标量及 `void` 结果使用 `copy`。类参数上的 `move`、`share`、`out` 会被当前配置拒绝。
+
 保持 `dci-demo.bc` 与 `demo.dcib` 相邻。Vyxc 按契约校验声明和位码，展开成员表达式，并链接原始库和 C++ 运行库。程序无需携带这两个文件。见 [独立对象测试](../../tests/dci_members.py) 和 [Cacao 清单](../../stdlib/cacao/build/device.toml)。
 
 也可以把 Converter 产生的绑定纳入版本管理。不同 SDK 的可选声明用 `@[dci_feature("read")] { ... }` 标在 `extern "dci"` 内的类型组或类内的方法组上。在提取当前 SDK 时传入 `--member-feature read=on` 或 `--member-feature read=off`，生产端清单仍须与 SDK 相符。Vyxc 对启用组逐项检查签名，未定义的特性名会报错。见 [Cacao 固化绑定](../../stdlib/cacao/native/bindings.vyx)。

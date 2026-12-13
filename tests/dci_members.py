@@ -1,10 +1,13 @@
 """Link an independently compiled C++ implementation directly into a Vyx client."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+
+from jsonschema import Draft202012Validator
 
 TOOL = (sys.executable, Path(__file__).resolve().parents[1] / "tools/dci/dci.py")
 sys.path.insert(0, str(TOOL[1].parent))
@@ -18,6 +21,7 @@ namespace test {
 struct Source {
     static std::shared_ptr<Source> Create(int n);
     static int Drops();
+    static void CopyFirst(std::vector<int>& dst, const std::vector<int>& src);
     virtual std::vector<int> Read(int add) const = 0;
     virtual ~Source();
 };
@@ -41,6 +45,7 @@ std::shared_ptr<Source> Source::Create(int n) {
 }
 Source::~Source() { ++drops; }
 int Source::Drops() { return drops; }
+void Source::CopyFirst(std::vector<int>& dst, const std::vector<int>& src) { dst.at(0) = src.at(0); }
 }
 """
 SPEC = """
@@ -51,6 +56,7 @@ Numbers = "std::vector<int>"
 [members]
 "Source::Create(n:i32) -> Source" = ""
 "Source::Drops() -> i32" = ""
+"Source::CopyFirst(dst:&mut Numbers, src:Numbers)" = ""
 "Source.Read(add:i32) -> Numbers" = ""
 "Numbers.at(index:u64) -> i32" = ""
 """
@@ -65,7 +71,9 @@ fn read() -> Result<i32,i32> {
     let handle = alias()?;
     let moved = handle;
     if (Source::Drops()? != 0) { return Err(10); }
-    let numbers = moved.Read(3)?;
+    var numbers = moved.Read(1)?;
+    let source = moved.Read(3)?;
+    Source::CopyFirst(&mut numbers, &source)?;
     return numbers.at(0);
 }
 fn fail_early() -> Result<Numbers,i32> {
@@ -83,6 +91,35 @@ fn run() -> Result<i32,i32> {
 }
 fn main() -> i32 { return match run() { case Ok(n) => n, case Err(e) => e }; }
 """
+
+
+def check_ownership_schema(document):
+    # Check the portable vocabulary separately from the native-members-v1 subset.
+    schema = json.loads((TOOL[1].parent / "schema/dci-1.0.schema.json").read_text(encoding="utf8"))
+    validator = Draft202012Validator(schema)
+    exports = document["exports"]
+    methods = {m["name"]: m for m in exports["classes"][0]["members"]}
+    param = methods["CopyFirst"]["params"][0]
+    result = methods["Create"]["return"]
+    ty = {"name": "Numbers", "kind": "class"}
+    free = {"name": "test", "link_name": "test", "kind": "function",
+            "params": [{"name": "arg", "type": ty, "ownership": "borrow"}],
+            "return": {"type": ty, "ownership": "owned"}}
+    exports["symbols"].append(free)
+    inputs = {"borrow", "borrow_mut", "copy", "move", "share", "out"}
+    outputs = {"borrow", "copy", "move", "share", "owned"}
+    validator.validate(document)
+    for slot, allowed in ((free["params"][0], inputs), (param, inputs),
+                          (free["return"], outputs), (result, outputs | {"own"})):
+        original = slot["ownership"]
+        for flow in inputs | outputs | {"own", "unknown", None}:
+            slot["ownership"] = flow
+            assert validator.is_valid(document) == (flow in allowed), (slot, allowed)
+        slot["ownership"] = original
+    for slot, key in ((param, "name"), (param, "ownership"), (result, "ownership")):
+        original = slot.pop(key)
+        assert not validator.is_valid(document), (slot, key)
+        slot[key] = original
 
 
 def verify(root, compiler, clang):
@@ -107,12 +144,16 @@ def verify(root, compiler, clang):
         "--target", triple, "--std", "c++20", "--member-api", "api.toml",
         "--member-feature", "read=on", "--member-feature", "optional=off", "-o", "test.dcib")
     run(*TOOL, "validate", "--strict", "test.dcib")
+    contract = root / "test.dcib"
+    original = contract.read_bytes()
+    check_ownership_schema(dcib.decode(original))
     run(*TOOL, "convert", "test.dcib", "--deny-rejected", "--module", "test.native", "-o", "native.vyx")
-    imports = (root / "native.vyx").read_text()
+    generated = (root / "native.vyx").read_text()
+    assert "pub fn CopyFirst(dst: &mut Numbers, src: &Numbers) -> Result<(),i32>;" in generated
     method = "pub fn Read(&self, add: i32) -> Result<Numbers,i32>;"
-    assert method in imports
-    imports = imports.replace(method, f'@[dci_feature("read")] {{ {method} }}\n'
-                              '@[dci_feature("optional")] { pub fn Missing(&self) -> Result<i32,i32>; }')
+    assert method in generated
+    imports = generated.replace(method, f'@[dci_feature("read")] {{ {method} }}\n'
+                                '@[dci_feature("optional")] { pub fn Missing(&self) -> Result<i32,i32>; }')
     (root / "native.vyx").write_text(imports)
     run(compiler, "native.vyx", "--emit=vyi", "-o", "native.vyi")
     published = (root / "native.vyi").read_text()
@@ -133,12 +174,31 @@ def verify(root, compiler, clang):
         assert reason in diagnostic, diagnostic
 
     client = (compiler, "client.vyx", "--module-source", "native.vyx")
-    contract = root / "test.dcib"
-    original = contract.read_bytes()
+    legacy = dcib.decode(original)
+    for cls in legacy["exports"]["classes"]:
+        for member in cls["members"]:
+            ret = member["return"]
+            if ret["type"] in ("Source", "Numbers"):
+                assert ret["ownership"] == "owned", member
+                ret["ownership"] = "own"
+    contract.write_bytes(dcib.encode(legacy))
+    run(*TOOL, "validate", "--strict", "test.dcib")
+    run(*TOOL, "convert", "test.dcib", "--module", "test.native", "-o", "legacy.vyx")
+    assert (root / "legacy.vyx").read_text() == generated
+    run(*client, "--emit=exe", "--link-obj", "source.o", "-o", "legacy.exe")
+    for flow in ("copy", "move", "share", "out", "own", "owned"):
+        changed = dcib.decode(original)
+        member = next(m for m in changed["exports"]["classes"][0]["members"] if m["name"] == "CopyFirst")
+        member["params"][0]["ownership"] = flow
+        contract.write_bytes(dcib.encode(changed))
+        assert "params[0].ownership" in run(*TOOL, "validate", "--strict", "test.dcib", expected=1).stderr
+        assert "DCI member signature" in run(*client, "--emit=mir", expected=1).stderr
     for change, producer_error, consumer_error in (
         (lambda c: c["lifecycle"].update(destroy="wrong"), "matching destructor", "destructor mismatch"),
         (lambda c: c["members"][0]["return"].update(ownership="copy"),
          "invalid class ownership", "DCI member signature"),
+        (lambda c: c["members"][1]["return"].update(ownership="own"),
+         "invalid scalar ownership", "DCI member signature"),
         (lambda c: c.update(alignment=3), "inconsistent native layout", "invalid DCI native class"),
     ):
         changed = dcib.decode(original)
@@ -157,7 +217,7 @@ def verify(root, compiler, clang):
     assert "artifact differs" in run(*client, "--emit=mir", expected=1).stderr
     for artifact in ("test.dcib", "dci-test.bc", "native.vyx", "source.hpp", "source.o"):
         (root / artifact).unlink()
-    for name in ("O0.exe", "O2.exe"):
+    for name in ("O0.exe", "O2.exe", "legacy.exe"):
         run(root / name, expected=42)
 
 
