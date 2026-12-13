@@ -27,7 +27,7 @@ use std.cacao;
 fn render() -> Result<(),CacaoError> {
     let gpu = Device::open(Backend::Vulkan)?;
     var target = gpu.render_target(96, 64)?;
-    let pipeline = gpu.graphics_pipeline("triangle.slang")?;
+    let pipeline = gpu.graphics_pipeline("triangle.slang", "mainVulkanVS")?;
     target.draw(&pipeline, 3, [0.0, 0.0, 0.0, 1.0])?;
     return Ok(());
 }
@@ -42,7 +42,11 @@ fn main() -> i32 {
 }
 ```
 
-在 `draw` 或 `clear` 之后，D3D11、D3D12、OpenGL 和原生 WebGPU 可以直接调用 `let pixels = target.read_rgba8()?;`。Vulkan 需要传入计算着色器路径，如 `target.read_rgba8("readback.slang")?`，见 [readback.slang](shaders/readback.slang)。返回 `Vec<u8>`，每行连续存放 `width * 4` 个字节，通道顺序为 RGBA。单次读回上限为 128 MiB。显式引用 `Vec` 类型或调用其方法时，把 `std:collections` 也加入目标依赖并导入 `std.collections`。
+在 `draw` 或 `clear` 之后，五个后端都能调用 `let pixels = target.read_rgba8()?;`。返回的 `Vec<u8>` 每行连续存放 `width * 4` 个字节，通道顺序为 RGBA。单次读回上限为 128 MiB。显式引用 `Vec` 类型或调用其方法时，把 `std:collections` 也加入目标依赖并导入 `std.collections`。
+
+Vulkan 默认把图像复制到 CPU 可读的暂存缓冲区，恢复渲染目标布局后可继续绘制。Windows 构建时需要将 `VULKAN_SDK` 指向含 Vulkan-Hpp 和 `Lib/vulkan-1.lib` 的 SDK。使用缺少这些开发文件的 Windows 预编译库时，仍可传入计算着色器路径 `target.read_rgba8("readback.slang")?`，见 [readback.slang](shaders/readback.slang)。仅 Vulkan 使用这个可选参数。
+
+示例的 Vulkan 顶点入口使用 `SV_VulkanVertexID`，直接读取 `VertexIndex`。当前 Cacao 从第 0 个顶点开始绘制，设备未启用 Slang 为 Vulkan 上的 `SV_VertexID` 引入的 `DrawParameters`。其他后端沿用默认入口 `mainVS`。
 
 Windows 钩子用 LLVM 的 `llvm-readobj` 检查 Cacao.dll 的原生导出，只为启用的后端生成 DCI 操作。D3D12 头文件引用 `D3D12MemAlloc.h`，默认从上游 `third_party/D3D12MA` 读取，独立安装的 SDK 可设置 `VYX_D3D12MA_INCLUDE`。
 
@@ -62,9 +66,11 @@ Windows 的 OpenGL 4.5 后端用 `Device::open(Backend::OpenGL)?` 打开。源�
 
 源码构建排除 `src/CacaoC.cpp`。Windows 默认编入 D3D11，检测到 Vulkan SDK 和 Vulkan-Hpp 后也编入 Vulkan。用 `VYX_CACAO_VULKAN=ON` 要求启用 Vulkan，或用 `OFF` 关闭。使用 D3D12 时请指定已启用 D3D12 的 SDK。Linux 使用 Vulkan，需要 Vulkan 开发库、Vulkan-Hpp 和 XCB 头文件。
 
+固定版本的 Cacao 缺少 Vulkan 描述符池和描述符集布局的原生销毁操作。[源码构建补丁](build/vulkan_descriptors.cmake) 仅对哈希匹配的头文件在构建目录内补上析构。已有的预编译 SDK 不会改写。若 SDK 也缺少这两项析构，显式传入计算着色器的读回会遗留描述符资源，请使用默认的原生复制或重新从源码构建。默认读回不创建这些描述符。
+
 两种构建方式都需要 CMake、Ninja、Clang C++20 和 [DCI 生产端环境](../../tools/dci/README.zh-CN.md)。可用 `VYX_DCI_TOOL` 指定 `dci.py`，用 `VYX_PYTHON` 指定装有 `jsonschema` 的 Python 3.10+，3.10 还需 `tomli`。
 
-[构建脚本](build/dci/CMakeLists.txt) 读取 [设备](build/device.toml)、[缓冲区](build/buffer.toml) 和 [渲染](build/render.toml) 三份操作清单。DCI 的 `project-cpp` 生成原生 C++ 实例，Clang 负责重载选择、虚派发和 STL 对象的构造与释放。C++ Adapter 测量实例库，生成 `cacao.dcib`。Converter 生成 `std.cacao.native`，钩子核对清单、契约和 Vyx 声明的符号集合。Vyxc 在编译时读取契约，程序运行时不需要 Python 或契约文件。
+[构建脚本](build/dci/CMakeLists.txt) 读取 [设备](build/device.toml)、[缓冲区](build/buffer.toml)、[渲染](build/render.toml) 和各启用后端的操作清单。DCI 的 `project-cpp` 生成原生 C++ 实例，Clang 负责重载选择、虚派发和 STL 对象的构造与释放。C++ Adapter 测量实例库，生成 `cacao.dcib`。Converter 生成 `std.cacao.native`，钩子核对清单、契约和 Vyx 声明的符号集合。Vyxc 在编译时读取契约，程序运行时不需要 Python 或契约文件。
 
 Windows 钩子将运行时 DLL 放在项目输出目录。Linux 在构建目录的 `std.cacao` 下部署共享库，分发程序时请保留匹配的动态库和着色器，并设置合适的动态库搜索路径。修改原生 SDK、编译器或平台后，建议使用新的 `--build-dir`。
 
@@ -73,7 +79,7 @@ Windows 钩子将运行时 DLL 放在项目输出目录。Linux 在构建目录�
 - `adapters(backend)?` 返回拥有独立名称和硬件信息的列表。`Device::open(backend, index)?` 默认选择 `Backend::Auto` 和第 0 个设备。用 `backend()`、`info()?` 查询实际后端、厂商、显存等信息。`limits()?` 返回纹理尺寸、颜色附件数、缓冲区大小和采样数限制。`graphics_queue_family()` 和 `queue_family_indices()?` 取得图形队列族及所有已创建队列族的索引。
 - `gpu.buffer(size)?` 创建清零的 GPU 缓冲区，`gpu.buffer_from(&bytes)?` 上传已有数据。缓冲区长度必须大于零。通过 `write(offset, &bytes)?`、`read()?`、`read(offset, count)?` 和 `dst.copy_from(&src, from, to, count)?` 进行字节传输。超出范围或跨设备复制返回错误。
 - WebGPU 的物理缓冲区向上对齐到 4 字节，`size()` 和读写边界仍以用户指定的长度为准。局部写入只需取回首尾未覆盖的字。偏移和长度都按 4 字节对齐时直接在 GPU 上复制，否则经过 CPU 暂存。OpenGL 直接读取当前上下文中的原生缓冲区。
-- `gpu.render_target(width, height)?` 创建单采样 RGBA8 纹理。`clear(color)?` 清屏，`draw(&pipeline, vertices, clear_color, instances)?` 先清屏再绘制三角形列表。实例数默认为 1。`graphics_pipeline(path, vertex, fragment)?` 使用 Slang，默认入口为 `mainVS` 和 `mainPS`，顶点由 `SV_VertexID` 生成。
+- `gpu.render_target(width, height)?` 创建单采样 RGBA8 纹理。`clear(color)?` 清屏，`draw(&pipeline, vertices, clear_color, instances)?` 先清屏再绘制三角形列表。实例数默认为 1。`graphics_pipeline(path, vertex, fragment)?` 使用 Slang，默认入口为 `mainVS` 和 `mainPS`。
 - 在 Vulkan 或 D3D12 上，用 `var cache = gpu.pipeline_cache()?;` 创建缓存，调用 `gpu.graphics_pipeline_cached(&mut cache, "triangle.slang")?`。通过 `cache.get_data()?` 导出字节，使用 `gpu.pipeline_cache_from(bytes)?` 在兼容的设备和驱动上恢复。仅 Vulkan 支持 `cache.merge(&other)?`，两个缓存必须来自同一设备。
 - `Buffer`、`RenderTarget`、`GraphicsPipeline` 和 `PipelineCache` 借用所属 `Device`。编译器拒绝资源逃逸和借用期间移动设备。每次传输、绘制和读回都会等待队列完成，资源离开作用域自动释放。
 
@@ -81,7 +87,7 @@ Windows 钩子将运行时 DLL 放在项目输出目录。Linux 在构建目录�
 
 | 后端 | 缓冲区 | 离屏清屏 | 绘制 | 像素读回 |
 | --- | --- | --- | --- | --- |
-| Vulkan | 支持 | 支持 | 支持 | 计算着色器，单次最大 128 MiB |
+| Vulkan | 支持 | 支持 | 支持 | 原生图像复制，可选计算着色器 |
 | D3D12 | 支持 | 支持 | 支持 | 原生复制到读回堆，按设备行距解包 |
 | D3D11 | 支持 | 支持 | 支持 | 原生暂存纹理，按映射行距解包 |
 | OpenGL 4.5 | 支持 | 支持 | 支持 | 直接读取 Cacao 纹理 |
@@ -89,4 +95,4 @@ Windows 钩子将运行时 DLL 放在项目输出目录。Linux 在构建目录�
 
 D3D11 直接绑定资源，当前三角形管线使用 C++ 的空 `PipelineLayout` 描述无绑定布局。窗口呈现、其他原生后端和浏览器 WebGPU 尚未接入本包。
 
-运行 `build.cacao` 前设置 `VYX_CACAO_TESTS=vk`，或在 Windows 上从 `vk,12,11,gl,wgpu` 中选择 SDK 支持的后端。测试会核对三角形覆盖范围、清屏后每个像素的四个通道、非对齐行宽、再次绘制以及设备切换。未选择后端时该测试会跳过。另可运行 `language.dci_projection` 在无 GPU 环境下验证共享对象、虚方法和异常路径。
+运行 `build.cacao` 前设置 `VYX_CACAO_TESTS=vk`，或在 Windows 上从 `vk,12,11,gl,wgpu` 中选择 SDK 支持的后端。测试会核对三角形的方向和逐像素颜色、清屏后每个像素的四个通道、非对齐行宽、再次绘制以及设备切换。Vulkan 还会交替使用原生复制和计算着色器，对比同一帧的每个字节。未选择后端时该测试会跳过。另可运行 `language.dci_projection` 在无 GPU 环境下验证共享对象、虚方法和异常路径。

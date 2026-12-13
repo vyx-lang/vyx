@@ -686,7 +686,7 @@ sysroot = "sdk/android/sysroot"
 
 [std:cacao](stdlib/cacao/README.md) 通过 DCI 使用上游 `Cacao.hpp`。在 `stdlib/cacao/build/{device,buffer,render}.toml` 选择 C++ 操作。钩子调用 `project-cpp`，由 C++ 编译器处理共享对象、STL 值、描述符和虚方法。C++ Adapter 测量实例库，Converter 生成 `std.cacao.native`，Vyxc 读取 `cacao.dcib`。保持生成物位于构建目录内。使用 `VYX_CACAO_SDK` 时提供匹配的 C++ 和 Slang 头文件，使用 `VYX_CACAO_SOURCE` 时从源码构建。未配置时按固定提交获取 Cacao 和 Slang SDK，校验下载归档。
 
-图形资源借用设备，同步提交保留所需的资源直到队列完成。每个成功取得的原生对象句柄由 Vyx 的 `drop` 或 `defer` 调用一次对应的 `release_*`。设置 `VYX_CACAO_TESTS=vk` 后运行 `build.cacao`，具备完整 SDK 的 Windows 可指定 `vk,12,11`。测试包括契约签名反例、资源借用、跨设备拒绝、缓冲区读写、Slang 绘制、Vulkan 读回和管线缓存。无 GPU 时可用 `language.dci_projection` 验证生产端。升级上游时同时核对操作清单、原生枚举值和归档校验值。
+图形资源借用设备，同步提交保留所需的资源直到队列完成。每个成功取得的原生对象句柄由 Vyx 的 `drop` 或 `defer` 调用一次对应的 `release_*`。设置 `VYX_CACAO_TESTS=vk` 后运行 `build.cacao`，Windows 可从 `vk,12,11,gl,wgpu` 选择 SDK 支持的后端。五个后端都通过 `read_rgba8()?` 从左上角开始按行读回紧密排列的像素。测试涵盖契约签名反例、资源借用、跨设备拒绝、缓冲区读写、三角形颜色与方向、清屏后重绘和管线缓存。Vulkan 还对比原生复制和计算着色器的结果。安装验证层后可设置 `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` 检查资源释放和同步。无 GPU 时可用 `language.dci_projection` 验证生产端。升级上游时同时核对后端操作清单、原生枚举值、归档校验值和 `vulkan_descriptors.cmake` 的析构补丁。
 
 Windows 图形构建按 Cacao.dll 的实际导出选择 `d3d11`、`d3d12`、`opengl` 和 `webgpu` 对应的 DCI 清单与 Vyx 源码。测试用 `VYX_CACAO_TESTS=vk,12,11,wgpu` 检查含 Dawn 的 SDK，在开启 `VYX_CACAO_OPENGL=ON` 的源码构建上用 `gl,11`。所有后端都要检查绘制、清屏、非对齐行距、再次绘制和设备切换。Windows 原生 WebGPU 和浏览器构建单独验收。
 
