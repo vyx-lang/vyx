@@ -21,13 +21,29 @@ if(NOT deps MATCHES "dci cacao[.]dcib")
 endif()
 file(MAKE_DIRECTORY "${OUT}")
 set(manifest "[project]\nname = \"cacao_client\"\ndefault = \"device\"\n[dependencies]\ngraphics = \"std:cacao\"\ncollections = \"std:collections\"\n")
-set(clients device buffer render)
+set(clients api device buffer render)
+if("$ENV{VYX_CACAO_EXTENDED_TESTS}" STREQUAL "12")
+    if(NOT "12" IN_LIST backends)
+        message(FATAL_ERROR "VYX_CACAO_EXTENDED_TESTS=12 requires D3D12 in VYX_CACAO_TESTS")
+    endif()
+    list(PREPEND clients advanced)
+endif()
 foreach(client IN LISTS clients)
     set(src "stdlib_cacao_${client}")
     if(client STREQUAL "device")
         set(src stdlib_cacao)
     endif()
-    string(APPEND manifest "[targets.${client}]\nkind = \"exe\"\nsources = [\"${tests}/${src}.vyx\"]\ndeps = [\"graphics\", \"collections\"]\n")
+    set(sources "\"${tests}/${src}.vyx\"")
+    set(libs "")
+    if(client STREQUAL "api")
+        if(WIN32)
+            string(APPEND sources ", \"${tests}/cacao/api_win32.vyx\"")
+            set(libs "libs = [\"user32\"]\n")
+        else()
+            string(APPEND sources ", \"${tests}/cacao/api_headless.vyx\"")
+        endif()
+    endif()
+    string(APPEND manifest "[targets.${client}]\nkind = \"exe\"\nsources = [${sources}]\ndeps = [\"graphics\", \"collections\"]\n${libs}")
 endforeach()
 file(WRITE "${OUT}/Vyx.toml" "${manifest}")
 execute_process(COMMAND "${COMPILER}" metadata WORKING_DIRECTORY "${OUT}"
@@ -42,12 +58,24 @@ foreach(client IN LISTS clients)
     get_filename_component(bin "${program}" DIRECTORY)
     get_filename_component(work "${bin}" DIRECTORY)
     foreach(api IN LISTS backends)
+        if(client STREQUAL "advanced" AND NOT api STREQUAL "12")
+            continue()
+        endif()
         file(MAKE_DIRECTORY "${OUT}/run-${api}")
         execute_process(COMMAND "${program}" "${api}" "${tests}/cacao/triangle.slang"
             "${tests}/../stdlib/cacao/shaders/readback.slang" WORKING_DIRECTORY "${OUT}/run-${api}"
             TIMEOUT 90 RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
         if(NOT result EQUAL 42)
             message(FATAL_ERROR "${api} ${client} exited ${result}\n${output}\n${error}")
+        endif()
+        if(client STREQUAL "api")
+            if(NOT output MATCHES "ExecuteNative callback and destructor verified")
+                message(FATAL_ERROR "Missing callback lifetime check for ${api}")
+            endif()
+            if(api MATCHES "^(11|12|gl)$" AND
+               (NOT output MATCHES "EasyContext acquired, cleared and presented" OR error MATCHES "GetData failed"))
+                message(FATAL_ERROR "Failed Cacao presentation for ${api}\n${output}\n${error}")
+            endif()
         endif()
         if(client STREQUAL "render" AND NOT output MATCHES "explicit DrawIndexed verified after releasing inputs")
             message(FATAL_ERROR "Explicit Cacao command test did not run for ${api}")
@@ -69,13 +97,24 @@ if(NOT before STREQUAL after)
 endif()
 
 function(reject body expected)
-    file(WRITE "${OUT}/invalid.vyx" "module invalid; use std.cacao; use std.collections;\n${body}\n")
+    file(WRITE "${OUT}/invalid.vyx" "module invalid; use ${surface}; use std.collections;\n${body}\n")
     execute_process(COMMAND "${COMPILER}" invalid.vyx --interface-root "${work}/vyx/modules/interfaces" --emit=mir
                     WORKING_DIRECTORY "${OUT}" RESULT_VARIABLE code ERROR_VARIABLE diagnostic OUTPUT_QUIET)
     if(NOT code EQUAL 1 OR NOT diagnostic MATCHES "${expected}")
         message(FATAL_ERROR "Expected '${expected}' from ${body}\n${diagnostic}")
     endif()
 endfunction()
+set(surface std.cacao)
+reject("fn bad(d: &Device) -> void { let native = &d.handle; }" "field is not visible")
+reject("fn bad() -> void { var info = TextureCreateInfo::new(); info.Usage = BufferUsageFlags::TransferSrc; }"
+       "expected std.cacao:TextureUsageFlags, found std.cacao:BufferUsageFlags")
+reject("fn bad() -> &BufferCreateInfo { let b = BufferBuilder::new(); return b.Build(); }"
+       "borrow outlives its owner")
+reject([[fn bad(c: &CommandBufferEncoder, n: i32) -> Result<(),CacaoError> {
+    return c.ExecuteNative([&n](p: rawptr) { print("${n}"); });
+}]] "requires a static borrow")
+
+set(surface std.cacao.offscreen)
 reject("fn bad() -> Result<Buffer<'static>,CacaoError> { let d = Device::open()?; return d.buffer(32); }"
        "borrow outlives its owner")
 reject("fn bad(d: Device) -> Result<usize,CacaoError> { let b = d.buffer(16)?; let moved = d; return Ok(b.size()); }"
@@ -97,11 +136,14 @@ reject("fn bad() -> Result<CommandBufferEncoder<'static>,CacaoError> { let d = D
 reject("fn bad(d: &Device) -> Result<(),CacaoError> { var cmd = d.CreateCommandBufferEncoder()?; var q = d.GetQueue()?; q.Submit(cmd)?; return cmd.End(); }"
        "borrow of moved value")
 reject("fn bad(c: &mut CommandBufferEncoder, t: &Texture) -> Result<(),CacaoError> { return c.TransitionImage(t,0u32); }"
-       "expected std.cacao:ImageTransition, found u32")
+       "expected std.cacao.offscreen:ImageTransition, found u32")
 reject("fn bad(d: &Device) -> Result<(),CacaoError> { var b = d.buffer(16)?; var m = b.Map()?; let n = b.GetSize(); return m.Unmap(); }"
        "owner is exclusively borrowed")
 
 set(package "${work}/std.cacao")
+execute_process(COMMAND "${CMAKE_COMMAND}" "-Dpackage=${package}"
+                "-Dinterface=${work}/vyx/modules/interfaces/std/cacao.vyi"
+                -P "${tests}/cacao/check_api.cmake" COMMAND_ERROR_IS_FATAL ANY)
 file(SHA256 "${pinned}" after_build)
 file(SHA256 "${package}/bindings.vyx" staged)
 if(NOT after_build STREQUAL source_hash OR NOT staged STREQUAL source_hash)

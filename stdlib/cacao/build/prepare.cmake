@@ -126,6 +126,16 @@ if(NOT EXISTS "${slang}/include/slang.h")
     message(FATAL_ERROR "std:cacao requires include/slang.h in ${slang}")
 endif()
 
+set(wsi "$ENV{VYX_CACAO_WSI}")
+if(system STREQUAL "linux")
+    if(NOT wsi)
+        set(wsi xcb)
+    endif()
+    if(NOT wsi MATCHES "^(xcb|xlib|wayland)$")
+        message(FATAL_ERROR "VYX_CACAO_WSI must match the SDK window system: xcb, xlib or wayland")
+    endif()
+endif()
+
 set(jobs "$ENV{VYX_BUILD_JOBS}")
 if(NOT jobs OR jobs GREATER 6)
     set(jobs 6)
@@ -137,22 +147,29 @@ if(NOT sdk)
     set(vulkan "$ENV{VYX_CACAO_VULKAN}")
     if(system STREQUAL "linux")
         set(vulkan ON)
+        # Build the SDK with the same Clang C++ driver as its DCI expressions.
+        set(native_toolchain "-DCMAKE_CXX_COMPILER=${compiler}")
     endif()
     set(sdk "${out}/built")
-    execute_process(COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_LIST_DIR}" -B "${out}/native"
+    execute_process(COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_LIST_DIR}" -B "${out}/native" ${native_toolchain}
         "-DCACAO_SOURCE=${source}" "-DCACAO_OUTPUT=${sdk}" "-DSLANG_SDK=${slang}"
-        "-DCACAO_VULKAN=${vulkan}" "-DCACAO_OPENGL=$ENV{VYX_CACAO_OPENGL}" COMMAND_ERROR_IS_FATAL ANY)
+        "-DWINDOW_SYSTEM=${wsi}" "-DCACAO_VULKAN=${vulkan}" "-DCACAO_OPENGL=$ENV{VYX_CACAO_OPENGL}"
+        "-DCACAO_D3D12=$ENV{VYX_CACAO_D3D12}" COMMAND_ERROR_IS_FATAL ANY)
     execute_process(COMMAND "${CMAKE_COMMAND}" --build "${out}/native" --target Cacao --config Release
                     --parallel "${jobs}" COMMAND_ERROR_IS_FATAL ANY)
 endif()
 
 set(backends)
+set(has_staging OFF)
 if(system STREQUAL "windows")
     find_file(import Cacao.lib PATHS "${sdk}" "${sdk}/lib" NO_DEFAULT_PATH REQUIRED)
     find_file(library Cacao.dll PATHS "${sdk}" "${sdk}/bin" NO_DEFAULT_PATH REQUIRED)
     find_program(readobj NAMES llvm-readobj llvm-readobj-18 HINTS "${bindir}" REQUIRED)
     execute_process(COMMAND "${readobj}" --coff-exports "${library}" OUTPUT_VARIABLE exports
                     COMMAND_ERROR_IS_FATAL ANY)
+    if(exports MATCHES "Create@StagingBufferPool@Cacao")
+        set(has_staging ON)
+    endif()
     if(exports MATCHES "GetNativeTexture@D3D11Texture@Cacao")
         list(APPEND backends d3d11)
     endif()
@@ -192,9 +209,10 @@ if(system STREQUAL "windows")
         endforeach()
     endforeach()
     # Slang loads DXC at run time for Direct3D 12. Deploy a matching pair.
-    foreach(dir IN ITEMS "${sdk}" "${sdk}/bin" "${sdk}/_deps/dxc-src/bin/x64"
+    file(TO_CMAKE_PATH "$ENV{VYX_DXC_BIN}" dxc_bin)
+    foreach(dir IN ITEMS "${dxc_bin}" "${sdk}" "${sdk}/bin" "${slang}/bin" "${sdk}/_deps/dxc-src/bin/x64"
                          "${sdk}/_deps/slang-src/external/slang-binaries/bin/windows-x64")
-        if(EXISTS "${dir}/dxcompiler.dll" AND EXISTS "${dir}/dxil.dll")
+        if(dir AND EXISTS "${dir}/dxcompiler.dll" AND EXISTS "${dir}/dxil.dll")
             deploy("${dir}/dxcompiler.dll" "${bin}")
             deploy("${dir}/dxil.dll" "${bin}")
             break()
@@ -202,6 +220,11 @@ if(system STREQUAL "windows")
     endforeach()
 else()
     find_file(library libCacao.so PATHS "${sdk}" "${sdk}/lib" NO_DEFAULT_PATH REQUIRED)
+    find_program(nm NAMES llvm-nm llvm-nm-18 nm HINTS "${bindir}" REQUIRED)
+    execute_process(COMMAND "${nm}" -D --defined-only "${library}" OUTPUT_VARIABLE exports COMMAND_ERROR_IS_FATAL ANY)
+    if(exports MATCHES "StagingBufferPool6Create")
+        set(has_staging ON)
+    endif()
     list(APPEND backends vulkan)
     deploy("${library}" "${out}")
     file(GLOB runtimes "${sdk}/libslang*.so*" "${sdk}/lib/libslang*.so*")
@@ -223,6 +246,7 @@ foreach(backend IN ITEMS d3d11 d3d12 webgpu opengl vulkan)
 endforeach()
 execute_process(COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_LIST_DIR}/dci" -B "${out}/dci" -G Ninja
     "-DBACKENDS=${backends}" "-DDAWN_SDK=${dawn}"
+    "-DHAS_STAGING=${has_staging}" "-DWINDOW_SYSTEM=${wsi}"
     "-DCMAKE_MAKE_PROGRAM=$ENV{VYX_NINJA}" "-DCMAKE_CXX_COMPILER=${compiler}"
     "-DCMAKE_BUILD_TYPE=Release" "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"
     "-DCACAO_HEADERS=${headers}" "-DSLANG_HEADERS=${slang}/include"

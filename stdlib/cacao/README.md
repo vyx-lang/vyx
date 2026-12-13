@@ -1,79 +1,91 @@
 # std:cacao
 
-`std.cacao` 通过 DCI 调用 [Cacao 的 C++ 接口](https://github.com/NGLSG/Cacao/blob/dabd04b59dfc95998dbaa0f7db52d5fbd8dd87ed/include/Cacao.hpp)，保留实例、适配器、设备、队列、资源、描述符、管线和命令编码器的对象关系。可能失败的操作使用 `Result<T,CacaoError>`，错误包含 `code: i32` 和 `message: String`。迁移后已移除仅对应 CacaoC 的 `abi_version()`。
+在 `Vyx.toml` 的 `[dependencies]` 加上 `graphics = "std:cacao"`，在目标的 `deps` 加入 `"graphics"`。导入 `use std.cacao;` 即可按 [Cacao 的 C++ 接口](https://github.com/NGLSG/Cacao/blob/dabd04b59dfc95998dbaa0f7db52d5fbd8dd87ed/include/Cacao.hpp) 使用实例、设备、资源和命令。需要直接操作 `Vec` 和 `Dict` 时加上 `std:collections` 依赖并导入 `std.collections`。
 
-## 运行完整示例
+## 运行三角形
 
-在仓库根目录执行以下命令。需要先按下文配置构建工具和图形后端。
+在 [examples/cacao-triangle](../../examples/cacao-triangle) 目录中执行以下命令。
 
-```sh
-cd examples/cacao-triangle
-vyxc run
-```
+| 命令 | 结果 |
+| --- | --- |
+| `vyxc run --target window` | Windows 窗口中绘制三角形，关闭窗口后退出 |
+| `vyxc run --target window -- --once` | Windows 隐藏窗口提交并呈现一帧，随后退出 |
+| `vyxc run` | 离屏绘制，写出 800 × 600 的 `triangle.png` |
 
-[示例程序](../../examples/cacao-triangle/main.vyx) 自动选择后端，在一张 800 × 600 的离屏纹理上绘制三角形。运行后打开示例目录下的 `triangle.png` 查看结果。程序不会创建可见窗口。修改 [triangle.slang](../../examples/cacao-triangle/triangle.slang) 中的 `positions` 和 `colors` 可以调整三个顶点的位置和颜色。
-
-## 按 Cacao 的调用顺序编程
-
-在项目中加入 `std:cacao`、`std:collections`，再导入 `use std.cacao;` 和 `use std.collections;`。完整示例的 [Vyx.toml](../../examples/cacao-triangle/Vyx.toml) 还使用了保存 PNG 所需的包。下面是它的渲染部分。
+[窗口示例](../../examples/cacao-triangle/window.vyx) 使用 `std.cacao`。窗口和消息循环单独放在 [win32.vyx](../../examples/cacao-triangle/win32.vyx)。下面的函数展示如何按 Cacao 的调用顺序创建管线。两个着色器入口来自 [triangle.slang](../../examples/cacao-triangle/triangle.slang)。
 
 ```vyx
-const WIDTH: u32 = 800;
-const HEIGHT: u32 = 600;
+use std.cacao;
 
-fn render() -> Result<Vec<u8>,CacaoError> {
-    let instance = Instance::Create(&InstanceCreateInfo::new(Backend::Auto, "Triangle"))?;
-    let adapters = instance.EnumerateAdapters()?;
-    if (adapters.is_empty()) { return Err(CacaoError { code: -1, message: String::from("No GPU adapter") }); }
-    let adapter = adapters.at(0);
-    let info = adapter.GetProperties()?;
-    print("GPU: ${info.name}\n");
-    let gpu = adapter.CreateDevice(&DeviceCreateInfo::new())?;
-    var queue = gpu.GetQueue(QueueType::Graphics, 0)?;
-
-    let compiler = instance.CreateShaderCompiler()?;
-    let entry = if (instance.GetType() == Backend::Vulkan) { "mainVulkanVS" } else { "mainVS" };
-    let vs = compiler.CompileOrLoad(&gpu, &ShaderCreateInfo::new("triangle.slang", entry, ShaderStage::Vertex))?;
-    let ps = compiler.CompileOrLoad(&gpu, &ShaderCreateInfo::new("triangle.slang", "mainPS", ShaderStage::Fragment))?;
-    let layout = gpu.CreatePipelineLayout(&PipelineLayoutCreateInfo::new(&gpu))?;
-    var desc = GraphicsPipelineCreateInfo::new(&layout, &vs, &ps);
-    desc.topology = PrimitiveTopology::TriangleList;
-    desc.cull_mode = CullMode::None;
-    let pipeline = gpu.CreateGraphicsPipeline(&desc)?;
-
-    var target = gpu.CreateTexture(&TextureCreateInfo::color(WIDTH, HEIGHT))?;
-    var cmd = gpu.CreateCommandBufferEncoder()?;
-    cmd.Begin()?;
-    cmd.TransitionImage(&target, ImageTransition::UndefinedToColorAttachment)?;
-    let pass = RenderingInfo::new(&target, [0.035, 0.05, 0.11, 1.0]);
-    cmd.BeginRendering(&pass)?;
-    cmd.SetViewport(&Viewport::for_target(instance.GetType(), WIDTH, HEIGHT))?;
-    cmd.SetScissor(&pass.render_area)?;
-    cmd.BindGraphicsPipeline(&pipeline)?;
-    cmd.Draw(3, 1, 0, 0)?;
-    cmd.EndRendering()?;
-    cmd.End()?;
-    queue.Submit(cmd)?;
-    queue.WaitIdle()?;
-    return target.read_rgba8();
+fn triangle(ctx: &EasyContext) -> Result<GraphicsPipeline,CacaoError> {
+    let backend = ctx.instance.GetType()?;
+    let entry = if (backend == BackendType::Vulkan) { "mainVulkanVS" } else { "mainVS" };
+    let vs = ctx.LoadShader("triangle.slang",entry,ShaderStage::Vertex)?;
+    let ps = ctx.LoadShader("triangle.slang","mainPS",ShaderStage::Fragment)?;
+    let layout = if (backend == BackendType::DirectX11) {
+        PipelineLayout::new()?
+    } else {
+        ctx.device.CreatePipelineLayout(&PipelineLayoutCreateInfo::new())?
+    };
+    var builder = GraphicsPipelineBuilder::new();
+    builder.AddShader(&vs).AddShader(&ps).SetLayout(&layout);
+    builder.SetCullMode(CullMode::None).SetDepthTest(false,false);
+    builder.AddColorFormat(ctx.swapchain.GetFormat()?).AddColorAttachmentDefault();
+    return ctx.device.CreateGraphicsPipeline(builder.Build());
 }
 ```
+
+要自己管理交换链和同步，可直接调用 `Instance::Create`、`EnumerateAdapters`、`CreateSurface`、`CreateDevice`、`GetQueue`、`CreateSwapchain`、`AcquireNextImage`、`Submit` 和 `Present`。参见 [EasyContext 实现](api/easy.vyx) 和 [五后端直接调用测试](../../tests/stdlib_cacao_api.vyx)。
+
+## 声明与类型
+
+| 上游接口 | Vyx 源码 |
+| --- | --- |
+| 实例、适配器、特性、队列请求、设备工厂 | [Instance](api/instance.vyx)、[Adapter](api/adapter.vyx)、[Device](api/device.vyx) |
+| 配置、九种 Builder 和帧循环 | [Builders](api/builders.vyx)、[EasyContext](api/easy.vyx) |
+| 窗口句柄、表面、呈现、队列、同步、时间线信号量 | [平台定义](api/platform)、[Surface](api/surface.vyx)、[Swapchain](api/swapchain.vyx)、[Queue](api/queue.vyx)、[Synchronization](api/synchronization.vyx) |
+| 格式、资源、视图和上传 | [Core](api/core.vyx)、[Buffer](api/buffer.vyx)、[Texture](api/texture.vyx)、[Sampler](api/sampler.vyx)、[StagingBufferPool](api/staging.vyx) |
+| 着色器编译、反射、定义和库 | [ShaderCompiler](api/shader_compiler.vyx)、[ShaderModule](api/shader_module.vyx) |
+| 描述符布局、分配及批量更新 | [DescriptorSetLayout](api/descriptor_layout.vyx)、[DescriptorPool](api/descriptor_pool.vyx)、[DescriptorSet](api/descriptor_set.vyx) |
+| 图形、计算、光追管线和缓存 | [Pipeline](api/pipeline.vyx)、[PipelineLayout](api/pipeline_layout.vyx)、[管线状态](api/pipeline_states.vyx) |
+| 多颜色附件、深度、模板、间接绘制、推送常量、屏障、复制和查询 | [CommandBufferEncoder](api/commands.vyx)、[Barrier](api/barrier.vyx)、[QueryPool](api/query_pool.vyx) |
+| 加速结构、着色器绑定表 | [RayTracing](api/ray_tracing.vyx) |
+| GPU 分析、无绑定描述符、稀疏纹理、可变着色率 | [扩展 SDK](api/platform/extended.vyx) |
+
+- 方法名、大小写和字段名跟随上游。小写 `type` 在 Vyx 中是关键字，使用 `kind`。交换链的 `Cacao::Result` 对应 `SwapchainResult`。枚举有独立类型，标志可以写成 `TextureUsageFlags::ColorAttachment | TextureUsageFlags::TransferSrc`。
+- 描述符可用 `::new()` 初始化后逐字段赋值。Builder 的设置方法返回可变借用，`Build()` 借用内部描述符。也可以直接写 `device.CreateTexture(&builder)?`。手动创建时，`DeviceCreateInfo::new()` 的队列列表为空，需要显式添加 `QueueRequest`。
+- C++ 的共享资源由对应的 Vyx 对象持有。普通赋值移动，`clone()` 增加共享引用，最后一个所有者离开作用域时释放。可空的描述符字段用 `Option`，例如 `color.Texture = Some(target.clone());`。文本、列表和着色器宏分别用 `String`、`Vec<T>` 和 `ShaderDefines`。输出参数用 `&mut`。
+- 原生成员返回 `Result<T,CacaoError>`。异常对应 `-3`，空共享指针对应 `-4`。应按适配器能力和返回值决定是否使用可选特性。句柄、操作系统指针和映射地址的有效期由调用者维护。使用 `Buffer.Write(&value,offset)` 或 `Buffer.Write(&values,offset)` 写入可复制值或向量后，按后端要求刷新并解除映射。
+- `queue.Submit(&cmd)?` 借用命令缓冲区。调用者保留录制所引用的资源，直到 GPU 完成使用。提交后按上游的队列和同步语义决定何时复用或释放。示例为简明起见逐帧等待。`ExecuteNative` 的闭包可能延迟执行，须持有自己的捕获或仅借用静态值。
+- 上游多阶段反射在部分版本中把新增绑定当作已有绑定，导致所有槽位都退化成默认值。仅在检测到这种结果时，Vyx 按原始集合号、绑定号和声明顺序恢复类型、数量和阶段掩码。
+
+## 平台和 SDK 差异
+
+- Windows 使用 `NativeWindowHandle { hWnd, hInst }`。D3D11 允许直接取得原生设备、立即上下文和纹理，并通过 `SignalFrame` 结束事件查询。其设备工厂不提供独立管线布局，可用 `PipelineLayout::new()?` 构造 Cacao 的基类布局。部分上游版本会对只允许渲染的后缓冲创建采样视图，造成交换链创建失败。[源码构建修复](build/d3d11_backbuffer.cmake) 只处理已知文件哈希。使用受影响的预编译 DLL 时需要更换 SDK 或改用源码构建。
+- OpenGL 的 `Surface` 提供 `MakeCurrent`、`SwapBuffers` 和 `GetNativeHDC`。先创建表面再查询 GL 能力。交换链使用默认帧缓冲，清屏时保留颜色附件的 `Texture = None`。
+- Linux 用 `VYX_CACAO_WSI=xcb`、`xlib` 或 `wayland` 选择系统，默认 XCB。源码构建和 DCI 使用同一个选择，预编译 SDK 的定义须与选择一致。字段分别为 `xcbConnection/xcbWindow`、`x11Display/x11Window`、`wlDisplay/wlSurface`。
+- `StagingBufferPool::Create` 只在动态库导出该工厂时发布。扩展 SDK 的 `Device.h` 包含 `CreateGPUProfiler` 时发布扩展接口和 `DeviceLimits.timestampPeriodNs`。默认下载的 SDK 使用[基础接口](api/platform/baseline.vyx)。更换 SDK 时，头文件、动态库和 Slang 依赖须来自对应构建。
+- 这里映射 Cacao 的公共图形接口。内部后端实现类、C++ 智能指针和流模板无需在 Vyx 程序中声明。当前构建目标为 Windows 和 Linux。
+
+## 原有离屏接口
+
+原来导入 `std.cacao` 使用 `Device::open`、`render_target`、`read_rgba8` 的程序改用 `use std.cacao.offscreen;`，包名依旧是 `std:cacao`。以下接口和借用规则适用于 [PNG 示例](../../examples/cacao-triangle/main.vyx) 和 `std.cacao.offscreen`。
 
 ### 接口索引
 
 | 操作 | Vyx 接口与签名 |
 | --- | --- |
-| 枚举适配器、查询能力、请求队列 | [Instance、Adapter、Device](device.vyx) |
-| 选择格式、着色器阶段、用途和状态转换 | [枚举和标志](types.vyx) |
-| 创建缓冲区、映射和上传 | [BufferCreateInfo、Buffer、MappedBuffer](buffer.vyx) |
-| 创建二维纹理、读写管线缓存 | [TextureCreateInfo、Texture、PipelineCache](render.vyx) |
-| 编译 Slang、设置顶点输入、拓扑、剔除和颜色格式 | [ShaderCompiler、PipelineLayout、GraphicsPipeline](pipeline.vyx) |
-| 分配和写入描述符集 | [DescriptorSetLayout、DescriptorPool、DescriptorSet、TextureView](descriptors.vyx) |
-| 录制、提交和等待 | [CommandBufferEncoder、Queue](encoder.vyx) |
-| 设置颜色附件、加载和存储、视口及裁剪 | [RenderingInfo、Viewport、Rect2D](drawing.vyx) |
-| 复制缓冲区、绑定顶点和索引、按索引绘制 | [CopyBuffer、BindVertexBuffer、BindIndexBuffer、DrawIndexed](buffer_commands.vyx) |
-| 绑定描述符集、调度计算 | [ComputePipeline、BindDescriptorSets、BindComputeDescriptorSets、Dispatch](compute.vyx) |
-| 指定同步阶段和资源状态 | [PipelineBarrier、MemoryBarrier、TextureBarrier](barriers.vyx) |
+| 枚举适配器、查询能力、请求队列 | [Instance、Adapter、Device](offscreen/device.vyx) |
+| 选择格式、着色器阶段、用途和状态转换 | [枚举和标志](offscreen/types.vyx) |
+| 创建缓冲区、映射和上传 | [BufferCreateInfo、Buffer、MappedBuffer](offscreen/buffer.vyx) |
+| 创建二维纹理、读写管线缓存 | [TextureCreateInfo、Texture、PipelineCache](offscreen/render.vyx) |
+| 编译 Slang、设置顶点输入、拓扑、剔除和颜色格式 | [ShaderCompiler、PipelineLayout、GraphicsPipeline](offscreen/pipeline.vyx) |
+| 分配和写入描述符集 | [DescriptorSetLayout、DescriptorPool、DescriptorSet、TextureView](offscreen/descriptors.vyx) |
+| 录制、提交和等待 | [CommandBufferEncoder、Queue](offscreen/encoder.vyx) |
+| 设置颜色附件、加载和存储、视口及裁剪 | [RenderingInfo、Viewport、Rect2D](offscreen/drawing.vyx) |
+| 复制缓冲区、绑定顶点和索引、按索引绘制 | [CopyBuffer、BindVertexBuffer、BindIndexBuffer、DrawIndexed](offscreen/buffer_commands.vyx) |
+| 绑定描述符集、调度计算 | [ComputePipeline、BindDescriptorSets、BindComputeDescriptorSets、Dispatch](offscreen/compute.vyx) |
+| 指定同步阶段和资源状态 | [PipelineBarrier、MemoryBarrier、TextureBarrier](offscreen/barriers.vyx) |
 
 `InstanceCreateInfo` 持有应用名称和特性列表，`DeviceCreateInfo` 持有队列请求和设备特性列表。默认请求一个图形队列。适配器可在创建设备前调用 `QueryLimits()`、`IsFeatureSupported(feature)` 和 `FindQueueFamilyIndex(kind)`。可用 `BackendType`、`AdapterType`、`AdapterProperties` 引用对应的 `Backend`、`AdapterKind`、`AdapterInfo`。配置用 Vyx 记录、枚举和 `Vec`，字符串使用 `String` 或 `&str`。原生枚举编码和指针转换留在包内。
 
@@ -82,10 +94,10 @@ fn render() -> Result<Vec<u8>,CacaoError> {
 - `Begin()` 后可以执行复制、屏障和计算指令。绘制放在 `BeginRendering()` 和 `EndRendering()` 之间。调用 `End()` 后，`queue.Submit(cmd)?` 消费编码器，命令中引用的管线、纹理、缓冲区、描述符集随命令保留。显式提交不在 Vyx 层自动等待。使用同一个 `queue` 调用 `WaitIdle()?` 再读回。队列离开作用域时也会等待尚未回收的命令。Vulkan 后端按 Cacao 的命令池约束向图形队列提交。
 - `CreateBuffer(&info)` 按描述符直接分配，读取前请先初始化要用的字节。用途可以组合，例如 `BufferUsageFlags::TransferDst | BufferUsageFlags::IndexBuffer`。CPU 可访问的缓冲区用 `var m = buffer.Map()?;` 独占借用，在映射上调用 `read`、`write`、`Flush` 和 `Unmap`。作用域退出会自动解除仍有效的映射。显式 `CopyBuffer` 由调用者指定同步，WebGPU 的偏移与长度须按 4 字节对齐。参见[传输和映射示例](../../tests/stdlib_cacao_buffer.vyx)。
 - `RenderingInfo::new` 默认清屏并保存结果。要保留已绘制的内容，保持颜色附件布局并将 `color_attachment.load_op` 设为 `AttachmentLoadOp::Load`。从 `Undefined` 转换会丢弃原内容。使用 `Viewport::for_target` 可按后端统一图像方向，也可以直接填入 `Viewport` 各字段。参见[索引绘制](../../tests/stdlib_cacao_render.vyx)。
-- 描述符集按布局写入全部槽位，调用 `Update()` 后绑定。录制命令引用该集期间不可改写。当前每次绑定一个集，`first` 是它在管线布局中的序号。着色器可见性可以写作 `ShaderStage::Vertex | ShaderStage::Fragment`。计算着色器读回使用显式的图形到计算、计算到主机屏障，见 [graphics_readback.vyx](graphics_readback.vyx)。
+- 描述符集按布局写入全部槽位，调用 `Update()` 后绑定。录制命令引用该集期间不可改写。当前每次绑定一个集，`first` 是它在管线布局中的序号。着色器可见性可以写作 `ShaderStage::Vertex | ShaderStage::Fragment`。计算着色器读回使用显式的图形到计算、计算到主机屏障，见 [graphics_readback.vyx](offscreen/graphics_readback.vyx)。
 - 同一设备、队列和关联资源应在创建线程上操作。每个队列对象跟踪自己的提交。多次 `GetQueue` 取得的对象分别等待和回收各自持有的命令。
 
-## 保留的快捷写法
+### 快捷写法
 
 ```toml
 [project]
@@ -105,7 +117,7 @@ deps = ["graphics"]
 
 ```vyx
 module triangle;
-use std.cacao;
+use std.cacao.offscreen;
 
 fn render() -> Result<(),CacaoError> {
     let gpu = Device::open(Backend::Vulkan)?;
@@ -147,40 +159,20 @@ Windows 的 OpenGL 4.5 后端用 `Device::open(Backend::OpenGL)?` 打开。源�
 2. `VYX_CACAO_SOURCE` 指定含 `include/Cacao.hpp` 和 `src/Instance.cpp` 的源码根目录。可用 `VYX_SLANG_SDK` 指定解压后的 Slang SDK 根目录。
 3. 没有指定本地库或源码时，从 GitHub 获取 [Cacao 固定提交](https://github.com/NGLSG/Cacao/tree/dabd04b59dfc95998dbaa0f7db52d5fbd8dd87ed)。x86-64 默认下载 [Slang v2026.5.2](https://github.com/shader-slang/slang/releases/tag/v2026.5.2)。两个归档均按 SHA-256 校验，保存在当前项目构建目录。
 
-源码构建排除 `src/CacaoC.cpp`。Windows 默认编入 D3D11，检测到 Vulkan SDK 和 Vulkan-Hpp 后也编入 Vulkan。用 `VYX_CACAO_VULKAN=ON` 要求启用 Vulkan，或用 `OFF` 关闭。使用 D3D12 时请指定已启用 D3D12 的 SDK。Linux 使用 Vulkan，需要 Vulkan 开发库、Vulkan-Hpp 和 XCB 头文件。
+源码构建排除 `src/CacaoC.cpp`。Windows 默认编入 D3D11，检测到 Vulkan SDK 和 Vulkan-Hpp 后也编入 Vulkan。用 `VYX_CACAO_VULKAN=ON` 要求启用 Vulkan，或用 `OFF` 关闭。设置 `VYX_CACAO_D3D12=ON` 可从源码编入 D3D12。`VYX_DXC_BIN` 可指定包含 `dxcompiler.dll`、`dxil.dll` 的目录。Linux 使用 Vulkan，需要 Vulkan 开发库、Vulkan-Hpp 和相应窗口系统的开发头文件。
+
+部分扩展 SDK 在 D3D12 的 `GetResourceTiling` 调用中请求了一个子资源的平铺信息，却没有提供接收空间。它还缺少着色率图像所需的 `R8_UINT` 映射和上传时的状态转换。[D3D12 源码构建修复](build/d3d12_tiling.cmake) 仅应用于已核对哈希的文件。预编译库保留其原有行为，使用带上述问题的库创建稀疏纹理可能导致进程直接退出。
 
 固定版本的 Cacao 缺少 Vulkan 描述符池和描述符集布局的原生销毁操作。[源码构建补丁](build/vulkan_descriptors.cmake) 仅对哈希匹配的头文件在构建目录内补上析构。已有的预编译 SDK 不会改写。若 SDK 也缺少这两项析构，显式传入计算着色器的读回会遗留描述符资源，请使用默认的原生复制或重新从源码构建。默认读回不创建这些描述符。
 
 两种构建方式都需要 CMake、Ninja、Clang C++20 和 [DCI 生产端环境](../../tools/dci/README.zh-CN.md)。可用 `VYX_DCI_TOOL` 指定 `dci.py`，用 `VYX_PYTHON` 指定装有 `jsonschema` 的 Python 3.10+，3.10 还需 `tomli`。
 
-[构建脚本](build/dci/CMakeLists.txt) 读取 [设备](build/device.toml)、[缓冲区](build/buffer.toml)、[渲染](build/render.toml) 和启用的后端清单。C++ Adapter 用 `--member-api` 对原始头文件中的成员表达式执行重载解析，输出 `cacao.dcib` 和 `dci-cacao.bc`。[native/bindings.vyx](native/bindings.vyx) 保存所有后端的 `extern "dci"` 完整签名。钩子将它原样复制到构建目录的 `std.cacao/` 下，供相对路径 `cacao.dcib` 定位该 SDK 的契约。Vyxc 在编译期校验签名和生命周期，把成员操作展开到调用点。链接时直接引用 Cacao 和后端库。运行时无需 Python、契约或位码。
+[构建脚本](build/dci/CMakeLists.txt) 读取 [设备](build/device.toml)、[缓冲区](build/buffer.toml)、[渲染](build/render.toml)、[公共 API](build/api/api.toml) 和启用的后端清单。C++ Adapter 用 `--member-api` 对原始头文件中的成员表达式执行重载解析，输出 `cacao.dcib` 和 `dci-cacao.bc`。[native/bindings.vyx](native/bindings.vyx) 保存所有后端的 `extern "dci"` 完整签名。钩子将它原样复制到构建目录的 `std.cacao/` 下，供相对路径 `cacao.dcib` 定位该 SDK 的契约。Vyxc 在编译期校验签名和生命周期，把成员操作展开到调用点。链接时直接引用 Cacao 和后端库。运行时无需 Python、契约或位码。
 
 原生声明按后端用 `@[dci_feature("opengl")] { ... }` 等分组。契约显式关闭某组时，该组不会进入已发布的接口。升级 SDK 时先检查 Vyxc 的不匹配诊断，再按需调整清单、固化声明和调用方，普通构建不会运行 Converter 更新源码。
-
-例如 [设备实现](device.vyx) 通过 `check(adapter.QueryLimits())?` 取得 `NativeLimits`，通过 `check(limits.maxBufferSize())?` 读取字段。共享指针、容器和描述符分别有独立类型，移动所有者只转移一次析构责任。Vyx 自动释放作用域中仍持有的对象。原生异常映射为错误码 `-3`，空共享指针映射为 `-4`。清单定义当前选用的 API 范围，部分枚举常量、字段赋值、`span` 构造及后端类型转换仍在清单中指定。
-
-以下节选自 `native/bindings.vyx` 的 `Instance` 声明。所引用的描述符、列表和着色器编译器也在同一个块中声明。私有字段 `_native` 是编译器管理的存储槽，业务代码不能构造或读写它。
-
-```vyx
-@[dcib_import("cacao.dcib")]
-extern "dci" {
-    // std::shared_ptr<Cacao::Instance>
-    public Instance {
-        _native: *u8,
-        pub fn Create(info: &InstanceCreateInfo) -> Result<Instance,i32>;
-        pub fn GetType(&self) -> Result<u32,i32>;
-        pub fn EnumerateAdapters(&self) -> Result<AdapterList,i32>;
-        pub fn CreateShaderCompiler(&self) -> Result<ShaderCompiler,i32>;
-        fn drop(&mut self) -> void;
-        pub fn clone(&self) -> Result<Instance,i32>;
-    }
-    // 其余原生类型的声明略
-}
-```
-
 Windows 钩子将运行时 DLL 放在项目输出目录。Linux 在构建目录的 `std.cacao` 下部署共享库，分发程序时请保留匹配的动态库和着色器，并设置合适的动态库搜索路径。修改原生 SDK、编译器或平台后，建议使用新的 `--build-dir`。
 
-## 接口和生命周期
+## 离屏资源的生命周期
 
 - `adapters(backend)?` 返回拥有独立名称和硬件信息的列表。`Device::open(backend, index)?` 默认选择 `Backend::Auto` 和第 0 个设备。用 `backend()`、`info()?` 查询实际后端、厂商、显存等信息。`limits()?` 返回纹理尺寸、颜色附件数、缓冲区大小和采样数限制。`graphics_queue_family()` 和 `queue_family_indices()?` 取得图形队列族及所有已创建队列族的索引。
 - `gpu.buffer(size)?` 创建清零的 GPU 缓冲区，`gpu.buffer_from(&bytes)?` 上传已有数据。缓冲区长度必须大于零。通过 `write(offset, &bytes)?`、`read()?`、`read(offset, count)?` 和 `dst.copy_from(&src, from, to, count)?` 进行字节传输。超出范围或跨设备复制返回错误。
@@ -199,6 +191,10 @@ Windows 钩子将运行时 DLL 放在项目输出目录。Linux 在构建目录�
 | OpenGL 4.5 | 支持 | 支持 | 支持 | 直接读取 Cacao 纹理 |
 | WebGPU（Dawn） | 支持 | 支持 | 支持 | 等待异步映射，去掉行填充 |
 
-表中的绘制覆盖 `Draw` 和 `DrawIndexed`，包括提交前释放输入对象的情况。显式计算、描述符集和 CPU 映射的实测后端为 Vulkan。当前绘制接口使用单个二维颜色附件和单采样，深度测试关闭。D3D11 的无绑定布局对应 Cacao 的空 `PipelineLayout`。尚未接入窗口呈现、交换链、多颜色附件、光线追踪以及浏览器 WebGPU。
+[接口检查](../../tests/cacao/check_api.cmake) 用 Clang 解析当前 SDK 的公开头文件，并核对 `std.cacao.vyi` 中的类型、公开方法名及重载数量、字段名和枚举数值。对扩展 SDK `18bbb1b`，包括嵌套的 `QuickPipeline`、`ClearValue` 联合体成员和可导出的暂存池工厂，共核对 334 个公开方法声明、409 个字段和 425 个枚举常量。签名和析构契约另由 Vyxc 编译时校验。
 
-运行 `build.cacao` 前设置 `VYX_CACAO_TESTS=vk`，或在 Windows 上从 `vk,12,11,gl,wgpu` 中选择 SDK 支持的后端。测试会核对三角形的方向和逐像素颜色、清屏后每个像素的四个通道、非对齐行宽、再次绘制以及设备切换。Vulkan 还会交替使用原生复制和计算着色器，对比同一帧的每个字节。未选择后端时该测试会跳过。另可运行 `language.dci_projection` 在无 GPU 环境下验证共享对象、虚方法和异常路径。
+在具备无绑定资源、稀疏纹理、二级可变着色率和时间戳查询的 D3D12 设备上，设置 `VYX_CACAO_TESTS=12` 和 `VYX_CACAO_EXTENDED_TESTS=12` 可运行[扩展测试](../../tests/stdlib_cacao_advanced.vyx)。在 RTX 5080 上实测了无绑定采样器管理、稀疏纹理映射、两轮着色率图像上传和 GPU 计时。使用与 `18bbb1b` 对应的 `VYX_CACAO_SOURCE`、`VYX_CACAO_D3D12=ON` 和配套 DXC。请确认未用 `VYX_CACAO_SDK` 覆盖源码选择。
+
+表中的像素读回和提交前释放输入对象由 `std.cacao.offscreen` 测试。直接调用 `std.cacao` 的程序也在五个后端编译 Slang、绘制、提交队列，并检查多阶段反射、回调的执行和释放。D3D11、D3D12、OpenGL 额外验证隐藏窗口的交换链。Vulkan 还提交同时包含两张颜色附件和一张 D32F 深度附件的渲染通道。Linux 的 XCB、Xlib、Wayland 组合验证了 Vulkan 离屏运行，未覆盖桌面窗口呈现。光线追踪、稀疏驻留、可变着色率等接口需要对应的 SDK 和硬件，测试不代表每台设备都支持这些功能。
+
+运行 `build.cacao` 前设置 `VYX_CACAO_TESTS=vk`，或在 Windows 上从 `vk,12,11,gl,wgpu` 中选择 SDK 支持的后端。测试会核对三角形的方向和逐像素颜色、清屏后每个像素的四个通道、非对齐行宽、再次绘制以及设备切换。Vulkan 还会交替使用原生复制和计算着色器，对比同一帧的每个字节。未选择后端时该测试会跳过。另可运行 `language.dci_members` 在无 GPU 环境下验证共享对象、虚方法和异常路径。

@@ -212,7 +212,7 @@ Vyxc 只做 Vyx 侧类型推导、单态实例选择和请求收集。`.dcib` �
 
 ### 原生类和成员
 
-[`std:cacao`](stdlib/cacao/README.md) 使用 C++ Adapter 的 [`--member-api`](tools/dci/README.zh-CN.md#原生类和成员) 读取原始头文件。[设备清单](stdlib/cacao/build/device.toml) 中的 `Instance::Create` 是静态方法，`Adapter.QueryLimits` 调用原始虚方法。[固化的绑定](stdlib/cacao/native/bindings.vyx) 保存带接收者、参数、返回值和析构声明的 `extern "dci"` 块。调用方用 `let limits = adapter.QueryLimits()?;` 接收拥有型的 `NativeLimits`。
+[`std:cacao`](stdlib/cacao/README.md) 使用 C++ Adapter 的 [`--member-api`](tools/dci/README.zh-CN.md#原生类和成员) 读取原始头文件。[设备清单](stdlib/cacao/build/device.toml) 中的 `Instance::Create` 是静态方法，`Adapter.QueryLimits` 调用原始虚方法。[固化的绑定](stdlib/cacao/native/bindings.vyx) 保存带接收者、参数、返回值和析构声明的 `extern "dci"` 块。`std.cacao.native` 通过契约接收拥有型的 `NativeLimits`。公开的 [std.cacao](stdlib/cacao/api/adapter.vyx) 用普通 Vyx 记录表示查询结果，调用方可以写 `let limits = adapter.QueryLimits()?;` 并读取 `limits.maxBufferSize`。平台与扩展 SDK 在构建时选择对应的[成员清单](stdlib/cacao/build/api)和[类型定义](stdlib/cacao/api/platform)。
 
 在 `extern "dci"` 中可以用 `@[dci_feature("opengl")] { ... }` 选择整组类型或类内的成员。生产端通过 `--member-feature opengl=on` 或 `--member-feature opengl=off` 将布尔值写到 `member_code.features`。只有显式关闭才能跳过声明。未声明的特性名、非布尔值和启用组内不兼容的签名都会产生编译错误。`--emit=ast` 与 `--emit=deps` 可以在构建契约前读取源码，发布的 `.vyi` 只包含当前目标已选用的声明。
 
