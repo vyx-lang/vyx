@@ -40,6 +40,10 @@ deps = ["logs"]
         elif run.returncode:
             raise AssertionError(run.stdout.decode(errors="replace"))
 
+    pinned = sdk / "logger" / "native" / "bindings.vyx"
+    deps = subprocess.check_output([compiler, pinned, "--emit=deps"], cwd=project, env=env)
+    assert b"module std.logger.native" in deps and b"dci spdlog.dcib" in deps, deps
+    original = pinned.read_bytes()
     build()
     binary = Path((project / "app.txt").read_text(encoding="utf-8").strip())
     work = binary.parent.parent
@@ -52,7 +56,7 @@ deps = ["logs"]
     files = [contract, binding, lib, instances, instance_lib]
     assert all(p.is_file() for p in files)
     assert not list(sdk.rglob("*.dcib")) and not list(sdk.rglob("*.tar.gz"))
-    assert '@[dcib_import("spdlog.dcib")]' in binding.read_text(encoding="utf-8")
+    assert binding.read_bytes() == original
     report = root / "measured.json"
     subprocess.run([sys.executable, tool, "decode", contract, report], check=True)
     api = json.loads(report.read_text(encoding="utf-8"))["exports"]
@@ -73,18 +77,24 @@ deps = ["logs"]
         link = symbols[name]["link_name"].encode()
         assert b"spdlog" in link and link in refs, refs
     assert b"measure_" not in refs
-    # The converter and compiler must agree on both offsets and on borrowing.
-    declarations = binding.read_text(encoding="utf-8")
-    assert "arg1: &str" in declarations and ":pn;" in declarations
-    altered = generated / "altered.vyx"
-    altered.write_text(declarations.replace(":pn;", ":np;"), encoding="utf-8")
-    check = subprocess.run([compiler, altered, "--emit=obj", "-o", root / "bad.o"], cwd=project,
-                           env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
-    assert check.returncode and b"storage or lifecycle plan differs" in check.stdout, check
+    assert symbols["log"]["link_name"].encode() not in original
+    assert b"message: &str" in original and b":pn;" in original
 
     stamp = [p.stat().st_mtime_ns for p in files]
     build("--locked")
     assert stamp == [p.stat().st_mtime_ns for p in files], "warm build recreated native dependencies"
+    # The staged declaration can be restored or updated without remeasuring spdlog.
+    binding.unlink()
+    build("--locked")
+    assert binding.read_bytes() == original
+    pinned.write_bytes(original.replace(b":pn;", b":np;"))
+    build("--locked", failure=b"storage or lifecycle plan differs")
+    pinned.write_bytes(original.replace(b"get_level() -> i32", b"get_level() -> i64"))
+    build("--locked", failure=b"DCI signature missing or unsupported in contract")
+    pinned.write_bytes(original)
+    build("--locked")
+    assert binding.read_bytes() == original
+    assert all(p.stat().st_mtime_ns == t for p, t in zip(files, stamp) if p != binding)
     bad = root / "incorrect archive.tar.gz"
     bad.write_bytes(b"invalid spdlog source")
     build("--locked", failure=b"SHA-256 mismatch", VYX_SPDLOG_ARCHIVE=str(bad))

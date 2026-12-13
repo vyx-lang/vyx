@@ -1,6 +1,7 @@
 """Native callers, producers and separately compiled clients for DCI value records."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -220,6 +221,25 @@ fn main() -> i32 { if (ready(length("a\0b"))) { return 42; } return 1; }''')
         run(cc, "use_views.vyx", "--module-source", "views.vyx", "--emit=obj", "-o", "client.o")
         run(args.clang, "client.o", "views.o", "instances.o", cc.parent / "vyx_runtime.a", "-o", "views.exe")
         run(root / "views.exe", result=42)
+        # Pinned declarations can select a unique free function without knowing
+        # its mangled name. An explicit link must still match exactly.
+        length = next(s for s in symbols if s["name"] == "length")
+        selector = f'@[dci_native({json.dumps(length["link_name"])}, '
+        assert selector in source
+        alias = '@[dci_open("length")]\n    '
+        write("views.vyx", source.replace(selector, alias + '@[dci_native("absent", '))
+        run(cc, "views.vyx", result=1, error="DCI native value symbol missing from contract")
+        portable = source.replace(selector, alias + "@[dci_native(")
+        write("views.vyx", portable.replace(alias, '@[dci_open("absent")] '))
+        run(cc, "views.vyx", result=1, error="DCI native value symbol missing from contract")
+        write("views.vyx", portable)
+        run(cc, "use_views.vyx", "--module-source", "views.vyx", "--emit=obj", "-o", "portable.o")
+        run(args.clang, "portable.o", "views.o", "instances.o", cc.parent / "vyx_runtime.a", "-o", "portable.exe")
+        run(root / "portable.exe", result=42)
+        symbols.append(dict(length, link_name="other_length"))
+        (root / "views.dcib").write_bytes(dcib.encode(doc))
+        run(cc, "views.vyx", result=1, error="ambiguous DCI native value symbol")
+        symbols.pop()
         layout = next(record for record in doc["exports"]["layouts"] if record.get("parameter_view"))
         layout["parameter_view"] = False
         (root / "views.dcib").write_bytes(dcib.encode(doc))

@@ -36,9 +36,11 @@ fn main() -> i32 {
 
 1. Vyx 的 `pre-build` 脚本在当前项目的构建目录内准备 [spdlog v1.15.3](https://github.com/gabime/spdlog/releases/tag/v1.15.3)。首次构建下载源码包并校验固定的 SHA-256，然后用 CMake、Ninja 与 Clang 构建关闭异常的静态库。
 2. 现有 DCI C++ Adapter 从上游公共头扫描 `spdlog::*` 的标量函数，并让 Clang 根据枚举与字符串视图实参选择日志模板。Adapter 生成的 `instances.cpp` 只包含头文件与选中模板的显式实例化。生产端核验定义、链接符号与异常边界，写入 `spdlog.dcib`。
-3. Converter 从契约生成 `std.logger.native` 及借用文本的接口。Vyxc 复核 ABI、借用方向、字段顺序、对齐和析构责任。最终程序直接链接 spdlog 与模板实例。部署可执行文件时不需要契约、DCI 工具或 Python。
+3. 构建脚本将随包发布的 [std.logger.native 声明](native/bindings.vyx) 原样放到契约旁边，无需运行 Converter。Vyxc 按契约中的函数名解析目标平台的链接符号，复核 ABI、借用方向、字段顺序、对齐和析构责任。最终程序直接链接 spdlog 与模板实例。部署可执行文件时不需要契约、DCI 工具或 Python。
 
 使用目标为本机的构建。Windows x86-64 MSVC 和 Linux x86-64 已验收。交叉构建会提前报错。将 `VYX_SPDLOG_ARCHIVE` 设为本地 v1.15.3 的 GitHub 源码 tar.gz 绝对路径可离线构建，校验规则不变。多次构建复用 `$VYX_BUILD_DIR/std.logger/` 下的产物。
+
+可直接查阅 [logger.vyx](logger.vyx) 的公开接口和 [native/bindings.vyx](native/bindings.vyx) 的完整导入签名。修改绑定只会更新构建目录中的声明并重新编译受影响的 Vyx 代码。升级 spdlog 时需对照新契约核对声明，签名或视图布局不兼容时编译会失败。
 
 构建机需要 Clang++ 和配套 C++ 标准库。独立 DCI 工具使用 Python 3.10 或更高版本和 `jsonschema>=4.18`，Python 3.10 还需 `tomli`。可用 `VYX_PYTHON` 选择解释器，用 `VYX_DCI_TOOL` 指向外置 SDK 的 `dci.py`。仓库和发布包默认从 `tools/dci` 查找。
 
