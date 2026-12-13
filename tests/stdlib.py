@@ -7,6 +7,30 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
+
+
+def check_reports(output):
+    # Both reports describe the same run, including an intentional failure.
+    header, xml = output.split("\n", 1)
+    report = json.loads(header)
+    suite = ET.fromstring(xml)
+    assert (report["passed"], report["failed"], report["checks"]) == (1, 1, 7)
+    assert suite.tag == "testsuite" and suite.get("name") == "sdk <&>"
+    assert suite.get("tests") == "2" and suite.get("failures") == "1"
+    cases = suite.findall("testcase")
+    assert len(cases) == len(report["cases"]) == 2
+    for case, row in zip(cases, report["cases"]):
+        assert case.get("name") == f'{row["name"]} #{row["round"]}'
+        ns = row["elapsed_ns"]
+        assert case.get("time") == f"{ns // 1000000000}.{ns % 1000000000:09d}"
+    assert cases[0].find("failure") is None
+    assert report["cases"][1]["name"] == '失败<&"'
+    failures = report["cases"][1]["failures"]
+    assert len(failures) == 2 and failures[0]["file"] == "a&b.vyx" and failures[0]["line"] == 17
+    detail = cases[1].find("failure")
+    assert detail.get("message") == failures[0]["message"] == 'quote " and \\ \n<&>'
+    assert "a&b.vyx:17: check 1" in detail.text and "check 2: second" in detail.text
 
 
 def verify(compiler, root):
@@ -29,6 +53,7 @@ math_sdk = "std:math"
 regex_sdk = "std:regex"
 image_sdk = "std:stb_image"
 serde_sdk = "std:serde"
+testing_sdk = "std:testing"
 """
     env = dict(os.environ)
     env.pop("VYX_STDLIB", None)
@@ -45,6 +70,7 @@ serde_sdk = "std:serde"
                "binary_heap": ["collections"], "bitset": ["collections"],
                "btree": ["collections"], "slices": ["collections", "algorithms"],
                "alloc": ["std_sdk"], "bits": ["std_sdk"], "semver": ["std_sdk"],
+               "testing": ["testing_sdk"],
                "containers": ["collections"], "algorithm": ["algorithms", "collections"],
                "borrow_iter": ["collections", "algorithms"],
                "inventory": ["collections", "std_sdk"], "io": ["io_sdk", "collections", "scheduler"],
@@ -75,7 +101,7 @@ serde_sdk = "std:serde"
     graph = json.loads(run("metadata"))
     assert {edge["sdk"] for edge in graph["edges"]} == {
         "std:algorithm", "std:args", "std:collections", "std:core", "std:delegate", "std:io", "std:regex", "std:stb_image",
-        "std:math", "std:serde", "std:std", "std:sync", "std:tasks"}
+        "std:math", "std:serde", "std:std", "std:sync", "std:tasks", "std:testing"}
     lock = (root / "Vyx.lock").read_bytes()
     assert str(tests.parent).encode() not in lock
     # A moved SDK can consume the same lockfile.
@@ -113,6 +139,14 @@ serde_sdk = "std:serde"
                 result = subprocess.run([executable, *arguments], cwd=root, env=env, timeout=15)
                 assert result.returncode == expected, result
             run("run", "--target", target, "--locked", "--", *options, status=42)
+        elif target == "testing":
+            receipt = root / "testing-artifact.txt"
+            run("build", "--target", target, "--locked", "--artifact-file", receipt)
+            executable = Path(receipt.read_text(encoding="utf-8").strip())
+            result = subprocess.run([executable, "report"], cwd=root, env=env, timeout=20,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            assert result.returncode == 42, result
+            check_reports(result.stdout.decode("utf-8"))
         elif target == "io":
             receipt = root / "io-artifact.txt"
             run("build", "--target", target, "--locked", "--artifact-file", receipt)
@@ -147,6 +181,19 @@ serde_sdk = "std:serde"
     ):
         invalid_std.write_text(f"module invalid; use std.{module};\n{body}\n", encoding="utf-8")
         error = run(invalid_std, "--interface-root", std_interfaces, "--emit=mir", status=1)
+        assert diagnostic in error, error
+    testing_interfaces = next(path for path in root.glob(".vyx/build/*/*/work/vyx/modules/interfaces")
+                              if (path / "std" / "testing.vyi").is_file())
+    for body, diagnostic in (
+        ('fn bad() -> void { var s = TestSuite::new(); let n = 2; '
+         's.add("bad", [&n](t) { t.check(*n > 0, "a"); }); }', "static borrow"),
+        ("fn bad(m: &mut Mock<i32,i32>) -> i32 { let last = m.argument(0); m.reset(); "
+         "return match last { case Some(n) => *n, default => 0 }; }", "borrowed"),
+        ("fn bad() -> Mock<i32,i32> { let n = 1; return Mock<i32,i32>::new([&n](x){ *n + *x }); }",
+         "borrow outlives"),
+    ):
+        invalid_std.write_text(f"module invalid; use std.testing;\n{body}\n", encoding="utf-8")
+        error = run(invalid_std, "--interface-root", testing_interfaces, "--emit=mir", status=1)
         assert diagnostic in error, error
     args_interfaces = next(path for path in root.glob(".vyx/build/*/*/work/vyx/modules/interfaces")
                            if (path / "std" / "args.vyi").is_file())

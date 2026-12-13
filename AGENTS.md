@@ -666,6 +666,10 @@ sysroot = "sdk/android/sysroot"
 
 项目模块接口、Vyx 对象、C 和 C++ 翻译单元均通过 `runtime/parallel/` 的 oneTBB 任务图调度。`-j` 限制单次构建的并发回调数。每个 Vyx 编译任务使用独立编译器进程，接口内容不变时保留时间戳，依赖它的消费者可复用已有对象。项目支持 `-O0` 至 `-O3` 与独立的 `--mir-opt`、`--llvm-opt`，编译产物按目标和优化配置缓存。CMake 与 Ninja 编排依赖和增量构建，归档与链接通过 `vyxc link` 调用目标工具。开发 Vyx 线程库时继续采用 oneTBB 后端，宿主构建器与目标程序分别使用适合各自 ABI 的库。
 
+## SDK 测试框架
+
+测试项目依赖 `std:testing` 后用 `use std.testing;` 导入。将测试作为普通可执行目标运行。`TestSuite` 注册具名函数和拥有静态捕获的闭包，`run(prefix, repeat)` 返回独立的报告。全部通过返回 0，断言失败返回 1，没有执行用例返回 2。可调用 `to_json()`、`to_junit()` 导出结果。`Mock<A,R>` 保存移入的实参并按顺序提供借用。`benchmark` 使用单调时钟，预热和校准都不计入样本。用 `tests/stdlib_testing.vyx` 和 `build.stdlib` 验收，详见 [std:testing](stdlib/testing/README.md)。
+
 ## SDK 分配器、位操作与语义版本
 
 项目依赖 `std:std` 后可以分别导入 `std.alloc`、`std.bits`、`std.semver` 和 `std.reflect`。用 `tests/stdlib_alloc.vyx` 检查超对齐、分配失败、扩缩容和释放，用 `tests/stdlib_bits.vyx` 及 `language.numeric_data` 对照有符号和无符号 128 位运算。用 `tests/stdlib_semver.vyx` 检查优先级、哈希和约束。语义版本组件按十进制文本比较，不受机器字长限制。详见 [std:std](stdlib/std/README.md)。
