@@ -42,6 +42,7 @@ serde_sdk = "std:serde"
 
     targets = {"tasks": ["scheduler"], "parallel_tasks": ["scheduler"],
                "vec": ["collections"], "dict": ["collections"], "reflect": ["reflection"],
+               "binary_heap": ["collections"], "bitset": ["collections"],
                "containers": ["collections"], "algorithm": ["algorithms", "collections"],
                "borrow_iter": ["collections", "algorithms"],
                "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"],
@@ -277,6 +278,11 @@ fn invalid(v: &mut Vec<{element}>) -> i32 {{
         ("fn bad(s: &mut Set<i32>) -> i32 { let key = 1; let item = s.get(&key); s.clear(); "
          "return match item { case Some(value) => *value, case None => 0, }; }", "borrow"),
         ("fn bad(q: Queue<i32>) -> usize { for item in q { break; } return q.len(); }", "moved"),
+        ("fn bad(h: &mut BinaryHeap<i32>) -> i32 { let top = h.peek(); h.pop(); "
+         "return match top { case Some(value) => *value, case None => 0, }; }", "borrow"),
+        ("fn bad(h: BinaryHeap<i32>) -> usize { let sorted = h.into_sorted_vec(); return h.len(); }", "moved"),
+        ("fn bad(b: &mut BitSet) -> void { let it = b.iter(); b.clear(); for i in it { break; } }", "borrow"),
+        ("fn bad(b: BitSet) -> usize { let it = b.into_iter(); return b.len(); }", "moved"),
     ):
         invalid.write_text("module borrower; use std.collections; " + body, encoding="utf-8")
         error = run(invalid, *sources, "--emit=mlir", status=1)
