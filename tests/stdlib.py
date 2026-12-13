@@ -43,6 +43,7 @@ serde_sdk = "std:serde"
     targets = {"tasks": ["scheduler"], "parallel_tasks": ["scheduler"],
                "vec": ["collections"], "dict": ["collections"], "reflect": ["reflection"],
                "binary_heap": ["collections"], "bitset": ["collections"],
+               "btree": ["collections"], "slices": ["collections", "algorithms"],
                "containers": ["collections"], "algorithm": ["algorithms", "collections"],
                "borrow_iter": ["collections", "algorithms"],
                "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"],
@@ -78,7 +79,7 @@ serde_sdk = "std:serde"
     assert str(tests.parent).encode() not in lock
     # A moved SDK can consume the same lockfile.
     relocated = root / "SDK sources"
-    shutil.copytree(tests.parent / "stdlib", relocated)
+    shutil.copytree(tests.parent / "stdlib", relocated, ignore=shutil.ignore_patterns(".vyx"))
     env["VYX_STDLIB"] = str(relocated)
     # Single-file compilation also consults the installed SDK. Changing only
     # the relocated prelude must not require rebuilding the compiler.
@@ -283,6 +284,20 @@ fn invalid(v: &mut Vec<{element}>) -> i32 {{
         ("fn bad(h: BinaryHeap<i32>) -> usize { let sorted = h.into_sorted_vec(); return h.len(); }", "moved"),
         ("fn bad(b: &mut BitSet) -> void { let it = b.iter(); b.clear(); for i in it { break; } }", "borrow"),
         ("fn bad(b: BitSet) -> usize { let it = b.into_iter(); return b.len(); }", "moved"),
+        ("fn bad(m: &mut BTreeMap<i32,i32>) -> i32 { let k = 1; let v = m.get(&k); m.remove(&k); "
+         "return match v { case Some(n) => *n, case None => 0, }; }", "borrow"),
+        ("fn bad(m: BTreeMap<i32,i32>) -> void { var t = m; for (k,v) in &mut t { *k = *v; } }",
+         "write requires exclusive borrow"),
+        ("fn bad(s: BTreeSet<i32>) -> void { var t = s; for k in &mut t { *k = 1; } }",
+         "write requires exclusive borrow"),
+        ("fn bad(m: BTreeMap<i32,i32>) -> void { var t = m; let a = 1; let z = 3; "
+         "for pair in t.range(&a,&z) { t.clear(); } }", "borrow"),
+        ("fn bad(v: &mut Vec<i32>) -> usize { let s = v.as_slice(); v.push(2); return s.len(); }", "borrow"),
+        ("fn bad(v: &mut Vec<i32>) -> void { var s = v.as_mut_slice(); v.clear(); s[0] = 42; }", "borrow"),
+        ("fn bad() -> Slice<'static,i32> { let a = [1,2,3]; return slice(&a,0,1); }", "borrow"),
+        ("fn bad(v: &Vec<i32>) -> void { var s = v.as_slice(); s[0] = 1; }", "exclusive reference"),
+        ("fn bad(v: &mut Vec<i32>) -> i32 { var s = v.as_mut_slice(); var inner = s.slice_mut(0,1); "
+         "s[0] = 2; return *inner[0]; }", "owner is borrowed"),
     ):
         invalid.write_text("module borrower; use std.collections; " + body, encoding="utf-8")
         error = run(invalid, *sources, "--emit=mlir", status=1)

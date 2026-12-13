@@ -694,6 +694,10 @@ Vyx 源文件用 `use std.collections;`、`use std.algorithm;` 和 `use std.refl
 
 `BitSet` 存储非负整数下标。`len()` 返回置位数，`capacity()` 和 `reserve_bits(n)` 以位为单位。`toggle(i)` 返回翻转后的位值。`iter()` 借用集合，`into_iter()` 消费集合，两者都按升序交付下标。并集、交集、差集和对称差集按 64 位字计算。用 `tests/stdlib_bitset.vyx` 验收跨字边界、稀疏下标、迭代和集合运算。
 
+`BTreeMap<K,V>` 和 `BTreeSet<T>` 按 `Ord` 比较键，同序的键保留先插入的对象。查询、插入、删除为 O(log n)。`first()`、`last()` 借用两端，`pop_first()` 和 `pop_last()` 移出两端。`lower_bound(&key)` 查找首个不小于给定键的条目。`range(&lo,&hi)` 按升序遍历左闭右开的范围，起点不小于终点时为空。字典的 `range_mut` 和独占借用迭代只允许改值。集合的元素始终只读。消费迭代按升序移出元素。用 `tests/stdlib_btree.vyx` 验收分裂、再平衡、范围和析构。
+
+数组和 `Vec<T>` 用 `as_slice()`、`as_mut_slice()` 借用整段，用 `slice(start,end)`、`slice_mut(start,end)` 借用半开区间。返回的 `Slice<'a,T>`、`SliceMut<'a,T>` 只借用元素，支持继续切片。下标、`at` 越界时终止，`get` 越界时返回 `None`。`SliceMut` 可用下标赋值、`get_mut`、`at_mut` 和 `for x in &mut view` 改写原元素。对局部切片调用 `sort(&mut view)` 只排序借用范围。用 `tests/stdlib_slices.vyx` 验收。
+
 `Vec`、`Stack`、`Queue`、`Deque`、`Dict`、`Set` 支持借用迭代。`for item in &items` 交付共享引用。对线性容器，`for item in &mut items` 交付可写的独占引用。`Dict` 可用 `for (key, value) in &mut table` 读取键并修改值，共享迭代时两项皆只读。`Set` 的元素在两种借用迭代中都是只读引用。循环持有容器的借用，禁止期间扩容、插入、移除或清空，退出后可继续操作容器。迭代项的借用限于当前步。直接使用借用游标时，当前项结束使用后即可调用下一次 `next()`。
 
 `std.algorithm` 的随机访问算法适用于 `Vec`、`Deque`、定长数组及实现 `RandomAccess` 的自定义类型。`sort` 原地执行内省排序，用三路分区集中等价元素，小区间用插入排序，达到深度上限后用堆排序。已正序或逆序的输入只需线性时间。最坏时间复杂度为 O(n log n)，栈空间为 O(log n)，等价元素的相对次序可变。`sort_by` 等自定义比较版本接收返回负数、零或正数的比较函数。`lower_bound` 和 `upper_bound` 返回有序序列中等价区间的起止位置。`binary_search` 返回第一个匹配的索引，找不到时返回 `None`。`partition_point` 返回单调谓词首次为假的索引。默认比较要求元素实现 `Ord`。
