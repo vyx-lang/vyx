@@ -680,6 +680,8 @@ sysroot = "sdk/android/sysroot"
 
 检测到 OpenSSL 3 时，另用 `build.security` 验收 [std:security](stdlib/security/README.md)。CMake 可通过 `OPENSSL_ROOT_DIR` 指定安装前缀。用已知结果检查摘要、HMAC、PBKDF2、认证加密和 Ed25519，逐字节篡改密文封装并确认认证失败后没有明文返回。标准库直接调用 `libcrypto`，Python 仅用于运行测试。
 
+`build.security` 还会编译 `tests/stdlib_sdk_combined.vyx`。这个程序同时使用四个包，刻意只间接依赖 `std:collections`。原生链接时完整的容器库需先于运行库中的自举容器实现参与符号解析。调整项目依赖图时请保留这个组合测试。
+
 ## SDK 分配器、位操作与语义版本
 
 项目依赖 `std:std` 后可以分别导入 `std.alloc`、`std.bits`、`std.semver` 和 `std.reflect`。用 `tests/stdlib_alloc.vyx` 检查超对齐、分配失败、扩缩容和释放，用 `tests/stdlib_bits.vyx` 及 `language.numeric_data` 对照有符号和无符号 128 位运算。用 `tests/stdlib_semver.vyx` 检查优先级、哈希和约束。语义版本组件按十进制文本比较，不受机器字长限制。详见 [std:std](stdlib/std/README.md)。

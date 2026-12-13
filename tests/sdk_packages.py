@@ -73,7 +73,14 @@ def verify_archive(run, program):
 def verify(compiler, root, crypto):
     root.mkdir(exist_ok=True, parents=True)
     env = dict(os.environ, VYX_STDLIB=str(TESTS.parent / "stdlib"))
-    packages = ["security"] if crypto else ["format", "miniz", "win32"]
+    packages = ["format", "win32", "miniz"]
+    if crypto:
+        packages.append("security")
+        clients = {"security": ["security_sdk", "collections"],
+                   "sdk_combined": [pkg + "_sdk" for pkg in packages]}
+    else:
+        clients = {"format": ["format_sdk"], "win32": ["win32_sdk", "collections"],
+                   "miniz": ["miniz_sdk", "collections"]}
 
     def run(*args, status=0, out=subprocess.PIPE, **extra):
         p = subprocess.run(args, cwd=root, stdout=out, stderr=subprocess.PIPE, timeout=180, env={**env, **extra})
@@ -82,12 +89,11 @@ def verify(compiler, root, crypto):
                                  + ((p.stdout or b"") + p.stderr).decode(errors="replace"))
         return p.stdout, p.stderr
 
-    config = ['[project]', 'name = "sdk_examples"', f'default = "spec_{packages[0]}"',
+    config = ['[project]', 'name = "sdk_examples"', f'default = "spec_{next(iter(clients))}"',
               '[dependencies]', 'collections = "std:collections"']
     config.extend(f'{pkg}_sdk = "std:{pkg}"' for pkg in packages)
-    for pkg in packages:
+    for pkg, deps in clients.items():
         client = TESTS / f"stdlib_{pkg}.vyx"
-        deps = [pkg + "_sdk"] + ([] if pkg == "format" else ["collections"])
         config.extend([f"[targets.spec_{pkg}]", 'kind = "exe"',
                        f"sources = {json.dumps([client.as_posix()])}", f"deps = {json.dumps(deps)}"])
         if crypto:
@@ -96,7 +102,7 @@ def verify(compiler, root, crypto):
     graph = json.loads(run(compiler, "metadata")[0])
     assert {edge["sdk"] for edge in graph["edges"]} == {"std:" + p for p in packages + ["collections"]}
     lock = (root / "Vyx.lock").read_bytes()
-    for pkg in packages:
+    for pkg in clients:
         receipt = root / f"{pkg}.txt"
         run(compiler, "build", "--target", "spec_" + pkg, "--locked", "--artifact-file", receipt, "-O2")
         program = Path(receipt.read_text(encoding="utf-8").strip())
@@ -108,19 +114,23 @@ def verify(compiler, root, crypto):
                 local = program.with_name(dll.name)
                 if not local.exists() and local.drive.lower() == dll.drive.lower():
                     os.link(dll, local)
-        run(program, status=42)
-        if pkg == "format":
+        stdout, stderr = run(program, status=42)
+        if pkg == "sdk_combined":
+            assert stdout.splitlines() == ["Vyx组合🌱".encode()] and not stderr
+        elif pkg == "format":
             verify_console(run, program)
         elif pkg == "miniz":
             verify_archive(run, program)
+        interfaces = program.parent.parent / "vyx" / "modules" / "interfaces"
+        for dep in clients[pkg]:
+            module = dep.partition("_sdk")[0]
+            assert (interfaces / "std" / f"{module}.vyi").is_file(), (program, module)
         for body, diagnostic in INVALID.get(pkg, []):
-            interfaces = next(p for p in root.glob(".vyx/build/*/*/work/vyx/modules/interfaces")
-                              if (p / "std" / f"{pkg}.vyi").exists())
             invalid = root / "invalid.vyx"
             invalid.write_text(f"module invalid; use std.{pkg}; use std.collections;\n{body}\n", encoding="utf-8")
             _, error = run(compiler, invalid, "--interface-root", interfaces, "--emit=mir", status=1)
             assert diagnostic.encode() in error, (body, error)
-        print(f"std:{pkg} passed")
+        print(f"{pkg} passed")
     assert (root / "Vyx.lock").read_bytes() == lock
 
 
