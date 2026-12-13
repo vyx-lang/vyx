@@ -1,0 +1,127 @@
+module std.cacao;
+use std.collections;
+
+// Cacao ABI 1 exposes buffer-to-image but not image-to-buffer copies. Read
+// back an RGBA8 target using the supplied 8x8 compute shader and a mapped
+// storage buffer. The set, pipeline and output survive queue completion.
+const COMPUTE_STAGE: u32 = 4;
+const SAMPLE_BINDING: u32 = 2;
+const STORAGE_BINDING: u32 = 5;
+const STORAGE_RW: u32 = 520;
+const SHADER_READ: u32 = 256;
+const COLOR_WRITE: u32 = 16;
+const STORAGE_WRITE: u32 = 32;
+const ALL_GRAPHICS: u32 = 32;
+
+fn readback_layout(device: rawptr) -> Result<rawptr,CacaoError> {
+    let bindings: [CacaoDescriptorSetLayoutBinding;2] = [
+        CacaoDescriptorSetLayoutBinding { binding: 0, kind: SAMPLE_BINDING, count: 1, stage_flags: COMPUTE_STAGE },
+        CacaoDescriptorSetLayoutBinding { binding: 1, kind: STORAGE_BINDING, count: 1, stage_flags: COMPUTE_STAGE }
+    ];
+    let info = CacaoDescriptorSetLayoutCreateInfo {
+        bindings: ptr_from_ref(&bindings[0]), binding_count: 2, support_bindless: false
+    };
+    var handle: rawptr = null;
+    check(cacao_device_create_descriptor_set_layout(device, ptr_from_ref(&info), ptr_from_ref(&mut handle)))?;
+    return Ok(handle);
+}
+
+fn readback_pool(device: rawptr) -> Result<rawptr,CacaoError> {
+    let sizes: [CacaoDescriptorPoolSize;2] = [
+        CacaoDescriptorPoolSize { kind: SAMPLE_BINDING, count: 1 },
+        CacaoDescriptorPoolSize { kind: STORAGE_BINDING, count: 1 }
+    ];
+    let info = CacaoDescriptorPoolCreateInfo { max_sets: 1, pool_sizes: ptr_from_ref(&sizes[0]), pool_size_count: 2 };
+    var handle: rawptr = null;
+    check(cacao_device_create_descriptor_pool(device, ptr_from_ref(&info), ptr_from_ref(&mut handle)))?;
+    return Ok(handle);
+}
+
+fn readback_pipeline(device: &Device, set_layout: rawptr, shader: &str) -> Result<rawptr,CacaoError> {
+    let path = c_string(shader)?;
+    var compiler: rawptr = null;
+    check(cacao_instance_create_shader_compiler(device.instance, ptr_from_ref(&mut compiler)))?;
+    defer [compiler]() { cacao_shader_compiler_release(compiler); };
+    let kernel = load_stage(device.handle, compiler, path.as_ptr(), "readRGBA8", COMPUTE_STAGE)?;
+    defer [kernel]() { cacao_shader_module_release(kernel); };
+    let signature = CacaoPipelineLayoutCreateInfo {
+        set_layouts: ptr_from_ref(&set_layout), set_layout_count: 1, push_constant_ranges: null, push_constant_range_count: 0
+    };
+    var layout: rawptr = null;
+    check(cacao_device_create_pipeline_layout(device.handle, ptr_from_ref(&signature), ptr_from_ref(&mut layout)))?;
+    defer [layout]() { cacao_pipeline_layout_release(layout); };
+    let info = CacaoComputePipelineCreateInfo { compute_shader: kernel, layout: layout };
+    var pipeline: rawptr = null;
+    check(cacao_device_create_compute_pipeline(device.handle, ptr_from_ref(&info), ptr_from_ref(&mut pipeline)))?;
+    return Ok(pipeline);
+}
+
+fn readback_descriptors(set: rawptr, view: rawptr, output: rawptr, size: usize) -> Result<(),CacaoError> {
+    let image = CacaoTextureWriteInfo {
+        binding: 0, texture_view: view, layout: SHADER_READ, kind: SAMPLE_BINDING, sampler: null, array_element: 0
+    };
+    let buffer = CacaoBufferWriteInfo {
+        binding: 1, buffer: output, offset: 0, stride: 4, size: size as u64, kind: STORAGE_BINDING, array_element: 0
+    };
+    check(cacao_descriptor_set_write_texture(set, ptr_from_ref(&image)))?;
+    check(cacao_descriptor_set_write_buffer(set, ptr_from_ref(&buffer)))?;
+    return check(cacao_descriptor_set_update(set));
+}
+
+fn image_dependency(cmd: rawptr, texture: rawptr, from: u32, to: u32, src: u32, dst: u32) -> Result<(),CacaoError> {
+    let barrier = CacaoTextureBarrier {
+        texture: texture, old_state: from, new_state: to,
+        base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1, aspect_mask: 1,
+        src_queue_family: 0xffffffffu32, dst_queue_family: 0xffffffffu32
+    };
+    return check(cacao_cmd_pipeline_barrier_textures(cmd, src, dst, ptr_from_ref(&barrier), 1));
+}
+
+impl<'a> RenderTarget<'a> {
+    fn dispatch_readback(&mut self, pipeline: rawptr, set: rawptr) -> Result<(),CacaoError> {
+        let commands = Commands::begin(self.device)?;
+        let cmd = commands.handle;
+        image_dependency(cmd, self.handle, COLOR_WRITE, SHADER_READ, ALL_GRAPHICS, COMPUTE_STAGE)?;
+        check(cacao_cmd_bind_compute_pipeline(cmd, pipeline))?;
+        check(cacao_cmd_bind_compute_descriptor_sets(cmd, pipeline, 0, ptr_from_ref(&set), 1))?;
+        check(cacao_cmd_dispatch(cmd, (self.width + 7) / 8, (self.height + 7) / 8, 1))?;
+        let barrier = CacaoMemoryBarrier { old_state: STORAGE_WRITE, new_state: BUFFER_HOST_READ };
+        check(cacao_cmd_pipeline_barrier(cmd, COMPUTE_STAGE, BUFFER_HOST_STAGE,
+                                         ptr_from_ref(&barrier), 1, null, 0, null, 0))?;
+        image_dependency(cmd, self.handle, SHADER_READ, COLOR_WRITE, COMPUTE_STAGE, ALL_GRAPHICS)?;
+        return commands.submit(self.device);
+    }
+
+    pub fn read_rgba8(&mut self, shader: &str) -> Result<Vec<u8>,CacaoError> {
+        let device = self.device;
+        if (device.backend() != Backend::Vulkan) { return Err(invalid("RGBA8 readback requires Vulkan")); }
+        if (!self.initialized) { return Err(invalid("render target has not been cleared or drawn")); }
+        if (shader.len() == 0) { return Err(invalid("empty readback shader path")); }
+        let pixels = (self.width as u64) * (self.height as u64);
+        // Restrict the storage binding to Vulkan's minimum maxStorageBufferRange.
+        if (pixels > 33554432) { return Err(invalid("readback exceeds 128 MiB")); }
+        let size = pixels as usize * 4;
+        var bytes = Vec<u8>::new();
+        if (!bytes.try_reserve(size)) { return Err(invalid("cannot allocate RGBA8 readback")); }
+        let layout = readback_layout(device.handle)?;
+        defer [layout]() { cacao_descriptor_set_layout_release(layout); };
+        let pipeline = readback_pipeline(device, layout, shader)?;
+        defer [pipeline]() { cacao_compute_pipeline_release(pipeline); };
+        let output = BufferStorage::create(device, size, STORAGE_RW, GPU_TO_CPU)?;
+        var view: rawptr = null;
+        check(cacao_texture_get_default_view(self.handle, ptr_from_ref(&mut view)))?;
+        defer [view]() { cacao_texture_view_release(view); };
+        let pool = readback_pool(device.handle)?;
+        defer [pool]() { cacao_descriptor_pool_release(pool); };
+        var set: rawptr = null;
+        check(cacao_descriptor_pool_allocate_set(pool, layout, ptr_from_ref(&mut set)))?;
+        defer [set]() { cacao_descriptor_set_release(set); };
+        readback_descriptors(set, view, output.handle, size)?;
+        self.dispatch_readback(pipeline, set)?;
+        var data: rawptr = null;
+        check(cacao_buffer_map(output.handle, ptr_from_ref(&mut data)))?;
+        bytes.extend_from_ptr(data as *u8, size);
+        check(cacao_buffer_unmap(output.handle))?;
+        return Ok(bytes);
+    }
+}

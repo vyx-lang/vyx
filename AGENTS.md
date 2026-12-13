@@ -682,6 +682,12 @@ sysroot = "sdk/android/sysroot"
 
 `build.security` 还会编译 `tests/stdlib_sdk_combined.vyx`。这个程序同时使用四个包，刻意只间接依赖 `std:collections`。原生链接时完整的容器库需先于运行库中的自举容器实现参与符号解析。调整项目依赖图时请保留这个组合测试。
 
+## SDK 原生图形
+
+[std:cacao](stdlib/cacao/README.md) 直接绑定 Cacao 上游 `CacaoC.h`，原生句柄和描述符只在 `std.cacao` 模块内使用。图形资源借用设备，各次同步提交保留所需的资源直到队列完成。构建钩子可用 `VYX_CACAO_SDK` 指定已有 SDK，或用 `VYX_CACAO_SOURCE` 指定源码。未配置时按固定提交获取 Cacao 和 Slang SDK，校验下载归档。
+
+设置 `VYX_CACAO_TESTS=vk` 后运行 `build.cacao`，具备完整 SDK 的 Windows 可指定 `vk,12,11`。测试包括原生缓冲读写、跨设备拒绝、借用反例、Slang 绘制和 Vulkan 像素读回。D3D11 用例检查清屏及上游已知的管线布局错误。源码构建会自动对照 C 与 Vyx 的记录布局，二进制包可用 `VYX_CACAO_INCLUDE` 指向上游头文件目录。升级上游时同时核对 `native.vyx`、原生枚举值、Linux XCB 兼容处理和归档校验值。
+
 ## SDK 分配器、位操作与语义版本
 
 项目依赖 `std:std` 后可以分别导入 `std.alloc`、`std.bits`、`std.semver` 和 `std.reflect`。用 `tests/stdlib_alloc.vyx` 检查超对齐、分配失败、扩缩容和释放，用 `tests/stdlib_bits.vyx` 及 `language.numeric_data` 对照有符号和无符号 128 位运算。用 `tests/stdlib_semver.vyx` 检查优先级、哈希和约束。语义版本组件按十进制文本比较，不受机器字长限制。详见 [std:std](stdlib/std/README.md)。

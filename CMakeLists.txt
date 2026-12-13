@@ -301,6 +301,13 @@ if(BUILD_TESTING)
     endif()
     find_program(VYX_TEST_NODE NAMES node nodejs)
     find_program(VYX_TEST_NINJA NAMES ninja ninja-build HINTS "${VYX_LLVM_BIN}")
+    if(VYX_TEST_NINJA AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+        add_test(NAME build.cacao COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}" "-DCLANG=${VYX_CLANG}"
+            "-DOUT=${bin}/cacao-clients" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cacao.cmake")
+        set_tests_properties(build.cacao PROPERTIES FIXTURES_REQUIRED bootstrapped
+            SKIP_REGULAR_EXPRESSION "Skipping Cacao GPU tests"
+            ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
+    endif()
     find_program(VYX_TEST_WASM_LD NAMES wasm-ld wasm-ld-18 HINTS "${VYX_LLVM_BIN}")
     set(VYX_TEST_BROWSER "" CACHE FILEPATH "Chromium executable for testing WebGPU rendering")
     set(VYX_TEST_WASI_SYSROOT "$ENV{WASI_SDK_PATH}/share/wasi-sysroot" CACHE PATH "WASI sysroot for the Web SDK test")

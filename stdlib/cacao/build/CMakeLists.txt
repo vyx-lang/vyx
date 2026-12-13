@@ -1,0 +1,80 @@
+cmake_minimum_required(VERSION 3.20)
+project(CacaoSdk LANGUAGES CXX)
+if(NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+
+if(WIN32 AND "${CACAO_VULKAN}" STREQUAL "")
+    find_package(Vulkan QUIET)
+    if(Vulkan_FOUND AND EXISTS "${Vulkan_INCLUDE_DIR}/vulkan/vulkan.hpp")
+        set(CACAO_VULKAN ON)
+    else()
+        message(STATUS "Vulkan SDK not found. Building std:cacao with Direct3D 11 only")
+    endif()
+endif()
+
+# Compile upstream sources directly. Its top-level project fetches a second
+# source build of Slang and configures demos, benchmarks and optional backends.
+find_path(slang_headers slang.h PATHS "${SLANG_SDK}/include" NO_DEFAULT_PATH REQUIRED)
+find_library(slang_library NAMES slang-compiler slang PATHS "${SLANG_SDK}/lib" NO_DEFAULT_PATH REQUIRED)
+file(GLOB core CONFIGURE_DEPENDS "${CACAO_SOURCE}/src/*.cpp")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # ABI 1 assigns the C window's void* directly to xcb_connection_t*.
+    # Supply the missing C++ cast without relaxing type checks globally
+    # or changing an externally managed source tree.
+    set(c_api "${CACAO_SOURCE}/src/CacaoC.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${c_api}")
+    file(READ "${c_api}" source_text)
+    if(source_text MATCHES "out[.]xcbConnection = window[.]xcb_connection;")
+        string(REPLACE "out.xcbConnection = window.xcb_connection;"
+            "out.xcbConnection = static_cast<xcb_connection_t*>(window.xcb_connection);"
+            source_text "${source_text}")
+        list(REMOVE_ITEM core "${c_api}")
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/CacaoC.cpp" CONTENT "${source_text}")
+        list(APPEND core "${CMAKE_CURRENT_BINARY_DIR}/CacaoC.cpp")
+    endif()
+endif()
+add_library(Cacao SHARED ${core})
+target_compile_features(Cacao PRIVATE cxx_std_20)
+target_include_directories(Cacao PRIVATE "${CACAO_SOURCE}/include" "${slang_headers}")
+target_compile_definitions(Cacao PRIVATE CACAO_BUILD_DLL)
+target_precompile_headers(Cacao PRIVATE "${CACAO_SOURCE}/include/Core.h")
+target_link_libraries(Cacao PRIVATE "${slang_library}")
+set_target_properties(Cacao PROPERTIES
+    ARCHIVE_OUTPUT_DIRECTORY_RELEASE "${CACAO_OUTPUT}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CACAO_OUTPUT}"
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE "${CACAO_OUTPUT}")
+
+if(WIN32)
+    file(GLOB_RECURSE d3d11 CONFIGURE_DEPENDS "${CACAO_SOURCE}/src/Impls/D3D11/*.cpp")
+    target_sources(Cacao PRIVATE ${d3d11})
+    target_compile_definitions(Cacao PRIVATE CACAO_BACKEND_D3D11=1)
+    target_link_libraries(Cacao PRIVATE d3d11 dxgi)
+    find_file(slang_runtime NAMES slang-compiler.dll slang.dll PATHS "${SLANG_SDK}/bin" NO_DEFAULT_PATH REQUIRED)
+    if(CACAO_VULKAN AND EXISTS "${SLANG_SDK}/bin/slang-glslang.dll")
+        list(APPEND slang_runtime "${SLANG_SDK}/bin/slang-glslang.dll")
+    endif()
+else()
+    # VKInstance.h requires one Linux window-system definition even when
+    # all rendering is offscreen. Match the platform used by Vulkan-Hpp.
+    find_path(xcb_headers xcb/xcb.h REQUIRED)
+    target_include_directories(Cacao PRIVATE "${xcb_headers}")
+    target_compile_definitions(Cacao PRIVATE USE_XCB)
+    target_precompile_headers(Cacao PRIVATE <xcb/xcb.h>)
+    set_target_properties(Cacao PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "$ORIGIN")
+    file(GLOB slang_runtime "${SLANG_SDK}/lib/libslang*.so*")
+endif()
+if(CACAO_VULKAN)
+    find_package(Vulkan REQUIRED)
+    if(NOT EXISTS "${Vulkan_INCLUDE_DIR}/vulkan/vulkan.hpp")
+        message(FATAL_ERROR "Vulkan backend requires Vulkan-Hpp in ${Vulkan_INCLUDE_DIR}")
+    endif()
+    file(GLOB_RECURSE vulkan CONFIGURE_DEPENDS "${CACAO_SOURCE}/src/Impls/Vulkan/*.cpp")
+    target_sources(Cacao PRIVATE ${vulkan})
+    target_compile_definitions(Cacao PRIVATE CACAO_BACKEND_VULKAN=1)
+    target_link_libraries(Cacao PRIVATE Vulkan::Vulkan)
+endif()
+foreach(lib IN LISTS slang_runtime)
+    get_filename_component(filename "${lib}" NAME)
+    configure_file("${lib}" "${CACAO_OUTPUT}/${filename}" COPYONLY)
+endforeach()
