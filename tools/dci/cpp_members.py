@@ -29,6 +29,41 @@ SCALAR = {"i32": "int", "u32": "unsigned int", "u64": "unsigned long long",
 ID = r"[A-Za-z_]\w*"
 
 
+# A T& must refer to a live object. Without a default constructor the
+# producer can emplace into an empty optional instead. Only a standalone
+# T allocation may cross the ABI because the matching destructor uses delete.
+OUT_STORAGE = r"""
+#include <optional>
+#include <type_traits>
+namespace {
+template<class T> auto dci_make_out() {
+    if constexpr (std::is_default_constructible_v<T>) return std::make_unique<T>();
+    else return std::optional<T>{};
+}
+template<class T> T& dci_out_arg(std::unique_ptr<T>& slot) noexcept { return *slot; }
+template<class T> auto& dci_out_arg(std::optional<T>& slot) noexcept { return slot; }
+template<class T> auto dci_stabilize_out(std::unique_ptr<T>& slot) noexcept { return std::move(slot); }
+template<class T> auto dci_stabilize_out(std::optional<T>& slot) {
+    return std::make_unique<T>(std::move(*slot));
+}
+}
+"""
+
+
+def member_selector(signature, selection):
+    if isinstance(selection, str):
+        return selection, {}
+    if not isinstance(selection, dict) or selection.keys() - {"expr", "out_init"}:
+        raise ValueError(f"expected a member expression or an expr/out_init table: {signature}")
+    initializers = selection.get("out_init", {})
+    if not isinstance(initializers, dict):
+        raise ValueError(f"expected a table of out_init expressions: {signature}")
+    for name, expr in initializers.items():
+        if not isinstance(expr, str) or not expr.strip() or any(c in expr for c in ";\n\r"):
+            raise ValueError(f"expected one out_init expression for {name}: {signature}")
+    return selection.get("expr", ""), initializers.copy()
+
+
 def argument(text, types):
     name, _, spelling = text.partition(":")
     name, spelling = name.strip(), spelling.strip()
@@ -80,8 +115,9 @@ def read_api(paths):
 
 
 def emit(types, methods, namespace):
-    lines = ["#include <memory>", "#include <utility>", "#include <span>", "#include <vector>",
-             "#include <string>", "#include <stdexcept>", "#include <cstdint>"]
+    headers = ["#include <memory>", "#include <utility>", "#include <span>", "#include <vector>",
+               "#include <string>", "#include <stdexcept>", "#include <cstdint>"]
+    lines = []
     for name, cls in types.items():
         lines += [f"using Dci_{name} = {cls['native']};",
                   f'extern const unsigned long long dci_size_{name} asm("dci_size_{name}") = sizeof(Dci_{name});',
@@ -92,7 +128,8 @@ def emit(types, methods, namespace):
         operations[f"{name}!drop()"] = ""
         if cls["shared"]:
             operations[f"{name}.clone() -> {name}"] = "self"
-    for ordinal, (signature, expr) in enumerate(operations.items()):
+    for ordinal, (signature, selection) in enumerate(operations.items()):
+        expr, initializers = member_selector(signature, selection)
         match = re.fullmatch(rf"({ID})(::|[.!])({ID})\(([^)]*)\)(?:\s*->\s*(\S+))?", signature)
         if not match:
             raise ValueError(f"invalid member selection: {signature}")
@@ -105,7 +142,7 @@ def emit(types, methods, namespace):
         receiver = {"::": "static", ".": "borrow", "!": "borrow_mut"}[mode]
         drop = method == "drop"
         params, formals, setup, names = [], [], [], []
-        guards, outputs, checks, publish = [], [], [], []
+        guards, outputs, prepare, checks, stabilize, publish = [], [], [], [], [], []
 
         def param(name, ty, own):
             if not re.fullmatch(ID, name) or any(p["name"] == name for p in params):
@@ -114,13 +151,19 @@ def emit(types, methods, namespace):
             if own == "out":
                 outputs.append((name, ty))
                 if ty in types:
-                    setup.extend([f"auto dci_out_{name} = std::make_unique<Dci_{ty}>();",
-                                  f"auto& {name} = *dci_out_{name};"])
+                    init = initializers.pop(name, None)
+                    if init is None:
+                        prepare.append(f"auto dci_pending_{name} = dci_make_out<Dci_{ty}>();")
+                    else:
+                        prepare.append(f"std::unique_ptr<Dci_{ty}> dci_pending_{name}(new Dci_{ty}(({init})));")
+                    prepare.append(f"auto& {name} = dci_out_arg(dci_pending_{name});")
+                    checks.append(f"if (!dci_pending_{name}) return -5;")
                     if types[ty]["shared"]:
                         checks.append(f"if (!{name}) return -4;")
+                    stabilize.append(f"auto dci_out_{name} = dci_stabilize_out(dci_pending_{name});")
                     publish.append(f"dci_slot_{name} = dci_out_{name}.release();")
                 else:
-                    setup.append(f"{SCALAR[ty]} {name}{{}};")
+                    prepare.append(f"{SCALAR[ty]} {name}{{}};")
                     publish.append(f"dci_slot_{name} = {name};")
             elif ty in types:
                 formals.append(f"Dci_{ty}* const& dci_slot_{name}")
@@ -141,6 +184,10 @@ def emit(types, methods, namespace):
             name, ty, flow = argument(arg, types)
             param(name, ty, flow)
             names.append(f"std::move({name})" if flow in ("move", "share") else name)
+        if initializers:
+            raise ValueError(f"out_init requires a class output parameter: {', '.join(initializers)}")
+        if stabilize and OUT_STORAGE not in headers:
+            headers.append(OUT_STORAGE)
         if not expr:
             if mode == "::":
                 prefix = cls["object"] + "::"
@@ -171,7 +218,7 @@ def emit(types, methods, namespace):
                                     move="transfer", destroy=intrinsic)
             lines += [f"static_assert(std::is_nothrow_destructible_v<Dci_{owner}>);", "delete dci_slot_self;", "}"]
             continue
-        lines += [*guards, "try {", *setup]
+        lines += [*guards, "try {", *setup, *prepare]
         if result in types:
             lines.append(f"std::unique_ptr<Dci_{result}> dci_return(new Dci_{result}({expr}));")
             if types[result]["shared"]:
@@ -182,9 +229,10 @@ def emit(types, methods, namespace):
         else:
             lines.append(f"auto dci_return = static_cast<{SCALAR[result]}>({expr});")
             publish.insert(0, "dci_result = dci_return;")
-        # Publish the whole success payload only after all results are valid.
-        lines += [*checks, *publish, "return 0;", "} catch (...) { return -3; }", "}"]
-    return "\n".join(lines)
+        # A later allocation or move may throw. Keep every result guarded
+        # until all moves have succeeded, then publish with no-throw stores.
+        lines += [*checks, *stabilize, *publish, "return 0;", "} catch (...) { return -3; }", "}"]
+    return "\n".join(headers + lines)
 
 
 def extract(request):

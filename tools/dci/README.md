@@ -420,14 +420,24 @@ the native call throws. `peer:share Host` accepts `&Host` for a `[shared]`
 type and acquires a separate strong reference. The default call forwards
 both as rvalues. A custom expression can use `std::move(item)` explicitly.
 
-Omit `dst:out Ticket` from the Vyx arguments. The adapter supplies a
-zero-initialized scalar or a default-constructed native owner as an lvalue.
-Use `&dst` in a custom expression for pointer-based APIs. The success payload
+Omit `dst:out Ticket` from the Vyx arguments. The adapter zero-initializes
+scalars and default-constructs native owners when possible. For a type
+without a default constructor, the C++ method receives an empty
+`std::optional<T>&` and calls `emplace`. The adapter move-constructs the final
+objects once every output is present. A missing output yields `Err(-5)`.
+
+For an API taking a live `T&` or `T*`, set an initializer for each class
+output that needs one. For example, use
+`"Host::Fill(dst:out Parcel, n:i32)" = { out_init = { dst = "test::Parcel(n)" } }`.
+Initializers run in parameter order and may refer to inputs. The optional
+`expr` entry selects a custom call, such as `test::Host::Fill(&dst,n)`.
+The success payload
 contains the non-void return first, then all outputs in declaration order.
 Zero results yield `()`, a single result is unwrapped and multiple results form
 a tuple. All results are delivered together. Exceptions produce `Err(-3)`
 and empty shared results produce `Err(-4)`. Native cleanup releases all
-undelivered results in either case. See the [selection](../../tests/dci/ownership.toml)
+constructed results on any failure, including a throwing move.
+See the [selection](../../tests/dci/ownership.toml)
 and [client](../../tests/dci/ownership.vyx).
 
 Keep the generated bitcode alongside the DCIB during compilation. Validate the

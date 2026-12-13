@@ -38,12 +38,14 @@ def verify(root, compiler, clang):
     binding = (root / "api.vyx").read_text()
     split = "fn Split(&self, item: Ticket, peer: &Host, mode: i32) -> Result<(Ticket,Ticket,i32,Host),i32>"
     for signature in (split, "fn Give() -> Result<Ticket,i32>", "fn Pair() -> Result<(i32,Ticket),i32>",
+                      "fn Pack(mode: i32) -> Result<(i32,Parcel,Parcel,Parcel),i32>",
+                      "fn Seed(n: i32) -> Result<(Parcel,Parcel),i32>",
                       "fn Hold(peer: &Host, fail: i32)", "fn Consume(peer: Host)", "fn Take(item: Ticket,"):
         assert signature in binding, binding
     client = (compiler, src / "ownership.vyx", "--module-source", "api.vyx")
     run(*client, "--emit=llvm", "-O0", "-o", "debug.ll")
     ir = (root / "debug.ll").read_text()
-    assert "@__dci_expr_" not in ir and "Split" in ir and "Take" in ir
+    assert "@__dci_expr_" not in ir and all(name in ir for name in ("Split", "Take", "Pack", "Seed"))
     run(*client, "--emit=exe", "-O0", "--link-obj", "producer.o", "-o", "O0.exe")
     run(compiler, "api.vyx", "--emit=vyi", "-o", "api.vyi")
     run(compiler, src / "ownership.vyx", "--interface", "api.vyi", "--emit=exe", "-O2",
@@ -81,6 +83,11 @@ def verify(root, compiler, clang):
     run(*client, "--emit=mir", expected=1, error="DCI member signature")
     for spelling, error in (("share Ticket", "share requires"), ("move i32", "scalar parameters")):
         bad = (src / "ownership.toml").read_text().replace("item:move Ticket", "item:" + spelling)
+        (root / "bad.toml").write_text(bad)
+        run(*adapter, "bad.toml", "-o", "bad.dcib", expected=2, error=error)
+    for wrong, error in (('n = "test::Parcel(n)"', "out_init requires a class output"),
+                         ('first = "test::Parcel(n);"', "one out_init expression")):
+        bad = (src / "ownership.toml").read_text().replace('first = "test::Parcel(n)"', wrong)
         (root / "bad.toml").write_text(bad)
         run(*adapter, "bad.toml", "-o", "bad.dcib", expected=2, error=error)
     for artifact in ("api.dcib", "dci-api.bc", "api.vyx", "api.vyi", "producer.o"):

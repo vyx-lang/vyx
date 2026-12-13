@@ -328,7 +328,7 @@ R(e, o, T) ⊆ K_C(e)
 | `x:&mut T` | `borrow_mut` | `&mut x` 独占借用已有对象。 |
 | `x:move T` | `move` | 传入 `x` 并消费。进入原生调用后，即使返回错误也不会恢复所有权。 |
 | `x:share T` | `share` | 传入 `&x`，生产端取得独立强引用。限 `[shared]` 类型。 |
-| `x:out T` | `out` | 调用方省略该参数。生产端为标量、共享指针或可默认构造的值类型准备存储。 |
+| `x:out T` | `out` | 调用方省略该参数。生产端准备存储并交付成功构造的值，支持无默认构造函数的仅可移动类。 |
 
 例如 [测试清单](tests/dci/ownership.toml) 中的 `Host.Split` 在原生参数之间穿插了三个输出。
 
@@ -343,6 +343,26 @@ let (returned, extra, code, sibling) = host.Split(ticket, &peer, 0)?;
 Converter 生成 `Result<(Ticket,Ticket,i32,Host),i32>`。非 `void` 原返回值排在首位，随后是按声明顺序排列的 `out`。只有一个成功值时直接得到该值，没有成功值时得到 `()`。上例中的 `ticket` 已移走，`peer` 仍可使用。
 
 生产端先接管所有 `move` 参数，再构造临时输出。发生异常或共享对象输出为空时，原生端清理全部未交付的值。调用成功后一次性交付所有输出。对已有对象的写入和其他原生副作用不回滚。带转移参数的成员将所有权顺序编码在位码入口名中，校验器与 Vyxc 都会核对，避免将已编译的借用入口重新标为消费入口。更新清单后应同时重建契约和位码。
+
+#### 无默认构造函数的输出
+
+对于没有默认构造函数的 `T`，Clang Adapter 默认传入空的 `std::optional<T>&`。C++ 方法用 `emplace(...)` 直接构造输出。每个输出都已构造后，Adapter 将它们逐一移动到地址稳定的原生存储中，无需复制或移动赋值。例如 [C++ 实现](tests/dci/ownership.cpp) 的 `Pack` 返回一个整数和三个仅可移动的 `Parcel`。
+
+```toml
+"Host::Pack(first:out Parcel, second:out Parcel, third:out Parcel, mode:i32) -> i32" = ""
+```
+
+```vyx
+let (code, a, b, c) = Host::Pack(0)?;
+```
+
+如果现有 C++ 方法需要已构造的 `T&` 或 `T*`，在成员清单的 `out_init` 中按参数名写构造或工厂表达式。`expr` 可选，省略时直接调用同名方法。下面的调用在 Vyx 侧仍只传入 `n`。
+
+```toml
+"Host::Seed(first:out Parcel, second:out Parcel, n:i32)" = { expr = "test::Host::Seed(first,&second,n)", out_init = { first = "test::Parcel(n)", second = "test::Parcel(21 - n)" } }
+```
+
+构造、原生调用或移交期间抛异常返回 `Err(-3)`。空共享指针返回 `Err(-4)`。C++ 正常返回时仍有空的可选输出则返回 `Err(-5)`。失败时仅析构已完成构造的对象，已移入最终存储的值也会回收。Vyx 端只接收完整的成功值或错误码，契约中无需暴露 `std::optional` 的布局。
 
 普通参数主要使用 `copy` 和满足条件的指针借用。非平凡对象需额外核对存储、构造来源、隐藏参数、间接传参以及由调用方还是被调方清理。移动后源对象可能只可销毁，不能默认已清零。创建、复制或接管的每份所有权都要对应一次有效释放。释放器必须与分配域配对，借用方不得擅自接管资源。
 

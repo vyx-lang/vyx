@@ -1,5 +1,6 @@
 #pragma once
 #include <memory>
+#include <optional>
 
 namespace test {
 struct Ticket {
@@ -15,6 +16,23 @@ struct Ticket {
     static int Moves();
     int Read() const;
     int value;
+};
+
+struct alignas(64) Parcel {
+    Parcel() = delete;
+    explicit Parcel(int n);
+    Parcel(const Parcel&) = delete;
+    Parcel& operator=(const Parcel&) = delete;
+    Parcel(Parcel&& other);
+    Parcel& operator=(Parcel&&) = delete;
+    ~Parcel();
+    int Read() const;
+    static void Reset();
+    static int Made();
+    static int Moves();
+    static int Destroyed();
+    static int Released();
+    std::unique_ptr<int> payload;
 };
 
 struct Host {
@@ -33,6 +51,9 @@ struct Host {
     static void Give(Ticket& dst);
     static void Pair(int& code, Ticket& dst);
     static int Write(Ticket* dst, int n);
+    static int Pack(std::optional<Parcel>& first, std::optional<Parcel>& second,
+                    std::optional<Parcel>& third, int mode);
+    static void Seed(Parcel& first, Parcel* second, int n);
     Ticket Split(Ticket& dst, Ticket item, int& code, std::shared_ptr<Host> peer,
                  std::shared_ptr<Host>& sibling, int mode) const;
     int Read() const;
