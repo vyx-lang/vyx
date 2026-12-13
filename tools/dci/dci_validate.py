@@ -540,6 +540,16 @@ def append_control_flow_errors(errors: list[str], path: str, control_flow: Any) 
             errors.append(f"{path}.propagation.abi: required for shared_abi propagation")
 
 
+MEMBER_FLOW_CODES = {"borrow": "b", "borrow_mut": "w", "copy": "c", "move": "m", "share": "s", "out": "o"}
+
+
+def member_parameter_plan(params: list[dict[str, Any]]) -> str:
+    """Bind the transfer protocol to the bitcode symbol, including erased out slots."""
+    if not any(p.get("ownership") in ("move", "share", "out") for p in params):
+        return ""
+    return "plan_" + "".join(MEMBER_FLOW_CODES[p["ownership"]] for p in params) + "_"
+
+
 def native_member_errors(document: dict[str, Any]) -> list[str]:
     """Check identities, loans and destruction edges across class declarations."""
     entries = document["exports"].get("classes")
@@ -552,6 +562,7 @@ def native_member_errors(document: dict[str, Any]) -> list[str]:
     classes = {c["name"] for c in entries if isinstance(c, dict) and isinstance(c.get("name"), str)}
     if len(classes) != len(entries):
         return ["invalid or duplicate native class"]
+    shared = {c["name"] for c in entries if c.get("shared") is True}
     scalars = {"i32", "u32", "i64", "u64", "f32", "f64", "rawptr", "*u8"}
     errors = []
     seen = set()
@@ -584,22 +595,32 @@ def native_member_errors(document: dict[str, Any]) -> list[str]:
             if receiver != "static" and (not params or params[0].get("name") != "self"
                     or params[0].get("type") != name or params[0].get("ownership") != receiver):
                 errors.append(f"{path}: incompatible receiver")
+            prefix = "__dci_expr_plan_"
+            tagged = site.startswith(prefix)
+            encoded, _, suffix = site[len(prefix):].partition("_") if tagged else ("", "", "")
+            if tagged and (not suffix or len(encoded) != len(params) or not set(encoded) & set("mso")):
+                errors.append(f"{path}: malformed member ownership plan")
             for index, value in enumerate([*params, ret]):
-                out = index == len(params)
-                slot = f"{path}.return" if out else f"{path}.params[{index}]"
+                returned = index == len(params)
+                slot = f"{path}.return" if returned else f"{path}.params[{index}]"
                 ty, flow = value.get("type"), value.get("ownership")
-                if not isinstance(ty, str) or (ty not in classes and ty not in scalars and not (out and ty == "void")):
+                if not returned:
+                    if value.get("name") == "self" and (index or receiver == "static"):
+                        errors.append(f"{slot}: unexpected self parameter")
+                    if tagged or flow in ("move", "share", "out"):
+                        if encoded[index:index + 1] != MEMBER_FLOW_CODES.get(flow):
+                            errors.append(f"{slot}.ownership: differs from native member intrinsic")
+                if not isinstance(ty, str) or (ty not in classes and ty not in scalars and not (returned and ty == "void")):
                     errors.append(f"{slot}.type: unknown member type")
                 elif ty in classes:
-                    # Only legacy class results use 'own'. A v1 class argument
-                    # always points at an existing owner for the call duration.
-                    if out and flow not in ("owned", "own"):
+                    if returned and flow not in ("owned", "own"):
                         errors.append(f"{slot}.ownership: invalid class ownership {flow!r}, expected owned")
-                    elif not out and flow not in ("borrow", "borrow_mut"):
-                        errors.append(f"{slot}.ownership: invalid class ownership {flow!r}, "
-                                      "native-members-v1 requires borrow or borrow_mut")
-                elif flow != "copy":
-                    errors.append(f"{slot}.ownership: invalid scalar ownership {flow!r}, expected copy")
+                    elif not returned and flow not in ("borrow", "borrow_mut", "move", "share", "out"):
+                        errors.append(f"{slot}.ownership: invalid class ownership {flow!r}")
+                    elif flow == "share" and ty not in shared:
+                        errors.append(f"{slot}.ownership: share requires a shared owner")
+                elif flow != "copy" and (returned or flow != "out"):
+                    errors.append(f"{slot}.ownership: invalid scalar ownership {flow!r}")
             if op.get("kind") == "destructor":
                 drops.append(site)
                 if (op.get("name") != "drop" or receiver != "borrow_mut" or len(params) != 1

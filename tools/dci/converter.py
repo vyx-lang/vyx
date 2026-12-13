@@ -419,17 +419,23 @@ def emit_member_import(document, module, contract):
         out.append('        _native: *u8,')
         for method in cls["members"]:
             formals = []
+            results = []
+            if method["return"]["type"] != "void":
+                results.append(method["return"]["type"])
             for arg in method["params"]:
-                loan = {"borrow": "&", "borrow_mut": "&mut ", "copy": ""}[arg["ownership"]]
+                if arg["ownership"] == "out":
+                    results.append(arg["type"])
+                    continue
+                loan = {"borrow": "&", "borrow_mut": "&mut ", "copy": "", "move": "",
+                        "share": "&"}[arg["ownership"]]
                 value = arg["name"]
                 if value == "self":
                     formals.append(loan + value)
                 else:
                     formals.append(f'{value}: {loan}{arg["type"]}')
-            ret = method["return"]["type"]
             drop = method["kind"] == "destructor"
-            if not drop:
-                ret = "Result<" + ("()" if ret == "void" else ret) + ",i32>"
+            payload = results[0] if len(results) == 1 else "(" + ",".join(results) + ")"
+            ret = "void" if drop else f"Result<{payload},i32>"
             prefix = "" if drop else "pub "
             out.append(f'        {prefix}fn {method["name"]}({", ".join(formals)}) -> {ret};')
         out.append('    }')

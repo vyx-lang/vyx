@@ -128,19 +128,79 @@ fn dci_member_class(block: i32, ty: i32, spec: DcibValue) -> bool {
     return record.block == block && dci_same_text(spec.key("type"), record.path) && !dci_owned_layout(record.path).missing();
 }
 
-fn dci_member_type(block: i32, ty: i32, spec: DcibValue, output: bool) -> bool {
+fn dci_member_type(block: i32, ty: i32, spec: DcibValue, returned: bool) -> bool {
     let desc = type_id(ty); let flow = spec.key("ownership");
     if (desc.is_view()) {
-        if (output || !flow.is(if (desc.is_exclusive()) { "borrow_mut" } else { "borrow" })) { return false; }
-        return dci_member_class(block, referent_type(ty), spec);
+        if (returned || !dci_member_class(block, referent_type(ty), spec)) { return false; }
+        if (flow.is("share")) {
+            return !desc.is_exclusive() && dci_owned_layout(spec.key("type").text()).key("shared").flag(true);
+        }
+        return flow.is(if (desc.is_exclusive()) { "borrow_mut" } else { "borrow" });
     }
     if (desc.is_record()) {
         // Older native member contracts spelled an owned class result "own".
-        return output && (flow.is("owned") || flow.is("own")) && dci_member_class(block, ty, spec);
+        if (!dci_member_class(block, ty, spec)) { return false; }
+        if (returned) { return flow.is("owned") || flow.is("own"); }
+        return flow.is("move") || flow.is("out");
     }
-    if (!flow.is("copy")) { return false; }
-    if (desc.is_tuple()) { return output && Buffers::len(tuple_info(ty)) == 0 && spec.key("type").is("void"); }
+    if (desc.is_tuple() || ty == VOID || (!flow.is("copy") && (returned || !flow.is("out")))) { return false; }
     return dci_same_text(spec.key("type"), dci_type(ty));
+}
+
+// The physical results are the non-void return followed by each out parameter.
+// A single result is unwrapped; zero and multiple results use tuples.
+fn dci_member_outputs(payload: i32) -> i32 {
+    if (payload == VOID) { return Buffers::create(); }
+    if (type_id(payload).is_tuple()) { return tuple_info(payload); }
+    return sdk_one(payload);
+}
+
+fn dci_member_signature(block: i32, params: i32, outputs: i32, entry: DcibValue) -> bool {
+    let ret = entry.key("return"); let inputs = entry.key("params");
+    let site = entry.key("intrinsic").text();
+    if (site == 0 || inputs.kind() != DCIB_ARRAY) { return false; }
+    var next = 0;
+    if (ret.key("type").is("void")) {
+        if (!ret.key("ownership").is("copy")) { return false; }
+    } else {
+        if (Buffers::len(outputs) == 0 || !dci_member_type(block, Buffers::get(outputs,0), ret, true)) { return false; }
+        next = 1;
+    }
+    // A shared acquisition and a loan both take &T. Verify the producer's
+    // operation as well as its Vyx signature before transferring any owners.
+    let tagged = starts(site, "__dci_expr_plan_");
+    var plan = 0;
+    if (tagged) { plan = Buffers::create(); append(plan,"__dci_expr_plan_"); }
+    var transfer = false; var p = 0; var i = 0;
+    while (i < inputs.count()) {
+        let input = inputs.item(i); let flow = input.key("ownership");
+        let receiver = i == 0 && !entry.key("receiver").is("static");
+        if (receiver != input.key("name").is("self") || input.key("name").empty()) { return false; }
+        if (receiver && !dci_same_text(flow, entry.key("receiver").text())) { return false; }
+        if (flow.is("out")) {
+            if (next >= Buffers::len(outputs) || !dci_member_type(block, Buffers::get(outputs,next), input, false)) { return false; }
+            next += 1;
+        } else {
+            if (p >= Buffers::len(params) || !dci_member_type(block, parameter_info(Buffers::get(params,p)).ty, input, false)) { return false; }
+            p += 1;
+        }
+        if (flow.is("move") || flow.is("share") || flow.is("out")) { transfer = true; }
+        if (tagged) {
+            if (flow.is("borrow")) { append(plan,"b"); }
+            elif (flow.is("borrow_mut")) { append(plan,"w"); }
+            elif (flow.is("copy")) { append(plan,"c"); }
+            elif (flow.is("move")) { append(plan,"m"); }
+            elif (flow.is("share")) { append(plan,"s"); }
+            else { append(plan,"o"); }
+        }
+        i += 1;
+    }
+    if (p != Buffers::len(params) || next != Buffers::len(outputs) || tagged != transfer) { return false; }
+    if (tagged) {
+        append(plan,"_");
+        if (Buffers::len(site) <= Buffers::len(plan) || Buffers::equal(plan,pkg_part(site,0,Buffers::len(plan))) == 0) { return false; }
+    }
+    return true;
 }
 
 fn dci_bind_member(owner: i32, path: i32, key: i32, name: i32, ty: i32) -> void {
@@ -152,10 +212,12 @@ fn dci_bind_member(owner: i32, path: i32, key: i32, name: i32, ty: i32) -> void 
         if (fallible_kind(ty) != 2 || member_kind(ty, 2) != I32) { fail("DCI member requires Result<T,i32>"); }
         result = member_kind(ty, 1);
     }
+    let outputs = dci_member_outputs(result);
+    if (type_id(result).is_tuple() && Buffers::len(outputs) == 1) { fail("DCI member requires an unwrapped single result"); }
     var selected = 0; var i = 0;
     while (i < entries.count()) {
         let entry = entries.item(i); let inputs = entry.key("params"); i += 1;
-        if (!dci_same_text(entry.key("name"), name) || inputs.count() != count) { continue; }
+        if (!dci_same_text(entry.key("name"), name) || inputs.count() < count) { continue; }
         let receiver = entry.key("receiver");
         if (receiver.is("static")) {
             if (method_receiver(params) != 0) { continue; }
@@ -163,9 +225,7 @@ fn dci_bind_member(owner: i32, path: i32, key: i32, name: i32, ty: i32) -> void 
             if ((!receiver.is("borrow") && !receiver.is("borrow_mut")) || count == 0
                 || method_receiver(params) != scalar_ref(owner, receiver.is("borrow_mut") as i32)) { continue; }
         }
-        var p = 0;
-        while (p < count && dci_member_type(block, parameter_info(Buffers::get(params,p)).ty, inputs.item(p), false)) { p += 1; }
-        if (p != count || !dci_member_type(block, result, entry.key("return"), true)) { continue; }
+        if (!dci_member_signature(block, params, outputs, entry)) { continue; }
         if (!entry.key("kind").is(if (dropping) { "destructor" } else { "member" }) || !entry.key("access").is("public")
             || !entry.key("boundary").is(if (dropping) { "no_unwind" } else { "translate" })) { continue; }
         let site = entry.key("intrinsic").text();
@@ -194,10 +254,16 @@ fn dci_member_declarations(out: i32) -> void {
     while (i < Buffers::len(dci_member_functions)) {
         let f = function_info(Buffers::get(dci_member_functions,i));
         let args = sdk_function_types(f.params);
+        var p = 0;
+        while (p < Buffers::len(f.params)) {
+            if (type_id(parameter_info(Buffers::get(f.params,p)).ty).is_record()) { Buffers::set(args,p,SDK_PTR); }
+            p += 1;
+        }
         var result = VOID;
         if (f.result != VOID) {
             result = I32;
-            if (!type_id(member_kind(f.result,1)).is_tuple()) { Buffers::push(args, SDK_PTR); }
+            let outputs = dci_member_outputs(member_kind(f.result,1)); var n = 0;
+            while (n < Buffers::len(outputs)) { Buffers::push(args, SDK_PTR); n += 1; }
         }
         sdk_function(out, f.symbol, args, sdk_type(result), 0, true);
         i += 1;
@@ -209,15 +275,32 @@ fn dci_emit_member(f: i32, args: i32, id: i32) -> void {
     if (ty == VOID) { fail("DCI destructor is automatic"); }
     let payload = member_kind(ty,1);
     let operands = overload_copy(args);
-    var slot = -1;
-    if (!type_id(payload).is_tuple()) {
-        slot = allocate_slot(payload); store_slot(slot,zero_value(payload));
-        Buffers::push(operands,slot);
+    // Consumed records transfer the native allocation. Their argument slots
+    // have no Vyx destructor; the producer releases them on every exit.
+    let count = Buffers::len(args); var p = 0;
+    while (p < count) {
+        let arg = Buffers::get(args,p);
+        if (type_id(value_type(arg)).is_record()) {
+            let slot = allocate_slot(value_type(arg)); store_slot(slot,arg);
+            Buffers::set(operands,p,slot);
+        }
+        p += 1;
+    }
+    let outputs = dci_member_outputs(payload); var n = 0;
+    while (n < Buffers::len(outputs)) {
+        let item = Buffers::get(outputs,n); let slot = allocate_slot(item);
+        store_slot(slot,zero_value(item)); Buffers::push(operands,slot); n += 1;
     }
     let status = sdk_call(decl.symbol, I32, operands);
     let ok = vx_binary(EQ, status, vx_literal(I32,0));
     let tag = sdk_instruction(body(), "arith.select", I32, sdk_three(ok,vx_literal(I32,1),vx_literal(I32,2)));
-    let value = if (slot >= 0) { load_place(slot) } else { zero_value(payload) };
+    var value = zero_value(payload); n = 0;
+    while (n < Buffers::len(outputs)) {
+        let item = load_place(Buffers::get(operands,count+n));
+        if (type_id(payload).is_tuple()) { value = sdk_insert(body(),payload,value,item,sdk_field_path(payload,n)); }
+        else { value = item; }
+        n += 1;
+    }
     var agg = sdk_instruction(body(), "llvm.mlir.undef", ty, 0);
     agg = sdk_insert(body(),ty,agg,tag,sdk_field_path(ty,0));
     agg = sdk_insert(body(),ty,agg,value,sdk_field_path(ty,1));

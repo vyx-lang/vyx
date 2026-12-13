@@ -216,7 +216,7 @@ Vyxc 只做 Vyx 侧类型推导、单态实例选择和请求收集。`.dcib` �
 
 在 `extern "dci"` 中可以用 `@[dci_feature("opengl")] { ... }` 选择整组类型或类内的成员。生产端通过 `--member-feature opengl=on` 或 `--member-feature opengl=off` 将布尔值写到 `member_code.features`。只有显式关闭才能跳过声明。未声明的特性名、非布尔值和启用组内不兼容的签名都会产生编译错误。`--emit=ast` 与 `--emit=deps` 可以在构建契约前读取源码，发布的 `.vyi` 只包含当前目标已选用的声明。
 
-`native-members-v1` 在 `exports.classes` 记录原生类型、尺寸、对齐、成员签名和生命周期。每个类有唯一的无异常析构操作。共享指针、STL 值和描述符都保存在地址稳定的原生存储中。Vyx 的私有存储槽随所有者移动，不能由用户读写。共享对象通过显式 `clone()` 增加引用。类参数按 `&T` 或 `&mut T` 借用，返回的类值独立拥有。类名在同一导入块内解析。原生异常返回 `Err(-3)`，空共享指针返回 `Err(-4)`。
+`native-members-v1` 在 `exports.classes` 记录原生类型、尺寸、对齐、成员签名和生命周期。每个类有唯一的无异常析构操作。共享指针、STL 值和描述符都保存在地址稳定的原生存储中。Vyx 的私有存储槽随所有者移动，不能由用户读写。类参数可以借用、移交所有权、增加强引用或作为输出。返回的类值独立拥有。类名在同一导入块内解析。原生异常返回 `Err(-3)`，空共享指针返回 `Err(-4)`。
 
 生产端使用 Clang 在原始头文件上下文中编译选中的表达式。契约的 `member_code` 指定相邻 LLVM 位码文件和校验值。Vyxc 读取契约并检查目标、签名和所有权，MLIR 翻译后由目标 Clang 将表达式展开至调用点。即使在 `-O0` 下，仍有未展开入口也会停止编译。最终程序链接上游库及其依赖，运行时无需契约、位码或 Python。此模式目前支持 x86-64 Windows MSVC 和 Linux。生产端和消费端需要兼容的 LLVM 位码、C++ ABI 和运行库。用 `language.dci_members` 检查独立编译的 C++ 实现，用 `build.cacao` 检查归档符号和实际 GPU 操作。
 
@@ -319,7 +319,30 @@ R(e, o, T) ⊆ K_C(e)
 | `params[].ownership` | `parameterOwnership` | `borrow`、`borrow_mut`、`copy`、`move`、`share`、`out` |
 | `return.ownership` | `returnOwnership` | `borrow`、`copy`、`move`、`share`、`owned` |
 
-具体 ABI 配置决定可以执行的操作。`native-members-v1` 的类参数只支持 `borrow`、`borrow_mut`，类返回值使用 `owned`，由调用方负责析构。标量和 `void` 结果使用 `copy`。旧契约的 `own` 仅在类返回值上兼容。接收者仍为 `static`、`borrow` 或 `borrow_mut`。例如 `&mut Numbers` 传入一个已初始化的对象，不能据此推断它是 `out` 参数。
+具体 ABI 配置决定可以执行的操作。`native-members-v1` 的接收者为 `static`、`borrow` 或 `borrow_mut`。类返回值使用 `owned`，由调用方负责析构。旧契约的 `own` 仅在类返回值上兼容。标量和 `void` 结果使用 `copy`。
+
+| 成员清单中的形参 | 契约方向 | Vyx 实参和行为 |
+| --- | --- | --- |
+| `x:i32` | `copy` | 复制标量。 |
+| `x:T` 或 `x:&T`，其中 T 是原生类 | `borrow` | `&x` 共享借用至调用结束。 |
+| `x:&mut T` | `borrow_mut` | `&mut x` 独占借用已有对象。 |
+| `x:move T` | `move` | 传入 `x` 并消费。进入原生调用后，即使返回错误也不会恢复所有权。 |
+| `x:share T` | `share` | 传入 `&x`，生产端取得独立强引用。限 `[shared]` 类型。 |
+| `x:out T` | `out` | 调用方省略该参数。生产端为标量、共享指针或可默认构造的值类型准备存储。 |
+
+例如 [测试清单](tests/dci/ownership.toml) 中的 `Host.Split` 在原生参数之间穿插了三个输出。
+
+```toml
+"Host.Split(dst:out Ticket, item:move Ticket, code:out i32, peer:share Host, sibling:out Host, mode:i32) -> Ticket" = ""
+```
+
+```vyx
+let (returned, extra, code, sibling) = host.Split(ticket, &peer, 0)?;
+```
+
+Converter 生成 `Result<(Ticket,Ticket,i32,Host),i32>`。非 `void` 原返回值排在首位，随后是按声明顺序排列的 `out`。只有一个成功值时直接得到该值，没有成功值时得到 `()`。上例中的 `ticket` 已移走，`peer` 仍可使用。
+
+生产端先接管所有 `move` 参数，再构造临时输出。发生异常或共享对象输出为空时，原生端清理全部未交付的值。调用成功后一次性交付所有输出。对已有对象的写入和其他原生副作用不回滚。带转移参数的成员将所有权顺序编码在位码入口名中，校验器与 Vyxc 都会核对，避免将已编译的借用入口重新标为消费入口。更新清单后应同时重建契约和位码。
 
 普通参数主要使用 `copy` 和满足条件的指针借用。非平凡对象需额外核对存储、构造来源、隐藏参数、间接传参以及由调用方还是被调方清理。移动后源对象可能只可销毁，不能默认已清零。创建、复制或接管的每份所有权都要对应一次有效释放。释放器必须与分配域配对，借用方不得擅自接管资源。
 
@@ -390,6 +413,7 @@ Core 面向有稳定原生 ABI 的端点。JIT 只有在调用前已产生可验
 | [dci_direct.py](tests/dci_direct.py) | 二进制解析、指针和直接调用、无 Python 消费 |
 | [dci_records.py](tests/dci_records.py)、[dci_packed_records.py](tests/dci_packed_records.py) | 聚合、嵌套、packing 与独立生产端双向调用 |
 | [dci_native_values.py](tests/dci_native_values.py)、[dci_unwind.py](tests/dci_unwind.py) | 非平凡值、清理责任、异常传播与重试 |
+| [dci_member_ownership.py](tests/dci_member_ownership.py) | 成员消费、跨调用保留共享引用、多输出解包、异常与析构计数 |
 | [dci_open_functions.py](tests/dci_open_functions.py) | 类型包、方法、`repr(C)` 实参、请求合并和布局反例 |
 | [dci_classes.py](tests/dci_classes.py)、[dci_operators.py](tests/dci_operators.py) | 子类覆写、状态回收、运算符与下标 |
 | [dci_rust_impl.py](tests/dci_rust_impl.py)、[dci_multilanguage.py](tests/dci_multilanguage.py) | 导入记录上的 `impl`、trait 回调、借用视图和资源 |

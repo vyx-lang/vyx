@@ -377,7 +377,15 @@ python tools/dci/dci.py convert demo.dcib --module demo.native -o native.vyx
 
 `::` 指定静态成员，`.` 借用所有者，`!` 独占借用所有者。类形参默认按共享借用传递，可显式写作 `dst:&mut Numbers`。空字符串表示直接调用同名成员。非空值是单个 C++ 表达式，可用于字段、描述符和原生常量，按可信生产端源码审阅。共享对象的显式克隆和所有类的析构由 Adapter 提供。
 
-[契约定义](schema/dci-1.0.schema.json) 中，自由函数和成员共用 `parameterOwnership` 和 `returnOwnership`。校验器再检查具体配置支持的操作。`native-members-v1` 的类参数只支持 `borrow` 和 `borrow_mut`，类返回值由调用方析构，Adapter 输出 `owned`。旧写法 `own` 仅兼容类返回值。标量及 `void` 结果使用 `copy`。类参数上的 `move`、`share`、`out` 会被当前配置拒绝。
+[契约定义](schema/dci-1.0.schema.json) 中，自由函数和成员共用 `parameterOwnership` 和 `returnOwnership`。类返回值由调用方析构，Adapter 输出 `owned`。旧写法 `own` 仅兼容类返回值。标量及 `void` 结果使用 `copy`。
+
+`native-members-v1` 还支持以下参数，见[完整清单](../../tests/dci/ownership.toml)与 [Vyx 调用](../../tests/dci/ownership.vyx)。
+
+- `item:move Ticket` 在 Vyx 侧按值传入，移交原生对象。调用抛异常也会清理被消费的对象。
+- `peer:share Host` 在 Vyx 侧接收 `&Host`。仅限 `[shared]`，生产端复制一份强引用，原所有者仍可用。
+- `dst:out Ticket` 在 Vyx 侧省略。生产端将标量零初始化，类值默认构造，按左值传给 C++。如果原 API 接收指针，可以使用表达式 `test::Host::Write(&dst,n)`。
+
+默认同名调用将 `move` 和 `share` 参数用 `std::move` 传给 C++。手写表达式中可直接访问这些局部变量，需要右值时显式写 `std::move(item)`。非 `void` 返回值在前，输出按清单顺序追加。零个、一个和多个结果分别得到 `Result<(),i32>`、`Result<T,i32>` 和 `Result<(T,U,...),i32>`。所有输出就绪后再交付。异常返回 `Err(-3)`，共享指针输出或返回值为空时返回 `Err(-4)`。
 
 保持 `dci-demo.bc` 与 `demo.dcib` 相邻。Vyxc 按契约校验声明和位码，展开成员表达式，并链接原始库和 C++ 运行库。程序无需携带这两个文件。见 [独立对象测试](../../tests/dci_members.py) 和 [Cacao 清单](../../stdlib/cacao/build/device.toml)。
 

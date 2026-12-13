@@ -411,11 +411,24 @@ of a shared owner acquires a new reference.
 
 The [schema](schema/dci-1.0.schema.json) shares `parameterOwnership` and
 `returnOwnership` across functions and members. The validator also checks
-the selected profile. In `native-members-v1`, class arguments accept
-`borrow` and `borrow_mut`. The adapter emits `owned` for class results
+the selected profile. The adapter emits `owned` for class results
 whose destruction passes to the caller. Readers accept the legacy spelling
 `own` only for these results. Scalars and void results use `copy`.
-The profile rejects `move`, `share` and `out` on class arguments.
+
+In `native-members-v1`, `item:move Ticket` consumes a Vyx owner even if
+the native call throws. `peer:share Host` accepts `&Host` for a `[shared]`
+type and acquires a separate strong reference. The default call forwards
+both as rvalues. A custom expression can use `std::move(item)` explicitly.
+
+Omit `dst:out Ticket` from the Vyx arguments. The adapter supplies a
+zero-initialized scalar or a default-constructed native owner as an lvalue.
+Use `&dst` in a custom expression for pointer-based APIs. The success payload
+contains the non-void return first, then all outputs in declaration order.
+Zero results yield `()`, a single result is unwrapped and multiple results form
+a tuple. All results are delivered together. Exceptions produce `Err(-3)`
+and empty shared results produce `Err(-4)`. Native cleanup releases all
+undelivered results in either case. See the [selection](../../tests/dci/ownership.toml)
+and [client](../../tests/dci/ownership.vyx).
 
 Keep the generated bitcode alongside the DCIB during compilation. Validate the
 contract and run the Converter to generate typed member declarations. Vyxc

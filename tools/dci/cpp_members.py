@@ -18,13 +18,35 @@ except ImportError:
 
 try:
     from . import dcib
+    from .dci_validate import member_parameter_plan
 except ImportError:
     import dcib
+    from dci_validate import member_parameter_plan
 
 SCALAR = {"i32": "int", "u32": "unsigned int", "u64": "unsigned long long",
           "i64": "long long", "f32": "float", "f64": "double",
           "rawptr": "void*", "*u8": "unsigned char*", "void": "void"}
 ID = r"[A-Za-z_]\w*"
+
+
+def argument(text, types):
+    name, _, spelling = text.partition(":")
+    name, spelling = name.strip(), spelling.strip()
+    if name == "self" or name.startswith("dci_"):
+        raise ValueError(f"reserved parameter {name}")
+    match = re.fullmatch(r"(?:(move|share|out|&mut)\s+|(&)\s*)?(\*?\w+)", spelling)
+    if not match:
+        raise ValueError(f"invalid parameter {text}")
+    mode, ref, ty = match.groups()
+    if ty == "void" or ty not in types and ty not in SCALAR:
+        raise ValueError(f"invalid parameter {text}")
+    if ty in types:
+        if mode == "share" and not types[ty]["shared"]:
+            raise ValueError(f"share requires a shared owner: {text}")
+        return name, ty, "borrow_mut" if mode == "&mut" else mode or "borrow"
+    if ref or mode not in (None, "out"):
+        raise ValueError(f"scalar parameters require copy or out: {text}")
+    return name, ty, mode or "copy"
 
 
 def run(argv, data):
@@ -83,27 +105,42 @@ def emit(types, methods, namespace):
         receiver = {"::": "static", ".": "borrow", "!": "borrow_mut"}[mode]
         drop = method == "drop"
         params, formals, setup, names = [], [], [], []
+        guards, outputs, checks, publish = [], [], [], []
 
         def param(name, ty, own):
             if not re.fullmatch(ID, name) or any(p["name"] == name for p in params):
                 raise ValueError(f"invalid parameter {name}")
             params.append(dict(name=name, type=ty, ownership=own))
-            if ty in types:
-                qual = "const " if own == "borrow" else ""
-                formals.append(f"Dci_{ty}* const& slot_{name}")
-                setup.append(f"{qual}Dci_{ty}& {name} = *slot_{name};")
+            if own == "out":
+                outputs.append((name, ty))
+                if ty in types:
+                    setup.extend([f"auto dci_out_{name} = std::make_unique<Dci_{ty}>();",
+                                  f"auto& {name} = *dci_out_{name};"])
+                    if types[ty]["shared"]:
+                        checks.append(f"if (!{name}) return -4;")
+                    publish.append(f"dci_slot_{name} = dci_out_{name}.release();")
+                else:
+                    setup.append(f"{SCALAR[ty]} {name}{{}};")
+                    publish.append(f"dci_slot_{name} = {name};")
+            elif ty in types:
+                formals.append(f"Dci_{ty}* const& dci_slot_{name}")
+                if own == "move":
+                    # Take every consumed slot before a constructor or call can throw.
+                    guards.append(f"std::unique_ptr<Dci_{ty}> dci_take_{name}(dci_slot_{name});")
+                    setup.append(f"auto& {name} = *dci_take_{name};")
+                elif own == "share":
+                    setup.append(f"Dci_{ty} {name} = *dci_slot_{name};")
+                else:
+                    qual = "const " if own == "borrow" else ""
+                    setup.append(f"{qual}Dci_{ty}& {name} = *dci_slot_{name};")
             else:
                 formals.append(f"{SCALAR[ty]} {name}")
         if mode != "::":
             param("self", owner, receiver)
         for arg in filter(None, map(str.strip, arguments.split(","))):
-            name, ty = map(str.strip, arg.split(":"))
-            mutable = ty.startswith("&mut ")
-            ty = ty.removeprefix("&mut ").removeprefix("&")
-            if name == "self" or ty == "void" or (ty not in types and (mutable or ty not in SCALAR)):
-                raise ValueError(f"invalid parameter {arg}")
-            param(name, ty, ("borrow_mut" if mutable else "borrow") if ty in types else "copy")
-            names.append(name)
+            name, ty, flow = argument(arg, types)
+            param(name, ty, flow)
+            names.append(f"std::move({name})" if flow in ("move", "share") else name)
         if not expr:
             if mode == "::":
                 prefix = cls["object"] + "::"
@@ -112,11 +149,15 @@ def emit(types, methods, namespace):
             expr = f'{prefix}{method}({", ".join(names)})'
         if any(c in expr for c in ";\n\r"):
             raise ValueError(f"expected one member expression: {signature}")
-        intrinsic = f"__dci_expr_{namespace}_{len(cls['members'])}_{owner}"
+        plan = member_parameter_plan(params)
+        intrinsic = f"__dci_expr_{plan}{namespace}_{len(cls['members'])}_{owner}"
         if result in types:
-            formals.append(f"Dci_{result}*& value")
+            formals.append(f"Dci_{result}*& dci_result")
         elif result != "void":
-            formals.append(f"{SCALAR[result]}& value")
+            formals.append(f"{SCALAR[result]}& dci_result")
+        for name, ty in outputs:
+            carrier = f"Dci_{ty}*" if ty in types else SCALAR[ty]
+            formals.append(f"{carrier}& dci_slot_{name}")
         ret = dict(type=result, ownership="owned" if result in types else "copy")
         member = dict(name=method, receiver=receiver, params=params, kind="destructor" if drop else "member",
                       access="public", intrinsic=intrinsic, **{"return": ret},
@@ -128,20 +169,21 @@ def emit(types, methods, namespace):
         if drop:
             cls["lifecycle"] = dict(storage="stable", destruction="operation", copy="forbidden",
                                     move="transfer", destroy=intrinsic)
-            lines += [f"static_assert(std::is_nothrow_destructible_v<Dci_{owner}>);", "delete slot_self;", "}"]
+            lines += [f"static_assert(std::is_nothrow_destructible_v<Dci_{owner}>);", "delete dci_slot_self;", "}"]
             continue
-        lines += ["try {", *setup]
+        lines += [*guards, "try {", *setup]
         if result in types:
+            lines.append(f"std::unique_ptr<Dci_{result}> dci_return(new Dci_{result}({expr}));")
             if types[result]["shared"]:
-                lines += [f"Dci_{result} acquired = {expr};", "if (!acquired) return -4;",
-                          f"value = new Dci_{result}(std::move(acquired));"]
-            else:
-                lines += [f"value = new Dci_{result}({expr});"]
+                checks.append("if (!*dci_return) return -4;")
+            publish.insert(0, "dci_result = dci_return.release();")
         elif result == "void":
             lines += [f"{expr};"]
         else:
-            lines += [f"value = static_cast<{SCALAR[result]}>({expr});"]
-        lines += ["return 0;", "} catch (...) { return -3; }", "}"]
+            lines.append(f"auto dci_return = static_cast<{SCALAR[result]}>({expr});")
+            publish.insert(0, "dci_result = dci_return;")
+        # Publish the whole success payload only after all results are valid.
+        lines += [*checks, *publish, "return 0;", "} catch (...) { return -3; }", "}"]
     return "\n".join(lines)
 
 

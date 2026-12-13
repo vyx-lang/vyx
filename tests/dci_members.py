@@ -186,6 +186,7 @@ def verify(root, compiler, clang):
     run(*TOOL, "convert", "test.dcib", "--module", "test.native", "-o", "legacy.vyx")
     assert (root / "legacy.vyx").read_text() == generated
     run(*client, "--emit=exe", "--link-obj", "source.o", "-o", "legacy.exe")
+    # Relabelling a previously compiled mutable loan cannot change its ABI.
     for flow in ("copy", "move", "share", "out", "own", "owned"):
         changed = dcib.decode(original)
         member = next(m for m in changed["exports"]["classes"][0]["members"] if m["name"] == "CopyFirst")
