@@ -2,6 +2,17 @@
 
 `std.cacao` 通过 DCI 调用 [Cacao 的 C++ 接口](https://github.com/NGLSG/Cacao/blob/dabd04b59dfc95998dbaa0f7db52d5fbd8dd87ed/include/Cacao.hpp)，提供设备查询、GPU 缓冲区、管线缓存和离屏绘制。公开方法使用 `Result<T,CacaoError>`，错误包含 `code: i32` 和 `message: String`。迁移后已移除仅对应 CacaoC 的 `abi_version()`。
 
+## 运行完整示例
+
+在仓库根目录执行以下命令。需要先按下文配置构建工具和图形后端。
+
+```sh
+cd examples/cacao-triangle
+vyxc run
+```
+
+[示例程序](../../examples/cacao-triangle/main.vyx) 自动选择后端，在一张 800 × 600 的离屏纹理上绘制三角形。运行后打开示例目录下的 `triangle.png` 查看结果。程序不会创建可见窗口。修改 [triangle.slang](../../examples/cacao-triangle/triangle.slang) 中的 `positions` 和 `colors` 可以调整三个顶点的位置和颜色。
+
 ## 最小项目
 
 ```toml
