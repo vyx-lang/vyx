@@ -5,23 +5,19 @@ use std.cacao.native;
 const VERTEX_STAGE: u32 = 1;
 const FRAGMENT_STAGE: u32 = 2;
 
-// A single-sampled RGBA8 color attachment. Every pass discards and clears
-// its old contents, and finishes on the graphics queue before returning.
 pub struct RenderTarget<'a> {
-    device: &'a Device, handle: rawptr, width: u32, height: u32, initialized: bool
+    device: &'a Device, handle: Texture, width: u32, height: u32, initialized: bool
 }
-pub struct GraphicsPipeline<'a> { device: &'a Device, handle: rawptr }
+pub struct GraphicsPipeline<'a> { device: &'a Device, handle: GraphicsPipelineRef }
 
-// D3D12 may retain the address of the initial pipeline library blob. Keep
-// its allocation stable through release_PipelineCache on every backend.
-pub struct PipelineCache<'a> { device: &'a Device, handle: rawptr, initial: Vec<u8> }
+// D3D12 retains the initial blob. Reverse field destruction releases the
+// native pipeline library before the original byte allocation.
+pub struct PipelineCache<'a> { device: &'a Device, initial: Vec<u8>, handle: PipelineCacheRef }
 
 impl Device {
     pub fn pipeline_cache<'a>(&'a self) -> Result<PipelineCache<'a>,CacaoError> {
         return self.pipeline_cache_from(Vec<u8>::new());
     }
-
-    // A nonempty blob must come from get_data on a compatible device and driver.
     pub fn pipeline_cache_from<'a>(&'a self, data: Vec<u8>) -> Result<PipelineCache<'a>,CacaoError> {
         if (self.backend() != Backend::Vulkan && self.backend() != Backend::D3D12) {
             return Err(invalid("pipeline caches require Vulkan or D3D12"));
@@ -29,161 +25,148 @@ impl Device {
         if (self.backend() == Backend::Vulkan && !data.is_empty() && data.len() < 32) {
             return Err(invalid("truncated Vulkan pipeline cache header"));
         }
-        var cache: rawptr = null;
-        check(make_pipeline_cache(self.handle, data.as_ptr(), data.len() as u64, ptr_from_ref(&mut cache)))?;
-        return Ok(PipelineCache { device: self, handle: cache, initial: data });
+        let cache = check(self.handle.CreatePipelineCache(data.as_ptr(), data.len() as u64))?;
+        return Ok(PipelineCache { device: self, initial: data, handle: cache });
     }
 }
 
 impl<'a> PipelineCache<'a> {
-    fn drop(&mut self) -> void { release_PipelineCache(self.handle); }
-
     fn belongs_to(&self, device: &Device) -> bool {
-        let owner = self.device;
-        return owner.handle == device.handle;
+        return ptr_from_ref(self.device) == ptr_from_ref(device);
     }
-
     pub fn get_data(&self) -> Result<Vec<u8>,CacaoError> {
-        var bytes: rawptr = null;
-        check(get_cache_bytes(self.handle, ptr_from_ref(&mut bytes)))?;
-        defer [bytes]() { release_CachedBytes(bytes); };
-        var size = 0u64;
-        check(cache_bytes_size(bytes, ptr_from_ref(&mut size)))?;
+        let bytes = check(self.handle.GetData())?;
+        let size = check(bytes.size())?;
         var data = Vec<u8>::new();
         if (size == 0) { return Ok(data); }
         if (!data.try_reserve(size as usize)) { return Err(invalid("cannot allocate pipeline cache data")); }
-        var src: rawptr = null;
-        check(cache_bytes_data(bytes, ptr_from_ref(&mut src)))?;
-        data.extend_from_ptr(src as *u8, size as usize);
+        data.extend_from_ptr(check(bytes.data())?, size as usize);
         return Ok(data);
     }
-
     pub fn merge(&mut self, source: &PipelineCache) -> Result<(),CacaoError> {
         if (!source.belongs_to(self.device)) { return Err(invalid("cache belongs to another device")); }
         if (self.device.backend() != Backend::Vulkan) { return Err(invalid("pipeline cache merge requires Vulkan")); }
-        return check(merge_pipeline_cache(self.handle, source.handle));
+        return check(self.handle.Merge(&source.handle));
     }
 }
 
-fn load_stage(device: rawptr, compiler: rawptr, path: *u8, entry: &str, stage: u32) -> Result<rawptr,CacaoError> {
+fn load_stage(device: &DeviceRef, compiler: &ShaderCompiler, path: *u8, entry: &str, stage: u32)
+        -> Result<ShaderModule,CacaoError> {
     let name = c_string(entry)?;
-    var shader: rawptr = null;
-    check(compile_stage(compiler, device, path, name.as_ptr(), stage, ptr_from_ref(&mut shader)))?;
-    return Ok(shader);
+    var info = check(ShaderCreateInfo::new())?;
+    check(info.set_SourcePath(path))?;
+    check(info.set_EntryPoint(name.as_ptr()))?;
+    check(info.set_Stage(stage))?;
+    return check(compiler.CompileOrLoad(device, &info));
 }
 
-fn make_pipeline(device: &Device, vertex: rawptr, fragment: rawptr, cache: rawptr) -> Result<rawptr,CacaoError> {
-    var layout: rawptr = null;
-    // D3D11 binds directly. Its device has no native pipeline layout,
-    // so describe the empty signature using the C++ base layout object.
-    if (device.backend() == Backend::D3D11) {
-        check(empty_graphics_layout(ptr_from_ref(&mut layout)))?;
-    } else {
-        check(make_graphics_layout(device.handle, ptr_from_ref(&mut layout)))?;
-    }
-    defer [layout]() { release_PipelineLayout(layout); };
-    var handle: rawptr = null;
-    check(make_graphics_pipeline(device.handle, vertex, fragment, layout, cache, ptr_from_ref(&mut handle)))?;
-    return Ok(handle);
+fn make_pipeline(device: &Device, vertex: &ShaderModule, fragment: &ShaderModule, cache: Option<&PipelineCacheRef>)
+        -> Result<GraphicsPipelineRef,CacaoError> {
+    let empty = check(PipelineLayoutCreateInfo::new())?;
+    let layout = if (device.backend() == Backend::D3D11) {
+        check(PipelineLayout::empty())?
+    } else { check(device.handle.CreatePipelineLayout(&empty))? };
+    var info = check(GraphicsPipelineCreateInfo::new())?;
+    check(info.set_Shaders(vertex,fragment))?;
+    check(info.triangle_list())?;
+    check(info.disable_culling())?;
+    check(info.disable_depth_test())?;
+    check(info.disable_depth_write())?;
+    check(info.color_attachment())?;
+    check(info.color_RGBA8())?;
+    check(info.set_Layout(&layout))?;
+    match cache { case Some(blob) => check(info.set_Cache(blob))?, default => () };
+    return check(device.handle.CreateGraphicsPipeline(&info));
 }
 
 impl Device {
     pub fn render_target<'a>(&'a self, width: u32, height: u32) -> Result<RenderTarget<'a>,CacaoError> {
         if (width == 0 || height == 0) { return Err(invalid("empty render target")); }
         self.activate()?;
-        var handle: rawptr = null;
-        check(make_render_target(self.handle, width, height, ptr_from_ref(&mut handle)))?;
-        let target = RenderTarget { device: self, handle: handle, width: width, height: height, initialized: false };
-        check(ensure_color_view(handle))?;
-        return Ok(target);
+        var info = check(TextureCreateInfo::new())?;
+        check(info.set_Width(width))?;
+        check(info.set_Height(height))?;
+        check(info.set_RGBA8())?;
+        check(info.set_color_usage())?;
+        let handle = check(self.handle.CreateTexture(&info))?;
+        check(handle.CreateDefaultViewIfNeeded())?;
+        return Ok(RenderTarget { device: self, handle: handle, width: width, height: height, initialized: false });
     }
-
-    // Procedural vertices (SV_VertexID). The Cacao pipeline keeps native
-    // references to its shader modules and layout after their handles close.
     pub fn graphics_pipeline<'a>(&'a self, source: &str, vertex: &str = "mainVS",
                                  fragment: &str = "mainPS") -> Result<GraphicsPipeline<'a>,CacaoError> {
-        return self.compile_graphics(source, vertex, fragment, null);
+        return self.compile_graphics(source, vertex, fragment, None);
     }
-
     pub fn graphics_pipeline_cached<'a>(&'a self, cache: &mut PipelineCache, source: &str,
                                         vertex: &str = "mainVS", fragment: &str = "mainPS") -> Result<GraphicsPipeline<'a>,CacaoError> {
         if (!cache.belongs_to(self)) { return Err(invalid("cache belongs to another device")); }
-        return self.compile_graphics(source, vertex, fragment, cache.handle);
+        return self.compile_graphics(source, vertex, fragment, Some(&cache.handle));
     }
-
     fn compile_graphics<'a>(&'a self, source: &str, vertex: &str, fragment: &str,
-                            cache: rawptr) -> Result<GraphicsPipeline<'a>,CacaoError> {
+                            cache: Option<&PipelineCacheRef>) -> Result<GraphicsPipeline<'a>,CacaoError> {
         if (source.len() == 0 || vertex.len() == 0 || fragment.len() == 0) {
             return Err(invalid("empty Slang source path or entry point"));
         }
         self.activate()?;
         let path = c_string(source)?;
-        var compiler: rawptr = null;
-        check(shader_compiler(self.instance, ptr_from_ref(&mut compiler)))?;
-        defer [compiler]() { release_ShaderCompiler(compiler); };
-        let vs = load_stage(self.handle, compiler, path.as_ptr(), vertex, VERTEX_STAGE)?;
-        defer [vs]() { release_ShaderModule(vs); };
-        let ps = load_stage(self.handle, compiler, path.as_ptr(), fragment, FRAGMENT_STAGE)?;
-        defer [ps]() { release_ShaderModule(ps); };
-        let pipeline = make_pipeline(self, vs, ps, cache)?;
+        let compiler = check(self.instance.CreateShaderCompiler())?;
+        let vs = load_stage(&self.handle, &compiler, path.as_ptr(), vertex, VERTEX_STAGE)?;
+        let ps = load_stage(&self.handle, &compiler, path.as_ptr(), fragment, FRAGMENT_STAGE)?;
+        let pipeline = make_pipeline(self, &vs, &ps, cache)?;
         return Ok(GraphicsPipeline { device: self, handle: pipeline });
     }
 }
 
 impl<'a> GraphicsPipeline<'a> {
-    fn belongs_to(&self, device: &Device) -> bool {
-        let owner = self.device;
-        return owner.handle == device.handle;
-    }
-    fn drop(&mut self) -> void {
-        let owner = self.device;
-        if (!ptr_is_null(owner.gl)) { bind_gl(owner.gl); }
-        release_GraphicsPipeline(self.handle);
-    }
+    fn belongs_to(&self, device: &Device) -> bool { return ptr_from_ref(self.device) == ptr_from_ref(device); }
+    fn drop(&mut self) -> void { self.device.activate(); }
 }
 
 impl<'a> RenderTarget<'a> {
     pub fn width(&self) -> u32 { return self.width; }
     pub fn height(&self) -> u32 { return self.height; }
-    fn drop(&mut self) -> void {
-        let owner = self.device;
-        if (!ptr_is_null(owner.gl)) { bind_gl(owner.gl); }
-        release_Texture(self.handle);
-    }
+    fn drop(&mut self) -> void { self.device.activate(); }
 
-    fn record(&mut self, pipeline: rawptr, vertices: u32, instances: u32, color: [f32;4]) -> Result<(),CacaoError> {
+    fn record(&mut self, pipeline: Option<&GraphicsPipelineRef>, vertices: u32, instances: u32, color: [f32;4])
+            -> Result<(),CacaoError> {
         let commands = Commands::begin(self.device)?;
-        let cmd = commands.handle;
-        check(discard_to_color(cmd, self.handle))?;
-        check(begin_color_pass(cmd, self.handle, self.width, self.height, color[0], color[1], color[2], color[3]))?;
-        if (!ptr_is_null(pipeline)) {
-            // Map positive clip-space Y to the first rows of the texture.
-            // Vulkan takes the signed viewport directly. Cacao's D3D12
-            // encoder converts (y, h) to (y + h, -h) before RSSetViewports.
-            let backend = self.device.backend();
-            let h = self.height as f32;
-            if (backend == Backend::Vulkan || backend == Backend::D3D12) {
-                check(full_viewport(cmd, self.width as f32, h, -h))?;
-            } else {
-                check(full_viewport(cmd, self.width as f32, 0.0, h))?;
-            }
-            check(full_scissor(cmd, self.width, self.height))?;
-            check(bind_graphics(cmd, pipeline))?;
-            check(draw_vertices(cmd, vertices, instances))?;
-        }
-        check(end_color_pass(cmd))?;
+        let cmd = &commands.handle;
+        check(cmd.TransitionImage(&self.handle))?;
+        var attachment = check(RenderingAttachmentInfo::new())?;
+        check(attachment.set_Texture(&self.handle))?;
+        check(attachment.set_ClearValue(color[0],color[1],color[2],color[3]))?;
+        let area = check(Rect2D::new(self.width,self.height))?;
+        var info = check(RenderingInfo::new())?;
+        check(info.set_RenderArea(&area))?;
+        check(info.set_ColorAttachments(&attachment))?;
+        check(cmd.BeginRendering(&info))?;
+        match pipeline {
+            case Some(bound) => self.encode_draw(cmd, bound, &area, vertices, instances)?,
+            default => ()
+        };
+        check(cmd.EndRendering())?;
         commands.submit(self.device)?;
         self.initialized = true;
         return Ok(());
     }
-
-    pub fn clear(&mut self, color: [f32;4]) -> Result<(),CacaoError> {
-        return self.record(null, 0, 0, color);
+    fn encode_draw(&self, cmd: &CommandBufferEncoder, bound: &GraphicsPipelineRef, area: &Rect2D,
+                   vertices: u32, instances: u32) -> Result<(),CacaoError> {
+        let backend = self.device.backend();
+        let h = self.height as f32;
+        let flip = backend == Backend::Vulkan || backend == Backend::D3D12;
+        let vp = check(Viewport::new(self.width as f32, if (flip) { h } else { 0.0 },
+                                     if (flip) { -h } else { h }))?;
+        check(cmd.SetViewport(&vp))?;
+        check(cmd.SetScissor(area))?;
+        check(cmd.BindGraphicsPipeline(bound))?;
+        check(cmd.Draw(vertices, instances, 0, 0))?;
+        return Ok(());
     }
-
+    pub fn clear(&mut self, color: [f32;4]) -> Result<(),CacaoError> {
+        return self.record(None, 0, 0, color);
+    }
     pub fn draw(&mut self, pipeline: &GraphicsPipeline, vertices: u32, color: [f32;4],
                 instances: u32 = 1) -> Result<(),CacaoError> {
         if (!pipeline.belongs_to(self.device)) { return Err(invalid("pipeline belongs to another device")); }
-        return self.record(pipeline.handle, vertices, instances, color);
+        return self.record(Some(&pipeline.handle), vertices, instances, color);
     }
 }

@@ -393,6 +393,28 @@ missing lifecycle evidence for `Drop`, and signatures the Adapter cannot verify
 remain subject to rejection. Open-generic requests use the separate build-time
 path below.
 
+## Direct native members
+
+On x86-64 Windows MSVC and Linux, pass the original headers and one or more
+`--member-api selection.toml` options to the Clang C++ Adapter. See the
+[independent C++ test](../../tests/dci_members.py) and the
+[Cacao selection](../../stdlib/cacao/build/device.toml). The adapter compiles
+selected member expressions against the headers. Review selections as trusted
+producer source. An empty expression calls the named member directly.
+
+`[shared]` selects shared owners and `[values]` selects native values.
+Use `Type::method` for static calls, `Type.method` to borrow a receiver and
+`Type!method` to borrow it exclusively. A class parameter defaults to a
+shared loan. Use `out:&mut Type` for a mutable loan. Returned class values
+own their storage. Moves transfer destruction and an explicit `clone()`
+of a shared owner acquires a new reference.
+
+Keep the generated bitcode alongside the DCIB during compilation. Validate the
+contract and run the Converter to generate typed member declarations. Vyxc
+expands the expressions before object emission, including at `-O0`. Link the
+original library and its C++ runtime. The executable requires neither the
+contract nor the bitcode at runtime.
+
 ## C++ shared objects and native values
 
 Use `project-cpp --header demo.hpp --namespace demo --prefix demo_instances --output-dir out demo.toml` to instantiate selected C++ operations. Review the TOML expressions as trusted producer source. The command writes `api.hpp` and `instances.cpp`. Compile the latter as C++20, then measure the header with the C++ Adapter and `--artifact` pointing to the object or archive. Run strict validation and the Converter on the resulting DCIB. Link the object or archive along with the original library.

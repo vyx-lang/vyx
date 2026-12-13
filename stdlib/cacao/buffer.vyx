@@ -5,30 +5,23 @@ use std.collections;
 // Only Transfer escapes a submission as a public Buffer.
 enum BufferPurpose { Transfer, Upload, Readback, Storage }
 
-struct BufferStorage { handle: rawptr, gl: rawptr }
+struct BufferStorage { handle: BufferRef }
 impl BufferStorage {
     fn create(device: &Device, size: usize, purpose: BufferPurpose) -> Result<Self,CacaoError> {
         device.activate()?;
-        var handle: rawptr = null;
-        let status = match purpose {
-            case BufferPurpose::Transfer => make_transfer_buffer(device.handle, size as u64, ptr_from_ref(&mut handle)),
-            case BufferPurpose::Upload => make_upload_buffer(device.handle, size as u64, ptr_from_ref(&mut handle)),
-            case BufferPurpose::Readback => make_readback_buffer(device.handle, size as u64, ptr_from_ref(&mut handle)),
-            case BufferPurpose::Storage => make_storage_buffer(device.handle, size as u64, ptr_from_ref(&mut handle)),
-        };
-        check(status)?;
-        return Ok(Self { handle: handle, gl: device.gl });
-    }
-    fn drop(&mut self) -> void {
-        if (!ptr_is_null(self.gl)) { bind_gl(self.gl); }
-        release_Buffer(self.handle);
+        let info = check(match purpose {
+            case BufferPurpose::Transfer => BufferCreateInfo::transfer(size as u64),
+            case BufferPurpose::Upload => BufferCreateInfo::upload(size as u64),
+            case BufferPurpose::Readback => BufferCreateInfo::readback(size as u64),
+            case BufferPurpose::Storage => BufferCreateInfo::storage(size as u64),
+        })?;
+        return Ok(Self { handle: check(device.handle.CreateBuffer(&info))? });
     }
 
     // Map only staging allocations. No mapped pointer escapes the copy,
     // and even a failing Flush must be followed by Unmap.
     fn map(&self) -> Result<*u8,CacaoError> {
-        var data: rawptr = null;
-        check(map_buffer(self.handle, ptr_from_ref(&mut data)))?;
+        let data = check(self.handle.Map())?;
         if (ptr_is_null(data)) { return Err(invalid("Buffer::Map returned null")); }
         return Ok(data as *u8);
     }
@@ -40,28 +33,30 @@ impl BufferStorage {
         } else {
             while (i < count) { dest[i] = src[i]; i += 1; }
         }
-        let flushed = check(flush_buffer(self.handle, count as u64));
-        let unmapped = unmap_buffer(self.handle);
+        let flushed = check(self.handle.Flush(0,count as u64));
+        let unmapped = self.handle.Unmap();
         flushed?;
         return check(unmapped);
     }
     fn read_into(&self, out: &mut Vec<u8>, count: usize) -> Result<(),CacaoError> {
         let data = self.map()?;
         out.extend_from_ptr(data, count);
-        return check(unmap_buffer(self.handle));
+        return check(self.handle.Unmap());
     }
 }
 
-// Barrier.h. A queue wait keeps temporary resources alive until completion.
-// On Vulkan the memory dependency also makes transfer writes visible to the
-// next copy or, for a readback allocation, to the host before mapping.
-fn transfer_buffer(device: &Device, source: rawptr, dest: rawptr,
+fn memory_barrier(cmd: &CommandBufferEncoder, compute: bool, readback: bool) -> Result<(),CacaoError> {
+    var barrier = check(MemoryBarrier::new())?;
+    if (compute) { check(barrier.from_compute())?; } else { check(barrier.from_copy())?; }
+    if (readback) { check(barrier.to_host())?; } else { check(barrier.to_copy())?; }
+    return check(cmd.PipelineBarrier(&barrier));
+}
+
+fn transfer_buffer(device: &Device, source: &BufferRef, dest: &BufferRef,
                    from: usize, to: usize, count: usize, readback: bool) -> Result<(),CacaoError> {
     let commands = Commands::begin(device)?;
-    check(copy_buffer(commands.handle, source, dest, from as u64, to as u64, count as u64))?;
-    if (device.backend() == Backend::Vulkan) {
-        check(transfer_barrier(commands.handle, if (readback) { 1u32 } else { 0u32 }))?;
-    }
+    check(commands.handle.CopyBuffer(source, dest, from as u64, to as u64, count as u64))?;
+    if (device.backend() == Backend::Vulkan) { memory_barrier(&commands.handle, false, readback)?; }
     return commands.submit(device);
 }
 
@@ -98,7 +93,7 @@ impl Device {
         let count = if (self.backend() == Backend::WebGPU) { ((size + 3) / 4) * 4 } else { size };
         let stage = BufferStorage::create(self, count, BufferPurpose::Upload)?;
         stage.write_or_clear(null, count)?;
-        transfer_buffer(self, stage.handle, buffer.storage.handle, 0, 0, count, false)?;
+        transfer_buffer(self, &stage.handle, &buffer.storage.handle, 0, 0, count, false)?;
         return Ok(buffer);
     }
     pub fn buffer_from<'d>(&'d self, data: &Vec<u8>) -> Result<Buffer<'d>,CacaoError> {
@@ -109,6 +104,7 @@ impl Device {
 }
 
 impl<'d> Buffer<'d> {
+    fn drop(&mut self) -> void { self.device.activate(); }
     pub fn size(&self) -> usize { return self.length; }
 
     fn contains(&self, offset: usize, count: usize) -> bool {
@@ -127,7 +123,7 @@ impl<'d> Buffer<'d> {
             var aligned = Vec<u8>::new();
             if (!aligned.try_reserve(count)) { return Err(invalid("cannot allocate WebGPU upload")); }
             if (prefix != 0) {
-                let head = read_webgpu_buffer(self.device, self.storage.handle, start, 4)?;
+                let head = read_webgpu_buffer(self.device, &self.storage.handle, start, 4)?;
                 aligned.extend_from_ptr(head.as_ptr(), prefix);
                 if (count == 4) {
                     aligned.extend_from_ptr(data.as_ptr(), data.len());
@@ -138,7 +134,7 @@ impl<'d> Buffer<'d> {
             aligned.extend_from_ptr(data.as_ptr(), data.len());
             let end = offset + data.len();
             if (suffix != 0 && end < self.length) {
-                let tail = read_webgpu_buffer(self.device, self.storage.handle, end, suffix)?;
+                let tail = read_webgpu_buffer(self.device, &self.storage.handle, end, suffix)?;
                 aligned.extend_from_ptr(tail.as_ptr(), suffix);
             }
             aligned.resize(count, 0u8);
@@ -149,21 +145,21 @@ impl<'d> Buffer<'d> {
     fn upload(&mut self, offset: usize, data: &Vec<u8>) -> Result<(),CacaoError> {
         let stage = BufferStorage::create(self.device, data.len(), BufferPurpose::Upload)?;
         stage.write_or_clear(data.as_ptr(), data.len())?;
-        return transfer_buffer(self.device, stage.handle, self.storage.handle, 0, offset, data.len(), false);
+        return transfer_buffer(self.device, &stage.handle, &self.storage.handle, 0, offset, data.len(), false);
     }
     pub fn read(&self, offset: usize, count: usize) -> Result<Vec<u8>,CacaoError> {
         if (!self.contains(offset, count)) { return Err(invalid("buffer read out of bounds")); }
         var out = Vec<u8>::new();
         if (count == 0) { return Ok(out); }
         if (self.device.backend() == Backend::WebGPU) {
-            return read_webgpu_buffer(self.device, self.storage.handle, offset, count);
+            return read_webgpu_buffer(self.device, &self.storage.handle, offset, count);
         }
         if (self.device.backend() == Backend::OpenGL) {
-            return read_gl_buffer(self.device, self.storage.handle, offset, count);
+            return read_gl_buffer(self.device, &self.storage.handle, offset, count);
         }
         if (!out.try_reserve(count)) { return Err(invalid("cannot allocate buffer readback")); }
         let stage = BufferStorage::create(self.device, count, BufferPurpose::Readback)?;
-        transfer_buffer(self.device, self.storage.handle, stage.handle, offset, 0, count, true)?;
+        transfer_buffer(self.device, &self.storage.handle, &stage.handle, offset, 0, count, true)?;
         stage.read_into(&mut out, count)?;
         return Ok(out);
     }
@@ -173,7 +169,7 @@ impl<'d> Buffer<'d> {
     pub fn copy_from(&mut self, source: &Buffer, from: usize, to: usize, count: usize) -> Result<(),CacaoError> {
         let owner = self.device;
         let other = source.device;
-        if (owner.handle != other.handle) { return Err(invalid("different buffer devices")); }
+        if (ptr_from_ref(owner) != ptr_from_ref(other)) { return Err(invalid("different buffer devices")); }
         if (!source.contains(from, count) || !self.contains(to, count)) {
             return Err(invalid("buffer copy out of bounds"));
         }
@@ -182,6 +178,6 @@ impl<'d> Buffer<'d> {
             let bytes = source.read(from, count)?;
             return self.write(to, &bytes);
         }
-        return transfer_buffer(self.device, source.storage.handle, self.storage.handle, from, to, count, false);
+        return transfer_buffer(self.device, &source.storage.handle, &self.storage.handle, from, to, count, false);
     }
 }

@@ -411,10 +411,37 @@ def consumer_exports(document):
     return rewrite(exports)
 
 
+def emit_member_import(document, module, contract):
+    out = [f"module {module};", "", f'@[dcib_import("{contract}")]', 'extern "dci" {']
+    for cls in document["exports"]["classes"]:
+        out.append(f'    // {cls["native"]}')
+        out.append(f'    public {cls["name"]} {{')
+        out.append('        _native: *u8,')
+        for method in cls["members"]:
+            formals = []
+            for arg in method["params"]:
+                loan = {"borrow": "&", "borrow_mut": "&mut ", "copy": ""}[arg["ownership"]]
+                value = arg["name"]
+                if value == "self":
+                    formals.append(loan + value)
+                else:
+                    formals.append(f'{value}: {loan}{arg["type"]}')
+            ret = method["return"]["type"]
+            drop = method["kind"] == "destructor"
+            if not drop:
+                ret = "Result<" + ("()" if ret == "void" else ret) + ",i32>"
+            prefix = "" if drop else "pub "
+            out.append(f'        {prefix}fn {method["name"]}({", ".join(formals)}) -> {ret};')
+        out.append('    }')
+    return "\n".join([*out, "}", ""])
+
+
 def emit_import(document, module, contract, headers=(), *, editable=True):
     if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", module) or any(part in VYX_RESERVED for part in module.split(".")):
         raise ConversionError(f"invalid Vyx module: {module!r}")
     contract = path_literal(contract)
+    if "member_code" in document:
+        return emit_member_import(document, module, contract), []
     headers = [path_literal(header) for header in headers]
     exports = consumer_exports(document)
     exports["layouts"] = [layout for layout in exports["layouts"]

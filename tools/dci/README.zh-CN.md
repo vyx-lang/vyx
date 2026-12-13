@@ -354,6 +354,31 @@ Adapter 使用选定的 rustc 探测布局和 ABI lowering。已有路径包括 
 未闭合泛型定义不能作为具体 ABI 实体导出。带数据的枚举、缺少生命周期证据的 `Drop` 类型，
 以及 Adapter 无法验证的签名仍可能被拒绝。开放泛型请求走下面的构建期路径。
 
+## 原生类和成员
+
+Clang Adapter 的 `--member-api` 从原始头文件选取成员，支持 x86-64 Windows MSVC 和 Linux。在 `demo.hpp` 中，假定 `demo::Source::Create(int)` 返回 `std::shared_ptr<Source>`，虚方法 `Read(int) const` 按值返回 `std::vector<int>`。
+
+```toml
+[shared]
+Source = "demo::Source"
+[values]
+Numbers = "std::vector<int>"
+[members]
+"Source::Create(n:i32) -> Source" = ""
+"Source.Read(add:i32) -> Numbers" = ""
+"Numbers.at(index:u64) -> i32" = ""
+```
+
+```sh
+python tools/dci/dci.py adapter --language cpp demo.hpp --compiler clang++ --std c++20 --target x86_64-unknown-linux-gnu --member-api demo.toml -o demo.dcib
+python tools/dci/dci.py validate --strict demo.dcib
+python tools/dci/dci.py convert demo.dcib --module demo.native -o native.vyx
+```
+
+`::` 指定静态成员，`.` 借用所有者，`!` 独占借用所有者。类形参默认按共享借用传递，可显式写作 `dst:&mut Numbers`。空字符串表示直接调用同名成员。非空值是单个 C++ 表达式，可用于字段、描述符和原生常量，按可信生产端源码审阅。共享对象的显式克隆和所有类的析构由 Adapter 提供。
+
+保持 `dci-demo.bc` 与 `demo.dcib` 相邻。Vyxc 按契约校验声明和位码，展开成员表达式，并链接原始库和 C++ 运行库。程序无需携带这两个文件。见 [独立对象测试](../../tests/dci_members.py) 和 [Cacao 清单](../../stdlib/cacao/build/device.toml)。
+
 ## C++ 共享对象与按值结果
 
 当接口返回 `std::shared_ptr<T>`，或虚方法按值交回 STL 容器时，可以在生产端用 `project-cpp` 选择操作。清单中的表达式会参与原生编译，请按 C++ 源码审阅。以下示例假定 `demo.hpp` 提供 `demo::open()` 和 `demo::Base::items()`。

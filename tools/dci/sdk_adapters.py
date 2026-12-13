@@ -75,6 +75,8 @@ def _resolved_directory(value: str, label: str) -> str:
 # --------------------------------------------------------------------------
 
 _CPP_PARAMETERS: tuple[OptionSpec, ...] = (
+    OptionSpec(dest="member_api", flags=("--member-api",), kind="append", metavar="TOML",
+               help="measure typed C++ member expressions and publish compile-time LLVM definitions"),
     param("compiler", "--cxx", doctor=True,
           help="clang++/g++/cl.exe that is the ABI authority"),
     param("compiler_arg", "--cxx-arg", "--frontend-arg",
@@ -185,6 +187,15 @@ def _cpp_build_argv(request: AdapterRequest) -> list[str]:
 
 
 def _cpp_run(request: AdapterRequest) -> int:
+    if request.many("member_api"):
+        try:
+            from . import cpp_members
+        except ImportError:
+            import cpp_members
+        try:
+            return cpp_members.extract(request)
+        except (ValueError, KeyError, OSError) as exc:
+            raise DciCliError(f"C++ member extraction failed: {exc}") from exc
     rc = dci_adapter_cpp.main(list(request.argv))
     if rc == 0:
         print(f"DCI adapter OK: {request.output}")

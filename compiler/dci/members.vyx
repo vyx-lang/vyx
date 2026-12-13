@@ -1,0 +1,205 @@
+module vyxc.core;
+use vyxc.buffers;
+use vyxc.types;
+
+// A native member expression is a compile-time input. Its intrinsic has no
+// linkable implementation. Every use must disappear before object emission.
+static var dci_member_files: i32 = 0;
+static var dci_member_checksums: i32 = 0;
+static var dci_member_functions: i32 = 0;
+static var dci_using_member_code: bool = false;
+
+fn dci_load_member_code(doc: DcibValue, path: i32) -> void {
+    let code = doc.key("member_code");
+    if (code.missing()) { return; }
+    let file = code.key("file").text();
+    if (!doc.key("profile").key("id").is("native-members-v1")
+        || !code.key("format").is("llvm-expression-v1") || file == 0 || !starts(file, "dci-")
+        || Buffers::len(file) < 8 || !dci_match(file, Buffers::len(file)-3, ".bc")
+        || !dci_link_name(pkg_part(file,4,Buffers::len(file))) || rt_pointer_bits() != 64
+        || !doc.key("target").key("architecture").is("x86_64")) {
+        fail("invalid DCI native member artifact");
+    }
+    let input = pkg_join(pkg_root(path), file);
+    if (dci_state.output_path != 0 && rt_same_path(input, dci_state.output_path) != 0) {
+        fail("output would overwrite DCI native member artifact");
+    }
+    let checksum = code.key("crc32").uint();
+    var i = 0;
+    while (i < Buffers::len(dci_member_files)) {
+        if (Buffers::equal(Buffers::get(dci_member_files,i), input) != 0) {
+            if (Buffers::get(dci_member_checksums,i) as u32 as i64 != checksum) {
+                fail("conflicting DCI native member artifacts");
+            }
+            return;
+        }
+        i += 1;
+    }
+    let bytes = rt_read(input);
+    if (Buffers::len(bytes) < 8 || !starts(bytes, "BC") || dcib_crc(bytes, 0) as i64 != checksum) {
+        fail("DCI native member artifact differs from contract");
+    }
+    Buffers::push(dci_member_files, input);
+    Buffers::push(dci_member_checksums, checksum as i32);
+}
+
+fn dci_owned_layout(path: i32) -> DcibValue {
+    let doc = DcibValue { node: dci_state.imports };
+    if (doc.key("member_code").missing()) { return DcibValue { node: 0 }; }
+    let entries = doc.key("exports").key("classes"); var i = 0;
+    while (i < entries.count()) {
+        let v = entries.item(i);
+        if (dci_same_text(v.key("name"), path)) { return v; }
+        i += 1;
+    }
+    return DcibValue { node: 0 };
+}
+
+fn dci_check_owner(ty: i32, cls: DcibValue) -> void {
+    let fields = record_info(ty).fields;
+    let life = cls.key("lifecycle");
+    let size = cls.key("size").uint(); let alignment = cls.key("alignment").uint();
+    if (cls.key("native").empty() || Buffers::len(fields) != 1
+        || !life.key("destruction").is("operation") || !life.key("move").is("transfer")
+        || !life.key("copy").is("forbidden") || !life.key("storage").is("stable")
+        || size <= 0 || alignment <= 0 || (alignment & (alignment-1)) != 0 || size % alignment != 0) {
+        fail("invalid DCI native class lifecycle or storage");
+    }
+    let field = record_field(Buffers::get(fields, 0));
+    let slot = member_kind(ty, 0);
+    if (field.visibility != 0 || !equals(field.name, "_native")
+        || !type_id(slot).is_pointer() || pointee(slot) != U8) { fail("DCI owner requires private native storage"); }
+}
+
+// Class names are local to the imported contract. Two producers can both
+// declare e.g. Buffer while using entirely different native storage.
+fn dci_member_class(block: i32, ty: i32, spec: DcibValue) -> bool {
+    if (!type_id(ty).is_record()) { return false; }
+    let binding = dci_declared_record(record_definition(ty));
+    if (binding == 0) { return false; }
+    let record = dci_record_binding(binding);
+    return record.block == block && dci_same_text(spec.key("type"), record.path) && !dci_owned_layout(record.path).missing();
+}
+
+fn dci_member_type(block: i32, ty: i32, spec: DcibValue, output: bool) -> bool {
+    let desc = type_id(ty); let flow = spec.key("ownership");
+    if (desc.is_view()) {
+        if (output || !flow.is(if (desc.is_exclusive()) { "borrow_mut" } else { "borrow" })) { return false; }
+        return dci_member_class(block, referent_type(ty), spec);
+    }
+    if (desc.is_record()) {
+        return output && flow.is("own") && dci_member_class(block, ty, spec);
+    }
+    if (!flow.is("copy")) { return false; }
+    if (desc.is_tuple()) { return output && Buffers::len(tuple_info(ty)) == 0 && spec.key("type").is("void"); }
+    return dci_same_text(spec.key("type"), dci_type(ty));
+}
+
+fn dci_bind_member(owner: i32, path: i32, key: i32, name: i32, ty: i32) -> void {
+    let block = dci_record_binding(dci_declared_record(record_definition(owner))).block;
+    let cls = dci_owned_layout(path); let entries = cls.key("members");
+    let params = declarations_state.params; let count = Buffers::len(params);
+    let dropping = equals(name, "drop"); var result = ty;
+    if (!dropping) {
+        if (fallible_kind(ty) != 2 || member_kind(ty, 2) != I32) { fail("DCI member requires Result<T,i32>"); }
+        result = member_kind(ty, 1);
+    }
+    var selected = 0; var i = 0;
+    while (i < entries.count()) {
+        let entry = entries.item(i); let inputs = entry.key("params"); i += 1;
+        if (!dci_same_text(entry.key("name"), name) || inputs.count() != count) { continue; }
+        let receiver = entry.key("receiver");
+        if (receiver.is("static")) {
+            if (method_receiver(params) != 0) { continue; }
+        } else {
+            if ((!receiver.is("borrow") && !receiver.is("borrow_mut")) || count == 0
+                || method_receiver(params) != scalar_ref(owner, receiver.is("borrow_mut") as i32)) { continue; }
+        }
+        var p = 0;
+        while (p < count && dci_member_type(block, parameter_info(Buffers::get(params,p)).ty, inputs.item(p), false)) { p += 1; }
+        if (p != count || !dci_member_type(block, result, entry.key("return"), true)) { continue; }
+        if (!entry.key("kind").is(if (dropping) { "destructor" } else { "member" }) || !entry.key("access").is("public")
+            || !entry.key("boundary").is(if (dropping) { "no_unwind" } else { "translate" })) { continue; }
+        let site = entry.key("intrinsic").text();
+        if (site == 0 || !starts(site, "__dci_expr_") || !dci_link_name(site)) { fail("invalid DCI member intrinsic"); }
+        if (selected != 0) { fail("ambiguous DCI member signature"); }
+        selected = site;
+    }
+    if (selected == 0) { unresolved_name("DCI member signature missing or incompatible for", name, "check the receiver, argument ownership and result against the contract"); }
+    if (dropping) {
+        if (!dci_same_text(cls.key("lifecycle").key("destroy"), selected)) { fail("DCI destructor mismatch"); }
+        register_destructor(owner, key, ty, 0, true);
+    }
+    vx_signature(ty, 3);
+    let f = find(declarations_state.functions, key);
+    var location = function_address(f); let info = ptr_borrow_mut(location, &mut location);
+    info.symbol = selected;
+    Buffers::push(dci_member_functions, f);
+}
+
+fn dci_member_function(f: i32) -> bool {
+    return function_info(f).native == 3 && has_atom(dci_member_functions, f);
+}
+
+fn dci_member_declarations(out: i32) -> void {
+    var i = 0;
+    while (i < Buffers::len(dci_member_functions)) {
+        let f = function_info(Buffers::get(dci_member_functions,i));
+        let args = sdk_function_types(f.params);
+        var result = VOID;
+        if (f.result != VOID) {
+            result = I32;
+            if (!type_id(member_kind(f.result,1)).is_tuple()) { Buffers::push(args, SDK_PTR); }
+        }
+        sdk_function(out, f.symbol, args, sdk_type(result), 0, true);
+        i += 1;
+    }
+}
+
+fn dci_emit_member(f: i32, args: i32, id: i32) -> void {
+    let decl = function_info(f); let ty = decl.result;
+    if (ty == VOID) { fail("DCI destructor is automatic"); }
+    let payload = member_kind(ty,1);
+    let operands = overload_copy(args);
+    var slot = -1;
+    if (!type_id(payload).is_tuple()) {
+        slot = allocate_slot(payload); store_slot(slot,zero_value(payload));
+        Buffers::push(operands,slot);
+    }
+    let status = sdk_call(decl.symbol, I32, operands);
+    let ok = vx_binary(EQ, status, vx_literal(I32,0));
+    let tag = sdk_instruction(body(), "arith.select", I32, sdk_three(ok,vx_literal(I32,1),vx_literal(I32,2)));
+    let value = if (slot >= 0) { load_place(slot) } else { zero_value(payload) };
+    var agg = sdk_instruction(body(), "llvm.mlir.undef", ty, 0);
+    agg = sdk_insert(body(),ty,agg,tag,sdk_field_path(ty,0));
+    agg = sdk_insert(body(),ty,agg,value,sdk_field_path(ty,1));
+    sdk_emit(body(), "llvm.insertvalue", id, pair(agg,status),sdk_positions(sdk_field_path(ty,2)));
+}
+
+fn dci_has_member_code(ir: i32) -> bool {
+    var i = 0;
+    while (i < Buffers::len(ir)) {
+        if (Buffers::get(ir,i) == 64 && dci_match(ir,i,"@__dci_expr_")) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn dci_materialize_members(input: i32, ir: i32) -> i32 {
+    if (Buffers::len(dci_member_files) == 0 || !dci_has_member_code(ir)) { return input; }
+    let command = Buffers::create(); Buffers::push(command, rt_tool(2));
+    Buffers::append(command,native_target_flags());
+    push_text(command,"-Wno-override-module"); push_text(command,"-O0");
+    push_text(command,"-S"); push_text(command,"-emit-llvm"); push_text(command,"-x"); push_text(command,"ir");
+    Buffers::push(command,input); var i = 0;
+    while (i < Buffers::len(dci_member_files)) {
+        ptx_link_member(command, Buffers::get(dci_member_files,i)); i += 1;
+    }
+    let linked = rt_temp(); push_text(command,"-o"); Buffers::push(command,linked);
+    rt_run(command);
+    if (dci_has_member_code(rt_read(linked))) {
+        return rt_fatal(text_bytes("DCI native member did not lower to a direct call site"));
+    }
+    dci_using_member_code = true;
+    return linked;
+}

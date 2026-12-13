@@ -98,6 +98,7 @@ set(vyx_compiler_sources
     dci/records.vyx
     dci/reader.vyx
     dci/consumer.vyx
+    dci/members.vyx
     dci/abi_facts.vyx
     dci/native_values.vyx
     dci/lifecycle.vyx

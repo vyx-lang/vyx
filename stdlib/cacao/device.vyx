@@ -20,12 +20,15 @@ fn native_text(data: *u8, limit: usize) -> String {
     };
 }
 
-fn check(code: i32) -> Result<(),CacaoError> {
-    if (code == 0) { return Ok(()); }
-    // Copy the thread-local diagnostic before any destructor calls Cacao.
-    var text = native_text(last_dci_error(), 4096);
-    if (text.is_empty()) { text = "Cacao status ${code}"; }
-    return Err(CacaoError { code: code, message: text });
+// Member expressions return native owners or a translated exception.
+// The Result moves each successful owner into its final Vyx scope.
+fn check<T>(value: Result<T,i32>) -> Result<T,CacaoError> {
+    return match value {
+        case Ok(item) => Ok(item),
+        case Err(code) => Err(CacaoError { code: code, message: if (code == -4) {
+            String::from("Cacao returned an empty shared reference")
+        } else { String::from("Cacao native operation failed") } }),
+    };
 }
 
 fn c_string(text: &str) -> Result<Vec<u8>,CacaoError> {
@@ -81,46 +84,34 @@ pub struct AdapterInfo {
     pub vendor_id: u32, pub device_id: u32, pub dedicated_video_memory: u64
 }
 
-fn properties(adapter: rawptr, backend: Backend) -> Result<AdapterInfo,CacaoError> {
-    var props: rawptr = null;
-    check(adapter_properties(adapter, ptr_from_ref(&mut props)))?;
-    defer [props]() { release_Properties(props); };
-    var name: rawptr = null;
-    var kind = 0u32;
-    var vendor = 0u32;
-    var id = 0u32;
-    var memory = 0u64;
-    check(property_name(props, ptr_from_ref(&mut name)))?;
-    check(property_kind(props, ptr_from_ref(&mut kind)))?;
-    check(property_vendor(props, ptr_from_ref(&mut vendor)))?;
-    check(property_device(props, ptr_from_ref(&mut id)))?;
-    check(property_memory(props, ptr_from_ref(&mut memory)))?;
-    return Ok(AdapterInfo { name: native_text(name as *u8, 65536), kind: adapter_kind(kind),
-        backend: backend, vendor_id: vendor, device_id: id, dedicated_video_memory: memory });
+fn properties(adapter: &Adapter, backend: Backend) -> Result<AdapterInfo,CacaoError> {
+    let props = check(adapter.GetProperties())?;
+    let name = native_text(check(props.name())?, 65536);
+    let kind = adapter_kind(check(props.kind())?);
+    let vendor = check(props.vendorID())?;
+    let id = check(props.deviceID())?;
+    let memory = check(props.dedicatedVideoMemory())?;
+    return Ok(AdapterInfo { name: name, kind: kind, backend: backend,
+        vendor_id: vendor, device_id: id, dedicated_video_memory: memory });
 }
 
-// Retain the producer's vector for the duration of enumeration. Only the
-// chosen adapter's shared reference escapes into the device.
-struct Inventory { instance: rawptr, list: rawptr, count: u64, backend: Backend }
+struct Inventory { instance: Instance, list: AdapterList, count: u64, backend: Backend }
 
 impl Inventory {
     fn open(backend: Backend) -> Result<Self,CacaoError> {
-        var instance: rawptr = null;
-        check(open_instance(backend.code(), ptr_from_ref(&mut instance)))?;
-        var inv = Self { instance: instance, list: null, count: 0, backend: backend };
-        var actual = 0u32;
-        check(actual_backend(instance, ptr_from_ref(&mut actual)))?;
-        inv.backend = backend_type(actual)?;
-        if (backend != Backend::Auto && inv.backend != backend) {
+        var info = check(InstanceCreateInfo::new())?;
+        check(info.set_type(backend.code()))?;
+        let name = c_string("Vyx")?;
+        check(info.set_applicationName(name.as_ptr()))?;
+        if (backend == Backend::Vulkan || backend == Backend::Auto) { check(info.enable_surface())?; }
+        let instance = check(Instance::Create(&info))?;
+        let selected = backend_type(check(instance.GetType())?)?;
+        if (backend != Backend::Auto && selected != backend) {
             return Err(invalid("requested graphics backend is unavailable"));
         }
-        check(enumerate_adapters(instance, ptr_from_ref(&mut inv.list)))?;
-        check(adapter_count(inv.list, ptr_from_ref(&mut inv.count)))?;
-        return Ok(inv);
-    }
-    fn drop(&mut self) -> void {
-        release_AdapterList(self.list);
-        release_Instance(self.instance);
+        let list = check(instance.EnumerateAdapters())?;
+        let count = check(list.size())?;
+        return Ok(Self { instance: instance, list: list, count: count, backend: selected });
     }
 }
 
@@ -129,10 +120,8 @@ pub fn adapters(backend: Backend = Backend::Auto) -> Result<Vec<AdapterInfo>,Cac
     var result = Vec<AdapterInfo>::with_capacity(inv.count as usize);
     var index = 0u64;
     while (index < inv.count) {
-        var adapter: rawptr = null;
-        check(adapter_at(inv.list, index, ptr_from_ref(&mut adapter)))?;
-        defer [adapter]() { release_Adapter(adapter); };
-        result.push(properties(adapter, inv.backend)?);
+        let adapter = check(inv.list.at(index))?;
+        result.push(properties(&adapter, inv.backend)?);
         index += 1;
     }
     return Ok(result);
@@ -147,73 +136,55 @@ pub struct DeviceLimits {
     pub max_samples: u32
 }
 
+// Drop in reverse order, keeping the context and instance alive through
+// destruction of all queue and device references.
 pub struct Device {
-    instance: rawptr, adapter: rawptr, handle: rawptr, queue: rawptr, family: u32, selected: Backend,
-    gl: rawptr
+    instance: Instance, gl: Option<GlContext>, adapter: Adapter, handle: DeviceRef,
+    queue: QueueRef, family: u32, selected: Backend
 }
 
 impl Device {
     pub fn open(backend: Backend = Backend::Auto, index: usize = 0) -> Result<Self,CacaoError> {
-        var inv = Inventory::open(backend)?;
+        let inv = Inventory::open(backend)?;
         if (index as u64 >= inv.count) { return Err(invalid("graphics adapter index out of range")); }
-        var device = Self { instance: inv.instance, adapter: null, handle: null,
-            queue: null, family: 0, selected: inv.backend, gl: null };
-        inv.instance = null;
-        if (inv.backend == Backend::OpenGL) { device.gl = create_gl(device.instance)?; }
-        check(adapter_at(inv.list, index as u64, ptr_from_ref(&mut device.adapter)))?;
-        check(graphics_family(device.adapter, ptr_from_ref(&mut device.family)))?;
-        if (device.family == 0xffffffffu32) { return Err(invalid("adapter has no graphics queue")); }
-        check(create_device(device.adapter, ptr_from_ref(&mut device.handle)))?;
-        check(graphics_queue(device.handle, ptr_from_ref(&mut device.queue)))?;
-        return Ok(device);
+        var gl: Option<GlContext> = None;
+        if (inv.backend == Backend::OpenGL) { gl = Some(create_gl(&inv.instance)?); }
+        let adapter = check(inv.list.at(index as u64))?;
+        let family = check(adapter.FindQueueFamilyIndex())?;
+        if (family == 0xffffffffu32) { return Err(invalid("adapter has no graphics queue")); }
+        var info = check(DeviceCreateInfo::new())?;
+        check(info.request_graphics())?;
+        let handle = check(adapter.CreateDevice(&info))?;
+        let queue = check(handle.GetQueue())?;
+        return Ok(Self { instance: inv.instance, gl: gl, adapter: adapter, handle: handle,
+            queue: queue, family: family, selected: inv.backend });
     }
     pub fn backend(&self) -> Backend { return self.selected; }
     fn activate(&self) -> Result<(),CacaoError> {
-        if (!ptr_is_null(self.gl)) { return check(bind_gl(self.gl)); }
-        return Ok(());
+        return match &self.gl { case Some(context) => bind_gl(context), default => Ok(()) };
     }
-    pub fn info(&self) -> Result<AdapterInfo,CacaoError> { return properties(self.adapter, self.selected); }
+    pub fn info(&self) -> Result<AdapterInfo,CacaoError> { return properties(&self.adapter, self.selected); }
     pub fn graphics_queue_family(&self) -> u32 { return self.family; }
     pub fn queue_family_indices(&self) -> Result<Vec<u32>,CacaoError> {
-        var families: rawptr = null;
-        check(queue_families(self.handle, ptr_from_ref(&mut families)))?;
-        defer [families]() { release_QueueFamilies(families); };
-        var count = 0u64;
-        check(family_count(families, ptr_from_ref(&mut count)))?;
+        let families = check(self.handle.GetAllQueueFamilyIndices())?;
+        let count = check(families.size())?;
         var ids = Vec<u32>::with_capacity(count as usize);
         var i = 0u64;
-        while (i < count) {
-            var id = 0u32;
-            check(family_at(families, i, ptr_from_ref(&mut id)))?;
-            ids.push(id);
-            i += 1;
-        }
+        while (i < count) { ids.push(check(families.at(i))?); i += 1; }
         return Ok(ids);
     }
     pub fn limits(&self) -> Result<DeviceLimits,CacaoError> {
         self.activate()?;
-        var limits: rawptr = null;
-        check(query_limits(self.adapter, ptr_from_ref(&mut limits)))?;
-        defer [limits]() { release_Limits(limits); };
-        var result = DeviceLimits { max_texture_size_2d: 0, max_color_attachments: 0,
-            max_buffer_size: 0, max_storage_buffer_size: 0, max_samples: 0 };
-        check(limit_texture(limits, ptr_from_ref(&mut result.max_texture_size_2d)))?;
-        check(limit_color(limits, ptr_from_ref(&mut result.max_color_attachments)))?;
-        check(limit_buffer(limits, ptr_from_ref(&mut result.max_buffer_size)))?;
-        check(limit_storage(limits, ptr_from_ref(&mut result.max_storage_buffer_size)))?;
-        check(limit_samples(limits, ptr_from_ref(&mut result.max_samples)))?;
-        return Ok(result);
+        let limits = check(self.adapter.QueryLimits())?;
+        return Ok(DeviceLimits { max_texture_size_2d: check(limits.maxTextureSize2D())?,
+            max_color_attachments: check(limits.maxColorAttachments())?,
+            max_buffer_size: check(limits.maxBufferSize())?,
+            max_storage_buffer_size: check(limits.maxStorageBufferSize())?,
+            max_samples: check(limits.maxMSAASamples())? });
     }
     pub fn wait_idle(&self) -> Result<(),CacaoError> {
         self.activate()?;
-        return check(queue_wait_idle(self.queue));
+        return check(self.queue.WaitIdle());
     }
-    fn drop(&mut self) -> void {
-        if (!ptr_is_null(self.gl)) { bind_gl(self.gl); }
-        release_Queue(self.queue);
-        release_Device(self.handle);
-        release_Adapter(self.adapter);
-        if (!ptr_is_null(self.gl)) { close_gl(self.gl); }
-        release_Instance(self.instance);
-    }
+    fn drop(&mut self) -> void { self.activate(); }
 }

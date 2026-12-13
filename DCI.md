@@ -210,9 +210,13 @@ Vyxc 只做 Vyx 侧类型推导、单态实例选择和请求收集。`.dcib` �
 3. 检查定义并输出 `spdlog.dcib`，Converter 生成 `std.logger.native`。对满足契约的只读字符串视图，使用借用的 `&str`，按数据地址与字节长度调用。子串、花括号和内嵌零字节均保留。
 4. 编译并链接静态库与模板实例。使用者通过 `use std.logger;` 调用。该包目前验收的是 Windows x86-64 MSVC 与 Linux x86-64 本机构建，交叉构建会报错。
 
-[`std:cacao`](stdlib/cacao/README.md) 使用 [`project-cpp`](tools/dci/README.zh-CN.md#c-共享对象与按值结果) 在生产端实例化选定的 C++ 操作。例如 [设备清单](stdlib/cacao/build/device.toml) 中的 `adapter->QueryLimits()` 通过原生虚派发取得 `Cacao::DeviceLimits`。C++ 编译器保留 `std::shared_ptr`、`std::vector` 和原生描述符的布局及析构责任。生成的实例具有 C++ 链接名，现有 Adapter 根据头文件和实例库测量入口，Converter 根据契约生成声明。
+### 原生类和成员
 
-这里的契约覆盖实例入口的 ABI 和指针借用。Vyx 库私有句柄指向原生存储，公开资源类型通过设备借用和析构管理有效期。每个成功返回的原生句柄都要配对一次对应的释放操作。生产端将异常转换成状态码和线程局部错误消息。可用 `language.dci_projection` 检查虚调用、共享引用析构、异常和移除契约后的独立运行。
+[`std:cacao`](stdlib/cacao/README.md) 使用 C++ Adapter 的 [`--member-api`](tools/dci/README.zh-CN.md#原生类和成员) 读取原始头文件。[设备清单](stdlib/cacao/build/device.toml) 中的 `Instance::Create` 是静态方法，`Adapter.QueryLimits` 调用原始虚方法。Converter 生成带接收者、参数、返回值和析构声明的 `extern "dci"` 块。调用方用 `let limits = adapter.QueryLimits()?;` 接收拥有型的 `NativeLimits`。
+
+`native-members-v1` 在 `exports.classes` 记录原生类型、尺寸、对齐、成员签名和生命周期。每个类有唯一的无异常析构操作。共享指针、STL 值和描述符都保存在地址稳定的原生存储中。Vyx 的私有存储槽随所有者移动，不能由用户读写。共享对象通过显式 `clone()` 增加引用。类参数按 `&T` 或 `&mut T` 借用，返回的类值独立拥有。类名在同一导入块内解析。原生异常返回 `Err(-3)`，空共享指针返回 `Err(-4)`。
+
+生产端使用 Clang 在原始头文件上下文中编译选中的表达式。契约的 `member_code` 指定相邻 LLVM 位码文件和校验值。Vyxc 读取契约并检查目标、签名和所有权，MLIR 翻译后由目标 Clang 将表达式展开至调用点。即使在 `-O0` 下，仍有未展开入口也会停止编译。最终程序链接上游库及其依赖，运行时无需契约、位码或 Python。此模式目前支持 x86-64 Windows MSVC 和 Linux。生产端和消费端需要兼容的 LLVM 位码、C++ ABI 和运行库。用 `language.dci_members` 检查独立编译的 C++ 实现，用 `build.cacao` 检查归档符号和实际 GPU 操作。
 
 这里的依赖获取、CMake 调用和工具定位属于包自己的构建钩子。`VYX_PYTHON` 和 `VYX_DCI_TOOL` 可为该钩子选择外部工具。普通 `extern "dci"` 导入不会自动下载源码或重新运行 Adapter。
 

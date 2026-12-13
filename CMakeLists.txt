@@ -373,7 +373,7 @@ if(BUILD_TESTING)
             add_test(NAME language.dci_direct COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_direct.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
             set_tests_properties(language.dci_direct PROPERTIES FIXTURES_REQUIRED bootstrapped)
-            foreach(suite IN ITEMS blocks classes operators projection unwind)
+            foreach(suite IN ITEMS blocks classes operators projection members unwind)
                 add_test(NAME language.dci_${suite} COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_${suite}.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
                 set_tests_properties(language.dci_${suite} PROPERTIES FIXTURES_REQUIRED bootstrapped)

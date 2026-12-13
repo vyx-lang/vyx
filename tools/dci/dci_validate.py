@@ -540,6 +540,72 @@ def append_control_flow_errors(errors: list[str], path: str, control_flow: Any) 
             errors.append(f"{path}.propagation.abi: required for shared_abi propagation")
 
 
+def native_member_errors(document: dict[str, Any]) -> list[str]:
+    """Check identities, loans and destruction edges across class declarations."""
+    entries = document["exports"].get("classes")
+    if not entries and "member_code" not in document:
+        return []
+    profile = document.get("profile")
+    if (not isinstance(profile, dict) or profile.get("id") != "native-members-v1"
+            or not isinstance(document.get("member_code"), dict) or not isinstance(entries, list) or not entries):
+        return ["native member profile requires member_code and exported classes"]
+    classes = {c["name"] for c in entries if isinstance(c, dict) and isinstance(c.get("name"), str)}
+    if len(classes) != len(entries):
+        return ["invalid or duplicate native class"]
+    scalars = {"i32", "u32", "i64", "u64", "f32", "f64", "rawptr", "*u8"}
+    errors = []
+    seen = set()
+    for cls in entries:
+        name = cls["name"]
+        alignment, size = cls.get("alignment"), cls.get("size")
+        if (not isinstance(alignment, int) or alignment <= 0 or alignment & (alignment - 1)
+                or not isinstance(size, int) or size <= 0 or size % alignment):
+            errors.append(f"{name}: inconsistent native layout")
+        life, members = cls.get("lifecycle"), cls.get("members")
+        if not isinstance(life, dict) or not isinstance(members, list):
+            errors.append(f"{name}: missing native class lifecycle or members")
+            continue
+        drops = []
+        for op in members:
+            if not isinstance(op, dict):
+                errors.append(f"{name}: invalid member")
+                continue
+            site, params, ret = op.get("intrinsic"), op.get("params"), op.get("return")
+            path = f"{name}.{op.get('name')}"
+            if not isinstance(site, str) or site in seen:
+                errors.append(f"{path}: invalid or duplicate intrinsic")
+                continue
+            seen.add(site)
+            if (not isinstance(params, list) or not isinstance(ret, dict)
+                    or not all(isinstance(p, dict) for p in params)):
+                errors.append(f"{path}: invalid member signature")
+                continue
+            receiver = op.get("receiver")
+            if receiver != "static" and (not params or params[0].get("name") != "self"
+                    or params[0].get("type") != name or params[0].get("ownership") != receiver):
+                errors.append(f"{path}: incompatible receiver")
+            for index, value in enumerate([*params, ret]):
+                out = index == len(params)
+                ty, flow = value.get("type"), value.get("ownership")
+                if not isinstance(ty, str) or (ty not in classes and ty not in scalars and not (out and ty == "void")):
+                    errors.append(f"{path}: unknown member type")
+                elif ty in classes:
+                    if (out and flow != "own") or (not out and flow not in ("borrow", "borrow_mut")):
+                        errors.append(f"{path}: invalid class ownership")
+                elif flow != "copy":
+                    errors.append(f"{path}: invalid scalar ownership")
+            if op.get("kind") == "destructor":
+                drops.append(site)
+                if (op.get("name") != "drop" or receiver != "borrow_mut" or len(params) != 1
+                        or ret.get("type") != "void" or op.get("boundary") != "no_unwind"):
+                    errors.append(f"{path}: invalid destructor")
+            elif op.get("name") == "drop" or op.get("boundary") != "translate":
+                errors.append(f"{path}: invalid member boundary")
+        if drops != [life.get("destroy")]:
+            errors.append(f"{name}: expected one matching destructor")
+    return errors
+
+
 def semantic_errors(document: dict[str, Any], strict: bool) -> list[str]:
     errors: list[str] = []
     # Lifecycle/exception obligations are a data-only extension of the DCI
@@ -557,6 +623,7 @@ def semantic_errors(document: dict[str, Any], strict: bool) -> list[str]:
     exports = document.get("exports")
     if not isinstance(exports, dict):
         return errors
+    errors.extend(native_member_errors(document))
 
     profile = document.get("profile")
     consumer_modes: set[str] = set()
