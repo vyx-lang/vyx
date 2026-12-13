@@ -49,6 +49,9 @@ foreach(client IN LISTS clients)
         if(NOT result EQUAL 42)
             message(FATAL_ERROR "${api} ${client} exited ${result}\n${output}\n${error}")
         endif()
+        if(client STREQUAL "render" AND NOT output MATCHES "explicit DrawIndexed verified after releasing inputs")
+            message(FATAL_ERROR "Explicit Cacao command test did not run for ${api}")
+        endif()
         # A validation layer can report API violations without changing the exit code.
         if(api STREQUAL "vk" AND "${output}\n${error}" MATCHES "Validation Error|VUID-|SYNC-HAZARD-")
             message(FATAL_ERROR "Vulkan validation failed for ${client}\n${output}\n${error}")
@@ -86,6 +89,17 @@ reject("fn bad() -> Result<GraphicsPipeline<'static>,CacaoError> { let d = Devic
 
 reject("fn bad() -> Result<PipelineCache<'static>,CacaoError> { let d = Device::open()?; return d.pipeline_cache(); }"
        "borrow outlives its owner")
+
+reject("fn bad() -> Result<Texture<'static>,CacaoError> { let d = Device::open()?; return d.CreateTexture(&TextureCreateInfo::color(16,16)); }"
+       "borrow outlives its owner")
+reject("fn bad() -> Result<CommandBufferEncoder<'static>,CacaoError> { let d = Device::open()?; return d.CreateCommandBufferEncoder(); }"
+       "borrow outlives its owner")
+reject("fn bad(d: &Device) -> Result<(),CacaoError> { var cmd = d.CreateCommandBufferEncoder()?; var q = d.GetQueue()?; q.Submit(cmd)?; return cmd.End(); }"
+       "borrow of moved value")
+reject("fn bad(c: &mut CommandBufferEncoder, t: &Texture) -> Result<(),CacaoError> { return c.TransitionImage(t,0u32); }"
+       "expected std.cacao:ImageTransition, found u32")
+reject("fn bad(d: &Device) -> Result<(),CacaoError> { var b = d.buffer(16)?; var m = b.Map()?; let n = b.GetSize(); return m.Unmap(); }"
+       "owner is exclusively borrowed")
 
 set(package "${work}/std.cacao")
 file(SHA256 "${pinned}" after_build)

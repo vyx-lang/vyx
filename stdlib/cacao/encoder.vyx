@@ -1,0 +1,168 @@
+module std.cacao;
+use std.collections;
+use std.cacao.native;
+use std.sync;
+use std.core;
+
+derive(Copy, Eq)
+enum CommandPhase { New, Recording, Rendering, Closed }
+
+// Retain the original shared handles, including the resources referenced by
+// descriptors, until the command buffer has been freed.
+enum RecordedResource {
+    Graphics(GraphicsPipelineRef), Compute(std.cacao.native.ComputePipeline), Buffer(BufferRef),
+    Layout(Rc<PipelineLayoutData>), Set(Rc<SetData>)
+}
+struct RecordedImage {
+    handle: std.cacao.native.Texture, state: AtomicI32, before: i32, after: i32
+}
+impl RecordedImage {
+    fn transition(&self, before: i32, after: i32) -> Result<i32,CacaoError> {
+        if (after == TEX_EMPTY) { return Err(invalid("cannot transition to undefined layout")); }
+        if (before == TEX_EMPTY) { return Ok(after); }
+        if (before != (self.after & TEX_LAYOUT)) { return Err(invalid("unexpected old texture layout")); }
+        return Ok(after | (self.after & TEX_STORED));
+    }
+}
+struct CommandBatch {
+    resources: Vec<RecordedResource>, images: Vec<RecordedImage>, buffers: Vec<AtomicI32>,
+    handle: std.cacao.native.CommandBufferEncoder
+}
+impl CommandBatch {
+    fn finish(&self, submitted: bool) -> void {
+        for buffer in &self.buffers { buffer.fetch_sub(1); }
+        for image in &self.images {
+            image.state.store(if (submitted) { image.after } else { image.before });
+        }
+    }
+    fn reserve_resources(&self) -> Result<(),CacaoError> {
+        for buffer in &self.buffers {
+            if (buffer.load() < 0) { return Err(invalid("unmap buffer before submission")); }
+        }
+        var i = 0usize;
+        for image in &self.images {
+            let claimed = match image.state.compare_exchange(image.before,TEX_PENDING) {
+                case Ok(_) => true, default => false
+            };
+            if (!claimed) {
+                while (i > 0) {
+                    i -= 1;
+                    let prior = self.images.at(i);
+                    prior.state.store(prior.before);
+                }
+                return Err(invalid("texture state changed since recording"));
+            }
+            i += 1;
+        }
+        for buffer in &self.buffers { buffer.fetch_add(1); }
+        return Ok(());
+    }
+    fn drop(&mut self) -> void { self.handle.Free(); }
+}
+
+pub struct CommandBufferEncoder<'d> {
+    device: &'d Device, batch: CommandBatch, phase: CommandPhase,
+    active_format: Format, graphics: bool, compute: bool,
+    viewport: bool, scissor: bool, index_count: usize, needs_graphics: bool, needs_compute: bool
+}
+pub struct Queue<'d> {
+    device: &'d Device, handle: QueueRef, kind: QueueType, pending: Vec<CommandBatch>
+}
+
+impl Device {
+    pub fn CreateCommandBufferEncoder<'d>(&'d self) -> Result<CommandBufferEncoder<'d>,CacaoError> {
+        self.activate()?;
+        let batch = CommandBatch { resources: Vec<RecordedResource>::new(), images: Vec<RecordedImage>::new(), buffers: Vec<AtomicI32>::new(),
+                                    handle: check(self.handle.CreateCommandBufferEncoder())? };
+        return Ok(CommandBufferEncoder { device: self, batch: batch, phase: CommandPhase::New,
+            active_format: Format::RGBA8_UNORM, graphics: false, compute: false,
+            viewport: false, scissor: false, index_count: 0, needs_graphics: false, needs_compute: false });
+    }
+    pub fn GetQueue<'d>(&'d self, kind: QueueType = QueueType::Graphics, index: u32 = 0)
+            -> Result<Queue<'d>,CacaoError> {
+        if (index >= self.queue_counts[kind.code() as usize]) { return Err(invalid("queue not requested at device creation")); }
+        self.activate()?;
+        let handle = check(self.handle.GetQueue(kind.code(),index))?;
+        return Ok(Queue { device: self, handle: handle, kind: kind, pending: Vec<CommandBatch>::new() });
+    }
+}
+
+impl<'d> Queue<'d> {
+    pub fn GetIndex(&self) -> Result<u32,CacaoError> { return check(self.handle.GetIndex()); }
+    pub fn GetType(&self) -> Result<QueueType,CacaoError> {
+        let value = check(self.handle.GetType())?;
+        if (value == 0) { return Ok(QueueType::Graphics); }
+        if (value == 1) { return Ok(QueueType::Compute); }
+        if (value == 2) { return Ok(QueueType::Transfer); }
+        if (value == 3) { return Ok(QueueType::Present); }
+        return Err(invalid("unknown native queue type"));
+    }
+    pub fn Submit(&mut self, encoder: CommandBufferEncoder) -> Result<(),CacaoError> {
+        same_device(self.device,encoder.device)?;
+        if (encoder.phase != CommandPhase::Closed) { return Err(invalid("submit requires an ended command buffer")); }
+        // Cacao creates Vulkan command pools on the graphics queue family.
+        if (self.kind != QueueType::Graphics && (encoder.needs_graphics || self.device.backend() == Backend::Vulkan ||
+            self.kind == QueueType::Present || (encoder.needs_compute && self.kind != QueueType::Compute))) {
+            return Err(invalid("command buffer is incompatible with the selected queue"));
+        }
+        self.device.activate()?;
+        if (!self.pending.try_reserve(1)) { return Err(invalid("cannot retain command buffer")); }
+        encoder.batch.reserve_resources()?;
+        let result = check(self.handle.Submit(&encoder.batch.handle));
+        match result {
+            case Err(e) => rollback_submission(&encoder.batch,e)?,
+            default => ()
+        };
+        self.pending.push(encoder.batch);
+        return Ok(());
+    }
+    pub fn WaitIdle(&mut self) -> Result<(),CacaoError> {
+        self.device.activate()?;
+        check(self.handle.WaitIdle())?;
+        for batch in &self.pending { batch.finish(true); }
+        self.pending.clear();
+        return Ok(());
+    }
+    fn drop(&mut self) -> void {
+        if (!self.pending.is_empty()) { self.WaitIdle(); }
+    }
+}
+fn rollback_submission(batch: &CommandBatch, error: CacaoError) -> Result<(),CacaoError> {
+    batch.finish(false);
+    return Err(error);
+}
+
+impl<'d> CommandBufferEncoder<'d> {
+    fn require(&self, phase: CommandPhase) -> Result<(),CacaoError> {
+        if (self.phase != phase) { return Err(invalid("invalid command recording state")); }
+        return self.device.activate();
+    }
+    pub fn Begin(&mut self) -> Result<(),CacaoError> {
+        self.require(CommandPhase::New)?;
+        check(self.batch.handle.Begin())?;
+        self.phase = CommandPhase::Recording;
+        return Ok(());
+    }
+    pub fn End(&mut self) -> Result<(),CacaoError> {
+        self.require(CommandPhase::Recording)?;
+        check(self.batch.handle.End())?;
+        self.phase = CommandPhase::Closed;
+        return Ok(());
+    }
+    fn track(&mut self, texture: &Texture) -> Result<usize,CacaoError> {
+        same_device(self.device,texture.device)?;
+        return self.track_image(&texture.handle,&texture.state);
+    }
+    fn track_image(&mut self, handle: &std.cacao.native.Texture, state_cell: &AtomicI32) -> Result<usize,CacaoError> {
+        var i = 0usize;
+        for image in &self.batch.images {
+            if (check(image.handle.same(handle))? != 0) { return Ok(i); }
+            i += 1;
+        }
+        let state = state_cell.load();
+        if (state == TEX_PENDING) { return Err(invalid("texture is in flight")); }
+        self.batch.images.push(RecordedImage { handle: check(handle.clone())?,
+            state: state_cell.clone(), before: state, after: state });
+        return Ok(i);
+    }
+}
