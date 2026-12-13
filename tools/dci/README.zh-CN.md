@@ -379,6 +379,8 @@ python tools/dci/dci.py convert demo.dcib --module demo.native -o native.vyx
 
 保持 `dci-demo.bc` 与 `demo.dcib` 相邻。Vyxc 按契约校验声明和位码，展开成员表达式，并链接原始库和 C++ 运行库。程序无需携带这两个文件。见 [独立对象测试](../../tests/dci_members.py) 和 [Cacao 清单](../../stdlib/cacao/build/device.toml)。
 
+也可以把 Converter 产生的绑定纳入版本管理。不同 SDK 的可选声明用 `@[dci_feature("read")] { ... }` 标在 `extern "dci"` 内的类型组或类内的方法组上。在提取当前 SDK 时传入 `--member-feature read=on` 或 `--member-feature read=off`，生产端清单仍须与 SDK 相符。Vyxc 对启用组逐项检查签名，未定义的特性名会报错。见 [Cacao 固化绑定](../../stdlib/cacao/native/bindings.vyx)。
+
 ## C++ 共享对象与按值结果
 
 当接口返回 `std::shared_ptr<T>`，或虚方法按值交回 STL 容器时，可以在生产端用 `project-cpp` 选择操作。清单中的表达式会参与原生编译，请按 C++ 源码审阅。以下示例假定 `demo.hpp` 提供 `demo::open()` 和 `demo::Base::items()`。

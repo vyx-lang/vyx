@@ -3,9 +3,18 @@ project(CacaoBindings LANGUAGES CXX)
 
 set(contract "${OUTPUT_DIR}/cacao.dcib")
 set(member_code "${OUTPUT_DIR}/dci-cacao.bc")
-set(bindings "${OUTPUT_DIR}/bindings.vyx")
+# Keep the checked-in module intact. Its relative dcib_import resolves beside
+# the staged copy, and Vyxc checks every active declaration against the SDK.
+configure_file("${CMAKE_CURRENT_LIST_DIR}/../../native/bindings.vyx" "${OUTPUT_DIR}/bindings.vyx" COPYONLY)
 set(headers "${CACAO_HEADERS}/Cacao.hpp")
 set(args -I "${CACAO_HEADERS}" -I "${SLANG_HEADERS}")
+foreach(backend IN ITEMS d3d11 d3d12 opengl vulkan webgpu)
+    if(backend IN_LIST BACKENDS)
+        list(APPEND args --member-feature "${backend}=on")
+    else()
+        list(APPEND args --member-feature "${backend}=off")
+    endif()
+endforeach()
 set(specs)
 foreach(part IN ITEMS device buffer render ${BACKENDS})
     set(spec "${CMAKE_CURRENT_LIST_DIR}/../${part}.toml")
@@ -47,13 +56,11 @@ endif()
 get_filename_component(dci_dir "${DCI_TOOL}" DIRECTORY)
 file(GLOB dci_sources CONFIGURE_DEPENDS "${dci_dir}/*.py" "${dci_dir}/schema/*.json")
 file(GLOB_RECURSE public_headers CONFIGURE_DEPENDS "${CACAO_HEADERS}/*.h" "${CACAO_HEADERS}/*.hpp")
-add_custom_command(OUTPUT "${contract}" "${bindings}" "${member_code}"
+add_custom_command(OUTPUT "${contract}" "${member_code}"
     COMMAND "${PYTHON}" "${DCI_TOOL}" adapter --language cpp ${headers}
         --toolchain clang --compiler "${CMAKE_CXX_COMPILER}" --target "${TRIPLE}" --std c++20
         ${args} -o "${contract}"
     COMMAND "${PYTHON}" "${DCI_TOOL}" validate --strict "${contract}"
-    COMMAND "${PYTHON}" "${DCI_TOOL}" convert "${contract}" --module std.cacao.native
-        --deny-rejected --force -o "${bindings}"
     DEPENDS ${headers} ${public_headers} ${specs} ${dci_sources} "${CMAKE_CURRENT_LIST_FILE}"
     COMMENT "Measuring Cacao native classes and member calls" VERBATIM)
-add_custom_target(bindings DEPENDS "${contract}" "${bindings}" "${member_code}")
+add_custom_target(bindings DEPENDS "${contract}" "${member_code}")

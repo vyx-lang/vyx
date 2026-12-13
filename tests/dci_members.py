@@ -104,11 +104,22 @@ def verify(root, compiler, clang):
     flags = ["-fms-runtime-lib=dll"] if "windows" in triple else []
     run(clang, "--driver-mode=g++", "-std=c++20", *flags, "-c", "source.cpp", "-o", "source.o")
     run(*TOOL, "adapter", "--language", "cpp", "source.hpp", "--compiler", clang,
-        "--target", triple, "--std", "c++20", "--member-api", "api.toml", "-o", "test.dcib")
+        "--target", triple, "--std", "c++20", "--member-api", "api.toml",
+        "--member-feature", "read=on", "--member-feature", "optional=off", "-o", "test.dcib")
     run(*TOOL, "validate", "--strict", "test.dcib")
     run(*TOOL, "convert", "test.dcib", "--deny-rejected", "--module", "test.native", "-o", "native.vyx")
     imports = (root / "native.vyx").read_text()
+    method = "pub fn Read(&self, add: i32) -> Result<Numbers,i32>;"
+    assert method in imports
+    imports = imports.replace(method, f'@[dci_feature("read")] {{ {method} }}\n'
+                              '@[dci_feature("optional")] { pub fn Missing(&self) -> Result<i32,i32>; }')
+    (root / "native.vyx").write_text(imports)
+    run(compiler, "native.vyx", "--emit=vyi", "-o", "native.vyi")
+    published = (root / "native.vyi").read_text()
+    assert method in published and "Missing" not in published and "dci_feature" not in published
     for wrong, reason in (
+        (imports.replace('"read"', '"typo"'), "unknown DCI feature"),
+        (imports.replace('"optional"', '"read"'), "DCI member signature"),
         (imports.replace("fn drop(&mut self) -> void;", ""), "missing its contract destructor"),
         (imports.replace("Read(&self", "Read(&mut self"), "DCI member signature"),
         (imports.replace("Result<Numbers,i32>", "Result<Source,i32>"), "DCI member signature"),

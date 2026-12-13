@@ -70,11 +70,13 @@ Windows 的 OpenGL 4.5 后端用 `Device::open(Backend::OpenGL)?` 打开。源�
 
 两种构建方式都需要 CMake、Ninja、Clang C++20 和 [DCI 生产端环境](../../tools/dci/README.zh-CN.md)。可用 `VYX_DCI_TOOL` 指定 `dci.py`，用 `VYX_PYTHON` 指定装有 `jsonschema` 的 Python 3.10+，3.10 还需 `tomli`。
 
-[构建脚本](build/dci/CMakeLists.txt) 读取 [设备](build/device.toml)、[缓冲区](build/buffer.toml)、[渲染](build/render.toml) 和启用的后端清单。C++ Adapter 用 `--member-api` 对原始头文件中的成员表达式执行重载解析，输出 `cacao.dcib` 和 `dci-cacao.bc`。Converter 在构建目录的 `std.cacao/bindings.vyx` 中生成 `extern "dci"` 声明。Vyxc 在编译期校验签名和生命周期，把成员操作展开到调用点。链接时直接引用 Cacao 和后端库。运行时无需 Python、契约或位码。
+[构建脚本](build/dci/CMakeLists.txt) 读取 [设备](build/device.toml)、[缓冲区](build/buffer.toml)、[渲染](build/render.toml) 和启用的后端清单。C++ Adapter 用 `--member-api` 对原始头文件中的成员表达式执行重载解析，输出 `cacao.dcib` 和 `dci-cacao.bc`。[native/bindings.vyx](native/bindings.vyx) 保存所有后端的 `extern "dci"` 完整签名。钩子将它原样复制到构建目录的 `std.cacao/` 下，供相对路径 `cacao.dcib` 定位该 SDK 的契约。Vyxc 在编译期校验签名和生命周期，把成员操作展开到调用点。链接时直接引用 Cacao 和后端库。运行时无需 Python、契约或位码。
+
+可以直接打开 [设备方法](device.vyx)、[缓冲区方法](buffer.vyx)、[管线和绘制方法](render.vyx) 和 [读回方法](graphics_readback.vyx) 查看 `use std.cacao;` 提供的接口。原生声明按后端用 `@[dci_feature("opengl")] { ... }` 等分组。契约显式关闭某组时，该组不会进入已发布的接口。升级 SDK 时先检查 Vyxc 的不匹配诊断，再按需调整清单、固化声明和调用方，普通构建不会运行 Converter 更新源码。
 
 例如 [设备实现](device.vyx) 通过 `check(self.adapter.QueryLimits())?` 取得 `NativeLimits`，通过 `check(limits.maxBufferSize())?` 读取字段。共享指针、容器和描述符分别有独立类型，移动所有者只转移一次析构责任。Vyx 自动释放作用域中仍持有的对象。原生异常映射为错误码 `-3`，空共享指针映射为 `-4`。清单定义当前选用的 API 范围，部分枚举常量、字段赋值、`span` 构造及后端类型转换仍在清单中指定。
 
-以下是生成的 `bindings.vyx` 中的 `Instance` 声明。所引用的描述符、列表和着色器编译器也在同一个块中声明。私有字段 `_native` 是编译器管理的存储槽，业务代码不能构造或读写它。
+以下节选自 `native/bindings.vyx` 的 `Instance` 声明。所引用的描述符、列表和着色器编译器也在同一个块中声明。私有字段 `_native` 是编译器管理的存储槽，业务代码不能构造或读写它。
 
 ```vyx
 @[dcib_import("cacao.dcib")]

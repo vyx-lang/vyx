@@ -212,7 +212,9 @@ Vyxc 只做 Vyx 侧类型推导、单态实例选择和请求收集。`.dcib` �
 
 ### 原生类和成员
 
-[`std:cacao`](stdlib/cacao/README.md) 使用 C++ Adapter 的 [`--member-api`](tools/dci/README.zh-CN.md#原生类和成员) 读取原始头文件。[设备清单](stdlib/cacao/build/device.toml) 中的 `Instance::Create` 是静态方法，`Adapter.QueryLimits` 调用原始虚方法。Converter 生成带接收者、参数、返回值和析构声明的 `extern "dci"` 块。调用方用 `let limits = adapter.QueryLimits()?;` 接收拥有型的 `NativeLimits`。
+[`std:cacao`](stdlib/cacao/README.md) 使用 C++ Adapter 的 [`--member-api`](tools/dci/README.zh-CN.md#原生类和成员) 读取原始头文件。[设备清单](stdlib/cacao/build/device.toml) 中的 `Instance::Create` 是静态方法，`Adapter.QueryLimits` 调用原始虚方法。[固化的绑定](stdlib/cacao/native/bindings.vyx) 保存带接收者、参数、返回值和析构声明的 `extern "dci"` 块。调用方用 `let limits = adapter.QueryLimits()?;` 接收拥有型的 `NativeLimits`。
+
+在 `extern "dci"` 中可以用 `@[dci_feature("opengl")] { ... }` 选择整组类型或类内的成员。生产端通过 `--member-feature opengl=on` 或 `--member-feature opengl=off` 将布尔值写到 `member_code.features`。只有显式关闭才能跳过声明。未声明的特性名、非布尔值和启用组内不兼容的签名都会产生编译错误。`--emit=ast` 与 `--emit=deps` 可以在构建契约前读取源码，发布的 `.vyi` 只包含当前目标已选用的声明。
 
 `native-members-v1` 在 `exports.classes` 记录原生类型、尺寸、对齐、成员签名和生命周期。每个类有唯一的无异常析构操作。共享指针、STL 值和描述符都保存在地址稳定的原生存储中。Vyx 的私有存储槽随所有者移动，不能由用户读写。共享对象通过显式 `clone()` 增加引用。类参数按 `&T` 或 `&mut T` 借用，返回的类值独立拥有。类名在同一导入块内解析。原生异常返回 `Err(-3)`，空共享指针返回 `Err(-4)`。
 

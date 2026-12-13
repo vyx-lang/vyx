@@ -684,7 +684,7 @@ sysroot = "sdk/android/sysroot"
 
 ## SDK 原生图形
 
-[std:cacao](stdlib/cacao/README.md) 直接导入上游 `Cacao.hpp` 的类和成员。用 `stdlib/cacao/build/{device,buffer,render}.toml` 及后端清单选择原生成员、描述符和字段操作。C++ Adapter 的 `--member-api` 生成 `cacao.dcib` 和编译期 `dci-cacao.bc`。Converter 生成含完整签名的 `extern "dci"` 模块 `std.cacao.native`。Vyxc 校验接收者、参数、返回值和析构责任，生成目标代码前必须消除所有成员操作占位符。不要引入 CacaoC、转发函数库或手写释放入口。保持生成物位于构建目录内。使用 `VYX_CACAO_SDK` 时提供匹配的 C++ 和 Slang 头文件，使用 `VYX_CACAO_SOURCE` 时从源码构建。未配置时按固定提交获取 Cacao 和 Slang SDK，校验下载归档。
+[std:cacao](stdlib/cacao/README.md) 直接导入上游 `Cacao.hpp` 的类和成员。用 `stdlib/cacao/build/{device,buffer,render}.toml` 及后端清单选择原生成员、描述符和字段操作。C++ Adapter 的 `--member-api` 生成 `cacao.dcib` 和编译期 `dci-cacao.bc`。[native/bindings.vyx](stdlib/cacao/native/bindings.vyx) 是纳入版本管理的 `std.cacao.native` 声明。构建时只原样复制，禁止根据当前 SDK 覆盖签名。后端专用类型和方法用 `@[dci_feature("后端名")] { ... }` 分组，契约必须显式声明该后端启用或关闭。Vyxc 校验接收者、参数、返回值和析构责任，生成目标代码前必须消除所有成员操作占位符。不要引入 CacaoC、转发函数库或手写释放入口。保持生成物位于构建目录内。使用 `VYX_CACAO_SDK` 时提供匹配的 C++ 和 Slang 头文件，使用 `VYX_CACAO_SOURCE` 时从源码构建。未配置时按固定提交获取 Cacao 和 Slang SDK，校验下载归档。
 
 图形资源借用设备，同步提交保留所需的资源直到队列完成。原生拥有者的移动只转移析构责任。只有共享对象提供显式 `clone()`。编译器在作用域退出和错误路径上按契约执行析构，禁止用户读取或构造 `_native`。设置 `VYX_CACAO_TESTS=vk` 后运行 `build.cacao`，Windows 可从 `vk,12,11,gl,wgpu` 选择 SDK 支持的后端。五个后端都通过 `read_rgba8()?` 从左上角开始按行读回紧密排列的像素。测试涵盖契约签名反例、资源借用、跨设备拒绝、缓冲区读写、三角形颜色与方向、清屏后重绘和管线缓存。Vulkan 还对比原生复制和计算着色器的结果。安装验证层后可设置 `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` 检查资源释放和同步。无 GPU 时可用 `language.dci_members` 验证独立 C++ 对象、虚派发、异常和最后一次释放。升级上游时同时核对后端操作清单、原生枚举值、归档校验值和 `vulkan_descriptors.cmake` 的析构补丁。
 

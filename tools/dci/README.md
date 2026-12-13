@@ -415,6 +415,12 @@ expands the expressions before object emission, including at `-O0`. Link the
 original library and its C++ runtime. The executable requires neither the
 contract nor the bitcode at runtime.
 
+To check in one binding for several SDK configurations, place optional class or
+method declarations inside `@[dci_feature("read")] { ... }` within the DCI block.
+Pass `--member-feature read=on` or `--member-feature read=off` to the Adapter
+alongside the selections for that SDK. Vyxc checks all active signatures and
+rejects undeclared feature names. See the [Cacao binding](../../stdlib/cacao/native/bindings.vyx).
+
 ## C++ shared objects and native values
 
 Use `project-cpp --header demo.hpp --namespace demo --prefix demo_instances --output-dir out demo.toml` to instantiate selected C++ operations. Review the TOML expressions as trusted producer source. The command writes `api.hpp` and `instances.cpp`. Compile the latter as C++20, then measure the header with the C++ Adapter and `--artifact` pointing to the object or archive. Run strict validation and the Converter on the resulting DCIB. Link the object or archive along with the original library.

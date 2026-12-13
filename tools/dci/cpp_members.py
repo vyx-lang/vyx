@@ -152,6 +152,12 @@ def extract(request):
     if not triple.startswith("x86_64-") or not (windows or "linux" in triple):
         raise ValueError(f"unsupported native member target: {triple}")
     types, methods = read_api(request.many("member_api"))
+    features = {}
+    for flag in request.many("member_feature"):
+        name, _, state = flag.partition("=")
+        if not re.fullmatch(ID, name) or name in features or state not in ("on", "off"):
+            raise ValueError(f"invalid or duplicate member feature {flag}, expected NAME=on or NAME=off")
+        features[name] = state == "on"
     files = [Path(f).resolve().as_posix() for f in request.sources]
     if not files or any('"' in f or "\n" in f for f in files):
         raise ValueError("expected original public headers")
@@ -190,7 +196,8 @@ def extract(request):
                profile=dict(id="native-members-v1", version="1.0", level="L3", conformance="feature_subset",
                             consumer_modes=["direct"]),
                control_flow=dict(default_boundary="no_unwind"),
-               member_code=dict(format="llvm-expression-v1", file=artifact.name, crc32=binascii.crc32(bc)),
+               member_code=dict(format="llvm-expression-v1", file=artifact.name, crc32=binascii.crc32(bc),
+                                features=features),
                exports=dict(classes=list(types.values()), symbols=[], layouts=[], rejected_symbols=[]))
     output.parent.mkdir(exist_ok=True, parents=True)
     artifact.write_bytes(bc)
