@@ -1,5 +1,6 @@
 module std.cacao;
 use std.collections;
+use std.cacao.native;
 
 pub struct CacaoError { pub code: i32, pub message: String }
 
@@ -22,7 +23,7 @@ fn native_text(data: *u8, limit: usize) -> String {
 fn check(code: i32) -> Result<(),CacaoError> {
     if (code == 0) { return Ok(()); }
     // Copy the thread-local diagnostic before any destructor calls Cacao.
-    var text = native_text(cacao_get_last_error(), 65536);
+    var text = native_text(last_dci_error(), 4096);
     if (text.is_empty()) { text = "Cacao status ${code}"; }
     return Err(CacaoError { code: code, message: text });
 }
@@ -39,8 +40,6 @@ fn c_string(text: &str) -> Result<Vec<u8>,CacaoError> {
     bytes.push(0);
     return Ok(bytes);
 }
-
-pub fn abi_version() -> u32 { return cacao_get_abi_version(); }
 
 derive(Copy, Eq)
 pub enum Backend { Auto, Vulkan, D3D12, D3D11, Metal, OpenGL, OpenGLES, WebGPU }
@@ -83,56 +82,69 @@ pub struct AdapterInfo {
 }
 
 fn properties(adapter: rawptr, backend: Backend) -> Result<AdapterInfo,CacaoError> {
-    var storage = Vec<CacaoAdapterProperties>::with_capacity(1);
-    let ptr = storage.as_mut_ptr();
-    check(cacao_adapter_get_properties(adapter, ptr))?;
-    let name = native_text(ptr_from_ref(&ptr[0].name) as rawptr as *u8, 256);
-    return Ok(AdapterInfo { name: name, kind: adapter_kind(ptr[0].adapter_type), backend: backend,
-        vendor_id: ptr[0].vendor_id, device_id: ptr[0].device_id,
-        dedicated_video_memory: ptr[0].dedicated_video_memory });
+    var props: rawptr = null;
+    check(adapter_properties(adapter, ptr_from_ref(&mut props)))?;
+    defer [props]() { release_Properties(props); };
+    var name: rawptr = null;
+    var kind = 0u32;
+    var vendor = 0u32;
+    var id = 0u32;
+    var memory = 0u64;
+    check(property_name(props, ptr_from_ref(&mut name)))?;
+    check(property_kind(props, ptr_from_ref(&mut kind)))?;
+    check(property_vendor(props, ptr_from_ref(&mut vendor)))?;
+    check(property_device(props, ptr_from_ref(&mut id)))?;
+    check(property_memory(props, ptr_from_ref(&mut memory)))?;
+    return Ok(AdapterInfo { name: native_text(name as *u8, 65536), kind: adapter_kind(kind),
+        backend: backend, vendor_id: vendor, device_id: id, dedicated_video_memory: memory });
 }
 
-// First query the required count. The C API returns INSUFFICIENT_BUFFER
-// on a sizing call and transfers one reference per adapter on success.
-struct Inventory { instance: rawptr, adapters: Vec<rawptr>, backend: Backend }
+// Retain the producer's vector for the duration of enumeration. Only the
+// chosen adapter's shared reference escapes into the device.
+struct Inventory { instance: rawptr, list: rawptr, count: u64, backend: Backend }
 
 impl Inventory {
     fn open(backend: Backend) -> Result<Self,CacaoError> {
-        if (abi_version() != 1) { return Err(invalid("std.cacao requires Cacao ABI 1")); }
-        let info = CacaoInstanceCreateInfo { backend_type: backend.code(), application_name: "Vyx\0".as_ptr(),
-            app_version: 1, enabled_features: null, enabled_feature_count: 0 };
         var instance: rawptr = null;
-        check(cacao_instance_create(ptr_from_ref(&info), ptr_from_ref(&mut instance)))?;
-        var inv = Self { instance: instance, adapters: Vec<rawptr>::new(), backend: backend };
+        check(open_instance(backend.code(), ptr_from_ref(&mut instance)))?;
+        var inv = Self { instance: instance, list: null, count: 0, backend: backend };
         var actual = 0u32;
-        check(cacao_instance_get_backend_type(instance, ptr_from_ref(&mut actual)))?;
+        check(actual_backend(instance, ptr_from_ref(&mut actual)))?;
         inv.backend = backend_type(actual)?;
         if (backend != Backend::Auto && inv.backend != backend) {
             return Err(invalid("requested graphics backend is unavailable"));
         }
-        var count = 0u32;
-        let code = cacao_instance_enumerate_adapters(instance, null, ptr_from_ref(&mut count));
-        if (code != -5) { check(code)?; }
-        if (count != 0) {
-            inv.adapters.resize(count as usize, null);
-            check(cacao_instance_enumerate_adapters(instance, inv.adapters.as_mut_ptr(), ptr_from_ref(&mut count)))?;
-            inv.adapters.truncate(count as usize);
-        }
+        check(enumerate_adapters(instance, ptr_from_ref(&mut inv.list)))?;
+        check(adapter_count(inv.list, ptr_from_ref(&mut inv.count)))?;
         return Ok(inv);
     }
     fn drop(&mut self) -> void {
-        for adapter in &self.adapters {
-            if (!ptr_is_null(*adapter)) { cacao_adapter_release(*adapter); }
-        }
-        if (!ptr_is_null(self.instance)) { cacao_instance_release(self.instance); }
+        release_AdapterList(self.list);
+        release_Instance(self.instance);
     }
 }
 
 pub fn adapters(backend: Backend = Backend::Auto) -> Result<Vec<AdapterInfo>,CacaoError> {
     let inv = Inventory::open(backend)?;
-    var result = Vec<AdapterInfo>::with_capacity(inv.adapters.len());
-    for adapter in &inv.adapters { result.push(properties(*adapter, inv.backend)?); }
+    var result = Vec<AdapterInfo>::with_capacity(inv.count as usize);
+    var index = 0u64;
+    while (index < inv.count) {
+        var adapter: rawptr = null;
+        check(adapter_at(inv.list, index, ptr_from_ref(&mut adapter)))?;
+        defer [adapter]() { release_Adapter(adapter); };
+        result.push(properties(adapter, inv.backend)?);
+        index += 1;
+    }
     return Ok(result);
+}
+
+derive(Copy)
+pub struct DeviceLimits {
+    pub max_texture_size_2d: u32,
+    pub max_color_attachments: u32,
+    pub max_buffer_size: u64,
+    pub max_storage_buffer_size: u32,
+    pub max_samples: u32
 }
 
 pub struct Device {
@@ -142,30 +154,54 @@ pub struct Device {
 impl Device {
     pub fn open(backend: Backend = Backend::Auto, index: usize = 0) -> Result<Self,CacaoError> {
         var inv = Inventory::open(backend)?;
-        if (index >= inv.adapters.len()) { return Err(invalid("graphics adapter index out of range")); }
-        let adapter = *inv.adapters.at(index);
-        var family = 0u32;
-        check(cacao_adapter_find_queue_family_index(adapter, 0, ptr_from_ref(&mut family)))?;
-        if (family == 0xffffffffu32) { return Err(invalid("adapter has no graphics queue")); }
-        let request = CacaoQueueRequest { kind: 0, count: 1, priority: 1.0f32 };
-        let info = CacaoDeviceCreateInfo { enabled_features: null, enabled_feature_count: 0,
-            queue_requests: ptr_from_ref(&request), queue_request_count: 1, compatible_surface: null, next: null };
-        var handle: rawptr = null;
-        check(cacao_adapter_create_device(adapter, ptr_from_ref(&info), ptr_from_ref(&mut handle)))?;
-        var device = Self { instance: inv.instance, adapter: adapter, handle: handle,
-            queue: null, family: family, selected: inv.backend };
-        *inv.adapters.at_mut(index) = null;
+        if (index as u64 >= inv.count) { return Err(invalid("graphics adapter index out of range")); }
+        var device = Self { instance: inv.instance, adapter: null, handle: null,
+            queue: null, family: 0, selected: inv.backend };
         inv.instance = null;
-        check(cacao_device_get_queue(handle, 0, 0, ptr_from_ref(&mut device.queue)))?;
+        check(adapter_at(inv.list, index as u64, ptr_from_ref(&mut device.adapter)))?;
+        check(graphics_family(device.adapter, ptr_from_ref(&mut device.family)))?;
+        if (device.family == 0xffffffffu32) { return Err(invalid("adapter has no graphics queue")); }
+        check(create_device(device.adapter, ptr_from_ref(&mut device.handle)))?;
+        check(graphics_queue(device.handle, ptr_from_ref(&mut device.queue)))?;
         return Ok(device);
     }
     pub fn backend(&self) -> Backend { return self.selected; }
     pub fn info(&self) -> Result<AdapterInfo,CacaoError> { return properties(self.adapter, self.selected); }
-    pub fn wait_idle(&self) -> Result<(),CacaoError> { return check(cacao_queue_wait_idle(self.queue)); }
+    pub fn graphics_queue_family(&self) -> u32 { return self.family; }
+    pub fn queue_family_indices(&self) -> Result<Vec<u32>,CacaoError> {
+        var families: rawptr = null;
+        check(queue_families(self.handle, ptr_from_ref(&mut families)))?;
+        defer [families]() { release_QueueFamilies(families); };
+        var count = 0u64;
+        check(family_count(families, ptr_from_ref(&mut count)))?;
+        var ids = Vec<u32>::with_capacity(count as usize);
+        var i = 0u64;
+        while (i < count) {
+            var id = 0u32;
+            check(family_at(families, i, ptr_from_ref(&mut id)))?;
+            ids.push(id);
+            i += 1;
+        }
+        return Ok(ids);
+    }
+    pub fn limits(&self) -> Result<DeviceLimits,CacaoError> {
+        var limits: rawptr = null;
+        check(query_limits(self.adapter, ptr_from_ref(&mut limits)))?;
+        defer [limits]() { release_Limits(limits); };
+        var result = DeviceLimits { max_texture_size_2d: 0, max_color_attachments: 0,
+            max_buffer_size: 0, max_storage_buffer_size: 0, max_samples: 0 };
+        check(limit_texture(limits, ptr_from_ref(&mut result.max_texture_size_2d)))?;
+        check(limit_color(limits, ptr_from_ref(&mut result.max_color_attachments)))?;
+        check(limit_buffer(limits, ptr_from_ref(&mut result.max_buffer_size)))?;
+        check(limit_storage(limits, ptr_from_ref(&mut result.max_storage_buffer_size)))?;
+        check(limit_samples(limits, ptr_from_ref(&mut result.max_samples)))?;
+        return Ok(result);
+    }
+    pub fn wait_idle(&self) -> Result<(),CacaoError> { return check(queue_wait_idle(self.queue)); }
     fn drop(&mut self) -> void {
-        if (!ptr_is_null(self.queue)) { cacao_queue_release(self.queue); }
-        cacao_device_release(self.handle);
-        cacao_adapter_release(self.adapter);
-        cacao_instance_release(self.instance);
+        release_Queue(self.queue);
+        release_Device(self.handle);
+        release_Adapter(self.adapter);
+        release_Instance(self.instance);
     }
 }

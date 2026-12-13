@@ -68,20 +68,45 @@ reject("fn bad() -> Result<RenderTarget<'static>,CacaoError> { let d = Device::o
 reject("fn bad() -> Result<GraphicsPipeline<'static>,CacaoError> { let d = Device::open()?; return d.graphics_pipeline(\"bad.slang\"); }"
        "borrow outlives its owner")
 
-# A binary-only SDK need not include headers. Source builds always have
-# them, so compare the actual client layouts against an independent C TU.
-file(TO_CMAKE_PATH "$ENV{VYX_CACAO_INCLUDE}" headers)
-if(NOT headers)
-    if(DEFINED ENV{VYX_CACAO_SDK} AND NOT "$ENV{VYX_CACAO_SDK}" STREQUAL "")
-        file(TO_CMAKE_PATH "$ENV{VYX_CACAO_SDK}/include" headers)
-        if(NOT EXISTS "${headers}/CacaoC.h")
-            message(STATUS "Binary Cacao SDK without headers. Set VYX_CACAO_INCLUDE to check ABI layouts.")
-            return()
-        endif()
-    elseif(DEFINED ENV{VYX_CACAO_SOURCE} AND NOT "$ENV{VYX_CACAO_SOURCE}" STREQUAL "")
-        file(TO_CMAKE_PATH "$ENV{VYX_CACAO_SOURCE}/include" headers)
+reject("fn bad() -> Result<PipelineCache<'static>,CacaoError> { let d = Device::open()?; return d.pipeline_cache(); }"
+       "borrow outlives its owner")
+
+set(package "${work}/std.cacao")
+file(READ "${package}/bindings.vyx" bindings)
+foreach(fragment IN ITEMS "@[dcib_import(\"cacao.dcib\")]" "extern \"dci\"" "pub fn query_limits("
+                          "pub fn queue_families(" "pub fn make_pipeline_cache(" "pub fn release_PipelineCache(")
+    string(FIND "${bindings}" "${fragment}" pos)
+    if(pos EQUAL -1)
+        message(FATAL_ERROR "Missing C++ DCI declaration ${fragment}")
+    endif()
+endforeach()
+# A declaration with the right name but a widened status must not compile.
+file(WRITE "${OUT}/wrong.vyx" "module bad;
+@[dcib_import(\"${package}/cacao.dcib\")]
+extern \"dci\" { pub fn query_limits(adapter:rawptr, out:*rawptr) -> i64; }
+fn main() -> i32 { var value:rawptr=null; return query_limits(null,ptr_from_ref(&mut value)) as i32; }
+")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env VYX_PYTHON=missing-python "${COMPILER}" wrong.vyx --emit=mir
+                WORKING_DIRECTORY "${OUT}" RESULT_VARIABLE code ERROR_VARIABLE diagnostic OUTPUT_QUIET)
+if(NOT code EQUAL 1 OR NOT diagnostic MATCHES "DCI signature missing or unsupported in contract")
+    message(FATAL_ERROR "Expected rejection of incorrect DCI signature\n${diagnostic}")
+endif()
+
+get_filename_component(clang_dir "${CLANG}" DIRECTORY)
+find_program(nm NAMES llvm-nm llvm-nm-18 HINTS "${clang_dir}")
+if(nm)
+    if(WIN32)
+        set(archive cacao_instances.lib)
     else()
-        file(GLOB headers "${work}/std.cacao/src-*/include")
+        set(archive libcacao_instances.a)
+    endif()
+    execute_process(COMMAND "${nm}" --undefined-only "${package}/${archive}"
+                    OUTPUT_VARIABLE references COMMAND_ERROR_IS_FATAL ANY)
+    if(references MATCHES "[ \t](__imp_)?_?cacao_")
+        message(FATAL_ERROR "Cacao instances depend on the C API")
+    endif()
+    if(NOT references MATCHES "Cacao.*(Instance|Create)|(Create|Instance).*Cacao")
+        message(FATAL_ERROR "Cacao instances lack native C++ references")
     endif()
 endif()
-include("${tests}/cacao/abi.cmake")
+message(STATUS "Verified Cacao DCI signatures and device lifetimes")

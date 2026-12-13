@@ -1,6 +1,6 @@
 # std:cacao
 
-`std.cacao` 提供原生图形设备、GPU 缓冲区和离屏绘制。包直接链接 [Cacao 的 C ABI 1](https://github.com/NGLSG/Cacao/blob/dabd04b59dfc95998dbaa0f7db52d5fbd8dd87ed/include/CacaoC.h)。原生句柄和描述符是模块私有实现。公开方法使用 `Result<T,CacaoError>`，错误包含 `code: i32` 和 `message: String`。
+`std.cacao` 通过 DCI 调用 [Cacao 的 C++ 接口](https://github.com/NGLSG/Cacao/blob/dabd04b59dfc95998dbaa0f7db52d5fbd8dd87ed/include/Cacao.hpp)，提供设备查询、GPU 缓冲区、管线缓存和离屏绘制。公开方法使用 `Result<T,CacaoError>`，错误包含 `code: i32` 和 `message: String`。迁移后已移除仅对应 CacaoC 的 `abi_version()`。
 
 ## 最小项目
 
@@ -48,20 +48,25 @@ fn main() -> i32 {
 
 `pre-build` 钩子按以下顺序选择原生库。环境变量在运行 `vyxc build` 或 `vyxc run` 前设置。
 
-1. `VYX_CACAO_SDK` 指定已有的 Cacao 构建目录或安装前缀。Windows 需要 `Cacao.lib` 和 `Cacao.dll`，Linux 需要 `libCacao.so`。可分放在 `lib` 和 `bin`。请同时提供匹配的 Slang 动态库和所选后端依赖。D3D12 还需配套的 `dxcompiler.dll` 和 `dxil.dll`。
-2. `VYX_CACAO_SOURCE` 指定含 `include/CacaoC.h` 和 `src/CacaoC.cpp` 的源码根目录。可用 `VYX_SLANG_SDK` 指定解压后的 Slang SDK 根目录。
+1. `VYX_CACAO_SDK` 指定已有的 Cacao 构建目录或安装前缀。Windows 需要 `Cacao.lib` 和 `Cacao.dll`，Linux 需要 `libCacao.so`。请使用与二进制版本和 C++ ABI 匹配的头文件。`VYX_CACAO_INCLUDE` 指向含 `Cacao.hpp` 的目录，默认查找 SDK 的 `include` 和 `../include`。`VYX_SLANG_SDK` 指向含 `include/slang.h` 的 SDK，默认查找 Cacao SDK 及其 `_deps/slang-src`。请同时提供 Slang 动态库和后端依赖。D3D12 还需配套的 `dxcompiler.dll` 和 `dxil.dll`。
+2. `VYX_CACAO_SOURCE` 指定含 `include/Cacao.hpp` 和 `src/Instance.cpp` 的源码根目录。可用 `VYX_SLANG_SDK` 指定解压后的 Slang SDK 根目录。
 3. 没有指定本地库或源码时，从 GitHub 获取 [Cacao 固定提交](https://github.com/NGLSG/Cacao/tree/dabd04b59dfc95998dbaa0f7db52d5fbd8dd87ed)。x86-64 默认下载 [Slang v2026.5.2](https://github.com/shader-slang/slang/releases/tag/v2026.5.2)。两个归档均按 SHA-256 校验，保存在当前项目构建目录。
 
-源码构建使用 CMake 和 C++20 编译器，只构建 Cacao 动态库。Windows 默认编入 D3D11，检测到 Vulkan SDK 和 Vulkan-Hpp 后也编入 Vulkan。用 `VYX_CACAO_VULKAN=ON` 要求启用 Vulkan，或用 `OFF` 关闭。使用 D3D12 时请指定已启用 D3D12 的 SDK。Linux 使用 Vulkan，需要 Vulkan 开发库、Vulkan-Hpp 和 XCB 头文件。Linux 构建在生成目录为上游窗口句柄补充一次显式 XCB 指针转换，原始源码保持不变。
+源码构建排除 `src/CacaoC.cpp`。Windows 默认编入 D3D11，检测到 Vulkan SDK 和 Vulkan-Hpp 后也编入 Vulkan。用 `VYX_CACAO_VULKAN=ON` 要求启用 Vulkan，或用 `OFF` 关闭。使用 D3D12 时请指定已启用 D3D12 的 SDK。Linux 使用 Vulkan，需要 Vulkan 开发库、Vulkan-Hpp 和 XCB 头文件。
+
+两种构建方式都需要 CMake、Ninja、Clang C++20 和 [DCI 生产端环境](../../tools/dci/README.zh-CN.md)。可用 `VYX_DCI_TOOL` 指定 `dci.py`，用 `VYX_PYTHON` 指定装有 `jsonschema` 的 Python 3.10+，3.10 还需 `tomli`。
+
+[构建脚本](build/dci/CMakeLists.txt) 读取 [设备](build/device.toml)、[缓冲区](build/buffer.toml) 和 [渲染](build/render.toml) 三份操作清单。DCI 的 `project-cpp` 生成原生 C++ 实例，Clang 负责重载选择、虚派发和 STL 对象的构造与释放。C++ Adapter 测量实例库，生成 `cacao.dcib`。Converter 生成 `std.cacao.native`，钩子核对清单、契约和 Vyx 声明的符号集合。Vyxc 在编译时读取契约，程序运行时不需要 Python 或契约文件。
 
 Windows 钩子将运行时 DLL 放在项目输出目录。Linux 在构建目录的 `std.cacao` 下部署共享库，分发程序时请保留匹配的动态库和着色器，并设置合适的动态库搜索路径。修改原生 SDK、编译器或平台后，建议使用新的 `--build-dir`。
 
 ## 接口和生命周期
 
-- `abi_version()` 返回原生 ABI 版本。`adapters(backend)?` 返回拥有独立名称和硬件信息的列表。`Device::open(backend, index)?` 默认选择 `Backend::Auto` 和第 0 个设备。用 `backend()`、`info()?` 查询实际后端、厂商、显存等信息。
+- `adapters(backend)?` 返回拥有独立名称和硬件信息的列表。`Device::open(backend, index)?` 默认选择 `Backend::Auto` 和第 0 个设备。用 `backend()`、`info()?` 查询实际后端、厂商、显存等信息。`limits()?` 返回纹理尺寸、颜色附件数、缓冲区大小和采样数限制。`graphics_queue_family()` 和 `queue_family_indices()?` 取得图形队列族及所有已创建队列族的索引。
 - `gpu.buffer(size)?` 创建清零的 GPU 缓冲区，`gpu.buffer_from(&bytes)?` 上传已有数据。缓冲区长度必须大于零。通过 `write(offset, &bytes)?`、`read()?`、`read(offset, count)?` 和 `dst.copy_from(&src, from, to, count)?` 进行字节传输。超出范围或跨设备复制返回错误。
 - `gpu.render_target(width, height)?` 创建单采样 RGBA8 纹理。`clear(color)?` 清屏，`draw(&pipeline, vertices, clear_color, instances)?` 先清屏再绘制三角形列表。实例数默认为 1。`graphics_pipeline(path, vertex, fragment)?` 使用 Slang，默认入口为 `mainVS` 和 `mainPS`，顶点由 `SV_VertexID` 生成。
-- `Buffer`、`RenderTarget` 和 `GraphicsPipeline` 借用所属 `Device`。编译器拒绝资源逃逸和借用期间移动设备。每次传输、绘制和读回都会等待队列完成，资源离开作用域自动释放。
+- 在 Vulkan 或 D3D12 上，用 `var cache = gpu.pipeline_cache()?;` 创建缓存，调用 `gpu.graphics_pipeline_cached(&mut cache, "triangle.slang")?`。通过 `cache.get_data()?` 导出字节，使用 `gpu.pipeline_cache_from(bytes)?` 在兼容的设备和驱动上恢复。仅 Vulkan 支持 `cache.merge(&other)?`，两个缓存必须来自同一设备。
+- `Buffer`、`RenderTarget`、`GraphicsPipeline` 和 `PipelineCache` 借用所属 `Device`。编译器拒绝资源逃逸和借用期间移动设备。每次传输、绘制和读回都会等待队列完成，资源离开作用域自动释放。
 
 ## 实测范围
 
@@ -69,8 +74,8 @@ Windows 钩子将运行时 DLL 放在项目输出目录。Linux 在构建目录�
 | --- | --- | --- | --- | --- |
 | Vulkan | 支持 | 支持 | 支持 | 计算着色器，单次最大 128 MiB |
 | D3D12 | 支持 | 支持 | 支持 | 未开放 |
-| D3D11 | 支持 | 支持 | 当前上游拒绝无布局的管线 | 未开放 |
+| D3D11 | 支持 | 支持 | 支持 | 未开放 |
 
-固定版本的 [D3D11 设备](https://github.com/NGLSG/Cacao/blob/dabd04b59dfc95998dbaa0f7db52d5fbd8dd87ed/src/Impls/D3D11/D3D11Device.cpp) 不创建管线布局，而[共用校验](https://github.com/NGLSG/Cacao/blob/dabd04b59dfc95998dbaa0f7db52d5fbd8dd87ed/src/Device.cpp) 要求非空布局。此时 `graphics_pipeline` 返回上游错误。窗口呈现、其他原生后端和浏览器 WebGPU 尚未接入本包。
+D3D11 直接绑定资源，当前三角形管线使用 C++ 的空 `PipelineLayout` 描述无绑定布局。窗口呈现、其他原生后端和浏览器 WebGPU 尚未接入本包。
 
-运行 `build.cacao` 前设置 `VYX_CACAO_TESTS=vk`，或在具备对应后端的 Windows SDK 上设置 `VYX_CACAO_TESTS=vk,12,11`。已有二进制 SDK 可用 `VYX_CACAO_INCLUDE` 指定含 `CacaoC.h` 的目录以启用布局比对。未选择后端时该测试会跳过。
+运行 `build.cacao` 前设置 `VYX_CACAO_TESTS=vk`，或在具备对应后端的 Windows SDK 上设置 `VYX_CACAO_TESTS=vk,12,11`。未选择后端时该测试会跳过。另可运行 `language.dci_projection` 在无 GPU 环境下验证共享对象、虚方法和异常路径。

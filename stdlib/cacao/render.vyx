@@ -1,12 +1,7 @@
 module std.cacao;
 use std.collections;
+use std.cacao.native;
 
-// Cacao ABI 1. Format::UNDEFINED follows the RGB16_FLOAT alias of RG11B10_FLOAT.
-const RGBA8_UNORM: u32 = 8;
-const UNDEFINED_FORMAT: u32 = 45;
-const COLOR_ATTACHMENT: u32 = 16;
-const SAMPLED_TEXTURE: u32 = 4;
-const TRIANGLE_LIST: u32 = 3;
 const VERTEX_STAGE: u32 = 1;
 const FRAGMENT_STAGE: u32 = 2;
 
@@ -17,67 +12,86 @@ pub struct RenderTarget<'a> {
 }
 pub struct GraphicsPipeline<'a> { device: &'a Device, handle: rawptr }
 
-fn disabled_stencil() -> CacaoStencilOpState {
-    return CacaoStencilOpState {
-        fail_op: 0, pass_op: 0, depth_fail_op: 0, compare_op: 7,
-        compare_mask: 255, write_mask: 255, reference: 0
-    };
+// D3D12 may retain the address of the initial pipeline library blob. Keep
+// its allocation stable through release_PipelineCache on every backend.
+pub struct PipelineCache<'a> { device: &'a Device, handle: rawptr, initial: Vec<u8> }
+
+impl Device {
+    pub fn pipeline_cache<'a>(&'a self) -> Result<PipelineCache<'a>,CacaoError> {
+        return self.pipeline_cache_from(Vec<u8>::new());
+    }
+
+    // A nonempty blob must come from get_data on a compatible device and driver.
+    pub fn pipeline_cache_from<'a>(&'a self, data: Vec<u8>) -> Result<PipelineCache<'a>,CacaoError> {
+        if (self.backend() == Backend::D3D11) { return Err(invalid("D3D11 has no pipeline caches")); }
+        if (self.backend() == Backend::Vulkan && !data.is_empty() && data.len() < 32) {
+            return Err(invalid("truncated Vulkan pipeline cache header"));
+        }
+        var cache: rawptr = null;
+        check(make_pipeline_cache(self.handle, data.as_ptr(), data.len() as u64, ptr_from_ref(&mut cache)))?;
+        return Ok(PipelineCache { device: self, handle: cache, initial: data });
+    }
+}
+
+impl<'a> PipelineCache<'a> {
+    fn drop(&mut self) -> void { release_PipelineCache(self.handle); }
+
+    fn belongs_to(&self, device: &Device) -> bool {
+        let owner = self.device;
+        return owner.handle == device.handle;
+    }
+
+    pub fn get_data(&self) -> Result<Vec<u8>,CacaoError> {
+        var bytes: rawptr = null;
+        check(get_cache_bytes(self.handle, ptr_from_ref(&mut bytes)))?;
+        defer [bytes]() { release_CachedBytes(bytes); };
+        var size = 0u64;
+        check(cache_bytes_size(bytes, ptr_from_ref(&mut size)))?;
+        var data = Vec<u8>::new();
+        if (size == 0) { return Ok(data); }
+        if (!data.try_reserve(size as usize)) { return Err(invalid("cannot allocate pipeline cache data")); }
+        var src: rawptr = null;
+        check(cache_bytes_data(bytes, ptr_from_ref(&mut src)))?;
+        data.extend_from_ptr(src as *u8, size as usize);
+        return Ok(data);
+    }
+
+    pub fn merge(&mut self, source: &PipelineCache) -> Result<(),CacaoError> {
+        if (!source.belongs_to(self.device)) { return Err(invalid("cache belongs to another device")); }
+        if (self.device.backend() != Backend::Vulkan) { return Err(invalid("pipeline cache merge requires Vulkan")); }
+        return check(merge_pipeline_cache(self.handle, source.handle));
+    }
 }
 
 fn load_stage(device: rawptr, compiler: rawptr, path: *u8, entry: &str, stage: u32) -> Result<rawptr,CacaoError> {
     let name = c_string(entry)?;
-    let info = CacaoShaderCreateInfo { source_path: path, entry_point: name.as_ptr(), stage: stage, profile: null };
     var shader: rawptr = null;
-    check(cacao_shader_compiler_compile_or_load(compiler, device, ptr_from_ref(&info), ptr_from_ref(&mut shader)))?;
+    check(compile_stage(compiler, device, path, name.as_ptr(), stage, ptr_from_ref(&mut shader)))?;
     return Ok(shader);
 }
 
-fn make_pipeline(device: &Device, vertex: rawptr, fragment: rawptr) -> Result<rawptr,CacaoError> {
-    let signature = CacaoPipelineLayoutCreateInfo {
-        set_layouts: null, set_layout_count: 0, push_constant_ranges: null, push_constant_range_count: 0
-    };
+fn make_pipeline(device: &Device, vertex: rawptr, fragment: rawptr, cache: rawptr) -> Result<rawptr,CacaoError> {
     var layout: rawptr = null;
-    // Direct3D 11 binds resources directly and has no pipeline layout.
-    if (device.backend() != Backend::D3D11) {
-        check(cacao_device_create_pipeline_layout(device.handle, ptr_from_ref(&signature), ptr_from_ref(&mut layout)))?;
+    // D3D11 binds directly. Its device has no native pipeline layout,
+    // so describe the empty signature using the C++ base layout object.
+    if (device.backend() == Backend::D3D11) {
+        check(empty_graphics_layout(ptr_from_ref(&mut layout)))?;
+    } else {
+        check(make_graphics_layout(device.handle, ptr_from_ref(&mut layout)))?;
     }
-    defer [layout]() { if (!ptr_is_null(layout)) { cacao_pipeline_layout_release(layout); } };
-
-    let stages: [rawptr;2] = [vertex, fragment];
-    let format = RGBA8_UNORM;
-    let blend = CacaoColorBlendAttachmentState {
-        blend_enable: false, src_color_blend_factor: 1, dst_color_blend_factor: 0, color_blend_op: 0,
-        src_alpha_blend_factor: 1, dst_alpha_blend_factor: 0, alpha_blend_op: 0, color_write_mask: 15
-    };
-    let info = CacaoGraphicsPipelineCreateInfo {
-        shaders: ptr_from_ref(&stages[0]), shader_count: 2,
-        vertex_bindings: null, vertex_binding_count: 0, vertex_attributes: null, vertex_attribute_count: 0,
-        topology: TRIANGLE_LIST, primitive_restart_enable: false,
-        polygon_mode: 0, cull_mode: 0, front_face: 0, line_width: 1.0,
-        depth_test_enable: false, depth_write_enable: false, depth_compare_op: 7,
-        stencil_test_enable: false, stencil_front: disabled_stencil(), stencil_back: disabled_stencil(),
-        stencil_read_mask: 255, stencil_write_mask: 255,
-        color_blend_attachments: ptr_from_ref(&blend), color_blend_attachment_count: 1,
-        color_attachment_formats: ptr_from_ref(&format), color_attachment_format_count: 1,
-        depth_stencil_format: UNDEFINED_FORMAT, sample_count: 1, layout: layout
-    };
+    defer [layout]() { release_PipelineLayout(layout); };
     var handle: rawptr = null;
-    check(cacao_device_create_graphics_pipeline(device.handle, ptr_from_ref(&info), ptr_from_ref(&mut handle)))?;
+    check(make_graphics_pipeline(device.handle, vertex, fragment, layout, cache, ptr_from_ref(&mut handle)))?;
     return Ok(handle);
 }
 
 impl Device {
     pub fn render_target<'a>(&'a self, width: u32, height: u32) -> Result<RenderTarget<'a>,CacaoError> {
         if (width == 0 || height == 0) { return Err(invalid("empty render target")); }
-        let info = CacaoTextureCreateInfo {
-            kind: 1, width: width, height: height, depth: 1, array_layers: 1, mip_levels: 1,
-            format: RGBA8_UNORM, usage: COLOR_ATTACHMENT | SAMPLED_TEXTURE, initial_state: 0, sample_count: 1,
-            name: null, initial_data: null
-        };
         var handle: rawptr = null;
-        check(cacao_device_create_texture(self.handle, ptr_from_ref(&info), ptr_from_ref(&mut handle)))?;
+        check(make_render_target(self.handle, width, height, ptr_from_ref(&mut handle)))?;
         let target = RenderTarget { device: self, handle: handle, width: width, height: height, initialized: false };
-        check(cacao_texture_create_default_view_if_needed(handle))?;
+        check(ensure_color_view(handle))?;
         return Ok(target);
     }
 
@@ -85,18 +99,29 @@ impl Device {
     // references to its shader modules and layout after their handles close.
     pub fn graphics_pipeline<'a>(&'a self, source: &str, vertex: &str = "mainVS",
                                  fragment: &str = "mainPS") -> Result<GraphicsPipeline<'a>,CacaoError> {
+        return self.compile_graphics(source, vertex, fragment, null);
+    }
+
+    pub fn graphics_pipeline_cached<'a>(&'a self, cache: &mut PipelineCache, source: &str,
+                                        vertex: &str = "mainVS", fragment: &str = "mainPS") -> Result<GraphicsPipeline<'a>,CacaoError> {
+        if (!cache.belongs_to(self)) { return Err(invalid("cache belongs to another device")); }
+        return self.compile_graphics(source, vertex, fragment, cache.handle);
+    }
+
+    fn compile_graphics<'a>(&'a self, source: &str, vertex: &str, fragment: &str,
+                            cache: rawptr) -> Result<GraphicsPipeline<'a>,CacaoError> {
         if (source.len() == 0 || vertex.len() == 0 || fragment.len() == 0) {
             return Err(invalid("empty Slang source path or entry point"));
         }
         let path = c_string(source)?;
         var compiler: rawptr = null;
-        check(cacao_instance_create_shader_compiler(self.instance, ptr_from_ref(&mut compiler)))?;
-        defer [compiler]() { cacao_shader_compiler_release(compiler); };
+        check(shader_compiler(self.instance, ptr_from_ref(&mut compiler)))?;
+        defer [compiler]() { release_ShaderCompiler(compiler); };
         let vs = load_stage(self.handle, compiler, path.as_ptr(), vertex, VERTEX_STAGE)?;
-        defer [vs]() { cacao_shader_module_release(vs); };
+        defer [vs]() { release_ShaderModule(vs); };
         let ps = load_stage(self.handle, compiler, path.as_ptr(), fragment, FRAGMENT_STAGE)?;
-        defer [ps]() { cacao_shader_module_release(ps); };
-        let pipeline = make_pipeline(self, vs, ps)?;
+        defer [ps]() { release_ShaderModule(ps); };
+        let pipeline = make_pipeline(self, vs, ps, cache)?;
         return Ok(GraphicsPipeline { device: self, handle: pipeline });
     }
 }
@@ -106,37 +131,26 @@ impl<'a> GraphicsPipeline<'a> {
         let owner = self.device;
         return owner.handle == device.handle;
     }
-    fn drop(&mut self) -> void { cacao_graphics_pipeline_release(self.handle); }
+    fn drop(&mut self) -> void { release_GraphicsPipeline(self.handle); }
 }
 
 impl<'a> RenderTarget<'a> {
     pub fn width(&self) -> u32 { return self.width; }
     pub fn height(&self) -> u32 { return self.height; }
-    fn drop(&mut self) -> void { cacao_texture_release(self.handle); }
+    fn drop(&mut self) -> void { release_Texture(self.handle); }
 
     fn record(&mut self, pipeline: rawptr, vertices: u32, instances: u32, color: [f32;4]) -> Result<(),CacaoError> {
         let commands = Commands::begin(self.device)?;
         let cmd = commands.handle;
-        // UndefinedToColorAttachment is a discard transition. No preceding
-        // work on this attachment is pending after synchronous submission.
-        check(cacao_cmd_transition_image(cmd, self.handle, 0))?;
-        let attachment = CacaoRenderingAttachmentInfo {
-            texture: self.handle, load_op: 1, store_op: 0,
-            clear_value: CacaoClearValue { color: color, depth: 1.0, stencil: 0 }
-        };
-        let info = CacaoRenderingInfo {
-            render_area: CacaoRect2D { offset_x: 0, offset_y: 0, width: self.width, height: self.height },
-            color_attachments: ptr_from_ref(&attachment), color_attachment_count: 1,
-            depth_attachment: null, stencil_attachment: null, layer_count: 1
-        };
-        check(cacao_cmd_begin_rendering(cmd, ptr_from_ref(&info)))?;
+        check(discard_to_color(cmd, self.handle))?;
+        check(begin_color_pass(cmd, self.handle, self.width, self.height, color[0], color[1], color[2], color[3]))?;
         if (!ptr_is_null(pipeline)) {
-            check(cacao_cmd_set_viewport(cmd, 0.0, 0.0, self.width as f32, self.height as f32, 0.0, 1.0))?;
-            check(cacao_cmd_set_scissor(cmd, ptr_from_ref(&info.render_area)))?;
-            check(cacao_cmd_bind_graphics_pipeline(cmd, pipeline))?;
-            check(cacao_cmd_draw(cmd, vertices, instances, 0, 0))?;
+            check(full_viewport(cmd, self.width as f32, self.height as f32))?;
+            check(full_scissor(cmd, self.width, self.height))?;
+            check(bind_graphics(cmd, pipeline))?;
+            check(draw_vertices(cmd, vertices, instances))?;
         }
-        check(cacao_cmd_end_rendering(cmd))?;
+        check(end_color_pass(cmd))?;
         commands.submit(self.device)?;
         self.initialized = true;
         return Ok(());

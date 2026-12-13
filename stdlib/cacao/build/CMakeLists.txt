@@ -18,22 +18,8 @@ endif()
 find_path(slang_headers slang.h PATHS "${SLANG_SDK}/include" NO_DEFAULT_PATH REQUIRED)
 find_library(slang_library NAMES slang-compiler slang PATHS "${SLANG_SDK}/lib" NO_DEFAULT_PATH REQUIRED)
 file(GLOB core CONFIGURE_DEPENDS "${CACAO_SOURCE}/src/*.cpp")
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # ABI 1 assigns the C window's void* directly to xcb_connection_t*.
-    # Supply the missing C++ cast without relaxing type checks globally
-    # or changing an externally managed source tree.
-    set(c_api "${CACAO_SOURCE}/src/CacaoC.cpp")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${c_api}")
-    file(READ "${c_api}" source_text)
-    if(source_text MATCHES "out[.]xcbConnection = window[.]xcb_connection;")
-        string(REPLACE "out.xcbConnection = window.xcb_connection;"
-            "out.xcbConnection = static_cast<xcb_connection_t*>(window.xcb_connection);"
-            source_text "${source_text}")
-        list(REMOVE_ITEM core "${c_api}")
-        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/CacaoC.cpp" CONTENT "${source_text}")
-        list(APPEND core "${CMAKE_CURRENT_BINARY_DIR}/CacaoC.cpp")
-    endif()
-endif()
+# DCI instantiates the public C++ API and links Cacao's native definitions.
+list(REMOVE_ITEM core "${CACAO_SOURCE}/src/CacaoC.cpp")
 add_library(Cacao SHARED ${core})
 target_compile_features(Cacao PRIVATE cxx_std_20)
 target_include_directories(Cacao PRIVATE "${CACAO_SOURCE}/include" "${slang_headers}")

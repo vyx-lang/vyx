@@ -2,7 +2,7 @@
 
 [语言设计](设计文档.md) · [Effect 与事实语义所有权](Effect.md) · [独立工具链](tools/dci/README.zh-CN.md) · [契约 Schema](tools/dci/schema/dci-1.0.schema.json)
 
-本文对照 2026-12-12 的仓库实现。前半部分说明怎样构建、调用和验证，后半部分列出 DCI Core 1.0 的契约要求与 Vyxc 当前支持的子集。二进制容器版本为 DCIB v1。工具发布版本、容器版本和契约版本各自独立。
+本文对照 2026-12-13 的仓库实现。前半部分说明怎样构建、调用和验证，后半部分列出 DCI Core 1.0 的契约要求与 Vyxc 当前支持的子集。二进制容器版本为 DCIB v1。工具发布版本、容器版本和契约版本各自独立。
 
 DCI 让编译器在**编译期**根据生产端提供的事实生成原生调用。`.dcib` 说明“调用哪个符号、怎样传值、谁负责释放、异常能否越界”。链接器仍然需要实现这些符号的对象或库。部署时保留程序依赖的动态库和运行库，使用者无需分发 `.dcib`、Converter 或 Python。
 
@@ -209,6 +209,10 @@ Vyxc 只做 Vyx 侧类型推导、单态实例选择和请求收集。`.dcib` �
 2. 从公开头选择 `spdlog::*` 与 `spdlog::log(spdlog::level::level_enum,spdlog::string_view_t)`。Adapter 让 Clang 确定具体重载，生成的 `instances.cpp` 只放必要的头文件和显式模板实例化。
 3. 检查定义并输出 `spdlog.dcib`，Converter 生成 `std.logger.native`。对满足契约的只读字符串视图，使用借用的 `&str`，按数据地址与字节长度调用。子串、花括号和内嵌零字节均保留。
 4. 编译并链接静态库与模板实例。使用者通过 `use std.logger;` 调用。该包目前验收的是 Windows x86-64 MSVC 与 Linux x86-64 本机构建，交叉构建会报错。
+
+[`std:cacao`](stdlib/cacao/README.md) 使用 [`project-cpp`](tools/dci/README.zh-CN.md#c-共享对象与按值结果) 在生产端实例化选定的 C++ 操作。例如 [设备清单](stdlib/cacao/build/device.toml) 中的 `adapter->QueryLimits()` 通过原生虚派发取得 `Cacao::DeviceLimits`。C++ 编译器保留 `std::shared_ptr`、`std::vector` 和原生描述符的布局及析构责任。生成的实例具有 C++ 链接名，现有 Adapter 根据头文件和实例库测量入口，Converter 根据契约生成声明。
+
+这里的契约覆盖实例入口的 ABI 和指针借用。Vyx 库私有句柄指向原生存储，公开资源类型通过设备借用和析构管理有效期。每个成功返回的原生句柄都要配对一次对应的释放操作。生产端将异常转换成状态码和线程局部错误消息。可用 `language.dci_projection` 检查虚调用、共享引用析构、异常和移除契约后的独立运行。
 
 这里的依赖获取、CMake 调用和工具定位属于包自己的构建钩子。`VYX_PYTHON` 和 `VYX_DCI_TOOL` 可为该钩子选择外部工具。普通 `extern "dci"` 导入不会自动下载源码或重新运行 Adapter。
 
