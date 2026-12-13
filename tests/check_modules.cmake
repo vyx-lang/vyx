@@ -30,6 +30,18 @@ check_program("${work}/linked${EXE}")
 run("${COMPILER}" "${client}" --module-source "${part}" --module-source "app.views=${provider}" --emit=exe -o "${work}/whole${EXE}")
 check_program("${work}/whole${EXE}")
 
+# Only the library uses runtime text comparison. Its client has no local
+# reason to pull in the runtime when the two modules are built separately.
+file(WRITE "${work}/text_library.vyx"
+    "module sdk.text; pub fn check(a:&str, b:&str) -> i32 { if (a == b) { return 42; } return 1; }\n")
+file(WRITE "${work}/text_client.vyx"
+    "module sdk.client; use sdk.text; fn main() -> i32 { return check(\"ok\", \"ok\"); }\n")
+run("${COMPILER}" "${work}/text_library.vyx" --emit=vyi -o "${work}/text.vyi")
+run("${COMPILER}" "${work}/text_library.vyx" --emit=obj -o "${work}/text.o")
+run("${COMPILER}" "${work}/text_client.vyx" --interface "${work}/text.vyi" --link-obj "${work}/text.o"
+    --emit=exe -o "${work}/text-client${EXE}")
+check_program("${work}/text-client${EXE}")
+
 # Use a separate C++ translation unit to check the module and record namespace
 # components, including Itanium prefix substitution in the reference type.
 set(target)
