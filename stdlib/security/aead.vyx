@@ -1,0 +1,115 @@
+module std.security;
+use std.collections;
+
+extern "C" {
+    fn EVP_aes_256_gcm() -> rawptr;
+    fn EVP_chacha20_poly1305() -> rawptr;
+    fn EVP_CIPHER_CTX_new() -> rawptr;
+    fn EVP_CIPHER_CTX_free(ctx: rawptr) -> void;
+    fn EVP_CIPHER_CTX_ctrl(ctx: rawptr, command: i32, size: i32, data: *u8) -> i32;
+    fn EVP_CipherInit_ex(ctx: rawptr, cipher: rawptr, engine: rawptr, key: *u8, nonce: *u8, encrypt: i32) -> i32;
+    fn EVP_CipherUpdate(ctx: rawptr, out: *u8, count: *i32, data: *u8, n: i32) -> i32;
+    fn EVP_CipherFinal_ex(ctx: rawptr, out: *u8, count: *i32) -> i32;
+}
+
+const GET_TAG: i32 = 0x10;
+const SET_TAG: i32 = 0x11;
+const TAG_LEN: usize = 16;
+const NONCE_LEN: usize = 12;
+
+derive(Copy, Eq)
+pub enum Cipher { Aes256Gcm, ChaCha20Poly1305 }
+
+struct CipherContext { handle: rawptr }
+impl CipherContext {
+    fn drop(&mut self) -> void { EVP_CIPHER_CTX_free(self.handle); }
+    fn init(cipher: Cipher, key: &Vec<u8>, nonce: *u8, aad: &Vec<u8>, encrypt: i32) -> Result<Self,CryptoError> {
+        if (key.len() != 32) { return Err(CryptoError::InvalidKey); }
+        if (aad.len() > INT_LIMIT) { return Err(CryptoError::InvalidLength); }
+        let method = match cipher {
+            case Cipher::Aes256Gcm => EVP_aes_256_gcm(),
+            case Cipher::ChaCha20Poly1305 => EVP_chacha20_poly1305(),
+        };
+        let handle = EVP_CIPHER_CTX_new();
+        if (ptr_is_null(handle)) { return Err(CryptoError::BackendFailure); }
+        let ctx = Self { handle: handle };
+        if (EVP_CipherInit_ex(handle,method,null,key.as_ptr(),nonce,encrypt) != 1) {
+            return Err(CryptoError::BackendFailure);
+        }
+        var n = 0;
+        if (!aad.is_empty() && EVP_CipherUpdate(handle,null,ptr_from_ref(&mut n),aad.as_ptr(),aad.len() as i32) != 1) {
+            return Err(CryptoError::BackendFailure);
+        }
+        return Ok(ctx);
+    }
+}
+
+// The detached nonce variant is for protocols that already assign unique
+// nonces. Both supported ciphers emit ciphertext followed by a 16-byte tag.
+pub fn seal_with_nonce(cipher: Cipher, key: &Vec<u8>, nonce: &Vec<u8>, plaintext: &Vec<u8>,
+                       aad: &Vec<u8>) -> Result<Vec<u8>,CryptoError> {
+    return encrypt(cipher,key,nonce,plaintext,aad,false);
+}
+fn encrypt(cipher: Cipher, key: &Vec<u8>, nonce: &Vec<u8>, plaintext: &Vec<u8>,
+           aad: &Vec<u8>, prefix_nonce: bool) -> Result<Vec<u8>,CryptoError> {
+    if (nonce.len() != NONCE_LEN) { return Err(CryptoError::InvalidNonce); }
+    let size = plaintext.len();
+    if (size > INT_LIMIT - TAG_LEN) { return Err(CryptoError::InvalidLength); }
+    let ctx = CipherContext::init(cipher,key,nonce.as_ptr(),aad,1)?;
+    let prefix = if (prefix_nonce) { NONCE_LEN } else { 0usize };
+    var data = Vec<u8>::with_capacity(prefix + size + TAG_LEN);
+    if (prefix_nonce) { data.extend_from(nonce); }
+    data.resize(prefix + size + TAG_LEN, 0);
+    let dst = ptr_offset(data.as_mut_ptr(),prefix);
+    var n = 0;
+    var tail = 0;
+    if (EVP_CipherUpdate(ctx.handle,dst,ptr_from_ref(&mut n),input(plaintext),size as i32) != 1 ||
+        n < 0 || n as usize > size ||
+        EVP_CipherFinal_ex(ctx.handle,ptr_offset(dst,n as usize),ptr_from_ref(&mut tail)) != 1 ||
+        n + tail != size as i32 ||
+        EVP_CIPHER_CTX_ctrl(ctx.handle,GET_TAG,TAG_LEN as i32,ptr_offset(dst,size)) != 1) {
+        return Err(CryptoError::BackendFailure);
+    }
+    return Ok(data);
+}
+pub fn open_with_nonce(cipher: Cipher, key: &Vec<u8>, nonce: &Vec<u8>, ciphertext: &Vec<u8>,
+                       aad: &Vec<u8>) -> Result<Vec<u8>,CryptoError> {
+    if (nonce.len() != NONCE_LEN) { return Err(CryptoError::InvalidNonce); }
+    if (ciphertext.len() < TAG_LEN || ciphertext.len() > INT_LIMIT) { return Err(CryptoError::InvalidLength); }
+    return decrypt(cipher,key,nonce.as_ptr(),ciphertext.as_ptr(),ciphertext.len() - TAG_LEN,aad);
+}
+// Both layouts have a checked 12-byte nonce and a contiguous ciphertext || tag.
+fn decrypt(cipher: Cipher, key: &Vec<u8>, nonce: *u8, ciphertext: *u8, size: usize,
+           aad: &Vec<u8>) -> Result<Vec<u8>,CryptoError> {
+    let ctx = CipherContext::init(cipher,key,nonce,aad,0)?;
+    let tag = ptr_offset(ciphertext,size);
+    if (EVP_CIPHER_CTX_ctrl(ctx.handle,SET_TAG,TAG_LEN as i32,tag) != 1) { return Err(CryptoError::BackendFailure); }
+    var data = buffer(size + TAG_LEN);
+    let dst = data.as_mut_ptr();
+    var n = 0;
+    var tail = 0;
+    // Never release unauthenticated bytes, including on a backend failure.
+    if (EVP_CipherUpdate(ctx.handle,dst,ptr_from_ref(&mut n),ciphertext,size as i32) != 1 ||
+        n < 0 || n as usize > size ||
+        EVP_CipherFinal_ex(ctx.handle,ptr_offset(dst,n as usize),ptr_from_ref(&mut tail)) != 1 ||
+        n + tail != size as i32) {
+        wipe(&mut data);
+        return Err(CryptoError::AuthenticationFailed);
+    }
+    data.truncate(size);
+    return Ok(data);
+}
+
+// Wire format: 12-byte random nonce || ciphertext || 16-byte tag.
+// The algorithm and any associated data are supplied out of band.
+pub fn seal(cipher: Cipher, key: &Vec<u8>, plaintext: &Vec<u8>, aad: &Vec<u8>) -> Result<Vec<u8>,CryptoError> {
+    let nonce = secure_bytes(NONCE_LEN)?;
+    return encrypt(cipher,key,&nonce,plaintext,aad,true);
+}
+pub fn open_sealed(cipher: Cipher, key: &Vec<u8>, envelope: &Vec<u8>, aad: &Vec<u8>) -> Result<Vec<u8>,CryptoError> {
+    if (envelope.len() < NONCE_LEN + TAG_LEN || envelope.len() - NONCE_LEN > INT_LIMIT) {
+        return Err(CryptoError::InvalidLength);
+    }
+    let src = envelope.as_ptr();
+    return decrypt(cipher,key,src,ptr_offset(src,NONCE_LEN),envelope.len() - NONCE_LEN - TAG_LEN,aad);
+}
