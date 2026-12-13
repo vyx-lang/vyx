@@ -405,6 +405,29 @@ register_command(CommandPlugin(
 ))
 
 
+def command_project_cpp(args):
+    try:
+        from . import cpp_projection
+    except ImportError:
+        import cpp_projection
+    try:
+        return cpp_projection.build(args)
+    except (OSError, ValueError) as exc:
+        raise DciCliError(f"C++ projection failed: {exc}") from exc
+
+
+register_command(CommandPlugin(
+    name="project-cpp", help="materialize native C++ shared-object and value operations for the C++ Adapter",
+    add_arguments=lambda sub: (
+        sub.add_argument("--header", required=True),
+        sub.add_argument("--namespace", required=True),
+        sub.add_argument("--prefix", required=True),
+        sub.add_argument("--output-dir", required=True),
+        sub.add_argument("inputs", nargs="+")),
+    handler=command_project_cpp,
+))
+
+
 def command_class_stub(args):
     try:
         from . import class_stub

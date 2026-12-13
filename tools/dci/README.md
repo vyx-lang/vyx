@@ -393,6 +393,14 @@ missing lifecycle evidence for `Drop`, and signatures the Adapter cannot verify
 remain subject to rejection. Open-generic requests use the separate build-time
 path below.
 
+## C++ shared objects and native values
+
+Use `project-cpp --header demo.hpp --namespace demo --prefix demo_instances --output-dir out demo.toml` to instantiate selected C++ operations. Review the TOML expressions as trusted producer source. The command writes `api.hpp` and `instances.cpp`. Compile the latter as C++20, then measure the header with the C++ Adapter and `--artifact` pointing to the object or archive. Run strict validation and the Converter on the resulting DCIB. Link the object or archive along with the original library.
+
+Each `[calls.name]` specifies an expression in `call`, optional `args` such as `["object:Base"]`, and an optional `result`. The producer stores `Base` as `std::shared_ptr<demo::Base>`. An argument of type `Base?` accepts a null handle. A `[values]` entry such as `Numbers = "std::vector<int>"` selects native value storage. Use `init` and `fields` for value-initialized descriptors and member assignments.
+
+Operations return zero on success and write results through the final output argument. Copy the thread-local `last_dci_error()` message on failure. Keep raw handles internal and call the corresponding `release_Type` once for each successful object or value result. The [standalone test](../../tests/dci_projection.py) covers virtual dispatch, exceptions, shared lifetime and use after removing the contract.
+
 ## Open generics and Active Adapters
 
 An Active / Online Adapter is a fact-production mode of the Adapter.

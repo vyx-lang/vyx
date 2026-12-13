@@ -354,6 +354,36 @@ Adapter 使用选定的 rustc 探测布局和 ABI lowering。已有路径包括 
 未闭合泛型定义不能作为具体 ABI 实体导出。带数据的枚举、缺少生命周期证据的 `Drop` 类型，
 以及 Adapter 无法验证的签名仍可能被拒绝。开放泛型请求走下面的构建期路径。
 
+## C++ 共享对象与按值结果
+
+当接口返回 `std::shared_ptr<T>`，或虚方法按值交回 STL 容器时，可以在生产端用 `project-cpp` 选择操作。清单中的表达式会参与原生编译，请按 C++ 源码审阅。以下示例假定 `demo.hpp` 提供 `demo::open()` 和 `demo::Base::items()`。
+
+```toml
+[values]
+Numbers = "std::vector<int>"
+
+[calls.create]
+call = "demo::open()"
+result = "Base"
+
+[calls.items]
+args = ["object:Base"]
+call = "object->items()"
+result = "Numbers"
+```
+
+```sh
+python tools/dci/dci.py project-cpp --header demo.hpp --namespace demo --prefix demo_instances --output-dir out demo.toml
+clang++ -std=c++20 -I. -c out/instances.cpp -o out/instances.o
+python tools/dci/dci.py adapter --language cpp out/api.hpp --toolchain clang --compiler clang++ --extractor clang++ --target "$(clang++ -dumpmachine)" --std c++20 --artifact out/instances.o -o out/demo.dcib
+python tools/dci/dci.py validate --strict out/demo.dcib
+python tools/dci/dci.py convert out/demo.dcib --module binding --deny-rejected -o out/binding.vyx
+```
+
+可以传入多个 TOML 文件，名称必须唯一。`Base` 表示 `std::shared_ptr<demo::Base>`，`Base?` 参数允许传空指针。`[values]` 指定保存原生值的具体类型。`init = { info = "Options" }` 在调用前构造 `demo::Options info{}`，`fields = { "info.count" = "n" }` 对成员赋值。
+
+生产端以 C++ 链接名导出操作。返回值是状态码，零表示成功，非空结果写入最后一个输出指针。缺少输出位置、必需对象为空、标准异常、空共享结果和其他异常分别返回 `-1`、`-2`、`-3`、`-4` 和 `-100`。用 `last_dci_error()` 读取当前线程最近一次错误，下一次错误会覆盖内容。共享对象和按值结果由原生端分配，使用方对每个成功取得的句柄调用一次相应的 `release_类型名`。原始指针不携带动态类型，库应封装句柄并管理借用和释放。链接时加入实例对象和上游库。参见 [独立测试](../../tests/dci_projection.py)。
+
 ## 开放泛型与 Active Adapter
 
 Active / Online Adapter 是 Adapter 的一种事实生产模式。
