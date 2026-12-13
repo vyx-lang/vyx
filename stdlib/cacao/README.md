@@ -1,6 +1,6 @@
 # std:cacao
 
-在 `Vyx.toml` 的 `[dependencies]` 加上 `graphics = "std:cacao"`，在目标的 `deps` 加入 `"graphics"`。导入 `use std.cacao;` 即可按 [Cacao 的 C++ 接口](https://github.com/NGLSG/Cacao/blob/dabd04b59dfc95998dbaa0f7db52d5fbd8dd87ed/include/Cacao.hpp) 使用实例、设备、资源和命令。需要直接操作 `Vec` 和 `Dict` 时加上 `std:collections` 依赖并导入 `std.collections`。
+在 `Vyx.toml` 的 `[dependencies]` 加上 `graphics = "std:cacao"`，在目标的 `deps` 加入 `"graphics"`。导入 `use std.cacao;` 即可按 [Cacao 的 C++ 接口](https://github.com/NGLSG/Cacao/blob/c6808ef93e02990c70341b4f229d929d6e6fbee1/include/Cacao.hpp) 使用实例、设备、资源和命令。需要直接操作 `Vec` 和 `Dict` 时加上 `std:collections` 依赖并导入 `std.collections`。
 
 ## 运行三角形
 
@@ -57,11 +57,11 @@ fn triangle(ctx: &EasyContext) -> Result<GraphicsPipeline,CacaoError> {
 - C++ 的共享资源由对应的 Vyx 对象持有。普通赋值移动，`clone()` 增加共享引用，最后一个所有者离开作用域时释放。可空的描述符字段用 `Option`，例如 `color.Texture = Some(target.clone());`。文本、列表和着色器宏分别用 `String`、`Vec<T>` 和 `ShaderDefines`。输出参数用 `&mut`。
 - 原生成员返回 `Result<T,CacaoError>`。异常对应 `-3`，空共享指针对应 `-4`。应按适配器能力和返回值决定是否使用可选特性。句柄、操作系统指针和映射地址的有效期由调用者维护。使用 `Buffer.Write(&value,offset)` 或 `Buffer.Write(&values,offset)` 写入可复制值或向量后，按后端要求刷新并解除映射。
 - `queue.Submit(&cmd)?` 借用命令缓冲区。调用者保留录制所引用的资源，直到 GPU 完成使用。提交后按上游的队列和同步语义决定何时复用或释放。示例为简明起见逐帧等待。`ExecuteNative` 的闭包可能延迟执行，须持有自己的捕获或仅借用静态值。
-- 上游多阶段反射在部分版本中把新增绑定当作已有绑定，导致所有槽位都退化成默认值。仅在检测到这种结果时，Vyx 按原始集合号、绑定号和声明顺序恢复类型、数量和阶段掩码。
+- `ShaderCompiler::CreateLayoutsFromReflection(&stages)` 由 Cacao 按集合号和绑定号合并多阶段反射。同一槽位保留类型和数量，阶段标志按位合并。
 
 ## 平台和 SDK 差异
 
-- Windows 使用 `NativeWindowHandle { hWnd, hInst }`。D3D11 允许直接取得原生设备、立即上下文和纹理，并通过 `SignalFrame` 结束事件查询。其设备工厂不提供独立管线布局，可用 `PipelineLayout::new()?` 构造 Cacao 的基类布局。部分上游版本会对只允许渲染的后缓冲创建采样视图，造成交换链创建失败。[源码构建修复](build/d3d11_backbuffer.cmake) 只处理已知文件哈希。使用受影响的预编译 DLL 时需要更换 SDK 或改用源码构建。
+- Windows 使用 `NativeWindowHandle { hWnd, hInst }`。D3D11 允许直接取得原生设备、立即上下文和纹理。`Queue.Submit(&cmd, &sync, frame)` 在原生队列中结束帧查询，首次等待未提交的帧可直接返回。`EasyContext` 自动处理提交，调用者无需另调 `SignalFrame`。其设备工厂不提供独立管线布局，可用 `PipelineLayout::new()?` 构造 Cacao 的基类布局。
 - OpenGL 的 `Surface` 提供 `MakeCurrent`、`SwapBuffers` 和 `GetNativeHDC`。先创建表面再查询 GL 能力。交换链使用默认帧缓冲，清屏时保留颜色附件的 `Texture = None`。
 - Linux 用 `VYX_CACAO_WSI=xcb`、`xlib` 或 `wayland` 选择系统，默认 XCB。源码构建和 DCI 使用同一个选择，预编译 SDK 的定义须与选择一致。字段分别为 `xcbConnection/xcbWindow`、`x11Display/x11Window`、`wlDisplay/wlSurface`。
 - `StagingBufferPool::Create` 只在动态库导出该工厂时发布。扩展 SDK 的 `Device.h` 包含 `CreateGPUProfiler` 时发布扩展接口和 `DeviceLimits.timestampPeriodNs`。默认下载的 SDK 使用[基础接口](api/platform/baseline.vyx)。更换 SDK 时，头文件、动态库和 Slang 依赖须来自对应构建。
@@ -157,13 +157,13 @@ Windows 的 OpenGL 4.5 后端用 `Device::open(Backend::OpenGL)?` 打开。源�
 
 1. `VYX_CACAO_SDK` 指定已有的 Cacao 构建目录或安装前缀。Windows 需要 `Cacao.lib` 和 `Cacao.dll`，Linux 需要 `libCacao.so`。请使用与二进制版本和 C++ ABI 匹配的头文件。`VYX_CACAO_INCLUDE` 指向含 `Cacao.hpp` 的目录，默认查找 SDK 的 `include` 和 `../include`。`VYX_SLANG_SDK` 指向含 `include/slang.h` 的 SDK，默认查找 Cacao SDK 及其 `_deps/slang-src`。请同时提供 Slang 动态库和后端依赖。D3D12 还需配套的 `dxcompiler.dll` 和 `dxil.dll`。
 2. `VYX_CACAO_SOURCE` 指定含 `include/Cacao.hpp` 和 `src/Instance.cpp` 的源码根目录。可用 `VYX_SLANG_SDK` 指定解压后的 Slang SDK 根目录。
-3. 没有指定本地库或源码时，从 GitHub 获取 [Cacao 固定提交](https://github.com/NGLSG/Cacao/tree/dabd04b59dfc95998dbaa0f7db52d5fbd8dd87ed)。x86-64 默认下载 [Slang v2026.5.2](https://github.com/shader-slang/slang/releases/tag/v2026.5.2)。两个归档均按 SHA-256 校验，保存在当前项目构建目录。
+3. 没有指定本地库或源码时，从 GitHub 获取 [Cacao 固定提交](https://github.com/NGLSG/Cacao/tree/c6808ef93e02990c70341b4f229d929d6e6fbee1)。x86-64 默认下载 [Slang v2026.5.2](https://github.com/shader-slang/slang/releases/tag/v2026.5.2)。两个归档均按 SHA-256 校验，保存在当前项目构建目录。
 
 源码构建排除 `src/CacaoC.cpp`。Windows 默认编入 D3D11，检测到 Vulkan SDK 和 Vulkan-Hpp 后也编入 Vulkan。用 `VYX_CACAO_VULKAN=ON` 要求启用 Vulkan，或用 `OFF` 关闭。设置 `VYX_CACAO_D3D12=ON` 可从源码编入 D3D12。`VYX_DXC_BIN` 可指定包含 `dxcompiler.dll`、`dxil.dll` 的目录。Linux 使用 Vulkan，需要 Vulkan 开发库、Vulkan-Hpp 和相应窗口系统的开发头文件。
 
-部分扩展 SDK 在 D3D12 的 `GetResourceTiling` 调用中请求了一个子资源的平铺信息，却没有提供接收空间。它还缺少着色率图像所需的 `R8_UINT` 映射和上传时的状态转换。[D3D12 源码构建修复](build/d3d12_tiling.cmake) 仅应用于已核对哈希的文件。预编译库保留其原有行为，使用带上述问题的库创建稀疏纹理可能导致进程直接退出。
+基础 SDK 固定到 [Cacao `c6808ef`](https://github.com/NGLSG/Cacao/commit/c6808ef93e02990c70341b4f229d929d6e6fbee1)。使用自建 SDK 时请同步更新头文件和动态库。D3D11 后缓冲视图与帧同步、Vulkan 描述符池和布局释放、多阶段反射合并都由 Cacao 负责。构建脚本直接使用所选源码，旧 DLL 需要重新构建。
 
-固定版本的 Cacao 缺少 Vulkan 描述符池和描述符集布局的原生销毁操作。[源码构建补丁](build/vulkan_descriptors.cmake) 仅对哈希匹配的头文件在构建目录内补上析构。已有的预编译 SDK 不会改写。若 SDK 也缺少这两项析构，显式传入计算着色器的读回会遗留描述符资源，请使用默认的原生复制或重新从源码构建。默认读回不创建这些描述符。
+D3D12 稀疏纹理和着色率图像需要[扩展 SDK `6fb6eaa`](https://github.com/NGLSG/Cacao/tree/6fb6eaab9d831bc91147a18aba153b1de7d486d4) 或包含相同修复的版本。着色率图像要求二级可变着色率，图块大小由硬件决定。以 `GetTileSize()?` 的返回值计算坐标，用 `SetRate` 和 `Upload` 准备数据，再通过 `cmd.SetShadingRateImage(&rate)?` 录制上传和绑定。此时纹理的状态为 `ResourceState::ShadingRateSource`。下次上传前须等待上次使用暂存缓冲区的命令完成。
 
 两种构建方式都需要 CMake、Ninja、Clang C++20 和 [DCI 生产端环境](../../tools/dci/README.zh-CN.md)。可用 `VYX_DCI_TOOL` 指定 `dci.py`，用 `VYX_PYTHON` 指定装有 `jsonschema` 的 Python 3.10+，3.10 还需 `tomli`。
 
@@ -191,9 +191,9 @@ Windows 钩子将运行时 DLL 放在项目输出目录。Linux 在构建目录�
 | OpenGL 4.5 | 支持 | 支持 | 支持 | 直接读取 Cacao 纹理 |
 | WebGPU（Dawn） | 支持 | 支持 | 支持 | 等待异步映射，去掉行填充 |
 
-[接口检查](../../tests/cacao/check_api.cmake) 用 Clang 解析当前 SDK 的公开头文件，并核对 `std.cacao.vyi` 中的类型、公开方法名及重载数量、字段名和枚举数值。对扩展 SDK `18bbb1b`，包括嵌套的 `QuickPipeline`、`ClearValue` 联合体成员和可导出的暂存池工厂，共核对 334 个公开方法声明、409 个字段和 425 个枚举常量。签名和析构契约另由 Vyxc 编译时校验。
+[接口检查](../../tests/cacao/check_api.cmake) 用 Clang 解析当前 SDK 的公开头文件，并核对 `std.cacao.vyi` 中的类型、公开方法名及重载数量、字段名和枚举数值。对扩展 SDK `6fb6eaa`，包括嵌套的 `QuickPipeline`、`ClearValue` 联合体成员和可导出的暂存池工厂，共核对 334 个公开方法声明、409 个字段和 426 个枚举常量。签名和析构契约另由 Vyxc 编译时校验。
 
-在具备无绑定资源、稀疏纹理、二级可变着色率和时间戳查询的 D3D12 设备上，设置 `VYX_CACAO_TESTS=12` 和 `VYX_CACAO_EXTENDED_TESTS=12` 可运行[扩展测试](../../tests/stdlib_cacao_advanced.vyx)。在 RTX 5080 上实测了无绑定采样器管理、稀疏纹理映射、两轮着色率图像上传和 GPU 计时。使用与 `18bbb1b` 对应的 `VYX_CACAO_SOURCE`、`VYX_CACAO_D3D12=ON` 和配套 DXC。请确认未用 `VYX_CACAO_SDK` 覆盖源码选择。
+在具备无绑定资源、稀疏纹理、二级可变着色率和时间戳查询的 D3D12 设备上，设置 `VYX_CACAO_TESTS=12` 和 `VYX_CACAO_EXTENDED_TESTS=12` 可运行[扩展测试](../../tests/stdlib_cacao_advanced.vyx)。在 RTX 5080 上实测了无绑定采样器管理、稀疏纹理映射、两轮着色率图像上传和 GPU 计时。使用与 `6fb6eaa` 对应的 `VYX_CACAO_SOURCE`、`VYX_CACAO_D3D12=ON` 和配套 DXC。请确认未用 `VYX_CACAO_SDK` 覆盖源码选择。
 
 表中的像素读回和提交前释放输入对象由 `std.cacao.offscreen` 测试。直接调用 `std.cacao` 的程序也在五个后端编译 Slang、绘制、提交队列，并检查多阶段反射、回调的执行和释放。D3D11、D3D12、OpenGL 额外验证隐藏窗口的交换链。Vulkan 还提交同时包含两张颜色附件和一张 D32F 深度附件的渲染通道。Linux 的 XCB、Xlib、Wayland 组合验证了 Vulkan 离屏运行，未覆盖桌面窗口呈现。光线追踪、稀疏驻留、可变着色率等接口需要对应的 SDK 和硬件，测试不代表每台设备都支持这些功能。
 

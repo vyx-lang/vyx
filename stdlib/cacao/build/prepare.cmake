@@ -95,9 +95,9 @@ if(sdk)
 endif()
 if(NOT headers)
     if(NOT source)
-        set(rev dabd04b59dfc95998dbaa0f7db52d5fbd8dd87ed)
+        set(rev c6808ef93e02990c70341b4f229d929d6e6fbee1)
         fetch(src "Cacao-${rev}.tar.gz" "https://codeload.github.com/NGLSG/Cacao/tar.gz/${rev}"
-              549c2f618f11b5d3e13b56e01376fd527f300c633f7bb639be44a2c365cc3f59)
+              6559baee23b10b5310e898726c1a0c054146253e66fdb5b5caeb275a88dd4b2d)
         # Keep nested backend header paths within MSVC's path limit.
         string(SUBSTRING "${rev}" 0 12 short)
         set(source "${out}/src-${short}")

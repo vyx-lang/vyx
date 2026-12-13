@@ -18,15 +18,12 @@ if(NOT WIN32)
         list(APPEND flags -DUSE_XCB -include xcb/xcb.h)
     endif()
 endif()
-set(headers "#include <cstring>\n#include <Cacao.hpp>\n#include <StagingBuffer.h>\n")
+set(headers "#include <CacaoEasy.h>\n#include <StagingBuffer.h>\n")
 file(READ "${CACAO_HEADERS}/Device.h" device)
 if(device MATCHES "CreateGPUProfiler[(]")
     string(APPEND headers "#include <Profiler.h>\n#include <BindlessDescriptors.h>\n#include <SparseTexture.h>\n#include <VariableRateShading.h>\n")
 endif()
-# Both supported CacaoEasy.h revisions end with a duplicate #endif.
-file(READ "${CACAO_HEADERS}/CacaoEasy.h" easy)
-string(REGEX REPLACE "#endif[ \t\r\n]+#endif[ \t\r\n]*$" "#endif\n" easy "${easy}")
-file(WRITE "${package}/check-api.cpp" "${headers}${easy}")
+file(WRITE "${package}/check-api.cpp" "${headers}")
 execute_process(COMMAND "${CMAKE_CXX_COMPILER}" ${flags} -Xclang -ast-dump -Xclang -ast-dump-filter=Cacao
                 "${package}/check-api.cpp" OUTPUT_FILE "${package}/check-api.ast" COMMAND_ERROR_IS_FATAL ANY)
 
