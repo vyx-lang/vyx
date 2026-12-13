@@ -19,7 +19,7 @@ default = "vec"
 scheduler = "std:tasks"
 collections = "std:collections"
 algorithms = "std:algorithm"
-reflection = { sdk = "std:std", version = "0.1.0" }
+std_sdk = { sdk = "std:std", version = "0.1.0" }
 io_sdk = "std:io"
 args_sdk = "std:args"
 delegates = "std:delegate"
@@ -41,12 +41,13 @@ serde_sdk = "std:serde"
         return result.stdout
 
     targets = {"tasks": ["scheduler"], "parallel_tasks": ["scheduler"],
-               "vec": ["collections"], "dict": ["collections"], "reflect": ["reflection"],
+               "vec": ["collections"], "dict": ["collections"], "reflect": ["std_sdk"],
                "binary_heap": ["collections"], "bitset": ["collections"],
                "btree": ["collections"], "slices": ["collections", "algorithms"],
+               "alloc": ["std_sdk"], "bits": ["std_sdk"], "semver": ["std_sdk"],
                "containers": ["collections"], "algorithm": ["algorithms", "collections"],
                "borrow_iter": ["collections", "algorithms"],
-               "inventory": ["collections", "reflection"], "io": ["io_sdk", "collections", "scheduler"],
+               "inventory": ["collections", "std_sdk"], "io": ["io_sdk", "collections", "scheduler"],
                "args": ["args_sdk", "parallel"],
                "delegate": ["delegates"], "jobs": ["parallel"], "sync": ["parallel", "collections"],
                "core_values": ["core"],
@@ -134,6 +135,19 @@ serde_sdk = "std:serde"
             assert result.returncode == 42, result
         else:
             run("run", "--target", target, "--locked", status=42)
+    std_interfaces = next(path for path in root.glob(".vyx/build/*/*/work/vyx/modules/interfaces")
+                          if (path / "std" / "alloc.vyi").is_file())
+    invalid_std = root / "std_diagnostic.vyx"
+    for module, body, diagnostic in (
+        ("bits", "fn bad() -> usize { return count_ones(1.5); }", "does not implement required trait"),
+        ("alloc", "fn bad() -> Result<Allocation<'static>,AllocError> { let a = Allocator::system(); "
+         "return a.allocate(Layout::of::<u8>()); }", "borrow outlives its owner"),
+        ("alloc", "fn bad(a: Allocation) -> usize { let moved = a; return a.len(); }", "moved"),
+        ("semver", "fn bad(v: SemVer) -> &'static str { return v.major(); }", "borrow outlives its owner"),
+    ):
+        invalid_std.write_text(f"module invalid; use std.{module};\n{body}\n", encoding="utf-8")
+        error = run(invalid_std, "--interface-root", std_interfaces, "--emit=mir", status=1)
+        assert diagnostic in error, error
     args_interfaces = next(path for path in root.glob(".vyx/build/*/*/work/vyx/modules/interfaces")
                            if (path / "std" / "args.vyi").is_file())
     args_case = root / "args_diagnostic.vyx"
