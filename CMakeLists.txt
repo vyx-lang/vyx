@@ -445,6 +445,15 @@ if(BUILD_TESTING)
             --seed 2 --cases 1 --steps 1 --mir-opt=2 --llvm-opt=2
             --out "${bin}/test-output/combinations-optimized")
         if(VYX_TEST_NINJA)
+            if(WIN32)
+                add_test(NAME build.cornell_box COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/cornell_box.py" --compiler "${stage2}"
+                    --build-dir "${bin}/cornell-box")
+                set_tests_properties(build.cornell_box PROPERTIES FIXTURES_REQUIRED bootstrapped
+                    SKIP_RETURN_CODE 77 RESOURCE_LOCK cacao_gpu
+                    ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
+                set_tests_properties(build.cacao PROPERTIES RESOURCE_LOCK cacao_gpu)
+            endif()
             add_test(NAME docs.examples COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/docs_examples.py" --compiler "${stage2}")
             set_tests_properties(docs.examples PROPERTIES FIXTURES_REQUIRED bootstrapped

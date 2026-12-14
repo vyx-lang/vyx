@@ -41,6 +41,10 @@ fn triangle(ctx: &EasyContext) -> Result<GraphicsPipeline,CacaoError> {
 
 要自己管理交换链和同步，可直接调用 `Instance::Create`、`EnumerateAdapters`、`CreateSurface`、`CreateDevice`、`GetQueue`、`CreateSwapchain`、`AcquireNextImage`、`Submit` 和 `Present`。参见 [EasyContext 实现](api/easy.vyx) 和 [五后端直接调用测试](../../tests/stdlib_cacao_api.vyx)。
 
+## 康奈尔盒路径追踪
+
+[Win32 示例](../../examples/cornell-box/README.md) 使用 Vulkan 计算管线追踪漫反射光路。每次调度后，[渲染器](../../examples/cornell-box/renderer.vyx) 通过内存屏障让片元着色器读取同一个累积缓冲区。按 S 时才[复制到主机](../../examples/cornell-box/capture.vyx)。在示例目录运行 `vyxc run --locked -O2` 打开窗口，或用 `vyxc run --locked -O2 -- --render --size 512 --spp 1024` 验证文件输出。
+
 ## 声明与类型
 
 | 上游接口 | Vyx 源码 |

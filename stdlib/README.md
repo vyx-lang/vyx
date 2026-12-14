@@ -72,6 +72,7 @@
 - [笔记服务](../tests/stdlib_service.vyx) 用 HTTP、serde、SQLite 与 ORM 完成一次请求的读写。
 - [异步 HTTP/2](../tests/stdlib_http2.vyx) 演示 TLS 协商、并发处理和流管理。
 - [Cacao 三角形](../examples/cacao-triangle) 提供带清单的图形项目。
+- [康奈尔盒](../examples/cornell-box/README.md) 在 Win32 窗口中用 Cacao 渐进渲染，支持保存 PNG 和线性 HDR 图像。
 - [SDK 组合用例](../tests/stdlib_sdk_combined.vyx) 展示多个包在同一个程序中的使用方式。
 
 测试目录中的部分程序以退出码 42 表示通过，部分需要独立原生对象、测试数据或本地服务。运行它们时请使用[对应的 CTest 入口](../docs/build.md#验证当前编译器)。

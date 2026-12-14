@@ -1,0 +1,191 @@
+module cornell;
+use std.cacao;
+use std.collections;
+use std.core;
+use std.io;
+use std.win32;
+
+// Same six 32-bit words as the push constants in trace.slang and display.slang.
+@[repr(C)]
+struct Frame {
+    size: u32, first: u32, count: u32, depth: u32, seed: u32, side: u32
+}
+
+fn stages() -> ShaderStage { return ShaderStage::Compute | ShaderStage::Fragment; }
+
+fn film_layout(device: &Device) -> Result<DescriptorSetLayout,CacaoError> {
+    var binding = DescriptorSetLayoutBinding::new();
+    binding.Type = DescriptorType::StorageBuffer;
+    binding.StageFlags = stages();
+    var desc = DescriptorSetLayoutCreateInfo::new();
+    desc.Bindings.push(binding);
+    return device.CreateDescriptorSetLayout(&desc);
+}
+
+fn film_pipeline(device: &Device, binding: &DescriptorSetLayout) -> Result<PipelineLayout,CacaoError> {
+    var desc = PipelineLayoutCreateInfo::new();
+    desc.SetLayouts.push(binding.clone());
+    desc.PushConstantRanges.push(PushConstantRange { StageFlags: stages(), Offset: 0, Size: sizeof::<Frame>() as u32 });
+    return device.CreatePipelineLayout(&desc);
+}
+
+fn shader_directory() -> Result<Path,CacaoError> {
+    return match executable_path() {
+        case Ok(exe) => match Path::new(exe.as_str()).parent() {
+            case Some(dir) => Ok(dir),
+            default => Err(problem("Cannot find shader directory"))
+        },
+        case Err(e) => Err(CacaoError { code: e.code as i32, message: e.message() })
+    };
+}
+
+fn trace_pipeline(ctx: &EasyContext, layout: &PipelineLayout, file: Path) -> Result<ComputePipeline,CacaoError> {
+    var desc = ComputePipelineCreateInfo::new();
+    desc.ComputeShader = Some(ctx.LoadShader(file.as_str(),"traceCS",ShaderStage::Compute)?);
+    desc.Layout = Some(layout.clone());
+    return ctx.device.CreateComputePipeline(&desc);
+}
+
+fn display_pipeline(ctx: &EasyContext, layout: &PipelineLayout, file: Path) -> Result<GraphicsPipeline,CacaoError> {
+    let vs = ctx.LoadShader(file.as_str(),"displayVS",ShaderStage::Vertex)?;
+    let fs = ctx.LoadShader(file.as_str(),"displayPS",ShaderStage::Fragment)?;
+    var desc = GraphicsPipelineBuilder::new();
+    desc.AddShader(&vs).AddShader(&fs).SetLayout(layout);
+    desc.SetCullMode(CullMode::None).SetDepthTest(false,false);
+    desc.AddColorFormat(ctx.swapchain.GetFormat()?).AddColorAttachmentDefault();
+    return ctx.device.CreateGraphicsPipeline(desc.Build());
+}
+
+struct Renderer {
+    film: Buffer, pool: DescriptorPool, sets: Vec<DescriptorSet>,
+    compute: ComputePipeline, display: GraphicsPipeline
+}
+
+impl Renderer {
+    fn create(ctx: &EasyContext, size: u32) -> Result<Self,CacaoError> {
+        let binding = film_layout(&ctx.device)?;
+        let layout = film_pipeline(&ctx.device,&binding)?;
+        var desc = BufferCreateInfo::new();
+        desc.Size = (size as u64) * (size as u64) * sizeof::<Pixel>() as u64;
+        desc.Usage = BufferUsageFlags::StorageBufferReadWrite | BufferUsageFlags::TransferSrc;
+        desc.MemoryUsage = BufferMemoryUsage::GpuOnly;
+        let film = ctx.device.CreateBuffer(&desc)?;
+        var poolInfo = DescriptorPoolCreateInfo::new();
+        poolInfo.MaxSets = 1;
+        poolInfo.PoolSizes.push(DescriptorPoolSize { Type: DescriptorType::StorageBuffer, Count: 1 });
+        let pool = ctx.device.CreateDescriptorPool(&poolInfo)?;
+        let set = pool.AllocateDescriptorSet(&binding)?;
+        var write = BufferWriteInfo::new();
+        write.Type = DescriptorType::StorageBuffer;
+        write.Buffer = Some(film.clone());
+        write.Stride = sizeof::<Pixel>() as u64;
+        write.Size = desc.Size;
+        set.WriteBuffer(&write)?;
+        set.Update()?;
+        var sets = Vec<DescriptorSet>::new();
+        sets.push(set);
+        let dir = shader_directory()?;
+        let compute = trace_pipeline(ctx,&layout,dir.join("trace.slang"))?;
+        let display = display_pipeline(ctx,&layout,dir.join("display.slang"))?;
+        return Ok(Self { film: film, pool: pool, sets: sets, compute: compute, display: display });
+    }
+
+    fn dispatch(&self, cmd: &CommandBufferEncoder, frame: &Frame) -> Result<(),CacaoError> {
+        if (frame.first != 0) { cmd.MemoryBarrierFast(MemoryTransition::ComputeWriteToComputeRead)?; }
+        cmd.BindComputePipeline(&self.compute)?;
+        cmd.BindComputeDescriptorSets(&self.compute,0,&self.sets)?;
+        cmd.ComputePushConstants(&self.compute,stages(),0,sizeof::<Frame>() as u32,ptr_from_ref(frame) as rawptr)?;
+        let groups = (frame.size + 7) / 8;
+        return cmd.Dispatch(groups,groups,1);
+    }
+
+    fn begin(ctx: &mut EasyContext, present: bool) -> Result<CommandBufferEncoder,CacaoError> {
+        if (present) { return ctx.BeginFrame(); }
+        let encoder = ctx.device.CreateCommandBufferEncoder()?;
+        encoder.Begin()?;
+        return Ok(encoder);
+    }
+
+    fn frame(&self, ctx: &mut EasyContext, params: &Frame, present: bool) -> Result<(),CacaoError> {
+        let cmd = Self::begin(ctx,present)?;
+        self.dispatch(&cmd,params)?;
+        if (present) {
+            cmd.MemoryBarrierFast(MemoryTransition::ComputeWriteToGraphicsRead)?;
+            ctx.ClearAndBeginRendering(&cmd,0.0,0.0,0.0,1.0)?;
+            cmd.BindGraphicsPipeline(&self.display)?;
+            cmd.BindDescriptorSets(&self.display,0,&self.sets)?;
+            cmd.Draw(3,1,0,0)?;
+            ctx.EndRendering(&cmd)?;
+            ctx.EndFrame(&cmd)?;
+        } else {
+            cmd.End()?;
+            ctx.graphicsQueue.Submit(&cmd)?;
+        }
+        ctx.graphicsQueue.WaitIdle()?;
+        return cmd.Free();
+    }
+}
+
+fn render(window: &mut Window, options: &Settings) -> Result<(),CacaoError> {
+    var config = EasyConfig::new();
+    config.windowHandle = window.handle;
+    config.appName = String::from("Cornell Box");
+    config.backend = BackendType::Vulkan;
+    config.width = window.side;
+    config.height = window.side;
+    config.validation = false;
+    var ctx = EasyContext::Create(&config)?;
+    let adapter = ctx.adapter.GetProperties()?;
+    print("Vulkan  |  ${adapter.name}  |  ${options.size} x ${options.size}  |  ${options.spp} spp  |  depth ${options.depth}\n");
+    let renderer = Renderer::create(&ctx,options.size)?;
+    if (!options.render) {
+        print("Space pauses, R restarts, S writes PNG + PFM, Esc exits.\n");
+        ShowWindow(window.handle.hWnd,5);
+    }
+    var samples = 0u32;
+    var start = Instant::now();
+    var nextTitle = 0u64;
+    var paused = false;
+    while (window.poll()) {
+        if (window.restart) {
+            samples = 0;
+            start = Instant::now();
+            nextTitle = 0;
+            window.restart = false;
+            window.paused = false;
+        }
+        if (window.save && samples > 0) {
+            save(&ctx,&renderer.film,options,samples)?;
+            window.save = false;
+        }
+        let now = uptime_ms();
+        if (!options.render && (paused != window.paused || now >= nextTitle)) {
+            window.caption(samples,options.spp)?;
+            nextTitle = now + 250;
+            paused = window.paused;
+        }
+        if (window.paused || samples == options.spp || IsIconic(window.handle.hWnd) != 0) {
+            sleep_ms(30);
+            continue;
+        }
+        let left = options.spp - samples;
+        let batch = if (left < options.batch) { left } else { options.batch };
+        let frame = Frame { size: options.size, first: samples, count: batch,
+                            depth: options.depth, seed: options.seed, side: window.side };
+        // Batch rendering still exercises the swapchain on its last dispatch.
+        renderer.frame(&mut ctx,&frame,!options.render || batch == left)?;
+        samples += batch;
+        if (samples == options.spp) {
+            let elapsed = start.elapsed().as_micros();
+            print("${samples} spp in ${elapsed} us\n");
+            if (options.render) { return save(&ctx,&renderer.film,options,samples); }
+            window.caption(samples,options.spp)?;
+        }
+    }
+    return Ok(());
+}
+
+fn run(options: &Settings) -> Result<(),CacaoError> {
+    var window = Window::open(options.size,options.render)?;
+    return render(&mut window,options);
+}
