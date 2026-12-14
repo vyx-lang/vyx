@@ -32,9 +32,6 @@ fn mir_valid_entry(entry: MirEntry, count: i32) -> bool {
     };
 }
 
-// Spans preserve the order of target-specific operations around typed MIR
-// instructions. They refer to immutable ranges of the function's SDK stream.
-struct MirTargetRange { first: i32, end: i32 }
 struct MirLoad { address: i32, result: i32, ty: i32, attributes: i32 }
 struct MirStore { address: i32, value: i32, attributes: i32 }
 struct MirBinary { op: i32, lhs: i32, rhs: i32, result: i32, operand_type: i32, result_type: i32 }
@@ -44,18 +41,23 @@ struct MirVariadic { symbol: i32, signature: i32 }
 enum MirCallee { Direct(i32), Indirect(i32), Stdcall(i32), Variadic(MirVariadic), Intrinsic(i32) }
 struct MirCall { callee: MirCallee, result: i32, ty: i32, first: i32, end: i32 }
 enum MirInstruction {
-    Target(MirTargetRange), Load(MirLoad), Store(MirStore), Binary(MirBinary), Literal(MirLiteral), Call(MirCall),
+    Operation(MirOperation), Load(MirLoad), Store(MirStore), Binary(MirBinary), Literal(MirLiteral), Call(MirCall),
 }
 
 fn mir_value_in_range(id: i32, count: i32) -> bool { return id >= 0 && id < count; }
 
-fn mir_valid_call(call: MirCall, count: i32, operands: CompilerTable<i32>) -> bool {
-    if (!mir_value_in_range(call.result, count) || call.first < 0 || call.end < call.first || call.end > operands.len()) { return false; }
-    var i = call.first;
-    while (i < call.end) {
+fn mir_valid_operands(first: i32, end: i32, count: i32, operands: CompilerTable<i32>) -> bool {
+    if (first < 0 || end < first || end > operands.len()) { return false; }
+    var i = first;
+    while (i < end) {
         if (!mir_value_in_range(operands.get(i), count)) { return false; }
         i += 1;
     }
+    return true;
+}
+
+fn mir_valid_call(call: MirCall, count: i32, operands: CompilerTable<i32>) -> bool {
+    if (!mir_value_in_range(call.result, count) || !mir_valid_operands(call.first, call.end, count, operands)) { return false; }
     return match call.callee {
         case MirCallee::Direct(symbol) => symbol > 0,
         case MirCallee::Indirect(code) => mir_value_in_range(code, count),
@@ -65,7 +67,7 @@ fn mir_valid_call(call: MirCall, count: i32, operands: CompilerTable<i32>) -> bo
     };
 }
 
-fn mir_valid_instruction(instruction: MirInstruction, count: i32, words: i32, operands: CompilerTable<i32>) -> bool {
+fn mir_valid_instruction(instruction: MirInstruction, count: i32, operands: CompilerTable<i32>) -> bool {
     return match instruction {
         case MirInstruction::Literal(literal) => mir_value_in_range(literal.result, count),
         case MirInstruction::Call(call) => mir_valid_call(call, count, operands),
@@ -73,23 +75,19 @@ fn mir_valid_instruction(instruction: MirInstruction, count: i32, words: i32, op
         case MirInstruction::Store(store) => mir_value_in_range(store.address, count) && mir_value_in_range(store.value, count),
         case MirInstruction::Binary(binary) => mir_value_in_range(binary.lhs, count) &&
             mir_value_in_range(binary.rhs, count) && mir_value_in_range(binary.result, count),
-        case MirInstruction::Target(span) => span.first >= 0 && span.first < span.end && span.end <= words &&
-            span.first % SDK_OPERATION_WORDS == 0 && span.end % SDK_OPERATION_WORDS == 0,
+        case MirInstruction::Operation(op) => mir_valid_operation(op, count, operands),
     };
 }
 
 fn mir_number(id: i32, ty: i32, value: MirNumber, cx: &mut CompilerSession) -> i32 {
     let literal = MirLiteral { result: id, ty: ty, value: value };
-    if (!mir_active(cx)) { return codegen_literal(body(cx), literal, cx); }
     mir_append(MirInstruction::Literal(literal), cx);
     return id;
 }
 
 // The argument list can be reused by write-back analysis or an outer call.
 // Capture its SSA values at the call site, in ABI order.
-fn mir_call_into(callee: MirCallee, id: i32, args: i32, cx: &mut CompilerSession) -> i32 {
-    let ty = value_type(id, cx);
-    let active = mir_active(cx);
+fn mir_capture_operands(args: i32, cx: &mut CompilerSession) -> i32 {
     let operands = cx.emission.mir.operands;
     let first = operands.len();
     let count = sdk_count(args);
@@ -97,10 +95,16 @@ fn mir_call_into(callee: MirCallee, id: i32, args: i32, cx: &mut CompilerSession
     while (i < count) {
         let value = Buffers::get(args, i);
         observe_operand(value, cx);
-        if (active) { operands.push(value); }
-        i += 1;
+        operands.push(value); i += 1;
     }
-    if (!active) { return codegen_invoke(body(cx), callee, id, ty, args, cx); }
+    return first;
+}
+
+fn mir_call_into(callee: MirCallee, id: i32, args: i32, cx: &mut CompilerSession) -> i32 {
+    if (!mir_active(cx)) { return id; }
+    let ty = value_type(id, cx);
+    let operands = cx.emission.mir.operands;
+    let first = mir_capture_operands(args, cx);
     mir_append(MirInstruction::Call(MirCall { callee: callee, result: id, ty: ty, first: first, end: operands.len() }), cx);
     return id;
 }
@@ -115,30 +119,18 @@ fn mir_indirect(code: i32, ty: i32, args: i32, cx: &mut CompilerSession) -> i32 
     return mir_call_into(MirCallee::Indirect(code), new_value(ty, cx), args, cx);
 }
 
-fn mir_flush_target(cx: &mut CompilerSession) -> void {
-    let first = cx.emission.mir.target_start;
-    let end = Buffers::len(cx.emission.mir.owner);
-    if (first == end) { return; }
-    if (first > end || (end - first) % SDK_OPERATION_WORDS != 0) { fail("invalid MIR target range", cx); }
-    let instructions = cx.emission.mir.instructions;
-    instructions.push(MirInstruction::Target(MirTargetRange { first: first, end: end }));
-    cx.emission.mir.target_start = end;
-}
-
 fn mir_append(instruction: MirInstruction, cx: &mut CompilerSession) -> void {
-    mir_flush_target(cx);
+    if (!mir_active(cx)) { return; }
     let instructions = cx.emission.mir.instructions;
     instructions.push(instruction);
 }
 
 // Direct slot accesses can participate in scalar promotion. Any other use of
-// a slot's address (including in a detached probe) invalidates that assumption.
+// a slot's address in the same function invalidates that assumption.
 fn mir_load(address: i32, ty: i32, cx: &mut CompilerSession, attributes: i32 = 0, direct: bool = false) -> i32 {
     let id = new_value(ty, cx);
     let load = MirLoad { address: address, result: id, ty: ty, attributes: attributes };
-    let active = mir_active(cx);
-    if (!direct || !active) { observe_operand(address, cx); }
-    if (!active) { return codegen_load(body(cx), load, CompilerTable<MirConstant>::empty(), cx); }
+    if (!direct) { observe_operand(address, cx); }
     mir_append(MirInstruction::Load(load), cx);
     return id;
 }
@@ -146,9 +138,7 @@ fn mir_load(address: i32, ty: i32, cx: &mut CompilerSession, attributes: i32 = 0
 fn mir_store(address: i32, value: i32, cx: &mut CompilerSession, attributes: i32 = 0, direct: bool = false) -> i32 {
     let store = MirStore { address: address, value: value, attributes: attributes };
     observe_operand(value, cx);
-    let active = mir_active(cx);
-    if (!direct || !active) { observe_operand(address, cx); }
-    if (!active) { return codegen_store(body(cx), store); }
+    if (!direct) { observe_operand(address, cx); }
     mir_append(MirInstruction::Store(store), cx);
     return 0;
 }
@@ -157,7 +147,6 @@ fn mir_binary(op: i32, lhs: i32, rhs: i32, ty: i32, result: i32, cx: &mut Compil
     let id = new_value(result, cx);
     let binary = MirBinary { op: op, lhs: lhs, rhs: rhs, result: id, operand_type: ty, result_type: result };
     observe_operand(lhs, cx); observe_operand(rhs, cx);
-    if (!mir_active(cx)) { return codegen_binary(body(cx), binary, CompilerTable<MirConstant>::empty(), cx); }
     mir_append(MirInstruction::Binary(binary), cx);
     return id;
 }

@@ -550,7 +550,9 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 `--emit=mir` 查看类型、实参、符号、借用、移动、清理、投影和基本块。MIR 输出中的 `source` 行记录函数的源码路径及 UTF-8 字节区间，`site` 行记录语义事实的编号和对应语句的起始字节。`--stop-after-sema` 输出零优化级别的 MIR，`--emit=hir` 是该输出的兼容入口。
 
-函数入口的 `MirEntry` 按顺序记录栈槽、静态地址和临时值析构标志的初始状态。重载探测使用独立的入口表。函数体的基本块按 `MirInstruction` 的下标记录范围。`Load`、`Store` 和 `Binary` 保留地址、值、类型和操作数。`Literal` 保留整数值、浮点位模式或 128 位整数的符号和幅值。`Call` 引用当前函数的实参表，按 ABI 顺序保存求值完成的 SSA 编号。间接调用的代码地址与实参分开保存。其余目标操作用 `Target` 引用连续的 SDK 描述区间，在同一指令流中保持求值顺序。
+函数入口的 `MirEntry` 按顺序记录栈槽、静态地址和临时值析构标志的初始状态。函数体的基本块按 `MirInstruction` 的下标记录范围。`Load`、`Store` 和 `Binary` 保留地址、值、类型和操作数。`Literal` 保留整数值、浮点位模式或 128 位整数的符号和幅值。`Call` 引用当前函数的操作数表，按 ABI 顺序保存求值完成的 SSA 编号。间接调用的代码地址与实参分开保存。
+
+转换、聚合投影、指针偏移、原子操作和数值计算使用 [`MirOpcode`](compiler/ir/operations.vyx) 和相同的操作数表。验证器检查操作数范围、数量、结果编号和区域要求。[代码生成](compiler/codegen/lower.vyx) 负责将操作码映射到 MLIR 方言并写入函数体。类型布局、属性及 Linalg 的嵌套计算区域仍由专用的目标代码准备。`MirMode::Detached` 用于重载探测和没有入边的循环更新子句，保留类型检查并隔离指令流。
 
 每个函数用 [`CompilerTable<MirValue>`](compiler/ir/values.vyx) 管理 SSA 值。编号只在所属函数内有效。类型、借用来源、成员借用、指针来源、捕获的写权限、析构标志、泛型模式、非对齐访问和栈槽提升资格保存在同一条记录中。重载探测通过 `fork()` 复制表中的记录，共享已有的不可变来源集合。探测期间新增的 SSA 值和静态地址缓存随探测结束一起丢弃。
 

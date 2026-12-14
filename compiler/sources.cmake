@@ -84,6 +84,7 @@ set(vyx_compiler_sources
     ir/mir.vyx
     ir/values.vyx
     ir/instructions.vyx
+    ir/operations.vyx
     ir/constant_propagation.vyx
     codegen/lower.vyx
     codegen/emitter.vyx

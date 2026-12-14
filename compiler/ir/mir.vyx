@@ -4,8 +4,10 @@ use vyxc.buffers;
 use vyxc.flow;
 use vyxc.types;
 
-// A concrete function owns an operation stream and its control-flow table.
-// Detached overload probes use a separate stream.
+// Detached computations infer types without emitting instructions or
+// mutating the current function's control-flow and ownership graphs.
+derive(Eq)
+enum MirMode { Idle, Building, Detached }
 struct MirBranch { condition: i32, yes: i32, no: i32 }
 enum MirTerminator { Open, Jump(i32), Branch(MirBranch), Return(i32), ReturnVoid, Trap }
 struct MirBlock { label_id: i32, first: i32, end: i32, terminator: MirTerminator }
@@ -21,8 +23,8 @@ struct MirFact {
 
 struct MirFrame {
     ownership: BorrowProgram, static_loans: CompilerTable<StaticBorrow>,
-    owner: i32, symbol: i32, blocks: CompilerTable<MirBlock>,
-    events: CompilerTable<MirFact>, spellings: i32, instructions: CompilerTable<MirInstruction>, operands: CompilerTable<i32>, target_start: i32,
+    mode: MirMode, symbol: i32, blocks: CompilerTable<MirBlock>,
+    events: CompilerTable<MirFact>, spellings: i32, instructions: CompilerTable<MirInstruction>, operands: CompilerTable<i32>,
     region: i32, args: i32, parameters: i32, source_token: i32,
 }
 
@@ -31,7 +33,7 @@ struct CheckedMirModule { items: i32, functions: CompilerTable<CheckedMirBody> }
 // The sealed body owns its CFG, instructions, and SSA values. The region
 // is filled once by codegen, after checking all source functions and jobs.
 struct CheckedMirBody {
-    blocks: CompilerTable<MirBlock>, instructions: CompilerTable<MirInstruction>, targets: i32,
+    blocks: CompilerTable<MirBlock>, instructions: CompilerTable<MirInstruction>,
     entries: CompilerTable<MirEntry>, operands: CompilerTable<i32>,
     arguments: i32, values: CompilerTable<MirValue>, reachable: i32, constants: CompilerTable<MirConstant>, region: i32,
     symbol: i32, source_start: i32, source_end: i32, facts: CompilerTable<MirFact>, spellings: i32,
@@ -46,11 +48,10 @@ fn mir_label(dst: i32, label_id: i32) -> i32 {
     if (label_id < 0) { return append(dst, "entry"); }
     append(dst, "bb"); return number(dst, label_id);
 }
-fn mir_active(cx: &CompilerSession) -> bool { return body(cx) != 0 && body(cx) == cx.emission.mir.owner; }
+fn mir_active(cx: &CompilerSession) -> bool { return cx.emission.mir.mode == MirMode::Building; }
 fn mir_open_block(label_id: i32, cx: &mut CompilerSession) -> i32 {
     let rows = cx.emission.mir.blocks;
     if (rows.len() > 0 && mir_is_open(rows.get(rows.len() - 1).terminator)) { return fail("MIR block lacks a terminator", cx); }
-    if (cx.emission.mir.target_start != Buffers::len(body(cx))) { return fail("MIR instructions outside a block", cx); }
     let instructions = cx.emission.mir.instructions;
     let offset = instructions.len();
     let ownership = cx.emission.mir.ownership;
@@ -59,29 +60,26 @@ fn mir_open_block(label_id: i32, cx: &mut CompilerSession) -> i32 {
     return 0;
 }
 fn mir_begin(symbol: i32, cx: &mut CompilerSession) -> i32 {
-    cx.mir_stack_slots = 0;
     var events = CompilerTable<MirFact>::empty(); var spellings = 0;
     if (cx.mir_record_facts) { events = CompilerTable<MirFact>::new(); spellings = Buffers::create(); }
-    let arena = body(cx);
     cx.emission.mir = MirFrame { ownership: BorrowProgram::new(), static_loans: CompilerTable<StaticBorrow>::new(),
-        owner: arena, symbol: symbol, blocks: CompilerTable<MirBlock>::new(),
-        events: events, spellings: spellings, instructions: CompilerTable<MirInstruction>::new(), operands: CompilerTable<i32>::new(), target_start: 0,
+        mode: MirMode::Building, symbol: symbol, blocks: CompilerTable<MirBlock>::new(),
+        events: events, spellings: spellings, instructions: CompilerTable<MirInstruction>::new(), operands: CompilerTable<i32>::new(),
         region: Buffers::create(), args: Buffers::create(), parameters: 0,
         source_token: cx.parser.cursor };
     return mir_open_block(-1, cx);
 }
 fn mir_term(term: MirTerminator, cx: &mut CompilerSession) -> i32 {
+    if (!mir_active(cx)) { return 0; }
     let rows = cx.emission.mir.blocks; let pos = rows.len() - 1;
     var block = rows.get(pos);
     if (!mir_is_open(block.terminator)) { return fail("MIR block has two terminators", cx); }
-    mir_flush_target(cx);
     let instructions = cx.emission.mir.instructions;
     block.end = instructions.len(); block.terminator = term;
     rows.set(pos, block); return 0;
 }
 fn mir_unreachable(cx: &mut CompilerSession) -> i32 {
-    if (mir_active(cx)) { return mir_term(MirTerminator::Trap, cx); }
-    return sdk_operation(body(cx), "llvm.unreachable", -1, 0, 0);
+    return mir_term(MirTerminator::Trap, cx);
 }
 fn mir_has_constant(facts: CompilerTable<MirConstant>, id: i32) -> bool {
     return id >= 0 && id < facts.len() && facts.get(id).known;
@@ -291,20 +289,23 @@ fn mir_verify(frame: &MirFrame, cx: &mut CompilerSession) -> i32 {
         offset = end;
         i = i + 1;
     }
-    if (offset != frame.instructions.len() || frame.target_start != Buffers::len(frame.owner)) {
+    if (offset != frame.instructions.len()) {
         return fail("MIR instructions outside a block", cx);
     }
     let values = cx.emission.values.len();
     let entries = cx.emission.entries;
-    i = 0;
+    i = 0; var slots = 0;
     while (i < entries.len()) {
-        if (!mir_valid_entry(entries.get(i), values)) { return fail("invalid MIR entry operation", cx); }
+        let entry = entries.get(i);
+        if (!mir_valid_entry(entry, values)) { return fail("invalid MIR entry operation", cx); }
+        slots += match entry { case MirEntry::Stack(slot) => 1, default => 0 };
         i += 1;
     }
+    if (length > MLIR_CFG_BLOCK_LIMIT || slots > MLIR_PROMOTION_WORK_LIMIT / length) { cx.mlir_large_cfg = true; }
     i = 0;
     while (i < offset) {
-        if (!mir_valid_instruction(frame.instructions.get(i), values, frame.target_start, frame.operands)) {
-            return fail("invalid MIR instruction operand or target range", cx);
+        if (!mir_valid_instruction(frame.instructions.get(i), values, frame.operands)) {
+            return fail("invalid MIR instruction operands", cx);
         }
         i += 1;
     }
@@ -335,7 +336,6 @@ fn mir_finish(cx: &mut CompilerSession) -> i32 {
     // simplification or lowering. No body can be published before this pass.
     check_mir_ownership(&frame, cx);
     let count = rows.len(); var constants = CompilerTable<MirConstant>::empty();
-    if (count > MLIR_CFG_BLOCK_LIMIT || cx.mir_stack_slots > MLIR_PROMOTION_WORK_LIMIT / count) { cx.mlir_large_cfg = true; }
     let marked = mir_vector(count, if (cx.mir_level == 0) { 1 } else { 0 });
     var i = 0;
     if (cx.mir_level > 0) {
@@ -363,13 +363,13 @@ fn mir_finish(cx: &mut CompilerSession) -> i32 {
 
     let bodies = cx.emission.mir_functions;
     bodies.push(CheckedMirBody {
-        blocks: rows, instructions: frame.instructions, targets: frame.owner, entries: cx.emission.entries, operands: frame.operands,
+        blocks: rows, instructions: frame.instructions, entries: cx.emission.entries, operands: frame.operands,
         arguments: frame.args, values: cx.emission.values, reachable: marked,
         constants: constants, region: frame.region,
         symbol: frame.symbol, source_start: frame.source_token, source_end: cx.parser.cursor,
         facts: frame.events, spellings: frame.spellings,
     });
-    cx.emission.mir.owner = 0;
+    cx.emission.mir.mode = MirMode::Idle;
     return 0;
 }
 
