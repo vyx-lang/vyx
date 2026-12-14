@@ -31,7 +31,14 @@ def verify(root, compiler, clang):
     run(clang, "--driver-mode=g++", "-std=c++20", *flags, "-c", src / "ownership.cpp", "-o", "producer.o")
     adapter = (*TOOL, "adapter", "--language", "cpp", src / "ownership.hpp", "--compiler", clang,
                "--target", triple, "--std", "c++20", "--member-api")
-    run(*adapter, src / "ownership.toml", "-o", "api.dcib")
+    placement = src / "placement.cpp"
+    original_cpp = placement.read_bytes()
+    run(*adapter, src / "ownership.toml", "--placement-source", placement, "-o", "api.dcib")
+    overlay = "dci-api.placement.json"
+    run(clang, "--driver-mode=g++", "-std=c++20", *flags, "-O2", "-ivfsoverlay", overlay,
+        "-c", placement, "-o", "placement.o")
+    assert placement.read_bytes() == original_cpp
+    objects = ("--link-obj", "producer.o", "--link-obj", "placement.o")
     run(*TOOL, "validate", "--strict", "api.dcib")
     convert = (*TOOL, "convert", "api.dcib", "--deny-rejected", "--module", "test.ownership")
     run(*convert, "-o", "api.vyx")
@@ -42,16 +49,24 @@ def verify(root, compiler, clang):
                       "fn Seed(n: i32) -> Result<(Parcel,Parcel),i32>",
                       "fn Pin(mode: i32) -> Result<(Pinned,Pinned,Pinned,Pinned),i32>",
                       "fn Init(n: i32) -> Result<Pinned,i32>", "fn Finish(item: Pinned) -> Result<i32,i32>",
+                      "fn Place(mode: i32) -> Result<(i32,Pinned,Pinned,Pinned),i32>",
+                      "fn Report(mode: i32) -> Result<(Pinned,Pinned),i32>",
+                      "fn PlaceTicket(n: i32) -> Result<Ticket,i32>",
                       "fn Hold(peer: &Host, fail: i32)", "fn Consume(peer: Host)", "fn Take(item: Ticket,"):
         assert signature in binding, binding
     client = (compiler, src / "ownership.vyx", "--module-source", "api.vyx")
     run(*client, "--emit=llvm", "-O0", "-o", "debug.ll")
     ir = (root / "debug.ll").read_text()
     assert "@__dci_expr_" not in ir and all(name in ir for name in ("Split", "Take", "Pack", "Seed", "Pin", "Finish"))
-    run(*client, "--emit=exe", "-O0", "--link-obj", "producer.o", "-o", "O0.exe")
+    run(*client, "--emit=exe", "-O0", *objects, "-o", "O0.exe")
     run(compiler, "api.vyx", "--emit=vyi", "-o", "api.vyi")
     run(compiler, src / "ownership.vyx", "--interface", "api.vyi", "--emit=exe", "-O2",
-        "--link-obj", "producer.o", "-o", "O2.exe")
+        *objects, "-o", "O2.exe")
+    # Linking an ordinary object for a tracked method must not silently lose
+    # the successful-construction notifications on an exception path.
+    run(clang, "--driver-mode=g++", "-std=c++20", *flags, "-c", placement, "-o", "untracked.o")
+    run(*client, "--emit=exe", "-O0", "--link-obj", "producer.o", "--link-obj", "untracked.o",
+        "-o", "untracked.exe", expected=1, error="dci_place_")
 
     for after in ("Host::Take(item,0)?; return item.Read();",
                   "let view = &item; Host::Take(item,0)?; return view.Read();"):
@@ -92,7 +107,22 @@ def verify(root, compiler, clang):
         bad = (src / "ownership.toml").read_text().replace('first = "test::Parcel(n)"', wrong)
         (root / "bad.toml").write_text(bad)
         run(*adapter, "bad.toml", "-o", "bad.dcib", expected=2, error=error)
-    for artifact in ("api.dcib", "dci-api.bc", "api.vyx", "api.vyi", "producer.o"):
+    run(*adapter, src / "ownership.toml", "-o", "bad.dcib", expected=2, error="--placement-source")
+    # An alias would hide the initialized slot on the throwing path.
+    alias = placement.read_text().replace('"ownership.hpp"', f'"{(src / "ownership.hpp").as_posix()}"')
+    alias = alias.replace("auto* b = new (second)", "void* other = second; auto* b = new (other)")
+    (root / "alias.cpp").write_text(alias)
+    run(*adapter, src / "ownership.toml", "--placement-source", "alias.cpp", "-o", "bad.dcib",
+        expected=2, error="must target a tracked parameter directly")
+    for replacement, error in (('["dst","dst"]', "distinct out_place"),
+                               ('["n"]', "out_place requires a class output"),
+                               ('{dst="flag"}', "requires dci_live_dst"),
+                               ('["dst"], out_init = {dst="test::Ticket(n)"}', "cannot target the same")):
+        bad = (src / "ownership.toml").read_text().replace('out_place = ["dst"]', "out_place = " + replacement)
+        (root / "bad.toml").write_text(bad)
+        run(*adapter, "bad.toml", "-o", "bad.dcib", expected=2, error=error)
+    for artifact in ("api.dcib", "dci-api.bc", "api.vyx", "api.vyi", "producer.o", "placement.o", "untracked.o",
+                     overlay, "dci-api.placement.0.cpp"):
         (root / artifact).unlink()
     for level in ("O0", "O2"):
         run(root / (level + ".exe"), expected=42)

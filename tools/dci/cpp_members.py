@@ -17,10 +17,10 @@ except ImportError:
     import tomli as tomllib
 
 try:
-    from . import dcib
+    from . import cpp_placement, dcib
     from .dci_validate import member_parameter_plan
 except ImportError:
-    import dcib
+    import cpp_placement, dcib
     from dci_validate import member_parameter_plan
 
 SCALAR = {"i32": "int", "u32": "unsigned int", "u64": "unsigned long long",
@@ -34,34 +34,48 @@ ID = r"[A-Za-z_]\w*"
 # ordinary return or out_init must also work for the same immovable T.
 OWNER_STORAGE = r"""
 #include <optional>
+#include <new>
 #include <type_traits>
-namespace dci_native_members {
+namespace dci_native_members_v2 {
 template<class T, bool Deferred> struct dci_owner {
     using storage = T;
     static T& get(storage* p) noexcept { return *p; }
     static T& output(storage* p) noexcept { return *p; }
     static bool ready(storage*) noexcept { return true; }
+    static auto prepare() { return std::make_unique<T>(); }
     template<class F> static auto make(F init) {
         return std::unique_ptr<T>(new T(init()));
     }
 };
 template<class T> struct dci_owner<T, true> {
-    // The active member never changes. Direct initialization from a prvalue
-    // preserves guaranteed copy elision even when T has no move constructor.
+    // Raw storage has no active member until placement new completes.
+    // Keep the lifetime flag outside the bytes the producer may overwrite.
+    struct raw {};
     struct storage {
         union { std::optional<T> pending; T direct; };
         const bool deferred;
-        storage() : pending(), deferred(true) {}
-        template<class F> explicit storage(F init) : direct(init()), deferred(false) {}
+        bool live;
+        storage() : pending(), deferred(true), live(false) {}
+        explicit storage(raw) noexcept : deferred(false), live(false) {}
+        template<class F> explicit storage(F init) : direct(init()), deferred(false), live(true) {}
         storage(const storage&) = delete;
+        T* address() noexcept { return std::addressof(direct); }
         ~storage() {
             if (deferred) std::destroy_at(std::addressof(pending));
-            else std::destroy_at(std::addressof(direct));
+            else if (live) std::destroy_at(std::launder(address()));
         }
     };
-    static T& get(storage* p) noexcept { return p->deferred ? *p->pending : p->direct; }
-    static auto& output(storage* p) noexcept { return p->pending; }
-    static bool ready(storage* p) noexcept { return p->pending.has_value(); }
+    static T& get(storage* p) noexcept { return p->deferred ? *p->pending : *std::launder(p->address()); }
+    static auto place() { return std::make_unique<storage>(raw{}); }
+    static auto prepare() {
+        if constexpr (std::is_default_constructible_v<T>) return make([] { return T(); });
+        else return std::make_unique<storage>();
+    }
+    static auto& output(storage* p) noexcept {
+        if constexpr (std::is_default_constructible_v<T>) return get(p);
+        else return p->pending;
+    }
+    static bool ready(storage* p) noexcept { return p->deferred ? p->pending.has_value() : p->live; }
     template<class F> static auto make(F init) { return std::make_unique<storage>(init); }
 };
 }
@@ -70,16 +84,27 @@ template<class T> struct dci_owner<T, true> {
 
 def member_selector(signature, selection):
     if isinstance(selection, str):
-        return selection, {}
-    if not isinstance(selection, dict) or selection.keys() - {"expr", "out_init"}:
-        raise ValueError(f"expected a member expression or an expr/out_init table: {signature}")
+        return selection, {}, {}
+    if not isinstance(selection, dict) or selection.keys() - {"expr", "out_init", "out_place"}:
+        raise ValueError(f"expected a member expression or an expr/out_init/out_place table: {signature}")
     initializers = selection.get("out_init", {})
     if not isinstance(initializers, dict):
         raise ValueError(f"expected a table of out_init expressions: {signature}")
     for name, expr in initializers.items():
         if not isinstance(expr, str) or not expr.strip() or any(c in expr for c in ";\n\r"):
             raise ValueError(f"expected one out_init expression for {name}: {signature}")
-    return selection.get("expr", ""), initializers.copy()
+    placement = selection.get("out_place", {})
+    if isinstance(placement, list):
+        if (not placement or not all(isinstance(k, str) for k in placement)
+                or len(set(placement)) != len(placement)):
+            raise ValueError(f"expected distinct out_place names: {signature}")
+        placement = dict.fromkeys(placement, "track")
+    if (not isinstance(placement, dict) or ("out_place" in selection and not placement)
+            or any(v not in ("track", "flag", "success") for v in placement.values())):
+        raise ValueError(f"expected out_place names or a table of track, flag or success: {signature}")
+    if placement.keys() & initializers.keys():
+        raise ValueError(f"out_place and out_init cannot target the same output: {signature}")
+    return selection.get("expr", ""), initializers.copy(), placement.copy()
 
 
 def argument(text, types):
@@ -132,11 +157,12 @@ def read_api(paths):
     return types, methods
 
 
-def emit(types, methods, namespace):
+def emit(types, methods, namespace, placement_jobs):
     headers = ["#include <memory>", "#include <utility>", "#include <span>", "#include <vector>",
                "#include <string>", "#include <stdexcept>", "#include <cstdint>", OWNER_STORAGE]
     lines = []
     deferred_candidates = set()
+    placed_types = set()
     for name, cls in types.items():
         headers += [f"using Dci_{name} = {cls['native']};",
                     f'extern const unsigned long long dci_size_{name} asm("dci_size_{name}") = sizeof(Dci_{name});',
@@ -148,7 +174,7 @@ def emit(types, methods, namespace):
         if cls["shared"]:
             operations[f"{name}.clone() -> {name}"] = "self"
     for ordinal, (signature, selection) in enumerate(operations.items()):
-        expr, initializers = member_selector(signature, selection)
+        expr, initializers, placement = member_selector(signature, selection)
         match = re.fullmatch(rf"({ID})(::|[.!])({ID})\(([^)]*)\)(?:\s*->\s*(\S+))?", signature)
         if not match:
             raise ValueError(f"invalid member selection: {signature}")
@@ -162,6 +188,7 @@ def emit(types, methods, namespace):
         drop = method == "drop"
         params, formals, setup, names = [], [], [], []
         guards, outputs, prepare, checks, publish = [], [], [], [], []
+        tracked, completed = {}, []
 
         def param(name, ty, own):
             if not re.fullmatch(ID, name) or any(p["name"] == name for p in params):
@@ -171,9 +198,25 @@ def emit(types, methods, namespace):
                 outputs.append((name, ty))
                 if ty in types:
                     init = initializers.pop(name, None)
-                    if init is None:
+                    policy = placement.pop(name, None)
+                    if policy:
+                        if types[ty]["shared"]:
+                            raise ValueError(f"out_place requires a [values] class: {name}")
+                        placed_types.add(ty)
+                        prepare.append(f"auto dci_out_{name} = DciOwner_{ty}::place();")
+                        prepare.append(f"auto* const {name} = dci_out_{name}->address();")
+                        if policy == "track":
+                            tracked[len(names)] = (name, types[ty]["native"])
+                        elif policy == "flag":
+                            if not re.search(rf"\bdci_live_{name}\b", expr):
+                                raise ValueError(f"out_place flag requires dci_live_{name} in expr")
+                            prepare.append(f"bool& dci_live_{name} = dci_out_{name}->live;")
+                        else:
+                            completed.append(f"dci_out_{name}->live = true;")
+                        checks.append(f"if (!dci_out_{name}->live) return -5;")
+                    elif init is None:
                         deferred_candidates.add(ty)
-                        prepare.append(f"auto dci_out_{name} = std::make_unique<DciOwner_{ty}::storage>();")
+                        prepare.append(f"auto dci_out_{name} = DciOwner_{ty}::prepare();")
                         prepare.append(f"auto& {name} = DciOwner_{ty}::output(dci_out_{name}.get());")
                         checks.append(f"if (!DciOwner_{ty}::ready(dci_out_{name}.get())) return -5;")
                     else:
@@ -206,6 +249,16 @@ def emit(types, methods, namespace):
             names.append(f"std::move({name})" if flow in ("move", "share") else name)
         if initializers:
             raise ValueError(f"out_init requires a class output parameter: {', '.join(initializers)}")
+        if placement:
+            raise ValueError(f"out_place requires a class output parameter: {', '.join(placement)}")
+        if tracked:
+            if expr:
+                raise ValueError("tracked out_place requires a direct member call")
+            job = cpp_placement.Placement(f"dci_place_{namespace}_{ordinal}", cls["object"], method, tracked)
+            placement_jobs.append(job)
+            headers.append(job.declaration())
+            prepare.extend(job.observe())
+            publish.append("dci_observer.publish();")
         if not expr:
             if mode == "::":
                 prefix = cls["object"] + "::"
@@ -249,10 +302,12 @@ def emit(types, methods, namespace):
             publish.insert(0, "dci_result = dci_return;")
         # All results already occupy their final allocations. Only transfer
         # the owner pointers once the whole payload has been validated.
-        lines += [*checks, *publish, "return 0;", "} catch (...) { return -3; }", "}"]
+        lines += [*completed, *checks, *publish, "return 0;", "} catch (...) { return -3; }", "}"]
     for name in types:
         deferred = f"!std::is_default_constructible_v<Dci_{name}>" if name in deferred_candidates else "false"
-        headers.append(f"using DciOwner_{name} = dci_native_members::dci_owner<Dci_{name}, {deferred}>;")
+        if name in placed_types:
+            deferred = "true"
+        headers.append(f"using DciOwner_{name} = dci_native_members_v2::dci_owner<Dci_{name}, {deferred}>;")
     return "\n".join(headers + lines)
 
 
@@ -275,15 +330,18 @@ def extract(request):
     includes = "\n".join(f'#include "{f}"' for f in files)
     # An older probe for the same manifest deletes a bare T*. Keep its
     # intrinsics distinct when old and new bitcode are linked together.
-    namespace = hashlib.sha256(repr(("inplace-out-v1", types, methods, triple)).encode()).hexdigest()[:16]
-    source = includes + "\n" + emit(types, methods, namespace)
+    namespace = hashlib.sha256(repr(("inplace-out-v2", types, methods, triple)).encode()).hexdigest()[:16]
+    placement_jobs = []
+    source = includes + "\n" + emit(types, methods, namespace, placement_jobs)
+    sources = request.many("placement_source")
+    if bool(sources) != bool(placement_jobs):
+        raise ValueError("tracked out_place and --placement-source must be used together")
     args = [compiler, "--target=" + triple, "-std=" + request.get("std"), "-x", "c++",
-            "-O1", "-fPIC" if not windows else "-fms-runtime-lib=dll",
-            "-S", "-emit-llvm", "-fexceptions", "-fcxx-exceptions", "-o", "-"]
+            "-O1", "-fPIC" if not windows else "-fms-runtime-lib=dll", "-fexceptions", "-fcxx-exceptions"]
     for directory in request.many("include_dir"):
         args += ["-I", str(directory)]
-    args.extend([*request.compiler_args, *request.extractor_args, *request.passthrough, "-"])
-    ir = run(args, source.encode()).decode()
+    args.extend([*request.compiler_args, *request.extractor_args, *request.passthrough])
+    ir = run([*args, "-S", "-emit-llvm", "-o", "-", "-"], source.encode()).decode()
     for name, cls in types.items():
         for field, key in (("size", "size"), ("align", "alignment")):
             fact = re.search(rf"^@dci_{field}_{name} = .*constant i64 (\d+)", ir, re.M)
@@ -313,6 +371,8 @@ def extract(request):
                                 features=features),
                exports=dict(classes=list(types.values()), symbols=[], layouts=[], rejected_symbols=[]))
     output.parent.mkdir(exist_ok=True, parents=True)
+    if placement_jobs:
+        cpp_placement.overlay(placement_jobs, sources, args, output.with_name(f"dci-{stem}.placement"), run)
     artifact.write_bytes(bc)
     output.write_bytes(dcib.encode(doc))
     if request.debug_json:

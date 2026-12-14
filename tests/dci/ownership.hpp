@@ -47,6 +47,7 @@ struct alignas(128) Pinned {
     static void Reset();
     static int Made();
     static int Destroyed();
+    static int Order();
     const Pinned* const original;
     std::unique_ptr<int> payload;
 };
@@ -72,6 +73,10 @@ struct Host {
     static void Seed(Parcel& first, Parcel* second, int n);
     static Pinned Pin(std::optional<Pinned>& first, std::optional<Pinned>& second,
                       std::optional<Pinned>& third, int mode);
+    static int Place(Pinned* first, void* second, Pinned* third, int mode);
+    static void Report(Pinned* first, void* second, bool& a, bool& b, int mode);
+    static void PlaceOne(void* dst, int n);
+    static void PlaceTicket(void* dst, int n);
     static void Init(Pinned& item, int n);
     static int Finish(Pinned&& item);
     Ticket Split(Ticket& dst, Ticket item, int& code, std::shared_ptr<Host> peer,

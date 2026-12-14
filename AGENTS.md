@@ -825,6 +825,8 @@ Adapter、独立校验器和 Converter 通过 `python tools/dci/dci.py` 运行�
 
 没有默认构造函数的 `out T` 可由生产端在最终存储的 `std::optional<T>&` 中原地构造。现有 `T&` 或 `T*` 接口可用成员清单的 `out_init` 指定构造表达式。全部结果就绪后只移交所有权指针，支持不可复制且不可移动的类。同一类的普通返回、输出、借用、消费和析构须使用一致的私有存储。正常返回时缺少输出得到 `Err(-5)`，构造或调用抛异常得到 `Err(-3)`。用 `language.dci_member_ownership` 验收 `Parcel` 的零次移动和 `Pinned` 的地址稳定性、乱序构造及异常清理。
 
+原生 `T*` 或 `void*` 接收未初始化存储的接口使用 `out_place`。自动跟踪用 `--placement-source` 定位原生构造表达式，用生成的 `-ivfsoverlay` 单独编译原库。成功构造后才登记，失败时逆完成顺序清理。预编译库可显式使用已有完成标志 `flag` 或具备完整回滚保证的 `success`。不得根据内存字节猜测构造状态。见 [DCI 约定](DCI.md#原生指针与-placement-new) 和 [测试原库](tests/dci/placement.cpp)。
+
 `python tools/dci/dci.py class-stub api.dcib --header api.hpp --class Counter --compiler clang++ --module native.model --output-dir build/bridge` 生成拥有型 Vyx 记录、构造入口和生产端桥接对象。最终链接使用配套的 C++ 工具链、桥接对象和生产端实现。虚方法调用及基类接收者调整由生产端 C++ ABI 执行。`--override Counter.read=my_read` 绑定签名匹配的原生回调符号。对于标明所有权移交的指针，`--resource Chunk=recycle` 指定契约中的消费函数。返回空指针得到 `MaybeChunk::None`，返回对象可移动、可传回原生消费者，仍然拥有它的作用域负责释放。验收见 `tests/dci_classes.py`。
 
 同一入口根据 C++ 契约生成 Vyx 运算符方法。例如一元 `operator+` 映射为 `pos`，二元 `operator+` 映射为 `add`，`operator+=` 映射为 `add_assign`。非成员运算符绑定到第一个操作数的拥有型记录。按值返回的对象由其 Vyx 包装记录析构。借出标量引用的运算符需在生产端契约标明 `"return":"borrow","borrow_from":"receiver"`，生成的引用受接收者的借用期约束。用 `tests/dci_operators.py` 验证分离编译、原生重载选择、借用及释放。

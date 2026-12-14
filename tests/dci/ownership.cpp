@@ -1,6 +1,7 @@
 #include "ownership.hpp"
 #include <cstdint>
 #include <cstdlib>
+#include <new>
 #include <type_traits>
 #include <utility>
 
@@ -60,7 +61,7 @@ int Parcel::Released() { return released; }
 
 static_assert(!std::is_default_constructible_v<Pinned> && !std::is_copy_constructible_v<Pinned>);
 static_assert(!std::is_move_constructible_v<Pinned> && !std::is_move_assignable_v<Pinned>);
-static int pins, unpins;
+static int pins, unpins, order;
 Pinned::Pinned(int n) : original(this), payload(std::make_unique<int>(n)) {
     if (n < 0) throw 14;
     if (reinterpret_cast<std::uintptr_t>(this) % alignof(Pinned)) std::abort();
@@ -69,6 +70,7 @@ Pinned::Pinned(int n) : original(this), payload(std::make_unique<int>(n)) {
 Pinned::~Pinned() {
     ++unpins;
     if (this != original || !payload || unpins > pins) std::abort();
+    order = 100 * order + *payload;
 }
 int Pinned::Read() const {
     if (this != original || !payload) throw 15;
@@ -76,10 +78,11 @@ int Pinned::Read() const {
 }
 void Pinned::Reset() {
     if (pins != unpins) throw 16;
-    pins = unpins = 0;
+    pins = unpins = order = 0;
 }
 int Pinned::Made() { return pins; }
 int Pinned::Destroyed() { return unpins; }
+int Pinned::Order() { return order; }
 
 Host::Host(int n) : value(n) { ++hosts; }
 Host::~Host() { --hosts; }
@@ -141,6 +144,16 @@ void Host::Init(Pinned& item, int n) {
     *item.payload += 1;
 }
 int Host::Finish(Pinned&& item) { return item.Read(); }
+void Host::PlaceOne(void* dst, int n) { ::new (dst) Pinned(n); }
+void Host::Report(Pinned* first, void* second, bool& a, bool& b, int mode) {
+    if (a || b) throw 25;
+    ::new (second) Pinned(22);
+    b = true;
+    if (mode == 1) throw 26;
+    if (mode == 2) return;
+    ::new (first) Pinned(20);
+    a = true;
+}
 Ticket Host::Split(Ticket& dst, Ticket item, int& code, std::shared_ptr<Host> peer,
                    std::shared_ptr<Host>& sibling, int mode) const {
     dst.value = item.Read() + 1;

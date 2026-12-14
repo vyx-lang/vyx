@@ -447,6 +447,32 @@ and consumer together when updating an existing binding.
 See the [selection](../../tests/dci/ownership.toml)
 and [client](../../tests/dci/ownership.vyx).
 
+For a native API that performs placement new through `T*` or `void*`, select
+uninitialized, aligned storage for the named `[values]` outputs:
+
+```toml
+"Host::Place(first:out Pinned, second:out Pinned, third:out Pinned, mode:i32) -> i32" = { out_place = ["first", "second", "third"] }
+```
+
+Pass `--placement-source placement.cpp` to the adapter for each source file
+with tracked methods. When producing `api.dcib`, compile these original files
+with Clang and `-ivfsoverlay dci-api.placement.json`. Keep the generated
+`.placement.*.cpp` files private to the build directory. They contain producer
+source. Regenerate them after source, header or preprocessing changes.
+The method signature stays intact. Each placement expression records its
+address only after construction succeeds. On failure the calling thread
+destroys completed outputs in reverse completion order.
+
+Tracking requires a unique out-of-line method definition with direct
+single-object placement expressions on the output parameters. Construct each
+slot once on the calling thread. Pointer casts are supported. Macro expansion,
+aliases, construction in helpers and producer-side destruction require a
+different lifetime contract. For prebuilt objects, `out_place = { dst = "flag" }`
+exposes an initially false `dci_live_dst` in `expr` for the library's own
+completion flag. Use `{ dst = "success" }` only if normal return guarantees a
+live object and an exception leaves none. Raw bytes cannot reveal whether a
+constructor completed. See the [independent compilation test](../../tests/dci_member_ownership.py).
+
 Keep the generated bitcode alongside the DCIB during compilation. Validate the
 contract and run the Converter to generate typed member declarations. Vyxc
 expands the expressions before object emission, including at `-O0`. Link the

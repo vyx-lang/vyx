@@ -367,6 +367,41 @@ let (original, a, b, c) = Host::Pin(0)?;
 
 构造或原生调用抛异常返回 `Err(-3)`。空共享指针返回 `Err(-4)`。C++ 正常返回时仍有空的可选输出则返回 `Err(-5)`。失败时原生端分别检查每个输出，仅析构已完成构造的对象，同时回收已完成的普通返回值。Vyx 只接收完整的成功值或错误码，契约中无需暴露 `std::optional` 的布局。已有项目重新提取 `.dcib` 和配套位码并重新编译消费端即可使用原地交付。
 
+#### 原生指针与 placement new
+
+原库接收未初始化的 `T*` 或 `void*` 时，使用 `out_place` 指定哪些 `[values]` 类输出需要裸存储。每个输出都有独立的、按 `alignof(T)` 对齐的最终地址。即使类型有默认构造函数，Adapter 也跳过预构造。原生方法每个位置最多构造一次。需要写入已有对象的指针接口仍使用普通 `out` 或 `out_init`。
+
+[原生方法](tests/dci/placement.cpp) 的签名为 `int Host::Place(Pinned* first, void* second, Pinned* third, int mode)`。构造顺序是 third、second、first。以下清单选择自动跟踪。
+
+```toml
+"Host::Place(first:out Pinned, second:out Pinned, third:out Pinned, mode:i32) -> i32" = { out_place = ["first", "second", "third"] }
+```
+
+```vyx
+let (code, first, second, third) = Host::Place(0)?;
+```
+
+在仓库根目录使用 Clang 单独编译生产端。下面以 Linux x86-64 为例。
+
+```sh
+python3 tools/dci/dci.py adapter --language cpp tests/dci/ownership.hpp --compiler clang \
+  --target x86_64-pc-linux-gnu --std c++20 --member-api tests/dci/ownership.toml \
+  --placement-source tests/dci/placement.cpp -o build/api.dcib
+clang++ -std=c++20 -ivfsoverlay build/dci-api.placement.json -c tests/dci/placement.cpp -o build/placement.o
+clang++ -std=c++20 -c tests/dci/ownership.cpp -o build/ownership.o
+```
+
+Adapter 用 Clang AST 定位 placement new。覆盖文件只在构建生产端时使用，保留原库源码、签名和符号。每个构造表达式正常完成后才记入当前线程的调用记录。构造函数自身抛异常时，C++ 清理已构造的子对象。调用抛异常或漏填输出时，Adapter 逆完成顺序析构已记录的对象。所有输出就绪后再交付所有权指针。漏用覆盖文件会在链接时缺少对应的跟踪符号。
+
+自动跟踪要求同线程同步构造、唯一的类外方法定义，以及直接以输出形参为地址的单对象 placement new。允许指针类型转换。宏展开、通过别名或辅助函数构造、重复构造和原库自行销毁已记录对象均不在这条路径的契约内。可重复指定 `--placement-source`。源文件、相关头文件或预处理配置改变时重新提取，生产端编译使用相同配置。生成的 `.placement.*.cpp` 含生产端源码，只保存在构建目录中。
+
+已有二进制库可使用两种显式约定，均无需覆盖文件。
+
+- `out_place = { first = "flag", second = "flag" }` 在 `expr` 中把初始为假的 `dci_live_first`、`dci_live_second` 传给原库的布尔状态参数。原库在对应对象构造完成后置真，退出时标志必须准确反映仍需调用方析构的对象。见 [Report](tests/dci/ownership.toml)。
+- `out_place = { dst = "success" }` 仅用于原库保证正常返回必定构造完成、异常退出没有遗留活对象的接口。见 [PlaceOne](tests/dci/ownership.cpp)。
+
+如果预编译库可能在部分构造后抛异常，又没有完成信号或回滚保证，仅凭裸指针无法恢复每个对象的生命周期。此时需要用跟踪覆盖文件重编生产端。
+
 普通参数主要使用 `copy` 和满足条件的指针借用。非平凡对象需额外核对存储、构造来源、隐藏参数、间接传参以及由调用方还是被调方清理。移动后源对象可能只可销毁，不能默认已清零。创建、复制或接管的每份所有权都要对应一次有效释放。释放器必须与分配域配对，借用方不得擅自接管资源。
 
 [原生值测试](tests/dci_native_values.py)中，`read_token(&t)` 为生产端按值参数执行一次复制，`take_token(t)` 转移所有权并执行一次移动。用计数器验证三次析构、零存活对象，也检查移后使用和伪造清理责任被拒绝。布局可传递和资源可正确释放要分别验证。

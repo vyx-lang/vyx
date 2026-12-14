@@ -77,6 +77,8 @@ def _resolved_directory(value: str, label: str) -> str:
 _CPP_PARAMETERS: tuple[OptionSpec, ...] = (
     OptionSpec(dest="member_api", flags=("--member-api",), kind="append", metavar="TOML",
                help="measure typed C++ member expressions and publish compile-time LLVM definitions"),
+    OptionSpec(dest="placement_source", flags=("--placement-source",), kind="append", metavar="CPP",
+               help="emit a Clang VFS overlay tracking placement new for raw member outputs (repeatable)"),
     OptionSpec(dest="member_feature", flags=("--member-feature",), kind="append", metavar="NAME=on|off",
                help="declare a capability for conditional declarations in a checked-in member binding"),
     param("compiler", "--cxx", doctor=True,
@@ -189,6 +191,8 @@ def _cpp_build_argv(request: AdapterRequest) -> list[str]:
 
 
 def _cpp_run(request: AdapterRequest) -> int:
+    if request.many("placement_source") and not request.many("member_api"):
+        raise DciCliError("--placement-source requires --member-api")
     if request.many("member_feature") and not request.many("member_api"):
         raise DciCliError("--member-feature requires --member-api")
     if request.many("member_api"):
