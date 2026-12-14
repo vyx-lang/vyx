@@ -486,8 +486,8 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
             continue
         if s["visibility"] != "public" and not (s["visibility"] == "protected" and s.get("is_virtual")):
             continue
-        if owner in rust_records:
-            rejected.append({"selector": s["name"], "reason": "native Rust member requires a producer binding"})
+        if owner in rust_records and s.get("abi", {}).get("physical") != "llvm-ccc-v1":
+            rejected.append({"selector": s["name"], "reason": "method requires a measured physical ABI"})
             continue
         name = s.get("member_name") or s["name"]
         if document.get("source", {}).get("language") == "cpp" and operator_name(name):
@@ -496,7 +496,7 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
         if s["kind"] not in {"constructor", "destructor"} and not re.fullmatch(r"[A-Za-z_]\w*", name):
             rejected.append({"selector": s["name"], "reason": "native name has no supported consumer declaration syntax"})
             continue
-        if name in VYX_RESERVED:
+        if name in VYX_RESERVED and not (owner and name == "new"):
             rejected.append({"selector": s["name"], "reason": "native member name is reserved by the consumer syntax"})
             continue
         if not all(available_type(p["type"], layouts) for p in s["params"]) or not available_type(s["return"], layouts):
@@ -518,7 +518,7 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
     out.append('extern "dci" {')
     records = set()
     for name, layout in layouts.items():
-        if by_owner[name] or name in VYX_RESERVED:
+        if (by_owner[name] and name not in rust_records) or name in VYX_RESERVED:
             continue
         options = rust_records.get(name)
         if options is None:
@@ -534,7 +534,20 @@ def emit_import(document, module, contract, headers=(), *, editable=True):
             out.append(f"    @[packed({pack})]")
         if alignment > 1:
             out.append(f"    @[align({alignment})]")
-        out.append(f"    public {name} {{ {fields} }}")
+        if by_owner[name]:
+            out.append(f"    public {name} {{ {fields},")
+            for method in by_owner[name]:
+                receiver = method["abi"].get("receiver")
+                args = []
+                if receiver:
+                    args.append({"borrow": "&self", "borrow_mut": "&mut self", "move": "self"}[receiver["ownership"]])
+                for i, p in enumerate(method["params"]):
+                    local = p["name"] if p["name"] not in VYX_RESERVED else f"p{i}"
+                    args.append(f'{local}: {type_shape(p["type"])}')
+                out.append(f'        pub fn {method["member_name"]}({", ".join(args)}) -> {type_shape(method["return"])};')
+            out.append("    }")
+        else:
+            out.append(f"    public {name} {{ {fields} }}")
         records.add(name)
     def declaration(s):
         used, names = set(), []

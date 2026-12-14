@@ -224,7 +224,11 @@ Vyxc 只做 Vyx 侧类型推导、单态实例选择和请求收集。`.dcib` �
 
 ## 4. 原生对象、运算符与反向调用
 
-对于普通记录，可在 Vyx 一侧写 `impl`，包括来自 Rust 的实测记录。方法只扩展 Vyx 模块。跨边界调用生产端自己的方法仍需要已验证的入口。私有布局、析构或外部 trait 实现不能靠增加一个本地方法获得。
+对于普通记录，可在 Vyx 一侧写 `impl`，包括来自 Rust 的实测记录。Converter 也会把生产端已测量的关联函数、`&self`、`&mut self` 和按值 `self` 方法写入记录内。调用 `Reading::new(...)`、`r.advance(...)` 和 `r.into_total()` 可直接链接 rustc 的原生符号。
+
+当契约里的 `abi.physical` 为 `llvm-ccc-v1`，源语言的调用约定保留在 `calling_convention`。Adapter 对照实际 LLVM 函数核验接收者、参数和结果的传递方式。Vyxc 检查语义签名和布局，按寄存器拆分、间接参数或隐藏返回槽生成 MLIR。借用实参保留共享和独占权限。普通直接调用使用 `panic=abort`，不允许跨边界展开。
+
+Rust 符号包含编译器生成的哈希。独立构建时请使用相同的 rustc、目标、crate 名、版本与编译选项；优化后须保留要导出的函数。见 [Rust 记录及原生调用测试](tests/dci_rust_impl.py) 中两侧一致的 `-Copt-level=2 -Clink-dead-code`。也可以给 Adapter 传 `--native-lib-out` 同时产出静态库。
 
 | 生产端机制 | 构建入口与公开接口 | 约束 |
 | --- | --- | --- |

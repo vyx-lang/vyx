@@ -2595,9 +2595,11 @@ def register_offsets(pieces: Sequence[str], pointer_width: int) -> list[int]:
     offsets: list[int] = []
     cursor = 0
     for piece in pieces:
-        offsets.append(cursor)
         size = llvm_type_size(piece, pointer_width)
-        cursor += size if size is not None else pointer_width // 8
+        size = size if size is not None else pointer_width // 8
+        cursor = rust_align_up(cursor, min(size, pointer_width // 8))
+        offsets.append(cursor)
+        cursor += size
     return offsets
 
 
@@ -3694,6 +3696,8 @@ def primitive_llvm_carrier(value: RustType, target: TargetInfo) -> str:
         return "ptr"
     if value.kind != "primitive":
         return ""
+    if value.name == "bool":
+        return "i1"
     if value.name in {"usize", "isize"}:
         return f"i{target.pointer_width}"
     if value.name == "f32":
@@ -4454,12 +4458,31 @@ def build_contract(root: Path, crate: ParsedCrate, crate_name: str, rustc: str,
             "parameters": lowerings,
             "return": lowering_json(return_lowering, target),
         }
+        if rust_abi and not is_result and not any(v.fat for v in [*parsed_params, returned]):
+            # The source ABI and physical LLVM convention are distinct. Only
+            # publish a plan after verify_actual_function checked this symbol.
+            abi_json["physical"] = "llvm-ccc-v1"
+            signature = ir_functions[link]
+            fragments = llvm_argument_parts(signature[1])
+            cursor = int(return_lowering.passing == "sret")
+            if has_receiver:
+                recv = value_lowering(parsed_params[0], types, facts, False, rust_abi=True)
+                cursor += len(lowering_carriers(parsed_params[0], recv, target))
+            for param, value, plan in zip(parameters, parsed_params[start:], lowerings):
+                if value.kind == "reference":
+                    param["type"].update(reference="reference", reference_kind="lvalue",
+                                         pointee=types.type_json(value.element))
+                if plan["passing"] == "direct":
+                    plan["attributes"] = re.findall(r"\b(?:signext|zeroext)\b", fragments[cursor])
+                cursor += len(plan["registers"]) if plan["passing"] == "split" else 1
+            if return_lowering.passing == "direct":
+                abi_json["return"]["attributes"] = re.findall(r"\b(?:signext|zeroext)\b", signature[0])
         if has_receiver:
             owner_name = types.dci_name(function.path[:-1])
             receiver = parsed_params[0]
             receiver_lowering = value_lowering(receiver, types, facts, False, rust_abi=rust_abi)
             abi_json["receiver"] = {
-                "passing": receiver_lowering.passing,
+                **lowering_json(receiver_lowering, target),
                 "type": {"name": owner_name, "kind": "class",
                          "reference": "pointer" if receiver.kind == "reference" else "value"},
                 "this_adjust": 0,
@@ -4491,10 +4514,7 @@ def build_contract(root: Path, crate: ParsedCrate, crate_name: str, rustc: str,
             symbol_json["member_name"] = function.path[-1]
             symbol_json["is_static"] = not has_receiver
             symbol_json["is_virtual"] = False
-            # This flag is the C++-style declaration qualifier consumed by
-            # existing Vyx native Rust imports.  Rust's borrow is represented
-            # separately and must not silently change that declaration ABI.
-            symbol_json["is_const"] = False
+            symbol_json["is_const"] = has_receiver and receiver.kind == "reference" and not receiver.mutable
             if has_receiver:
                 receiver = parsed_params[0]
                 symbol_json["rust"] = {"receiver_kind": (
@@ -4840,20 +4860,14 @@ def _native_bridge_type(type_text: str, index: int) -> tuple[str, str] | None:
 
 
 def native_bridge_source(crate: ParsedCrate, document: dict[str, Any]) -> str:
-    """Export raw Rust link names from a native static library.
-
-    Rust may internalize ordinary public functions when building a staticlib.
-    The DCI contract still records their rustc mangled identity; an
-    `export_name` bridge makes that exact identity externally linkable while
-    retaining the measured Rust signature in the descriptor.
-    """
+    """Materialize explicitly projected views. Measured symbols keep their native ABI."""
     by_name = {"::".join(function.path): function for function in crate.functions}
     layouts = {layout["type_name"]: layout for layout in document["exports"]["layouts"]}
     width = document["target"]["pointer_width"]
     lines: list[str] = []
     bridge_index = 0
     for symbol in document.get("exports", {}).get("symbols", []):
-        if symbol.get("kind") != "function":
+        if symbol.get("kind") != "function" or symbol.get("abi", {}).get("physical"):
             continue
         link = str(symbol.get("link_name") or "")
         original_link = str(symbol.get("rust_link_name") or link)
@@ -5007,12 +5021,16 @@ def main(argv: list[str] | None = None) -> int:
                 native_root.write_text(native_root.read_text(encoding="utf-8") +
                                        crate.generated_source + unmanaged_pub_keep_source(crate) +
                                        native_bridge_source(crate, document), encoding="utf-8")
+                # A staticlib alone can internalize Rust items. Requesting the
+                # rlib in the same compilation preserves their measured names.
                 run_checked([rustc, str(native_root), "--crate-name", crate_name,
-                             "--crate-type", "staticlib", "--edition", edition,
+                             "--crate-type", "rlib,staticlib", "--edition", edition,
                              "--target", target.triple, "-C", "panic=abort",
-                             "-o", str(native), *rustc_args],
+                             "--out-dir", str(temp), *rustc_args],
                             cwd=native_root.parent,
                             env=probe_environment(root, temp, rustc_args), timeout=300)
+                archive = crate_name + ".lib" if "msvc" in target.triple else "lib" + crate_name + ".a"
+                shutil.copyfile(temp / archive, native)
         output = Path(args.output).expanduser()
         debug = Path(args.debug_json_out).expanduser() if args.debug_json_out else None
         write_contract(document, output, debug)

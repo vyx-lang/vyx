@@ -38,8 +38,19 @@ pub struct Stat { pub sum: i32, pub count: i32 }
 #[derive(Clone, Copy)]
 pub struct Reading { pub tag: u8, pub total: u64, pub slot: u32 }
 impl Reading {
+    pub fn new(total:u64, slot:u32) -> Self { Reading { tag:4, total, slot } }
     pub fn producer_rank(&self) -> i32 { (self.total as i32).wrapping_add(self.slot as i32) }
+    pub fn advance(&mut self, n:u64) { self.total = self.total.wrapping_add(n); }
+    pub fn into_total(self) -> u64 { self.total }
 }
+impl Stat {
+    pub fn pair(sum:i32, count:i32) -> Self { Stat { sum, count } }
+    pub fn consume(self, delta:i32) -> i32 { self.sum.wrapping_add(self.count).wrapping_add(delta) }
+}
+pub fn add(x:i32,y:i32) -> i32 { x.wrapping_add(y) }
+pub fn adjust(value:&mut Stat, other:&Stat) { value.sum = value.sum.wrapping_add(other.sum); }
+pub fn rotate(s:Stat) -> Stat { Stat { sum:s.count, count:s.sum } }
+pub fn narrow(x:u8) -> i8 { x as i8 }
 pub struct Private { hidden: i32 }
 #[no_mangle]
 pub extern "C" fn make_stat(sum: i32, count: i32) -> Stat { Stat { sum, count } }
@@ -57,12 +68,22 @@ pub unsafe extern "C" fn read_tag(ptr: *const u8) -> i32 {
 }
 """, encoding="utf8")
         run(*DCI, "adapter", "--language", "rust", "provider.rs", "--compiler", args.rustc,
-            "--target", target, "--namespace", "provider", "-o", "provider.dcib")
+            "--target", target, "--namespace", "provider", "--compiler-arg=-Clink-dead-code",
+            "--compiler-arg=-Copt-level=2", "-o", "provider.dcib")
         converted = run(*DCI, "convert", "provider.dcib", "--module", "native.records", "-o", "records.vyx")
         assert "provider.Private" in converted.stderr, converted.stderr
-        assert "Reading::producer_rank: native Rust member requires a producer binding" in converted.stderr, converted.stderr
+        run(*DCI, "validate", "--strict", "provider.dcib")
+        api = (root / "records.vyx").read_text()
+        assert "pub fn producer_rank(&self)" in api and "fn into_total(self)" in api, (api, converted.stderr)
+        assert "pub fn new(" in api and "pub fn advance(&mut self" in api, api
+        for old, new in [("producer_rank(&self)", "producer_rank(&mut self)"),
+                         ("into_total(self)", "into_total(&self)"), ("value: &mut Stat", "value: &Stat")]:
+            assert old in api
+            (root / "wrong.vyx").write_text(api.replace(old, new))
+            rejected = run(compiler, "wrong.vyx", "--emit=mir", "-o", "wrong.mir", expected=1)
+            assert "measured DCI signature" in rejected.stderr, rejected.stderr
         run(args.rustc, "provider.rs", "--crate-type=lib", "--target", target,
-            "-Cpanic=abort", "-Copt-level=2", "--emit=obj", "-o", "provider.o")
+            "-Cpanic=abort", "-Copt-level=2", "-Clink-dead-code", "--emit=obj", "-o", "provider.o")
         (root / "extensions.vyx").write_text("""module native.extensions;
 use native.records;
 pub trait Rank { fn rank(&self) -> i32; }
@@ -92,6 +113,14 @@ fn main() -> i32 {
     var r = Reading { tag: 4, total: 32, slot: 6 };
     if (r[0] != 4 || r[1] != 6 || r.peek() != 4 || read_rank(&r) != 38) { return 2; }
     if (r.bump() != 42 || r.total != 38 || read_rank(&r) != 44) { return 3; }
+    if (r.producer_rank() != 44 || add(17,25) != 42 || narrow(255u8) != -1i8) { return 4; }
+    var native = Reading::new(11, 3);
+    native.advance(31);
+    if (native.producer_rank() != 45 || native.into_total() != 42) { return 5; }
+    var a = Stat::pair(7, 9);
+    let b = rotate(Stat::pair(1, 20));
+    adjust(&mut a, &b);
+    if (a.consume(6) != 42) { return 6; }
     return 42;
 }
 """, encoding="utf8")

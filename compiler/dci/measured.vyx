@@ -1,0 +1,181 @@
+module vyxc.core;
+use vyxc.buffers;
+use vyxc.types;
+
+// A producer can describe the actual LLVM ccc signature separately from its
+// source convention. No source-language name participates in classification.
+fn dci_measured_slot(node: i32, index: i32) -> DcibValue {
+    let abi = DcibValue { node: node };
+    if (index < 0) { return abi.key("return"); }
+    var position = index;
+    if (!abi.key("receiver").empty()) {
+        if (index == 0) { return abi.key("receiver"); }
+        position -= 1;
+    }
+    let slot = abi.key("parameters").item(position);
+    if (slot.key("index").uint() != position as i64) { fail("invalid measured DCI parameter index"); }
+    return slot;
+}
+
+fn dci_measured_extension(node: i32, ty: i32, index: i32) -> i32 {
+    let attrs = dci_measured_slot(node,index).key("attributes");
+    if (attrs.empty() || type_id(ty).is_record()) { return 0; }
+    if (attrs.count() == 1) {
+        if (attrs.item(0).is("signext") && (ty == I8 || ty == I16)) { return 1; }
+        if (attrs.item(0).is("zeroext") && (ty == U8 || ty == U16 || ty == BOOL)) { return 2; }
+    }
+    return fail("invalid measured DCI extension");
+}
+
+fn dci_measured_carrier(name: DcibValue) -> i32 {
+    if (name.is("float") || name.is("f32")) { return SDK_F32; }
+    if (name.is("double") || name.is("f64")) { return SDK_F64; }
+    if (name.is("ptr")) { return SDK_PTR; }
+    if (name.is("i8") || name.is("u8")) { return -8; }
+    if (name.is("i16") || name.is("u16")) { return -16; }
+    if (name.is("i32") || name.is("u32")) { return -32; }
+    if (name.is("i64") || name.is("u64")) { return -64; }
+    if (name.is("i128") || name.is("u128")) { return -128; }
+    return fail("unsupported measured DCI carrier");
+}
+
+fn dci_carrier_bytes(carrier: i32) -> i32 {
+    if (carrier == SDK_F32) { return 4; }
+    if (carrier == SDK_F64) { return 8; }
+    if (carrier == SDK_PTR) { return rt_pointer_bits()/8; }
+    return (0 - carrier)/8;
+}
+
+fn dci_measured_value(node: i32, ty: i32, index: i32) -> CAbiValue {
+    let slot = dci_measured_slot(node,index); let mode = slot.key("passing");
+    let attrs = slot.key("attributes"); let regs = slot.key("registers");
+    let offsets = slot.key("register_offsets"); let carrier = slot.key("coerce_to");
+    let scalar = regs.empty() && offsets.empty() && carrier.missing();
+    if (ty == VOID) {
+        if (!mode.is("ignore") || !scalar || !attrs.empty()) { fail("invalid measured DCI void return"); }
+        return CAbiValue::direct(0);
+    }
+    let size = slot.key("size").uint();
+    if (size <= 0 || size != layout_size(ty) as i64 || (!slot.key("alignment").missing()
+        && slot.key("alignment").uint() != layout_alignment(ty) as i64)) { fail("measured DCI layout mismatch"); }
+    if (!type_id(ty).is_record()) {
+        if (!mode.is("direct") || !scalar) { fail("invalid measured DCI scalar"); }
+        dci_measured_extension(node,ty,index);
+        return CAbiValue::direct(sdk_type(ty));
+    }
+    if (mode.is("sret") || mode.is("indirect")) {
+        if (!scalar || mode.is("sret") != (index < 0) || slot.key("alignment").missing()
+            || (index >= 0 && !attrs.empty()) || (index < 0 && (!attrs.item(0).is("sret")
+            || (attrs.count() != 1 && (attrs.count() != 2 || !attrs.item(1).is("noalias")))))) {
+            fail("invalid measured DCI indirect record");
+        }
+        return CAbiValue::indirect();
+    }
+    if (!attrs.empty()) { fail("unsupported measured DCI register attributes"); }
+    if (!carrier.missing()) {
+        let physical = dci_measured_carrier(carrier.key("name"));
+        if (!mode.is("coerce") || !regs.empty() || !offsets.empty() || !carrier.key("kind").is("primitive")
+            || dci_carrier_bytes(physical) as i64 != size || carrier.key("size").uint() != size) {
+            fail("invalid measured DCI record carrier");
+        }
+        return CAbiValue::direct(physical);
+    }
+    if (!mode.is(if (index < 0) { "coerce" } else { "split" }) || regs.count() != offsets.count()
+        || regs.count() < 2 || regs.count() > 4) { fail("invalid measured DCI register list"); }
+    let parts = CompilerTable<CAbiPart>::new(); var end = 0; var i = 0;
+    while (i < regs.count()) {
+        let physical = dci_measured_carrier(regs.item(i)); let bytes = dci_carrier_bytes(physical);
+        let offset = offsets.item(i).uint();
+        if (offset < end as i64 || offset > size - bytes as i64 || (i == 0 && offset != 0)) {
+            fail("invalid measured DCI carrier offset");
+        }
+        parts.push(CAbiPart { physical: physical, offset: offset as i32 });
+        end = offset as i32 + bytes; i += 1;
+    }
+    if (c_round_up(end,layout_alignment(ty)) as i64 != size) { fail("incomplete measured DCI register list"); }
+    return CAbiValue::split(parts);
+}
+
+fn dci_measured_input(ty: i32, param: DcibValue) -> bool {
+    let desc = type_id(ty);
+    if (!desc.is_view()) { return dci_matches_value(ty,param,false); }
+    let ref = param.key("type"); let inner = ref.key("pointee");
+    let base = referent_type(ty);
+    return param.key("ownership").is(if (desc.is_exclusive()) { "borrow_mut" } else { "borrow" })
+        && ref.key("reference").is("reference") && ref.key("reference_kind").is("lvalue")
+        && ref.key("nullable").flag(false) && ref.key("pointee_const").flag(!desc.is_exclusive())
+        && dci_same_text(ref.key("name"),inner.key("name").text()) && dci_matches_type(base,inner);
+}
+
+fn dci_measured_match(f: i32, symbol: DcibValue, owner: i32) -> bool {
+    let abi = symbol.key("abi"); let receiver = abi.key("receiver");
+    let params = function_info(f).params; let values = symbol.key("params");
+    let result = function_info(f).result; var bias = 0;
+    if (!dci_symbol_is_callable(symbol) || !abi.key("variadic").flag(false)
+        || abi.key("calling_convention").empty()
+        || !dci_same_text(symbol.key("calling_convention"),abi.key("calling_convention").text())
+        || !dci_matches_value(result,symbol.key("return"),true)) { return false; }
+    if (owner == 0) {
+        if (!symbol.key("kind").is("function") || !symbol.key("owner").empty() || !receiver.empty()) { return false; }
+    } else {
+        let recv = method_receiver(params);
+        if (!symbol.key("kind").is("method") || !dci_same_text(symbol.key("owner"),owner)
+            || !symbol.key("is_static").flag(recv == 0) || receiver.empty() != (recv == 0)
+            || symbol.key("is_virtual").flag(true)) { return false; }
+        if (recv != 0) {
+            let view = type_id(recv).is_view(); let target = receiver.key("type");
+            let flow = if (!view) { "move" } elif (type_id(recv).is_exclusive()) { "borrow_mut" } else { "borrow" };
+            if (!target.key("kind").is("class") || !dci_same_text(target.key("name"),owner)
+                || !target.key("reference").is(if (view) { "pointer" } else { "value" })
+                || receiver.key("this_adjust").uint() != 0 || !receiver.key("ownership").is(flow)) { return false; }
+            bias = 1;
+        }
+    }
+    if (values.count() + bias != Buffers::len(params) || abi.key("parameters").count() != values.count()) { return false; }
+    var i = 0;
+    while (i < values.count()) {
+        let param = parameter_info(Buffers::get(params,i+bias));
+        if (param.default_value != 0 || param.pack >= 0 || !dci_measured_input(param.ty,values.item(i))) { return false; }
+        i += 1;
+    }
+    let hidden = abi.key("hidden_parameters"); let ret = abi.key("return");
+    if (!ret.key("passing").is("sret")) { return hidden.empty(); }
+    let slot = hidden.item(0);
+    return hidden.count() == 1 && slot.key("passing").is("sret") && slot.key("size").uint() == ret.key("size").uint()
+        && slot.key("alignment").uint() == ret.key("alignment").uint();
+}
+
+fn dci_measured_owner(owner: i32) -> bool {
+    let symbols = DcibValue { node: dci_state.imports }.key("exports").key("symbols");
+    var i = 0;
+    while (i < symbols.count()) {
+        let member = symbols.item(i); i += 1;
+        if (dci_same_text(member.key("owner"),owner) && member.key("abi").key("physical").is("llvm-ccc-v1")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn dci_bind_measured(f: i32, name: i32, owner: i32) -> bool {
+    let symbols = DcibValue { node: dci_state.imports }.key("exports").key("symbols");
+    var selected = 0; var present = owner != 0; var i = 0;
+    while (i < symbols.count()) {
+        let entry = symbols.item(i); i += 1;
+        let field = if (owner == 0) { "name" } else { "member_name" };
+        if (!dci_same_text(entry.key(field),name) || !entry.key("abi").key("physical").is("llvm-ccc-v1")) { continue; }
+        present = true;
+        if (dci_measured_match(f,entry,owner)) {
+            if (selected != 0) { fail("ambiguous measured DCI signature"); }
+            selected = entry.node;
+        }
+    }
+    if (!present) { return false; }
+    if (selected == 0) { fail("measured DCI signature missing or incompatible"); }
+    let entry = DcibValue { node: selected }; let link = entry.key("link_name").text();
+    if (link == 0 || !dci_link_name(link)) { fail("invalid DCI native symbol"); }
+    let node = entry.key("abi").node;
+    CAbiSignature::build(f,node);
+    dci_register_call(f,link,0,node);
+    return true;
+}

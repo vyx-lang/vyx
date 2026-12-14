@@ -100,6 +100,7 @@ set(vyx_compiler_sources
     dci/consumer.vyx
     dci/members.vyx
     dci/abi_facts.vyx
+    dci/measured.vyx
     dci/native_values.vyx
     dci/lifecycle.vyx
     dci/bindings.vyx
