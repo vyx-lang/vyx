@@ -8,9 +8,15 @@ fn nth(p:*i32, i:usize) -> i32 { return p[i]; }
 fn skip() -> i32 { var x = 0; for (;; x = 50 + 1) { break; } return x; }
 fn bare() -> i32 { var x = 0; for (;;) { break; } return x; }
 ]])
+file(MAKE_DIRECTORY "${work}/left.vyx.link")
+file(WRITE "${work}/left.vyx.link/keep" "existing")
 file(WRITE "${work}/right.vyx" "fn right(x: i32) -> i32 { let r = &x; return *r; }\n")
 set(program "${CMAKE_CURRENT_BINARY_DIR}/test-sessions${EXE}")
 execute_process(COMMAND "${COMPILER}" ${INPUTS} "${ROOT}/tests/compiler_sessions.vyx" --emit=exe -o "${program}"
                 COMMAND_ERROR_IS_FATAL ANY)
 execute_process(COMMAND "${program}" "${work}/left.vyx" "${work}/right.vyx"
                 COMMAND_ERROR_IS_FATAL ANY)
+file(READ "${work}/left.vyx.link/keep" marker)
+if(NOT marker STREQUAL "existing")
+    message(FATAL_ERROR "Link staging changed an existing directory")
+endif()
