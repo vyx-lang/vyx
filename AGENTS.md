@@ -23,7 +23,9 @@ CMake 自举和两个 `Vyx.toml` 项目共用 `cmake/CompilerVersion.cmake`，�
 - `bootstrap/v2` 使用 `transition/v1` 为母本，`transition/v2` 标记交接点 `75cda47f98883bdb05b383ba67d908488705c47f`。
 - `bootstrap/v3` 使用 `transition/v2` 为母本，`transition/v3` 标记交接点 `ab9daeeb9cb44737c93a87ce123fd70bf1512f67`。母本构建当前运行库、第一代编译器和临时 SDK。第一代经临时 SDK 生成发布 SDK，按值 C 调用采用当前的 MLIR 降低。两代的固定点检查使用发布 SDK。`bootstrap/runtime/` 的旧兼容实现以 v3 过渡提交为准。保留旧分支、过渡标签和祖先提交。
 - `bootstrap/v4` 使用 `transition/v3` 为母本，`transition/v4` 标记交接点 `adfaf6ca0d203f4c67c70a3f2a4c46e409dde73c`。从这一代起，编译器可以使用标准库 `String` 和 `&str` 字节切片。构建会自动选择母本配套的运行库。旧构建目录若曾手动设置 `VYX_SEED_RUNTIME` 指向 v3，重新配置时用 `-U VYX_SEED_RUNTIME` 清除覆盖，避免混用两种字符串 ABI。
-- GitHub Actions 对推送、拉取请求和手动运行执行默认构建、固定点及语言测试，随后上传带源码 SHA、母本清单和运行库的 Linux x86-64 压缩包。包内入口为 `bin/vyxc`，使用 LLVM/MLIR 18 工具。新阶段可先在开发分支验证，向主线合并同时需要更新对应清单。
+- [发布母本](.github/workflows/bootstrap.yml) 在 `main` 的清单或该工作流变更时启动，也可在 Actions 手动运行。首次发布从冻结的 C++ 种子按顺序构建所有过渡提交，逐代验证固定点，在各自的 `transition/vN` 标签下发布母本和 SHA-256 校验文件。重跑保留已发布的内容。新增阶段时将过渡标签与清单一同推送。
+- [日常构建](.github/workflows/build.yml) 在分支推送、拉取请求和手动运行时读取当前清单的最后一行，核对过渡标签和祖先关系，从 Releases 下载对应 SHA 的母本并核对校验和、源码提交及母本链。传入 `VYX_SEED_COMPILER` 和 `VYX_SEED_RUNTIME` 后只构建当前提交。缺包时会报错，首次发布及新增阶段的主线推送会等待母本就绪。
+- 固定点、语言测试和安装包验证通过后，分支构建将 Linux x86-64 SDK 发布到 `build-<完整提交 SHA>`。包内入口为 `bin/vyxc`，使用 LLVM/MLIR 18 工具。仅当前 `main` 的产物标记为 Latest，拉取请求只做验证。手动复现日常构建时在仓库根目录运行 `bash .github/ci/seed.sh /tmp/vyx-seed`，配置 CMake 时传入 `-DVYX_SEED_COMPILER=/tmp/vyx-seed/bin/vyxc -DVYX_SEED_RUNTIME=/tmp/vyx-seed/lib/vyx_runtime.a`。本地默认构建保留从源码逐代重建能力。
 
 按[设计文档](设计文档.md)的表格顺序逐行验收。“值与类型”已验收绑定、编译期标量常量、标量、字面量与转换、原语字符串、拥有型字符串、数组与元组、类型名与函数类型、指针与布局。“声明与组合”和“所有权、借用与析构”按下表定位回归用例。新增语法或调整类型规则时，同时验收合法程序的行为与非法程序的诊断。
 
