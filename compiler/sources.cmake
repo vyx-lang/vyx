@@ -82,6 +82,7 @@ set(vyx_compiler_sources
     evaluation/loops.vyx
     frontend/parser.vyx
     ir/mir.vyx
+    ir/instructions.vyx
     ir/constant_propagation.vyx
     codegen/lower.vyx
     codegen/emitter.vyx

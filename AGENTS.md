@@ -198,9 +198,10 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | [`compiler/types/identity.vyx`](compiler/types/identity.vyx) | `vyxc.types` 定义类型标识的取值范围、标量分类和引用判定 |
 | [`compiler/driver/index.vyx`](compiler/driver/index.vyx) | `vyxc.modules` 按模块名和 token 区间查找编译单元，并将位置映射到源文件字节偏移 |
 | [`compiler/generics/jobs.vyx`](compiler/generics/jobs.vyx) | `vyxc.jobs` 管理单态实例缓存和延迟发射队列，新增任务按版本、协议、泛型、闭包、静态对象的顺序调度 |
-| [`compiler/ownership/obligations.vyx`](compiler/ownership/obligations.vyx) | 在 MIR 构造时记录所有权约束，关联源位置，传递已验证的控制流边并报告诊断 |
+| [`compiler/ownership/obligations.vyx`](compiler/ownership/obligations.vyx) | 在 MIR 构造时记录所有权约束，关联源位置，运行检查器并报告诊断 |
 | [`compiler/ownership/checker.vyx`](compiler/ownership/checker.vyx) | 独立模块 `vyxc.borrow`，检查借用冲突、移动、生命周期、临时值和清理顺序 |
 | [`compiler/ownership/flow.vyx`](compiler/ownership/flow.vyx) | `vyxc.flow` 保存分支、循环和异常清理边的局部所有权事实 |
+| [`compiler/ir/instructions.vyx`](compiler/ir/instructions.vyx) | MIR 指令、目标操作区间和操作数验证 |
 | [`compiler/ir/`](compiler/ir)、[`compiler/codegen/lower.vyx`](compiler/codegen/lower.vyx) | MIR 函数和模块、基本块验证与优化、向 MLIR 代码生成传递已验证的函数体 |
 | [`compiler/codegen/mlir_sdk.vyx`](compiler/codegen/mlir_sdk.vyx)、[`runtime/mlir/`](runtime/mlir) | 目标操作描述、通过 MLIR C API 构造与优化、LLVM IR 翻译 |
 | [`compiler/dci/`](compiler/dci)、[`runtime/mlir/unwind.vyx`](runtime/mlir/unwind.vyx) | DCIB 编解码、签名核对、布局及调用约定验证和原生异常清理 |
@@ -548,6 +549,8 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 前端沿子节点和兄弟链遍历声明及块内语句。`AstTree.block_at` 校验 token 流身份，按左花括号的位置查找块，允许泛型实例乱序访问函数体。绑定、返回、赋值和尾表达式使用语句节点的种类、运算符锚点或结束位置。类型和表达式内部的语义解析仍会读取 token。对计数循环更新子句等单独解析的片段，前端从当前 token 流确定边界。
 
 `--emit=mir` 查看类型、实参、符号、借用、移动、清理、投影和基本块。MIR 输出中的 `source` 行记录函数的源码路径及 UTF-8 字节区间，`site` 行记录语义事实的编号和对应语句的起始字节。`--stop-after-sema` 输出零优化级别的 MIR，`--emit=hir` 是该输出的兼容入口。
+
+函数体的基本块按 `MirInstruction` 的下标记录范围。`Load`、`Store` 和 `Binary` 分别保留地址、值、类型和操作数。其余目标操作用 `Target` 引用连续的 SDK 描述区间，在同一指令流中保持求值顺序。验证器检查指令区间和 SSA 编号。常量传播从检查通过的 MIR 提取可提升的局部存储和标量运算。代码生成阶段才把读写和标量二元运算降到 MLIR，保留非对齐访问、原子顺序和易失属性。用 `bootstrap.sessions` 检查后端接收的指令，用 `driver.pipeline` 验收优化前后的行为。
 
 每个函数在 `mir_verify` 验证基本块后运行独立的所有权检查。检查器以绑定身份和块内事件顺序查找可达的后续使用，重新定义会终止旧值的活跃区间，循环回边可以回到同一块的前半段。`BorrowWalk` 独立保存遍历状态。同一份图可以重复检查，也可以交错查询。用 [`bootstrap.borrow`](tests/borrow_checker.vyx) 单独编译和测试检查器。
 

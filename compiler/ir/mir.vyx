@@ -22,7 +22,7 @@ struct MirFact {
 struct MirFrame {
     ownership: BorrowProgram, static_loans: CompilerTable<StaticBorrow>,
     owner: i32, symbol: i32, blocks: CompilerTable<MirBlock>, constants: CompilerTable<MirConstant>,
-    events: CompilerTable<MirFact>, spellings: i32, scalar_ops: CompilerTable<MirScalar>,
+    events: CompilerTable<MirFact>, spellings: i32, instructions: CompilerTable<MirInstruction>, target_start: i32,
     slots: i32, region: i32, args: i32, parameters: i32, source_token: i32,
 }
 
@@ -31,8 +31,8 @@ struct CheckedMirModule { items: i32, functions: CompilerTable<CheckedMirBody> }
 // The sealed body owns its CFG, instructions, and SSA type table. The region
 // is filled once by codegen, after checking all source functions and jobs.
 struct CheckedMirBody {
-    blocks: CompilerTable<MirBlock>, instructions: i32, allocations: i32, arguments: i32, values: i32,
-    reachable: i32, constants: CompilerTable<MirConstant>, scalar_ops: CompilerTable<MirScalar>, region: i32,
+    blocks: CompilerTable<MirBlock>, instructions: CompilerTable<MirInstruction>, targets: i32,
+    allocations: i32, arguments: i32, values: i32, reachable: i32, constants: CompilerTable<MirConstant>, region: i32,
     symbol: i32, source_start: i32, source_end: i32, facts: CompilerTable<MirFact>, spellings: i32,
 }
 
@@ -40,7 +40,6 @@ struct CheckedMirBody {
 // the CFG size and the work of revisiting it for individual stack slots.
 const MLIR_CFG_BLOCK_LIMIT: i32 = 2048;
 const MLIR_PROMOTION_WORK_LIMIT: i32 = 65536;
-const MIR_INSTRUCTION_WORDS: i32 = 7;
 
 fn mir_label(dst: i32, label_id: i32) -> i32 {
     if (label_id < 0) { return append(dst, "entry"); }
@@ -50,7 +49,9 @@ fn mir_active(cx: &CompilerSession) -> bool { return body(cx) != 0 && body(cx) =
 fn mir_open_block(label_id: i32, cx: &mut CompilerSession) -> i32 {
     let rows = cx.emission.mir.blocks;
     if (rows.len() > 0 && mir_is_open(rows.get(rows.len() - 1).terminator)) { return fail("MIR block lacks a terminator", cx); }
-    let offset = Buffers::len(body(cx));
+    if (cx.emission.mir.target_start != Buffers::len(body(cx))) { return fail("MIR instructions outside a block", cx); }
+    let instructions = cx.emission.mir.instructions;
+    let offset = instructions.len();
     let ownership = cx.emission.mir.ownership;
     ownership.begin_block();
     rows.push(MirBlock { label_id: label_id, first: offset, end: offset, terminator: MirTerminator::Open });
@@ -60,12 +61,13 @@ fn mir_begin(symbol: i32, cx: &mut CompilerSession) -> i32 {
     cx.mir_stack_slots = 0;
     var events = CompilerTable<MirFact>::empty(); var spellings = 0;
     if (cx.mir_record_facts) { events = CompilerTable<MirFact>::new(); spellings = Buffers::create(); }
-    var constants = CompilerTable<MirConstant>::empty(); var ops = CompilerTable<MirScalar>::empty(); var slots = 0;
-    if (cx.mir_level > 0) { constants = CompilerTable<MirConstant>::new(); ops = CompilerTable<MirScalar>::new(); slots = Buffers::create(); }
+    var constants = CompilerTable<MirConstant>::empty(); var slots = 0;
+    if (cx.mir_level > 0) { constants = CompilerTable<MirConstant>::new(); slots = Buffers::create(); }
     let arena = body(cx);
     cx.emission.mir = MirFrame { ownership: BorrowProgram::new(), static_loans: CompilerTable<StaticBorrow>::new(),
         owner: arena, symbol: symbol, blocks: CompilerTable<MirBlock>::new(), constants: constants,
-        events: events, spellings: spellings, scalar_ops: ops, slots: slots, region: Buffers::create(), args: Buffers::create(), parameters: 0,
+        events: events, spellings: spellings, instructions: CompilerTable<MirInstruction>::new(), target_start: 0,
+        slots: slots, region: Buffers::create(), args: Buffers::create(), parameters: 0,
         source_token: cx.parser.cursor };
     return mir_open_block(-1, cx);
 }
@@ -73,7 +75,9 @@ fn mir_term(term: MirTerminator, cx: &mut CompilerSession) -> i32 {
     let rows = cx.emission.mir.blocks; let pos = rows.len() - 1;
     var block = rows.get(pos);
     if (!mir_is_open(block.terminator)) { return fail("MIR block has two terminators", cx); }
-    block.end = Buffers::len(body(cx)); block.terminator = term;
+    mir_flush_target(cx);
+    let instructions = cx.emission.mir.instructions;
+    block.end = instructions.len(); block.terminator = term;
     rows.set(pos, block); return 0;
 }
 fn mir_unreachable(cx: &mut CompilerSession) -> i32 {
@@ -288,13 +292,23 @@ fn mir_verify(frame: &MirFrame, cx: &mut CompilerSession) -> i32 {
             Buffers::set(index, n, i);
         } elif (i != 0) { return fail("invalid MIR block label", cx); }
         let first = block.first; let end = block.end;
-        if (first != offset || end < first || end > Buffers::len(frame.owner) || (end - first) % MIR_INSTRUCTION_WORDS != 0) {
+        if (first != offset || end < first || end > frame.instructions.len()) {
             return fail("invalid MIR instruction range", cx);
         }
         offset = end;
         i = i + 1;
     }
-    if (offset != Buffers::len(frame.owner)) { return fail("MIR instructions outside a block", cx); }
+    if (offset != frame.instructions.len() || frame.target_start != Buffers::len(frame.owner)) {
+        return fail("MIR instructions outside a block", cx);
+    }
+    let values = Buffers::len(cx.emission.values);
+    i = 0;
+    while (i < offset) {
+        if (!mir_valid_instruction(frame.instructions.get(i), values, frame.target_start)) {
+            return fail("invalid MIR instruction operand or target range", cx);
+        }
+        i += 1;
+    }
     let program = frame.ownership;
     i = 0;
     while (i < length) {
@@ -351,9 +365,9 @@ fn mir_finish(cx: &mut CompilerSession) -> i32 {
 
     let bodies = cx.emission.mir_functions;
     bodies.push(CheckedMirBody {
-        blocks: rows, instructions: frame.owner, allocations: cx.emission.allocs,
+        blocks: rows, instructions: frame.instructions, targets: frame.owner, allocations: cx.emission.allocs,
         arguments: frame.args, values: cx.emission.values, reachable: marked,
-        constants: frame.constants, scalar_ops: frame.scalar_ops, region: frame.region,
+        constants: frame.constants, region: frame.region,
         symbol: frame.symbol, source_start: frame.source_token, source_end: cx.parser.cursor,
         facts: frame.events, spellings: frame.spellings,
     });

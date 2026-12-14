@@ -227,6 +227,21 @@ file(WRITE "${dir}/join.vyx" [[fn choose(x:i32)->i32 {
     var flag=1; if(x>0){flag=2;}else{flag=2;}
     if(flag==2){return 42;} return 37491;
 }]])
+file(WRITE "${dir}/memory.vyx" [[@[repr(C)] @[packed(1)] struct Packet { tag: u8, count: i32 }
+fn update(p: *i32, data: &mut Packet) -> i32 {
+    let old = ptr_atomic_load(p);
+    data.count = old + 1;
+    ptr_atomic_store(p, data.count + 1);
+    return ptr_atomic_load(p);
+}
+fn main() -> i32 {
+    var x = 40;
+    var packet = Packet { tag: 7, count: 0 };
+    let result = update(ptr_from_ref(&mut x), &mut packet);
+    if (packet.count != 41 || packet.tag != 7 || x != 42) { return 1; }
+    return result;
+}
+]])
 file(WRITE "${dir}/terminators.vyx" [[fn store(i: usize, dst: &mut i32) -> void {
     let values = [41, 42];
     *dst = values[i];
@@ -244,6 +259,21 @@ fn spin()->void { for (;;) {} }
 fn main()->i32 { if(putchar(65)==0){}else{} return 42; }
 ]])
 foreach(level IN ITEMS 0 2)
+    execute_process(COMMAND "${COMPILER}" "${dir}/memory.vyx" "--mir-opt=${level}" --llvm-opt=0
+        --emit=llvm -o "${dir}/memory.ll" COMMAND_ERROR_IS_FATAL ANY)
+    file(READ "${dir}/memory.ll" memory)
+    foreach(pattern IN ITEMS "load atomic i32, [^\n]*seq_cst, align 4" "store atomic i32 [^\n]*seq_cst, align 4"
+                             "load i32, [^\n]*align 1\n" "store i32 [^\n]*align 1\n")
+        if(NOT memory MATCHES "${pattern}")
+            message(FATAL_ERROR "MIR level ${level} lost a memory attribute matching ${pattern}")
+        endif()
+    endforeach()
+    execute_process(COMMAND "${COMPILER}" "${dir}/memory.vyx" "--mir-opt=${level}" --llvm-opt=0
+        --emit=exe -o "${dir}/memory.exe" COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${dir}/memory.exe" RESULT_VARIABLE memory_result TIMEOUT 10)
+    if(NOT memory_result STREQUAL "42")
+        message(FATAL_ERROR "Unexpected load/store order at MIR level ${level}: ${memory_result}")
+    endif()
     execute_process(COMMAND "${COMPILER}" "${dir}/terminators.vyx" "--mir-opt=${level}" --emit=mir
         OUTPUT_VARIABLE terms COMMAND_ERROR_IS_FATAL ANY)
     if(NOT terms MATCHES "  return\n" OR NOT terms MATCHES "  return %v[0-9]+ : i32\n"
