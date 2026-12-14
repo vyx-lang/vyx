@@ -9,6 +9,7 @@ import shutil
 import tempfile
 
 import dci_adapter_rust as rust
+import rust_outputs
 from dci_validate import member_parameter_plan
 
 SCALARS = set("i8 u8 i16 u16 i32 u32 i64 u64 isize usize bool f32 f64".split())
@@ -42,6 +43,7 @@ class Operations:
         self.crate, self.types, self.suffix = crate, types, suffix
         self.classes, self.functions, self.lines = {}, [], []
         self.sites = set()
+        self.tracked = False
 
     def owner(self, name, native, kind):
         if name in self.classes and self.classes[name]["native"] != native:
@@ -89,11 +91,22 @@ class Operations:
             }}""")
             return
         formals, take, body, arguments = [], [], [], []
+        slots, outputs, publish = [], [], []
         for i, p in enumerate(params):
             name, flow = p["type"], p["ownership"]
             ty = self.native(name)
             arg = f"p{i}"
-            if name in self.classes:
+            if flow == "out":
+                self.tracked = True
+                body.append(f"let mut out{i} = Box::<{ty}>::new_uninit();")
+                body.append(f"let addr{i} = out{i}.as_mut_ptr();")
+                slots.append(f"Slot::new(addr{i})")
+                arguments.append(f"&mut *addr{i}.cast::<std::mem::MaybeUninit<{ty}>>()")
+                carrier = f"*mut {ty}" if name in self.classes else ty
+                outputs.append(f"{arg}: *mut {carrier}")
+                value = f"Box::into_raw(out{i}.assume_init())" if name in self.classes else f"*out{i}.assume_init()"
+                publish.append(f"{arg}.write({value});")
+            elif name in self.classes:
                 formals.append(f"{arg}: *mut *mut {ty}")
                 if flow == "move":
                     # Take responsibility for all consumed owners before the
@@ -108,6 +121,9 @@ class Operations:
                 formals.append(f"{arg}: {ty}")
                 arguments.append(arg)
         expr = f"{call}({', '.join(arguments)})"
+        if slots:
+            body += [f"let mut slots = [{', '.join(slots)}];", "let mut frame = Frame::new(&mut slots);"]
+            expr = f"frame.invoke(|| {expr})"
         if result == "void":
             body.append(expr + ";")
         else:
@@ -115,8 +131,14 @@ class Operations:
             carrier = f"*mut {native}" if result in self.classes else native
             formals.append(f"ret: *mut {carrier}")
             body.append(f"let value: {native} = {expr};")
-            value = "Box::into_raw(Box::new(value))" if result in self.classes else "value"
-            body.append(f"ret.write({value});")
+            if result in self.classes:
+                body.append("let value = Box::new(value);")
+            value = "Box::into_raw(value)" if result in self.classes else "value"
+            publish.insert(0, f"ret.write({value});")
+        if slots:
+            formals.extend(outputs)
+            body += ["if !frame.complete() { return -5i32; }", "frame.commit();"]
+        body.extend(publish)
         self.lines.append(f"""#[no_mangle] pub unsafe fn {site}({', '.join(formals)}) -> i32 {{
             {' '.join(take)}
             match catch_unwind(AssertUnwindSafe(move || {{
@@ -137,6 +159,11 @@ class Operations:
         args = []
         for p in function.params:
             text = spelling(p.type_tokens)
+            out = re.fullmatch(r"&mut(?:(?:std|core)::mem::)?MaybeUninit<(.+)>", text)
+            if out:
+                ty = self.value(out[1], function.type_context)
+                args.append(dict(name=p.name, type=ty, ownership="out"))
+                continue
             ref = "&mut" if text.startswith("&mut") else "&" if text.startswith("&") else ""
             ty = self.value(text[len(ref):], function.type_context)
             if ty in SCALARS:
@@ -153,6 +180,8 @@ class Operations:
         self.operation(owner, function.name, args, ty, "provider::" + "::".join(function.path))
 
     def source(self):
+        if self.tracked:
+            self.lines.append(rust_outputs.support(self.suffix))
         for name, cls in self.classes.items():
             if cls["shared"]:
                 borrow = dict(name="self", type=name, ownership="borrow")
@@ -223,18 +252,28 @@ def extract(root, crate, name, rustc, identity, target, edition, rustc_args, arg
         env = rust.probe_environment(root, temp, rustc_args)
         def run(*command):
             return rust.run_checked(command, cwd=temp, env=env, timeout=300)
+        native = Path(args.native_lib_out).resolve() if args.native_lib_out else output.with_suffix(".a")
+        native.parent.mkdir(parents=True, exist_ok=True)
+        library = name + ".lib" if "msvc" in triple else f"lib{name}.a"
         if args.provider_rlib:
             provider = Path(args.provider_rlib).resolve(strict=True)
-            if args.native_lib_out:
+            if ops.tracked:
+                ir_path = provider.with_name(name + ".ll")
+                archive = provider.with_name(library)
+                if not ir_path.is_file() or not archive.is_file():
+                    raise rust.RustAdapterError("out requires matching --emit=llvm-ir,link and --crate-type=rlib,staticlib "
+                                                "next to --provider-rlib")
+            elif args.native_lib_out:
                 raise rust.RustAdapterError("supply the matching native archive when using --provider-rlib")
         else:
             provider = temp / f"lib{name}.rlib"
+            flags = []
+            if ops.tracked:
+                flags = ["-Copt-level=0", "-Ccodegen-units=1", "-Cno-prepopulate-passes", "--emit=llvm-ir,link"]
+                ir_path = temp / f"{name}.ll"
             run(rustc, str(root), "--crate-name", name, "--crate-type=rlib,staticlib", "--edition", edition,
-                "--target", triple, "-Cpanic=unwind", *rustc_args, "--out-dir", str(temp))
-            archive = temp / (name + ".lib" if "msvc" in triple else f"lib{name}.a")
-            native = Path(args.native_lib_out).resolve() if args.native_lib_out else output.with_suffix(".a")
-            native.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(archive, native)
+                "--target", triple, "-Cpanic=unwind", *rustc_args, *flags, "--out-dir", str(temp))
+            archive = temp / library
         (temp / "expressions.rs").write_text(source, encoding="utf8")
         run(rustc, "expressions.rs", "--crate-name", f"dci_{suffix}", "--crate-type=lib", "--edition=2021",
             "--target", triple, "--extern", "provider=" + str(provider), "-Cpanic=unwind", "-Copt-level=1",
@@ -244,6 +283,10 @@ def extract(root, crate, name, rustc, identity, target, edition, rustc_args, arg
         run(shutil.which("clang") or "clang", "--target=" + triple, "-x", "ir", "-Xclang", "-disable-llvm-passes",
             "-emit-llvm", "-c", "inline.ll", "-o", "inline.bc")
         bc = (temp / "inline.bc").read_bytes()
+        if ops.tracked:
+            rust_outputs.instrument_archive(run, temp, ir_path, archive, native, suffix, triple)
+        elif not args.provider_rlib:
+            shutil.copyfile(archive, native)
     artifact = output.with_name(f"dci-{suffix}.bc")
     document = dict(dci="1.0", kind="abi",
                     source=dict(language="rust", compiler=identity, crate_name=name, edition=edition,

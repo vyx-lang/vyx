@@ -390,6 +390,10 @@ if(BUILD_TESTING)
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_rust_ownership.py" --compiler "${stage2}"
                     --clang "${VYX_CLANG}" --rustc "${VYX_TEST_RUSTC}")
                 set_tests_properties(language.dci_rust_ownership PROPERTIES FIXTURES_REQUIRED bootstrapped)
+                add_test(NAME language.dci_rust_outputs COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_rust_outputs.py" --compiler "${stage2}"
+                    --clang "${VYX_CLANG}" --rustc "${VYX_TEST_RUSTC}")
+                set_tests_properties(language.dci_rust_outputs PROPERTIES FIXTURES_REQUIRED bootstrapped)
             endif()
             add_test(NAME language.dci_open_functions COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_open_functions.py" --compiler "${stage2}"

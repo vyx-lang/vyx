@@ -238,6 +238,27 @@ Rust 符号包含编译器生成的哈希。独立构建时请使用相同的 ru
 
 记录和 `Box<T>` 按值交付时消耗 Vyx 所有者，`&self`、`&mut self` 保留借用权限。接收 `Arc<T>` 的操作在 Vyx 接受共享借用，调用前克隆一份强引用交给 Rust。接收 `&Arc<T>` 时直接借用。用 `a.retain()?` 可在 Vyx 显式持有第二份强引用。示例见 [Rust 库](tests/dci/ownership.rs) 和 [Vyx 调用方](tests/dci/rust_ownership.vyx)。
 
+### Rust 原地输出与 panic
+
+`&mut MaybeUninit<T>` 对应 `out`。Vyx 不传入初值。成功值先放原非空返回值，再按声明顺序放输出。只有一项时直接返回该项。原生记录在最终分配中构造，整个调用成功后才移交所有权。下例在 Rust 中按第三、第一、第二的顺序写入，在 Vyx 中按声明顺序接收。
+
+```vyx
+let (result, first, second, third) = Token::build(5)?;
+let item = one()?;
+```
+
+生产端应在当前线程上对每个输出调用一次 `MaybeUninit::write`，写完后保留对象，等待交付。Adapter 在 rustc 内联前记录成功写入的实际地址，宏、别名和同 crate 辅助函数都可使用。panic 返回 `Err(-3)`，正常返回但漏写返回 `Err(-5)`。两种情况都按完成顺序的逆序析构已写入的对象。跨线程写入、裸指针写入、直接赋值、重复初始化、移出已写入的值及其他 crate 内的写入不属于此协议。
+
+Adapter 自动构建时使用 `--native-lib-out` 指定带写入跟踪的静态库，默认与契约同目录同名，后缀为 `.a`。独立编译时保留同一次 rustc 构建的 rlib、静态库和 LLVM IR，三者放在一起。以下命令从仓库根目录运行，目标与当前 rustc 宿主一致。
+
+```sh
+rustc tests/dci/rust_outputs.rs --crate-name outputs --edition=2021 --crate-type=rlib,staticlib --emit=llvm-ir,link -Cpanic=unwind -Ccodegen-units=1 -Copt-level=0 -Cno-prepopulate-passes
+python tools/dci/dci.py adapter --language rust tests/dci/rust_outputs.rs --namespace outputs --provider-rlib liboutputs.rlib --native-lib-out observed.a -o outputs.dcib
+python tools/dci/dci.py convert outputs.dcib --module test.outputs -o outputs.vyx
+```
+
+链接 `observed.a`。Adapter 使用 Clang 和 `llvm-ar` 替换输出库内的单个生产端代码生成单元，保留原始源码、IR、rlib 和静态库。误链接未跟踪的库将缺少契约配对符号 `__dci_swap_*`。用 [独立编译和回滚测试](tests/dci_rust_outputs.py) 验收。
+
 | 生产端机制 | 构建入口与公开接口 | 约束 |
 | --- | --- | --- |
 | C++ 对象与虚方法 | `class-stub` 配合 `--class Dual --virtual Dual.value --virtual Dual.bump`，生成 `DualOverrides` 和 `override_Dual_with` | 需要可访问的构造和虚析构，按契约选择可覆写的签名，必须实现所有要求的方法 |
