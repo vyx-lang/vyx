@@ -1,6 +1,78 @@
 module vyxc.core;
 use vyxc.buffers;
 
+fn codegen_stack(out: i32, slot: MirStackSlot, cx: &mut CompilerSession) -> i32 {
+    sdk_const(out, slot.count, -32, 1);
+    return sdk_operation(out, "llvm.alloca", slot.address, SDK_PTR, sdk_one(slot.count),
+        sdk_alloca_attrs(sdk_type(slot.element, cx)));
+}
+fn codegen_global(out: i32, global: MirGlobal) -> i32 {
+    let pointer = if (global.wasm_marker) { SDK_MARKER_PTR } else { SDK_PTR };
+    return sdk_operation(out, "llvm.mlir.addressof", global.address, pointer, 0,
+        sdk_one(sdk_symbol_attribute("global_name", global.symbol)));
+}
+fn codegen_drop_guard(out: i32, guard: MirDropGuard) -> i32 {
+    sdk_const(out, guard.initial, -1, 0);
+    return codegen_store(out, MirStore { address: guard.address, value: guard.initial, attributes: 0 });
+}
+fn codegen_entry(out: i32, entries: CompilerTable<MirEntry>, cx: &mut CompilerSession) -> void {
+    var i = 0;
+    while (i < entries.len()) {
+        let entry = entries.get(i);
+        match entry {
+            case MirEntry::Stack(slot) => codegen_stack(out, slot, cx),
+            case MirEntry::Global(global) => codegen_global(out, global),
+            case MirEntry::DropGuard(guard) => codegen_drop_guard(out, guard),
+        };
+        i += 1;
+    }
+}
+
+fn codegen_wide_literal(out: i32, id: i32, magnitude: Int128, negative: bool, cx: &mut CompilerSession) -> i32 {
+    let attribute = Buffers::create();
+    if (negative) { append(attribute, "-"); }
+    if (magnitude.high == 0) { print_unsigned(attribute, magnitude.low); }
+    else { magnitude.print(attribute, cx); }
+    append(attribute, " : i128");
+    return sdk_operation(out, "arith.constant", id, -128, 0, sdk_one(sdk_attribute(SDK_ENUM_ATTRIBUTE, "value", attribute)));
+}
+fn codegen_literal(out: i32, literal: MirLiteral, cx: &mut CompilerSession) -> i32 {
+    let id = literal.result; let ty = sdk_type(literal.ty, cx);
+    return match literal.value {
+        case MirNumber::Immediate(word) => sdk_const(out, id, ty, word),
+        case MirNumber::Bits(bits) => sdk_constant_bits(out, id, ty, rt_u64_low(bits), rt_u64_high(bits)),
+        case MirNumber::Wide(magnitude, negative) => codegen_wide_literal(out, id, magnitude, negative, cx),
+    };
+}
+fn codegen_indirect(out: i32, code: i32, id: i32, ty: i32, args: i32) -> i32 {
+    let operands = sdk_one(code);
+    if (args != 0) { Buffers::append(operands, args); }
+    return sdk_operation(out, "func.call_indirect", id, ty, operands);
+}
+fn codegen_invoke(out: i32, callee: MirCallee, id: i32, result: i32, args: i32, cx: &mut CompilerSession) -> i32 {
+    let ty = sdk_type(result, cx);
+    return match callee {
+        case MirCallee::Direct(symbol) => sdk_operation(out, "func.call", id, ty, args,
+            sdk_one(sdk_symbol_attribute("callee", symbol))),
+        case MirCallee::Indirect(code) => codegen_indirect(out, code, id, ty, args),
+        case MirCallee::Stdcall(symbol) => sdk_operation(out, "llvm.call", id, ty, args,
+            pair(sdk_symbol_attribute("callee", symbol), stdcall_attr())),
+        case MirCallee::Variadic(function) => sdk_operation(out, "llvm.call", id, ty, args,
+            pair(sdk_symbol_attribute("callee", function.symbol), sdk_type_attribute("callee_type", function.signature))),
+        case MirCallee::Intrinsic(symbol) => sdk_operation(out, "llvm.call", id, ty, args,
+            sdk_one(sdk_symbol_attribute("callee", symbol))),
+    };
+}
+fn codegen_call(out: i32, call: MirCall, operands: CompilerTable<i32>, cx: &mut CompilerSession) -> i32 {
+    var args = 0;
+    if (call.end > call.first) {
+        args = Buffers::create();
+        var i = call.first;
+        while (i < call.end) { Buffers::push(args, operands.get(i)); i += 1; }
+    }
+    return codegen_invoke(out, call.callee, call.result, call.ty, args, cx);
+}
+
 fn codegen_mir_term(out: i32, term: MirTerminator, cx: &mut CompilerSession) -> i32 {
     return match term {
         case MirTerminator::Jump(label_id) => sdk_jump(out, label_id),
@@ -40,6 +112,8 @@ fn codegen_mir_range(out: i32, body: &CheckedMirBody, block: MirBlock, cx: &mut 
     while (i < block.end) {
         let instruction = body.instructions.get(i);
         match instruction {
+            case MirInstruction::Literal(literal) => codegen_literal(out, literal, cx),
+            case MirInstruction::Call(call) => codegen_call(out, call, body.operands, cx),
             case MirInstruction::Load(load) => codegen_load(out, load, constants, cx),
             case MirInstruction::Store(store) => codegen_store(out, store),
             case MirInstruction::Binary(binary) => codegen_binary(out, binary, constants, cx),
@@ -54,14 +128,14 @@ fn codegen_mir_body(body: &CheckedMirBody, cx: &mut CompilerSession) -> void {
     while (i < rows.len()) {
         if (Buffers::get(body.reachable, i) != 0) {
             let block = rows.get(i); let code = Buffers::create(); var args = 0;
-            if (i == 0) { Buffers::append(code, body.allocations); args = body.arguments; }
+            if (i == 0) { codegen_entry(code, body.entries, cx); args = body.arguments; }
             codegen_mir_range(code, body, block, cx);
             codegen_mir_term(code, block.terminator, cx);
             sdk_block(body.region, block.label_id, args, code);
         }
         i = i + 1;
     }
-    rows.release(); Buffers::release(body.targets); Buffers::release(body.allocations);
+    rows.release(); Buffers::release(body.targets); body.entries.release(); body.operands.release();
     Buffers::release(body.reachable);
     let constants = body.constants; let operations = body.instructions;
     constants.release(); operations.release();

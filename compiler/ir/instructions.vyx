@@ -1,5 +1,36 @@
 module vyxc.core;
 use vyxc.buffers;
+use vyxc.types;
+
+// Entry operations dominate every use, including cleanup paths that bypass
+// the initialization of a temporary. Probes have their own entry list.
+struct MirStackSlot { count: i32, address: i32, element: i32 }
+struct MirGlobal { symbol: i32, address: i32, wasm_marker: bool }
+struct MirDropGuard { address: i32, initial: i32 }
+enum MirEntry { Stack(MirStackSlot), Global(MirGlobal), DropGuard(MirDropGuard) }
+
+fn mir_entry_address(symbol: i32, ty: i32, cx: &mut CompilerSession, wasm_marker: bool = false) -> i32 {
+    let id = new_value(ty, cx);
+    let entries = cx.emission.entries;
+    entries.push(MirEntry::Global(MirGlobal { symbol: symbol, address: id, wasm_marker: wasm_marker }));
+    return id;
+}
+
+fn mir_drop_guard(address: i32, cx: &mut CompilerSession) -> void {
+    // Entry stores are outside the block-local promotion analysis.
+    observe_operand(address, cx);
+    let initial = new_value(BOOL, cx);
+    let entries = cx.emission.entries;
+    entries.push(MirEntry::DropGuard(MirDropGuard { address: address, initial: initial }));
+}
+
+fn mir_valid_entry(entry: MirEntry, count: i32) -> bool {
+    return match entry {
+        case MirEntry::Stack(slot) => mir_value_in_range(slot.count, count) && mir_value_in_range(slot.address, count),
+        case MirEntry::Global(global) => global.symbol > 0 && mir_value_in_range(global.address, count),
+        case MirEntry::DropGuard(guard) => mir_value_in_range(guard.address, count) && mir_value_in_range(guard.initial, count),
+    };
+}
 
 // Spans preserve the order of target-specific operations around typed MIR
 // instructions. They refer to immutable ranges of the function's SDK stream.
@@ -7,12 +38,37 @@ struct MirTargetRange { first: i32, end: i32 }
 struct MirLoad { address: i32, result: i32, ty: i32, attributes: i32 }
 struct MirStore { address: i32, value: i32, attributes: i32 }
 struct MirBinary { op: i32, lhs: i32, rhs: i32, result: i32, operand_type: i32, result_type: i32 }
-enum MirInstruction { Target(MirTargetRange), Load(MirLoad), Store(MirStore), Binary(MirBinary) }
+enum MirNumber { Immediate(i32), Bits(u64), Wide(Int128, bool) }
+struct MirLiteral { result: i32, ty: i32, value: MirNumber }
+struct MirVariadic { symbol: i32, signature: i32 }
+enum MirCallee { Direct(i32), Indirect(i32), Stdcall(i32), Variadic(MirVariadic), Intrinsic(i32) }
+struct MirCall { callee: MirCallee, result: i32, ty: i32, first: i32, end: i32 }
+enum MirInstruction {
+    Target(MirTargetRange), Load(MirLoad), Store(MirStore), Binary(MirBinary), Literal(MirLiteral), Call(MirCall),
+}
 
 fn mir_value_in_range(id: i32, count: i32) -> bool { return id >= 0 && id < count; }
 
-fn mir_valid_instruction(instruction: MirInstruction, count: i32, words: i32) -> bool {
+fn mir_valid_call(call: MirCall, count: i32, operands: CompilerTable<i32>) -> bool {
+    if (!mir_value_in_range(call.result, count) || call.first < 0 || call.end < call.first || call.end > operands.len()) { return false; }
+    var i = call.first;
+    while (i < call.end) {
+        if (!mir_value_in_range(operands.get(i), count)) { return false; }
+        i += 1;
+    }
+    return match call.callee {
+        case MirCallee::Direct(symbol) => symbol > 0,
+        case MirCallee::Indirect(code) => mir_value_in_range(code, count),
+        case MirCallee::Stdcall(symbol) => symbol > 0,
+        case MirCallee::Variadic(function) => function.symbol > 0 && function.signature > 0,
+        case MirCallee::Intrinsic(symbol) => symbol > 0,
+    };
+}
+
+fn mir_valid_instruction(instruction: MirInstruction, count: i32, words: i32, operands: CompilerTable<i32>) -> bool {
     return match instruction {
+        case MirInstruction::Literal(literal) => mir_value_in_range(literal.result, count),
+        case MirInstruction::Call(call) => mir_valid_call(call, count, operands),
         case MirInstruction::Load(load) => mir_value_in_range(load.address, count) && mir_value_in_range(load.result, count),
         case MirInstruction::Store(store) => mir_value_in_range(store.address, count) && mir_value_in_range(store.value, count),
         case MirInstruction::Binary(binary) => mir_value_in_range(binary.lhs, count) &&
@@ -20,6 +76,51 @@ fn mir_valid_instruction(instruction: MirInstruction, count: i32, words: i32) ->
         case MirInstruction::Target(span) => span.first >= 0 && span.first < span.end && span.end <= words &&
             span.first % SDK_OPERATION_WORDS == 0 && span.end % SDK_OPERATION_WORDS == 0,
     };
+}
+
+fn mir_number(id: i32, ty: i32, value: MirNumber, cx: &mut CompilerSession) -> i32 {
+    let literal = MirLiteral { result: id, ty: ty, value: value };
+    if (!mir_active(cx)) { return codegen_literal(body(cx), literal, cx); }
+    mir_append(MirInstruction::Literal(literal), cx);
+    if (ty == BOOL || ty == I32) {
+        let n = match value {
+            case MirNumber::Immediate(word) => word,
+            case MirNumber::Bits(bits) => rt_u64_low(bits),
+            default => fail("invalid MIR scalar constant", cx),
+        };
+        mir_set_constant(id, n, cx);
+    }
+    return id;
+}
+
+// The argument list can be reused by write-back analysis or an outer call.
+// Capture its SSA values at the call site, in ABI order.
+fn mir_call_into(callee: MirCallee, id: i32, args: i32, cx: &mut CompilerSession) -> i32 {
+    let ty = value_type(id, cx);
+    let active = mir_active(cx);
+    let operands = cx.emission.mir.operands;
+    let first = operands.len();
+    let count = sdk_count(args);
+    var i = 0;
+    while (i < count) {
+        let value = Buffers::get(args, i);
+        observe_operand(value, cx);
+        if (active) { operands.push(value); }
+        i += 1;
+    }
+    if (!active) { return codegen_invoke(body(cx), callee, id, ty, args, cx); }
+    mir_append(MirInstruction::Call(MirCall { callee: callee, result: id, ty: ty, first: first, end: operands.len() }), cx);
+    return id;
+}
+fn mir_call(symbol: i32, ty: i32, args: i32, cx: &mut CompilerSession) -> i32 {
+    return mir_call_into(MirCallee::Direct(symbol), new_value(ty, cx), args, cx);
+}
+fn mir_named_call(symbol: &str, ty: i32, args: i32, cx: &mut CompilerSession) -> i32 {
+    return mir_call(text_bytes(symbol), ty, args, cx);
+}
+fn mir_indirect(code: i32, ty: i32, args: i32, cx: &mut CompilerSession) -> i32 {
+    observe_operand(code, cx);
+    return mir_call_into(MirCallee::Indirect(code), new_value(ty, cx), args, cx);
 }
 
 fn mir_flush_target(cx: &mut CompilerSession) -> void {
