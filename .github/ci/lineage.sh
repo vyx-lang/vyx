@@ -23,7 +23,7 @@ while IFS= read -r revision || [[ -n $revision ]]; do
 done < bootstrap/lineage.txt
 stage=${#mothers[@]}
 ((stage > 0)) || die "No released mother in this checkout. The historical C++ root builds separately."
-mother=${mothers[-1]}
+mother=${mothers[stage-1]}
 git merge-base --is-ancestor "$mother" "$head_sha" || die "Mother is not an ancestor of this checkout"
 branch=${GITHUB_BASE_REF:-${GITHUB_REF_NAME:-}}
 if [[ $branch =~ ^bootstrap/v[0-9]+$ ]]; then

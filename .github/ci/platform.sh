@@ -1,7 +1,7 @@
 # Identify the running machine independently of any requested build target.
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) host_id=linux-x86_64 ;;
-    MINGW*-x86_64) host_id=windows-x86_64 ;;
+    MINGW*-x86_64|MSYS*-x86_64) host_id=windows-x86_64 ;;
     Darwin-arm64) host_id=macos-arm64 ;;
     Darwin-x86_64) host_id=macos-x86_64 ;;
     *) echo "Unsupported SDK host: $(uname -sm)" >&2; exit 1 ;;
