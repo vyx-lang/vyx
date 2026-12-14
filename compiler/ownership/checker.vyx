@@ -1,0 +1,244 @@
+module vyxc.borrow;
+use vyxc.buffers;
+
+// Ownership IR is independent of source spelling, the parser, and the backend.
+// Rows identify bindings, not names. Origin sets and paths are immutable after
+// interning. Everything else that can change on an edge is captured by value.
+derive(Eq)
+pub enum LoanKind { Local, Referent, Temporary, Destructor, Cleanup, Writeback }
+derive(Eq)
+pub enum UseKind { Value, Borrow, Reference, Call, Aggregate, AggregateBorrow, Pack, Reflection, Pointer }
+derive(Eq)
+pub enum Violation {
+    None, Borrowed, Exclusive, Field, ExclusiveField, Expression, Temporary,
+    Destructor, ExclusiveDestructor, Cleanup, Escapes, TemporaryEscapes, ArgumentLifetime, ReturnLifetime, Writeback,
+    Moved, Partial, MovedBorrow, PartialBorrow, Member, WriteMember,
+    Reference, Call, Aggregate, AggregateBorrow, Pack, Reflection, Pointer, SharedPointer,
+}
+
+pub struct BorrowPlace { pub root: i32, pub path: i32 }
+pub struct LoanConstraint {
+    pub access: BorrowPlace, pub write: bool, pub kind: LoanKind,
+    pub sources: i32, pub exclusive: i32, pub holder: i32, pub retained: bool,
+}
+pub struct RegionConstraint { pub owner: i32, pub destination: i32, pub temporary: bool, pub expression: bool }
+pub struct SignatureConstraint {
+    pub returning: bool, pub declared: i32, pub local: bool, pub input: i32,
+}
+pub struct UseConstraint { pub kind: UseKind, pub initialized: i32, pub moved: i32 }
+pub struct MemberConstraint { pub moved: i32, pub path: i32, pub write: bool }
+pub struct PointerConstraint { pub shared: bool, pub write: bool }
+pub enum OwnershipRule {
+    Loan(LoanConstraint), Region(RegionConstraint), Use(UseConstraint),
+    Member(MemberConstraint), Pointer(PointerConstraint), Signature(SignatureConstraint),
+}
+
+pub struct BorrowIssue { pub problem: Violation, pub token: i32, pub name: i32 }
+pub struct BorrowPoint { next_use: i32, block: i32 }
+struct Requirement { rule: OwnershipRule, point: BorrowPoint, token: i32, name: i32 }
+struct BindingEvent { row: i32, definition: bool }
+struct BorrowBlock { first: i32, next: i32, alternate: i32, visited: i32 }
+
+pub struct BorrowProgram {
+    checks: CompilerTable<Requirement>,
+    uses: CompilerTable<BindingEvent>,
+    blocks: CompilerTable<BorrowBlock>,
+    work: CompilerTable<i32>,
+}
+
+impl BorrowProgram {
+    pub fn new() -> Self {
+        return Self { checks: CompilerTable<Requirement>::new(), uses: CompilerTable<BindingEvent>::new(),
+            blocks: CompilerTable<BorrowBlock>::new(), work: CompilerTable<i32>::new() };
+    }
+    pub fn empty() -> Self {
+        return Self { checks: CompilerTable<Requirement>::empty(), uses: CompilerTable<BindingEvent>::empty(),
+            blocks: CompilerTable<BorrowBlock>::empty(), work: CompilerTable<i32>::empty() };
+    }
+    pub fn release(&self) -> void {
+        self.checks.release(); self.uses.release(); self.blocks.release(); self.work.release();
+    }
+    pub fn begin_block(&self) -> void {
+        self.blocks.push(BorrowBlock { first: self.uses.len(), next: -1, alternate: -1, visited: 0 });
+    }
+    pub fn connect(&self, index: i32, next: i32, alternate: i32) -> void {
+        var block = self.blocks.get(index);
+        block.next = next; block.alternate = alternate;
+        self.blocks.set(index, block);
+    }
+    pub fn binding(&self, row: i32, definition: bool) -> void {
+        self.uses.push(BindingEvent { row: row, definition: definition });
+    }
+    pub fn require(&self, rule: OwnershipRule, token: i32, name: i32) -> void {
+        self.checks.push(Requirement { rule: rule, point: self.point(), token: token, name: name });
+    }
+    pub fn point(&self) -> BorrowPoint {
+        return BorrowPoint { next_use: self.uses.len(), block: self.blocks.len() - 1 };
+    }
+    // Interprocedural checks run after this pass. Use distinct visit stamps
+    // for their liveness queries, which share the verified CFG.
+    pub fn needed(&self, point: BorrowPoint, holder: i32, query: i32) -> bool {
+        return self.live_after(holder, point, -1 - query);
+    }
+
+    // Search for a use before the next definition. Only the suffix of the
+    // starting block is visible initially. A backedge can revisit its prefix.
+    fn enqueue(&self, index: i32, stamp: i32) -> void {
+        if (index < 0) { return; }
+        var block = self.blocks.get(index);
+        if (block.visited == stamp) { return; }
+        block.visited = stamp; self.blocks.set(index, block); self.work.push(index);
+    }
+    fn live_after(&self, row: i32, site: BorrowPoint, stamp: i32) -> bool {
+        if (site.block < 0) { return true; }
+        self.work.truncate(0);
+        var index = site.block; var first = site.next_use; var pending = 0;
+        while (true) {
+            let block = self.blocks.get(index);
+            var end = self.uses.len();
+            if (index + 1 < self.blocks.len()) { end = self.blocks.get(index + 1).first; }
+            var killed = false;
+            while (first < end) {
+                let event = self.uses.get(first);
+                if (event.row == row) {
+                    if (!event.definition) { return true; }
+                    killed = true; break;
+                }
+                first += 1;
+            }
+            if (!killed) {
+                self.enqueue(block.next, stamp);
+                self.enqueue(block.alternate, stamp);
+            }
+            if (pending == self.work.len()) { break; }
+            index = self.work.get(pending); pending += 1;
+            first = self.blocks.get(index).first;
+        }
+        return false;
+    }
+    fn check_loan(&self, loan: LoanConstraint, site: &Requirement, stamp: i32) -> Violation {
+        let sources = if (loan.write) { loan.sources } else { loan.exclusive };
+        if (!loan_overlaps(sources, loan.access.root, loan.access.path)) { return Violation::None; }
+        if (!loan.retained && !self.live_after(loan.holder, site.point, stamp)) { return Violation::None; }
+        return match loan.kind {
+            case LoanKind::Local => if (loan.write) { Violation::Borrowed } else { Violation::Exclusive },
+            case LoanKind::Referent => if (loan.write) { Violation::Field } else { Violation::ExclusiveField },
+            case LoanKind::Temporary => if (loan.write) { Violation::Expression } else { Violation::Temporary },
+            case LoanKind::Destructor => if (loan.write) { Violation::Destructor } else { Violation::ExclusiveDestructor },
+            case LoanKind::Cleanup => Violation::Cleanup,
+            case LoanKind::Writeback => Violation::Writeback,
+        };
+    }
+    pub fn check(&self) -> BorrowIssue {
+        var i = 0;
+        while (i < self.checks.len()) {
+            let site = self.checks.get(i);
+            let problem = match site.rule {
+                case OwnershipRule::Loan(loan) => self.check_loan(loan, &site, i + 1),
+                case OwnershipRule::Region(region) => check_region(region),
+                case OwnershipRule::Signature(signature) => check_signature(signature),
+                case OwnershipRule::Use(value) => check_use(value),
+                case OwnershipRule::Member(member) => check_member(member),
+                case OwnershipRule::Pointer(pointer) => if (pointer.shared && pointer.write) { Violation::SharedPointer } else { Violation::None },
+            };
+            if (problem != Violation::None) {
+                return BorrowIssue { problem: problem, token: site.token, name: site.name };
+            }
+            i += 1;
+        }
+        return BorrowIssue { problem: Violation::None, token: -1, name: 0 };
+    }
+}
+
+fn check_signature(signature: SignatureConstraint) -> Violation {
+    if (!signature.returning) {
+        if (signature.declared == -1) { return Violation::ArgumentLifetime; }
+        return Violation::None;
+    }
+    if (signature.local) { return Violation::Escapes; }
+    if (signature.declared == -1 || (signature.declared != 0 && signature.input != signature.declared)) {
+        return Violation::ReturnLifetime;
+    }
+    return Violation::None;
+}
+fn check_region(region: RegionConstraint) -> Violation {
+    if (region.temporary) {
+        if (!region.expression) { return Violation::TemporaryEscapes; }
+    } elif (region.owner > region.destination) { return Violation::Escapes; }
+    return Violation::None;
+}
+fn check_use(value: UseConstraint) -> Violation {
+    if (value.initialized != 1) {
+        return match value.kind {
+            case UseKind::Value => Violation::Moved,
+            case UseKind::Borrow => Violation::MovedBorrow,
+            case UseKind::Reference => Violation::Reference,
+            case UseKind::Call => Violation::Call,
+            case UseKind::Aggregate => Violation::Aggregate,
+            case UseKind::AggregateBorrow => Violation::AggregateBorrow,
+            case UseKind::Pack => Violation::Pack,
+            case UseKind::Reflection => Violation::Reflection,
+            case UseKind::Pointer => Violation::Pointer,
+        };
+    }
+    if (value.moved != 0) {
+        if (value.kind == UseKind::Value) { return Violation::Partial; }
+        if (value.kind == UseKind::Borrow) { return Violation::PartialBorrow; }
+        if (value.kind == UseKind::Pack) { return Violation::Pack; }
+    }
+    return Violation::None;
+}
+fn check_member(member: MemberConstraint) -> Violation {
+    var i = 0;
+    while (i < Buffers::len(member.moved)) {
+        let other = Buffers::get(member.moved, i);
+        if (overlaps(other, member.path)) {
+            if (!member.write) { return Violation::Member; }
+            if (Buffers::len(other) < Buffers::len(member.path)) { return Violation::WriteMember; }
+        }
+        i += 1;
+    }
+    return Violation::None;
+}
+
+// Positive source atoms identify a local binding or an interned projection.
+derive(Eq)
+pub enum PointerAccess { None, Shared, Mutable, Indirect }
+pub struct LoanProjection { pub root: i32, pub path: i32, pub pointer: PointerAccess, pub parents: i32 }
+
+pub fn loan_projection(atom: i32) -> LoanProjection {
+    return ptr_read(Buffers::record::<LoanProjection>(atom, CompilerRecordKind::LoanProjection));
+}
+
+pub fn loan_root(atom: i32) -> i32 {
+    if (Buffers::is_record(atom, CompilerRecordKind::LoanProjection)) { return loan_projection(atom).root; }
+    return atom;
+}
+pub fn loan_path(atom: i32) -> i32 {
+    if (Buffers::is_record(atom, CompilerRecordKind::LoanProjection)) { return loan_projection(atom).path; }
+    return 0;
+}
+pub fn loan_overlaps(sources: i32, root: i32, path: i32) -> bool {
+    if (sources == 0) { return false; }
+    var i = 0; while (i < Buffers::len(sources)) {
+        let atom = Buffers::get(sources, i);
+        if (loan_root(atom) == root && overlaps(loan_path(atom), path)) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+pub fn overlaps(a: i32, b: i32) -> bool {
+    if (a == 0 || b == 0) { return true; }
+    var i = 0; while (i < Buffers::len(a)) {
+        if (i == Buffers::len(b)) { return true; }
+        let x = Buffers::get(a, i); let y = Buffers::get(b, i);
+        if (x != y) {
+            // A split of an aggregate loan only distinguishes members of
+            // that split. It may still overlap any projection of the owner.
+            if (x < -1 || y < -1) { return true; }
+            if (x >= 0 && y >= 0) { return false; }
+        }
+        i = i + 1;
+    }
+    return true;
+}

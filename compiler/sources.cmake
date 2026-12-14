@@ -86,6 +86,7 @@ set(vyx_compiler_sources
     codegen/lower.vyx
     codegen/emitter.vyx
     codegen/mlir_sdk.vyx
+    ownership/obligations.vyx
     ownership/ownership.vyx
     ownership/lifetimes.vyx
     ownership/pointer_loans.vyx
@@ -136,5 +137,6 @@ set(vyx_import_sources
     types/identity.vyx
     frontend/tokens.vyx
     ownership/flow.vyx
+    ownership/checker.vyx
     dci/binary.vyx
 )

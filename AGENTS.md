@@ -198,6 +198,8 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | [`compiler/types/identity.vyx`](compiler/types/identity.vyx) | `vyxc.types` 定义类型标识的取值范围、标量分类和引用判定 |
 | [`compiler/driver/index.vyx`](compiler/driver/index.vyx) | `vyxc.modules` 按模块名和 token 区间查找编译单元，并将位置映射到源文件字节偏移 |
 | [`compiler/generics/jobs.vyx`](compiler/generics/jobs.vyx) | `vyxc.jobs` 管理单态实例缓存和延迟发射队列，新增任务按版本、协议、泛型、闭包、静态对象的顺序调度 |
+| [`compiler/ownership/obligations.vyx`](compiler/ownership/obligations.vyx) | 在 MIR 构造时记录所有权约束，关联源位置，传递已验证的控制流边并报告诊断 |
+| [`compiler/ownership/checker.vyx`](compiler/ownership/checker.vyx) | 独立模块 `vyxc.borrow`，检查借用冲突、移动、生命周期、临时值和清理顺序 |
 | [`compiler/ownership/flow.vyx`](compiler/ownership/flow.vyx) | `vyxc.flow` 保存分支、循环和异常清理边的局部所有权事实 |
 | [`compiler/ir/`](compiler/ir)、[`compiler/codegen/lower.vyx`](compiler/codegen/lower.vyx) | MIR 函数和模块、基本块验证与优化、向 MLIR 代码生成传递已验证的函数体 |
 | [`compiler/codegen/mlir_sdk.vyx`](compiler/codegen/mlir_sdk.vyx)、[`runtime/mlir/`](runtime/mlir) | 目标操作描述、通过 MLIR C API 构造与优化、LLVM IR 翻译 |
@@ -541,7 +543,9 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 `--emit=mir` 查看类型、实参、符号、借用、移动、清理、投影和基本块。MIR 输出中的 `source` 行记录函数的源码路径及 UTF-8 字节区间，`site` 行记录语义事实的编号和对应语句的起始字节。`--stop-after-sema` 输出零优化级别的 MIR，`--emit=hir` 是该输出的兼容入口。
 
-语义检查和单态化完成后交付 MIR 模块。每个函数包含 SSA 类型、基本块、指令范围和已验证的终结指令。Codegen 读取已验证的函数，按目标 ABI 生成 MLIR 基本块，并释放已消费的块缓冲区。底层指令与 ABI 辅助入口复用目标操作描述。AST 和 MIR 输出在 Codegen 前交付。
+每个函数在 `mir_verify` 验证基本块后运行独立的所有权检查。检查器以绑定身份和块内事件顺序查找可达的后续使用，重新定义会终止旧值的活跃区间，循环回边可以回到同一块的前半段。析构或 `defer` 读取的借用保留到清理点。静态存储的调用效果在跨函数汇总时复核。所有权检查先于常量传播，输出格式及优化等级不影响检查。只解析语法或导出 AST 时不运行语义检查。用 `tests/ownership.vyx` 和 `tests/check.cmake` 覆盖分支、循环回边、覆盖写入、诊断位置和出错时保留已有文件。
+
+语义检查和单态化完成后交付 `CheckedMirModule`，用类型化的表直接持有 `CheckedMirBody`。每个函数包含 SSA 类型、基本块、指令范围和已验证的终结指令。Codegen 读取已验证的函数，按目标 ABI 生成 MLIR 基本块，并释放已消费的块缓冲区。底层指令与 ABI 辅助入口复用目标操作描述。AST 和 MIR 输出在 Codegen 前交付。
 `--mir-opt=0` 保留初始控制流。正级别在 MIR 的可执行边上传播 `i32` 和 `bool` 常量，同一局部存储在各条可达路径取得相同常量时可以折叠后续读取。取过地址的存储保守处理。MIR 折叠已知条件、跳过仅含无条件跳转的中转块，随后剔除不可达块。条件求值产生的调用仍会执行。原生降低前还会运行 MLIR 优化。`--llvm-opt=0..3` 独立选择 LLVM 优化级别，正级别由 `vyxc` 通过 LLVM C API 运行对应流水线。新版 Clang 生成的 DCI 异常适配 IR 若使用 LLVM 18 无法读取的语法，由配套的 Clang 完成优化。用 `driver.pipeline` 对照各阶段产物和程序行为。
 
 `vyxc opt input.ll --passes 'function(mem2reg,instcombine)' --emit=bc -o optimized.bc` 直接运行 LLVM SDK 流水线。输入也可为 bitcode，输出可选 `--emit=llvm`。用 `-O0` 至 `-O3` 选择 LLVM 预设流水线，省略时为 `-O2`。`.mlir` 输入使用 MLIR SDK，可以输出优化后的 MLIR，也可用 `--emit=llvm` 降低并翻译。Android 应用运行库用这一入口降低 `memory.mlir`。优化验证输入和结果，成功后交付产物。

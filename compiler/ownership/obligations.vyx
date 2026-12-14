@@ -1,0 +1,192 @@
+module vyxc.core;
+use vyxc.buffers;
+use vyxc.borrow;
+use vyxc.types;
+
+// Capture facts, never references to mutable binding state. Detached type
+// probes have their own instruction stream and do not enter the real CFG.
+fn record_binding_event(row: i32, definition: bool = false) -> void {
+    if (mir_active()) {
+        let program = emission_state.mir.ownership;
+        program.binding(row, definition);
+    }
+}
+fn require_ownership(rule: OwnershipRule, name: i32 = 0, pos: i32 = -1) -> void {
+    var token = pos;
+    if (token < 0) { token = parser_state.cursor; }
+    if (mir_active()) {
+        let program = emission_state.mir.ownership;
+        program.require(rule, token, name);
+    } elif (emission_state.mir.owner == 0) {
+        // Declaration-only computations have no function CFG.
+        let standalone = BorrowProgram::new();
+        standalone.require(rule, token, name);
+        diagnose_ownership(standalone.check());
+        standalone.release();
+    }
+}
+fn require_value(row: i32, kind: UseKind, pos: i32 = -1) -> void {
+    let value = binding_info(row);
+    record_binding_event(row);
+    require_ownership(OwnershipRule::Use(UseConstraint { kind: kind, initialized: value.initialized,
+        moved: value.partial_moves }), value.name, pos);
+}
+fn require_loan(access: BorrowPlace, write: i32, kind: LoanKind, sources: i32, exclusive: i32,
+                holder: i32 = 0, retained: bool = true, name: i32 = 0) -> void {
+    if (sources == 0) { return; }
+    require_ownership(OwnershipRule::Loan(LoanConstraint { access: access, write: write != 0,
+        kind: kind, sources: sources, exclusive: exclusive, holder: holder, retained: retained }), name);
+}
+fn local_loan(access: BorrowPlace, write: i32, kind: LoanKind, row: i32, binding: LocalBinding) -> void {
+    let retained = binding.kind == DEFER || cleanup_reads_loans(binding.slot);
+    let writes = write_origins(binding.slot, binding.origin);
+    require_loan(access, write, kind, binding.origin, writes, row, retained, binding.name);
+}
+
+impl OwnershipScope {
+    fn record_access(&self, row: i32, write: i32, path: i32 = 0, parents: i32 = 0, replace: bool = false) -> i32 {
+        if (row > 0) {
+            static_access(row, write);
+            if (!replace) { record_binding_event(row); }
+        }
+        let place = BorrowPlace { root: row, path: path };
+        var i = 0;
+        while (i < Buffers::len(self.locals)) {
+            let holder = Buffers::get(self.locals, i);
+            let binding = binding_info(holder);
+            // A pointer reborrow suspends its parent for this access.
+            if (binding.initialized != 0 && binding.origin != 0 && !has_atom(parents, binding.slot)) {
+                local_loan(place, write, LoanKind::Local, holder, binding);
+            }
+            i += 1;
+        }
+        return self.record_temporaries(row, write, path);
+    }
+
+    fn record_temporaries(&self, row: i32, write: i32, path: i32 = 0) -> i32 {
+        let place = BorrowPlace { root: row, path: path };
+        var i = 0;
+        while (i < Buffers::len(self.drops)) {
+            let item = pending_drop(Buffers::get(self.drops, i));
+            if (item.sources != 0 && cleanup_reads_loans(item.value)) {
+                let writes = if (has_exclusive(value_type(item.value))) { item.sources } else { 0 };
+                require_loan(place, write, LoanKind::Destructor, item.sources, writes);
+            }
+            i += 1;
+        }
+        i = 0;
+        while (i < Buffers::len(self.loans)) {
+            let loan = temporary_loan(Buffers::get(self.loans, i));
+            let writes = if (has_exclusive(loan.ty)) { loan.sources } else { 0 };
+            require_loan(place, write, LoanKind::Temporary, loan.sources, writes);
+            i += 1;
+        }
+        return 0;
+    }
+}
+
+fn record_referent_access(row: i32, source: i32, write: i32) -> void {
+    if (source == 0) { return; }
+    record_binding_event(row);
+    record_temp_access(source, write);
+    let locals = ownership_state.locals; var i = 0; var before = true;
+    while (i < Buffers::len(locals)) {
+        let other = Buffers::get(locals, i);
+        let binding = binding_info(other);
+        if (other == row) { before = false; }
+        elif (binding.initialized != 0 && binding.origin != 0) {
+            let ty = value_type(binding.slot); let descriptor = type_id(ty);
+            let suspended = before && (descriptor.is_exclusive() ||
+                (descriptor.is_aggregate() && has_exclusive(ty) && loan_overlaps(source, other, 0)));
+            if (!suspended) {
+                var j = 0;
+                while (j < Buffers::len(source)) {
+                    let atom = Buffers::get(source, j);
+                    let place = BorrowPlace { root: loan_root(atom), path: loan_path(atom) };
+                    local_loan(place, write, LoanKind::Referent, other, binding);
+                    j += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn check_mir_ownership(frame: &MirFrame, index: i32) -> void {
+    let program = frame.ownership;
+    var i = 0;
+    while (i < frame.blocks.len()) {
+        let block = frame.blocks.get(i); var next = -1; var alternate = -1;
+        if (block.terminator == MIR_GOTO || block.terminator == MIR_SWITCH) { next = mir_target(index, block.yes); }
+        if (block.terminator == MIR_SWITCH) { alternate = mir_target(index, block.no); }
+        program.connect(i, next, alternate);
+        i += 1;
+    }
+    let issue = program.check();
+    diagnose_ownership(issue);
+    let pending = frame.static_loans;
+    let checks = statics_state.checks;
+    i = 0;
+    while (i < pending.len()) {
+        let candidate = pending.get(i);
+        if (program.needed(candidate.point, candidate.holder, i)) { checks.push(candidate.check); }
+        i += 1;
+    }
+    pending.release();
+    program.release();
+}
+
+fn diagnose_ownership(issue: BorrowIssue) -> void {
+    let problem = issue.problem; let pos = issue.token;
+    if (problem == Violation::None) { return; }
+    if (problem == Violation::Borrowed) {
+        fail_with_help(DiagnosticCode::BorrowConflict, "owner is borrowed", "finish using the borrow before modifying or moving its owner",
+            pos, diagnostic_name_pos(issue.name), "this binding holds the borrow");
+    }
+    if (problem == Violation::Exclusive) {
+        fail_with_help(DiagnosticCode::BorrowConflict, "owner is exclusively borrowed", "access the value through the existing borrow or finish using it first",
+            pos, diagnostic_name_pos(issue.name), "this binding holds the exclusive borrow");
+    }
+    if (problem == Violation::Escapes) {
+        fail_with_help(DiagnosticCode::EscapingBorrow, "borrow outlives its owner",
+            "keep the owner alive for the full borrow or pass an owned value instead", pos);
+    }
+    if (problem == Violation::Moved) {
+        report_diagnostic(DiagnosticLevel::Error, DiagnosticCode::MovedValue, named_problem("use of moved or possibly moved value", issue.name),
+            DiagnosticSite::token(pos), text_bytes("borrow before transferring ownership, or initialize the binding again before using it"),
+            diagnostic_name_pos(issue.name), "binding declared here");
+    }
+    if (problem == Violation::SharedPointer) {
+        fail_with_help(DiagnosticCode::BorrowConflict, "mutable pointer access requires an exclusive source borrow",
+            "obtain the pointer from an exclusive borrow or use shared access", pos);
+    }
+    if (problem == Violation::Pointer) {
+        fail_with_help(DiagnosticCode::MovedValue, "pointer refers to a moved owner", "use the pointer before moving its owner", pos);
+    }
+    let message = match problem {
+        case Violation::ArgumentLifetime => "argument requires a static borrow",
+        case Violation::ReturnLifetime => "returned borrow violates declared lifetime",
+        case Violation::Writeback => "borrow outlives its owner during write-back cleanup",
+        case Violation::Field => "field is borrowed",
+        case Violation::ExclusiveField => "field is exclusively borrowed",
+        case Violation::Expression => "owner is borrowed in this expression",
+        case Violation::Temporary => "conflicting temporary borrow",
+        case Violation::Destructor => "temporary destructor holds borrow",
+        case Violation::ExclusiveDestructor => "temporary destructor holds exclusive borrow",
+        case Violation::Cleanup => "borrow outlives its owner during cleanup",
+        case Violation::TemporaryEscapes => "receiver borrow outlives temporary",
+        case Violation::Partial => "use of partially moved aggregate",
+        case Violation::MovedBorrow => "borrow of moved value",
+        case Violation::PartialBorrow => "borrow of partially moved aggregate",
+        case Violation::Member => "use of moved aggregate member",
+        case Violation::WriteMember => "write through moved aggregate member",
+        case Violation::Reference => "use of moved reference",
+        case Violation::Call => "call of moved function value",
+        case Violation::Aggregate => "use of moved aggregate",
+        case Violation::AggregateBorrow => "borrow of moved aggregate",
+        case Violation::Pack => "cannot clone a moved pack element",
+        case Violation::Reflection => "getType of moved value",
+        default => "invalid ownership constraint",
+    };
+    report_diagnostic(DiagnosticLevel::Error, DiagnosticCode::Source, text_bytes(message), DiagnosticSite::token(pos));
+}

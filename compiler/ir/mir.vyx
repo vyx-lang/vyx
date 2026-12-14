@@ -1,4 +1,5 @@
 module vyxc.core;
+use vyxc.borrow;
 use vyxc.buffers;
 use vyxc.types;
 
@@ -14,26 +15,20 @@ struct MirFact {
 }
 
 struct MirFrame {
+    ownership: BorrowProgram, static_loans: CompilerTable<StaticBorrow>,
     owner: i32, symbol: i32, blocks: CompilerTable<MirBlock>, constants: CompilerTable<MirConstant>,
     events: CompilerTable<MirFact>, spellings: i32, scalar_ops: CompilerTable<MirScalar>,
     slots: i32, region: i32, args: i32, parameters: i32, source_token: i32,
 }
 
-struct MirModule { items: i32, functions: i32 }
+struct CheckedMirModule { items: i32, functions: CompilerTable<CheckedMirBody> }
 
 // The sealed body owns its CFG, instructions, and SSA type table. The region
 // is filled once by codegen, after checking all source functions and jobs.
-struct MirBody {
+struct CheckedMirBody {
     blocks: CompilerTable<MirBlock>, instructions: i32, allocations: i32, arguments: i32, values: i32,
     reachable: i32, constants: CompilerTable<MirConstant>, scalar_ops: CompilerTable<MirScalar>, region: i32,
     symbol: i32, source_start: i32, source_end: i32, facts: CompilerTable<MirFact>, spellings: i32,
-}
-
-static var mir_bodies: CompilerTable<MirBody> = CompilerTable<MirBody> { storage: null };
-
-fn mir_body(index: i32) -> MirBody {
-    let bodies = mir_bodies;
-    return bodies.get(index);
 }
 
 static var mir_level: i32 = 0;
@@ -59,6 +54,8 @@ fn mir_open_block(label_id: i32) -> i32 {
     let rows = emission_state.mir.blocks;
     if (rows.len() > 0 && rows.get(rows.len() - 1).terminator == 0) { return fail("MIR block lacks a terminator"); }
     let offset = Buffers::len(body());
+    let ownership = emission_state.mir.ownership;
+    ownership.begin_block();
     rows.push(MirBlock { label_id: label_id, first: offset, end: offset, terminator: 0, value: 0, yes: 0, no: 0 });
     return 0;
 }
@@ -69,7 +66,8 @@ fn mir_begin(symbol: i32) -> i32 {
     var constants = CompilerTable<MirConstant>::empty(); var ops = CompilerTable<MirScalar>::empty(); var slots = 0;
     if (mir_level > 0) { constants = CompilerTable<MirConstant>::new(); ops = CompilerTable<MirScalar>::new(); slots = Buffers::create(); }
     let arena = body();
-    emission_state.mir = MirFrame { owner: arena, symbol: symbol, blocks: CompilerTable<MirBlock>::new(), constants: constants,
+    emission_state.mir = MirFrame { ownership: BorrowProgram::new(), static_loans: CompilerTable<StaticBorrow>::new(),
+        owner: arena, symbol: symbol, blocks: CompilerTable<MirBlock>::new(), constants: constants,
         events: events, spellings: spellings, scalar_ops: ops, slots: slots, region: Buffers::create(), args: Buffers::create(), parameters: 0,
         source_token: parser_state.cursor };
     return mir_open_block(-1);
@@ -151,7 +149,7 @@ fn ir_operation(op: &str, id: i32, name: i32, source: i32, extra: i32, kind: i32
     });
     return 0;
 }
-fn ir_write_operation(dst: i32, body: &MirBody, fact: MirFact) -> void {
+fn ir_write_operation(dst: i32, body: &CheckedMirBody, fact: MirFact) -> void {
     let kind = fact.kind; let id = fact.id; let ty = fact.ty;
     if (mir_has_constant(body.constants, id)) {
         if (kind == IR_BINARY_RHS) { return; }
@@ -289,6 +287,9 @@ fn mir_verify(frame: &MirFrame) -> i32 {
 
 fn mir_finish() -> i32 {
     let frame = emission_state.mir; let rows = frame.blocks; let index = mir_verify(&frame);
+    // Ownership sees the whole verified CFG before any folding, edge
+    // simplification or lowering. No body can be published before this pass.
+    check_mir_ownership(&frame, index);
     let count = rows.len(); let constants = frame.constants;
     if (count > MLIR_CFG_BLOCK_LIMIT || mir_stack_slots > MLIR_PROMOTION_WORK_LIMIT / count) { mlir_large_cfg = true; }
     let marked = mir_vector(count, if (mir_level == 0) { 1 } else { 0 });
@@ -316,20 +317,19 @@ fn mir_finish() -> i32 {
     Buffers::release(index);
     if (frame.slots != 0) { Buffers::release(frame.slots); }
 
-    let bodies = mir_bodies; let body_index = bodies.len();
-    bodies.push(MirBody {
+    let bodies = emission_state.mir_functions;
+    bodies.push(CheckedMirBody {
         blocks: rows, instructions: frame.owner, allocations: emission_state.allocs,
         arguments: frame.args, values: emission_state.values, reachable: marked,
         constants: frame.constants, scalar_ops: frame.scalar_ops, region: frame.region,
         symbol: frame.symbol, source_start: frame.source_token, source_end: parser_state.cursor,
         facts: frame.events, spellings: frame.spellings,
     });
-    Buffers::push(emission_state.mir_functions, body_index);
     emission_state.mir.owner = 0;
     return 0;
 }
 
-fn mir_write_body(out: i32, body: &MirBody) -> void {
+fn mir_write_body(out: i32, body: &CheckedMirBody) -> void {
     let rows = body.blocks; let events = body.facts;
     append(out, "mir fn "); Buffers::append(out, body.symbol); append(out, " {\n");
     var event = 0; var i = 0;
@@ -348,7 +348,7 @@ fn mir_write_body(out: i32, body: &MirBody) -> void {
     mir_write_source(out, body);
 }
 
-fn mir_write_source(out: i32, body: &MirBody) -> void {
+fn mir_write_source(out: i32, body: &CheckedMirBody) -> void {
     let source = DiagnosticSite::token(body.source_start);
     if (source.source == 0 || source.line < 1) { return; }
     let lines = diagnostic_lines(source.source);
@@ -377,10 +377,10 @@ fn mir_write_source(out: i32, body: &MirBody) -> void {
     }
 }
 
-fn mir_write_module(mir: &MirModule) -> i32 {
+fn mir_write_module(mir: &CheckedMirModule) -> i32 {
     let out = Buffers::create(); var i = 0;
-    while (i < Buffers::len(mir.functions)) {
-        let body = mir_body(Buffers::get(mir.functions, i));
+    while (i < mir.functions.len()) {
+        let body = mir.functions.get(i);
         mir_write_body(out, &body); i = i + 1;
     }
     return out;
