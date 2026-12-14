@@ -562,6 +562,10 @@ if(BUILD_TESTING)
         "-DINPUTS=${session_sources}" "-DEXE=${exe}" "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_sessions.cmake")
     set_tests_properties(bootstrap.sessions PROPERTIES FIXTURES_REQUIRED bootstrapped)
+    add_test(NAME bootstrap.borrow COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
+        "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}" "-DEXE=${exe}" "-DBUFFERS=${buffer_interface}"
+        "-DCOLLECTIONS=${collection_interface}" "-DRUNTIME=${VYX_RUNTIME}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_borrow.cmake")
+    set_tests_properties(bootstrap.borrow PROPERTIES FIXTURES_REQUIRED bootstrapped)
     if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64|ARM64)$")
         add_test(NAME build.numeric_sdk COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_numerics.cmake")
