@@ -1,0 +1,184 @@
+module vyxc.core;
+use vyxc.buffers;
+
+// One traversal of argv. K is the consumer's option identifier. Each entry
+// keeps the canonical option name, original value and decoded type.
+derive(Eq)
+enum CliType { Flag, Text, Level, Count, Choice, Forward }
+derive(Eq)
+enum CliRepeat { Once, Last, Append }
+enum CliValue {
+    Absent, Present, Text(i32), Integer(i32), Emit(EmitFormat), UnoptimizedMir, Opt(OptOutput), Kind(LinkKind)
+}
+struct CliChoice { spelling: i32, value: CliValue }
+struct CliOption<K> where K: Copy {
+    key: K, name: i32, short: i32, kind: CliType, repeat: CliRepeat, required: bool,
+    metavar: i32, description: i32, example: i32, choices: CompilerTable<CliChoice>, error: i32
+}
+struct CliItem<K> where K: Copy {
+    key: K, name: i32, raw: i32, value: CliValue
+}
+struct CliArgs<K> where K: Copy {
+    items: CompilerTable<CliItem<K>>, operands: i32, tail: i32, argc: i32, argv: rawptr
+}
+impl<K> CliArgs<K> where K: Copy {
+    fn index(&self, key: K) -> i32 {
+        var i = self.items.len();
+        while (i > 0) {
+            i -= 1;
+            if (self.items.get(i).key == key) { return i; }
+        }
+        return -1;
+    }
+    fn has(&self, key: K) -> bool { return self.index(key) >= 0; }
+    fn value(&self, key: K) -> CliValue {
+        let i = self.index(key);
+        if (i < 0) { return CliValue::Absent; }
+        return self.items.get(i).value;
+    }
+    fn text(&self, key: K, fallback: i32 = 0) -> i32 {
+        return match self.value(key) {
+            case CliValue::Text(v) => v,
+            case CliValue::Absent => fallback,
+            default => rt_fatal(text_bytes("driver schema expected a text value")),
+        };
+    }
+    fn integer(&self, key: K, fallback: i32 = -1) -> i32 {
+        return match self.value(key) {
+            case CliValue::Integer(v) => v,
+            case CliValue::Absent => fallback,
+            default => rt_fatal(text_bytes("driver schema expected a number")),
+        };
+    }
+    fn all(&self, key: K) -> i32 {
+        let values = Buffers::create(); var i = 0;
+        while (i < self.items.len()) {
+            let item = self.items.get(i);
+            if (item.key == key) { Buffers::push(values, item.raw); }
+            i += 1;
+        }
+        return values;
+    }
+    fn forward(&self, args: i32) -> void {
+        var i = self.tail;
+        while (i < self.argc) { Buffers::push(args, rt_arg(self.argv, i)); i += 1; }
+    }
+}
+
+fn cli_number(raw: i32, level: bool) -> i32 {
+    var value = 0; var i = 0;
+    while (i < Buffers::len(raw)) {
+        let d = Buffers::get(raw, i) - 48;
+        if (d < 0 || d > 9 || value > 214748364 || (value == 214748364 && d > 7)) { break; }
+        value = value * 10 + d;
+        i += 1;
+    }
+    if (level) {
+        if (i != 1 || i != Buffers::len(raw) || value > 3) { return rt_fatal(text_bytes("expected optimization level 0 through 3")); }
+    } elif (i != Buffers::len(raw) || value == 0) { return rt_fatal(text_bytes("-j must be positive (1..2147483647)")); }
+    return value;
+}
+
+fn cli_decode<K>(spec: CliOption<K>, raw: i32) -> CliValue where K: Copy {
+    if (spec.kind == CliType::Flag) {
+        if (spec.choices.len() > 0) { return spec.choices.get(0).value; }
+        return CliValue::Present;
+    }
+    if (spec.kind == CliType::Level || spec.kind == CliType::Count) {
+        return CliValue::Integer(cli_number(raw, spec.kind == CliType::Level));
+    }
+    if (spec.kind == CliType::Choice) {
+        var i = 0;
+        while (i < spec.choices.len()) {
+            let choice = spec.choices.get(i);
+            if (Buffers::equal(choice.spelling, raw) != 0) { return choice.value; }
+            i += 1;
+        }
+        if (spec.error != 0) { rt_fatal(spec.error); }
+        let msg = overload_copy(spec.name); append(msg, " expects ");
+        i = 0;
+        while (i < spec.choices.len()) {
+            if (i != 0) { append(msg, ", "); }
+            Buffers::append(msg, spec.choices.get(i).spelling); i += 1;
+        }
+        rt_fatal(msg);
+    }
+    return CliValue::Text(raw);
+}
+
+fn cli_lookup<K>(options: CompilerTable<CliOption<K>>, spelling: i32) -> CliOption<K> where K: Copy {
+    var i = 0;
+    while (i < options.len()) {
+        let spec = options.get(i);
+        if (Buffers::equal(spec.name, spelling) != 0 || (spec.short != 0 && Buffers::equal(spec.short, spelling) != 0)) {
+            return spec;
+        }
+        i += 1;
+    }
+    pkg_error("unknown option: ", spelling);
+    return options.get(0);
+}
+
+fn cli_negative(arg: i32) -> bool {
+    if (Buffers::len(arg) < 2) { return false; }
+    let c = Buffers::get(arg, 1);
+    return digit(c) || (c == 46 && Buffers::len(arg) > 2 && digit(Buffers::get(arg, 2)));
+}
+
+// A value-taking short option owns the rest of its cluster. A leading dash
+// may belong to a value (e.g. a linker flag). A bare -- ends option parsing.
+fn parse_cli<K>(options: CompilerTable<CliOption<K>>, operand: K, argc: i32, argv: rawptr, first: i32,
+                passthrough: bool) -> CliArgs<K> where K: Copy {
+    var result = CliArgs<K> { items: CompilerTable<CliItem<K>>::new(), operands: Buffers::create(),
+        tail: argc, argc: argc, argv: argv };
+    var i = first; var literal = false;
+    while (i < argc) {
+        let arg = rt_arg(argv, i); i += 1;
+        let end = Buffers::len(arg);
+        if (!literal && equals(arg, "--")) {
+            if (passthrough) { result.tail = i; break; }
+            literal = true; continue;
+        }
+        if (literal || end < 2 || Buffers::get(arg, 0) != 45 || cli_negative(arg)) {
+            Buffers::push(result.operands, arg);
+            result.items.push(CliItem<K> { key: operand, name: 0, raw: arg, value: CliValue::Text(arg) });
+            continue;
+        }
+        let long_name = Buffers::get(arg, 1) == 45;
+        var pos = 1;
+        while (pos < end) {
+            var spelling = 0;
+            if (long_name) {
+                pos = 2;
+                while (pos < end && Buffers::get(arg, pos) != 61) { pos += 1; }
+                spelling = pkg_part(arg, 0, pos);
+            } else {
+                spelling = Buffers::create(); append(spelling, "-"); Buffers::push(spelling, Buffers::get(arg, pos)); pos += 1;
+            }
+            let spec = cli_lookup(options, spelling);
+            if (spec.repeat == CliRepeat::Once && result.has(spec.key)) {
+                pkg_error("duplicate option: ", spec.name);
+            }
+            var raw = 0;
+            if (spec.kind == CliType::Flag) {
+                if (pos < end && Buffers::get(arg, pos) == 61) { pkg_error("option takes no value: ", spelling); }
+            } else {
+                if (pos < end) {
+                    if (Buffers::get(arg, pos) == 61) { pos += 1; }
+                    raw = pkg_part(arg, pos, end); pos = end;
+                } else {
+                    if (i == argc) { pkg_error("missing value for ", spelling); }
+                    raw = rt_arg(argv, i); i += 1;
+                    if (equals(raw, "--")) { pkg_error("missing value for ", spelling); }
+                }
+                if (Buffers::len(raw) == 0) { pkg_error("empty value for ", spelling); }
+            }
+            result.items.push(CliItem<K> { key: spec.key, name: spec.name, raw: raw, value: cli_decode(spec, raw) });
+            if (spec.kind == CliType::Forward) {
+                result.tail = i;
+                return result;
+            }
+        }
+    }
+    return result;
+}

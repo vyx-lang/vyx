@@ -106,6 +106,11 @@ set(vyx_compiler_sources
     dci/bindings.vyx
     dci/open.vyx
     dci/contracts.vyx
+    driver/cli/parser.vyx
+    driver/cli/schema.vyx
+    driver/cli/request.vyx
+    driver/cli/documents.vyx
+    driver/cli/completion.vyx
     driver/driver.vyx
     driver/opt.vyx
     driver/link.vyx

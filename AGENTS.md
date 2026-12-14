@@ -181,7 +181,8 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | `compiler/frontend/parser.vyx` | 声明块、表达式优先级、语句及两遍函数处理 |
 | `compiler/frontend/pipeline.vyx`、`compiler/evaluation/comptime_pipeline.vyx` | UFCS 和管道调用向普通实参解析交付第一个实参 |
 | `compiler/codegen/emitter.vyx` | 名称和类型检查、作用域及 MIR 构建 |
-| `compiler/driver/driver.vyx`、`compiler/driver/opt.vyx`、`compiler/driver/link.vyx` | CLI、分步编译、LLVM 优化、目标链接和产物发布 |
+| `compiler/driver/cli/` | 命令和选项表、通用参数解析、类型化结果、帮助、补全、man 页和构建请求 |
+| `compiler/driver/driver.vyx`、`compiler/driver/opt.vyx`、`compiler/driver/link.vyx` | 命令分派、分步编译、LLVM 优化、目标链接和产物发布 |
 | `compiler/driver/modules.vyx` | 模块声明索引、导入解析与接口读写 |
 | `compiler/frontend/tokens.vyx` | `vyxc.tokens` 按源字节识别词法入口，解析上下文位于 `frontend/parser.vyx` |
 | `compiler/types/identity.vyx` | `vyxc.types` 定义类型标识的取值范围、标量分类和引用判定 |
@@ -785,6 +786,20 @@ Windows 和 Linux 上的 `std:network` 提供 TCP、UDP、TLS、HTTP 和 WebSock
 JSON 在 Vyx 里直接绑定 cJSON。整数精确表示到 `i64` 或 `u64` 的范围，浮点使用 `f64`，文本和键保留转义的零字节。TOML 用 tomlc17 解码，数组表可逐项查询，日期时间保留微秒和时区偏移。YAML 用 libyaml 读取采用 1.2 核心标量规则的单文档，映射键为文本，别名展开为拥有型值。循环别名和超出展开上限的文档会返回错误。
 
 CSV 通过 `csv_decode(text, delimiter)` 与 `csv_encode(&table, delimiter)` 读写 `Csv.records`，默认分隔符为逗号，支持双引号字段和字段内换行。INI 的全局键与区段都位于根对象，区段包含文本值。全行注释以 `#` 或 `;` 开头，键和值可用 `=` 或 `:` 分隔。用 `tests/stdlib_serde.vyx` 和 `build.stdlib` 验收解码、往返编码、错误和 SDK 分离编译。
+
+## 编译器命令行
+
+在 `compiler/driver/cli/schema.vyx` 的 `DriverCatalog` 和 `DriverSchema` 维护子命令、选项、别名、允许值、重复规则、冲突及示例。泛型入口 `parse_cli<K>` 按原顺序保存位置参数和选项。用 `CliArgs<DriverKey>` 读取标志、整数、单值和列表，输出格式、优化产物和链接类型按枚举传递。项目和 Web 后端读取已验证的 JSON 请求。新增选项时在表中提供示例值，用 `driver.options` 验收。
+
+| 命令 | 结果 |
+| --- | --- |
+| `vyxc --help`、`vyxc help link`、`vyxc link -h` | 总览或指定子命令的用法 |
+| `vyxc help --json`、`vyxc help opt --json` | 全部或单个命令的选项定义，含可直接传给 vyxc 的 `example` 参数数组 |
+| `vyxc build --check-args -kj4 --target=one --target two` | 解析并输出 JSON，检查必填项、取值和冲突，跳过文件访问及后端执行 |
+| `vyxc completion bash` | 输出补全脚本，也可选择 `zsh`、`fish` 或 `powershell` |
+| `vyxc man > vyxc.1`、`vyxc man link` | 输出全部命令或单个命令的 roff 手册页 |
+
+长选项支持 `--emit=llvm` 和 `--emit llvm`。短选项可合并，遇到需要值的选项时取剩余部分或下一个参数，例如 `-cO2` 等价于 `-c -O 2`。`-c` 和 `-S` 分别选择对象文件和汇编。`-o` 与 `--output` 共用一次赋值限制，优化级别等单值选项取最后一次，`-L`、`-l`、`--target` 等列表保留顺序。负数和单独的 `-` 可以作为位置参数。`--` 终止选项解析，`run` 和 `jit` 将其后的参数直接交给程序。`link --driver-command TOOL` 把余下参数原样交给指定工具。
 
 ## SDK 命令行参数
 
