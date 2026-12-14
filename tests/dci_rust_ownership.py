@@ -66,6 +66,33 @@ def verify(root, args):
     for level in ("O0", "O2"):
         run(root / (level + ".exe"), expected=42)
 
+    # A private representation exposes only its methods. It need not have
+    # an explicit Drop impl or a lifecycle annotation to qualify as an owner.
+    (root / "vault.rs").write_text("""
+pub struct Vault { secret: i32 }
+impl Vault {
+    pub fn new(secret: i32) -> Self { Self { secret } }
+    pub fn read(&self) -> i32 { self.secret }
+    pub fn finish(mut self, n: i32) -> i32 { self.secret += n; self.secret }
+}
+""")
+    run(*DCI, "adapter", "--language", "rust", "vault.rs", "--compiler", args.rustc,
+        "--target", target, "--native-lib-out", "vault.a", "--deny-rejected", "-o", "vault.dcib")
+    run(*DCI, "convert", "vault.dcib", "--module", "test.vault", "-o", "vault.vyx")
+    assert "pub secret" not in (root / "vault.vyx").read_text()
+    (root / "vault_client.vyx").write_text("""module app;
+use test.vault;
+fn run() -> Result<i32,i32> {
+    let x = Vault::new(40)?;
+    if (x.read()? != 40) { return Err(1); }
+    return x.finish(2);
+}
+fn main() -> i32 { return match run() { case Ok(v) => v, case Err(e) => e }; }
+""")
+    run(compiler, "vault_client.vyx", "--module-source", "vault.vyx", "--emit=obj", "-o", "vault.o")
+    run(args.clang, "vault.o", "vault.a", compiler.parent / "vyx_runtime.a", *libs, "-o", "vault.exe")
+    run(root / "vault.exe", expected=42)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

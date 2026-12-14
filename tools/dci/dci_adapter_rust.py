@@ -5025,7 +5025,7 @@ def main(argv: list[str] | None = None) -> int:
             rustc_args = CargoRustcArgs([*cargo.args, *rustc_args], cargo.environment)
         edition = args.edition or (cargo.edition if cargo else inferred_edition(root))
         import rust_members
-        if args.provider_rlib or rust_members.required(crate, args):
+        if args.provider_rlib or rust_members.required(crate, args, TypeSystem(crate, target, crate_name)):
             return rust_members.extract(root, crate, crate_name, rustc, identity, target, edition, rustc_args, args)
         document, stub_source = build_contract(
             root, crate, crate_name, rustc, identity, target, edition,

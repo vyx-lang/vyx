@@ -21,19 +21,55 @@ def spelling(tokens):
     return re.sub(r"'[a-zA-Z_]\w*", "", "".join(t.value for t in tokens))
 
 
-def required(crate, args):
+def canonical(types, text, context, seen=()):
+    """Resolve a closed alias in the module where it was defined."""
+    if text.startswith("&"):
+        ref = "&mut" if text.startswith("&mut") else "&"
+        return ref + canonical(types, text[len(ref):], context, seen)
+    if text in SCALARS:
+        return text
+    outer, bracket, inner = text.partition("<")
+    path = types.resolve_path(outer, context)
+    if bracket and inner.endswith(">"):
+        return "::".join(path) + "<" + canonical(types, inner[:-1], context, seen) + ">"
+    alias = types.crate.aliases.get(path)
+    if alias and not alias.generic and path not in seen:
+        return canonical(types, spelling(alias.target_tokens), path[:-1], (*seen, path))
+    if path in types.crate.records:
+        return "crate::" + "::".join(path)
+    return text
+
+
+def required(crate, args, types):
     # Preserve explicitly selected view, opaque, active and annotated protocols.
     if (args.emit_views or args.export_active_requests or args.export_instance or args.opaque_type
             or rust.discover_lifecycle_annotations(crate.files)):
         return False
+    def managed(text, seen=()):
+        text = text.removeprefix("&mut").removeprefix("&")
+        if re.match(r"(?:[a-zA-Z_]\w*::)*(?:Box|Arc|MaybeUninit)<", text):
+            return True
+        if not text.startswith("crate::"):
+            return False
+        path = types.resolve_path(text, ())
+        record = crate.records.get(path)
+        if not record or record.generic or path in seen:
+            return False
+        if path in crate.drop_types or record.tuple_struct or any(not f.public for f in record.fields):
+            return True
+        return any(managed(canonical(types, spelling(f.type_tokens), path[:-1]), (*seen, path))
+                   for f in record.fields)
+
+    selected = {item.removeprefix("crate::") for item in args.item}
     for f in crate.functions:
         if not f.public or f.generic or f.abi.lower() != "rust":
             continue
-        if f.path[:-1] in crate.drop_types:
+        if selected and "::".join(f.path) not in selected:
+            continue
+        if f.path[:-1] in crate.records and managed("crate::" + "::".join(f.path[:-1])):
             return True
         for tokens in [f.return_tokens, *(p.type_tokens for p in f.params)]:
-            names = {t.value for t in tokens}
-            if names & (set(SMART) | {"MaybeUninit"}) or any(path[-1] in names for path in crate.drop_types):
+            if managed(canonical(types, spelling(tokens), f.type_context)):
                 return True
     return False
 
@@ -158,7 +194,7 @@ class Operations:
             owner = self.value("::".join(function.path[:-1]), ())
         args = []
         for p in function.params:
-            text = spelling(p.type_tokens)
+            text = canonical(self.types, spelling(p.type_tokens), function.type_context)
             out = re.fullmatch(r"&mut(?:(?:std|core)::mem::)?MaybeUninit<(.+)>", text)
             if out:
                 ty = self.value(out[1], function.type_context)
@@ -175,7 +211,7 @@ class Operations:
             else:
                 flow = "share" if self.classes[ty]["shared"] else "move"
             args.append(dict(name=p.name, type=ty, ownership=flow))
-        result = spelling(function.return_tokens)
+        result = canonical(self.types, spelling(function.return_tokens), function.type_context)
         ty = "void" if result in ("", "()") else self.value(result, function.type_context)
         self.operation(owner, function.name, args, ty, "provider::" + "::".join(function.path))
 

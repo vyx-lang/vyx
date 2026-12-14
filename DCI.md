@@ -234,7 +234,7 @@ Rust 符号包含编译器生成的哈希。独立构建时请使用相同的 ru
 
 ### Rust 所有者
 
-当公开接口包含具有显式 `Drop` 的记录、`Box<T>` 或 `Arc<T>`，Rust Adapter 在 x86-64 Windows MSVC 和 Linux 目标选择 `native-members-v1`。该路径使用标准库、`panic=unwind` 和能读取 rustc 所用 LLVM IR 的 Clang。Adapter 使用独立的 Rust crate 编译调用表达式。编译 Vyx 时内联这些表达式，运行时只需链接生产端静态库和 rustc 列出的系统库。生产端无需手写导出函数。
+当公开接口包含具有显式 `Drop` 的记录、私有字段记录、元组结构体、`Box<T>`、`Arc<T>` 或 `&mut MaybeUninit<T>`，Rust Adapter 在 x86-64 Windows MSVC 和 Linux 目标为该次导入选择 `native-members-v1`。它解析具体的 `type` 别名和 `use ... as ...` 引入的类型名。私有字段保留在生产端，Vyx 调用公开方法访问。该路径使用标准库、`panic=unwind` 和能读取 rustc 所用 LLVM IR 的 Clang。Adapter 使用独立的 Rust crate 编译调用表达式。编译 Vyx 时内联这些表达式，运行时只需链接生产端静态库和 rustc 列出的系统库。生产端无需手写导出函数。
 
 可通过 `--native-lib-out owners.a` 构建生产端，也可用 `rustc --crate-name owners --crate-type=rlib,staticlib -Cpanic=unwind --edition=2021 provider.rs` 独立编译，再向 Adapter 传 `--provider-rlib libowners.rlib` 并链接对应的静态库。契约中的自由函数和成员函数均返回 `Result<成功值,i32>`，panic 对应 `Err(-3)`。Rust 的析构函数必须保证不发生 panic。
 

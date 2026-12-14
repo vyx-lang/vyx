@@ -1,4 +1,7 @@
 use std::mem::MaybeUninit;
+use std::sync::Arc as Shared;
+type SharedToken = Shared<Token>;
+type TokenSlot = MaybeUninit<Token>;
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 static TRACE: AtomicI32 = AtomicI32::new(0);
 pub struct Token {
@@ -49,13 +52,13 @@ impl Token {
 pub fn trace() -> i32 {
     TRACE.swap(0, SeqCst)
 }
-pub fn one(out: &mut MaybeUninit<Token>) {
+pub fn one(out: &mut TokenSlot) {
     initialize(out, 4);
 }
 pub fn mixed(
     code: &mut core::mem::MaybeUninit<i32>,
     item: &mut MaybeUninit<Box<Token>>,
-    shared: &mut MaybeUninit<std::sync::Arc<Token>>,
+    shared: &mut MaybeUninit<SharedToken>,
     stop: bool,
 ) -> Token {
     shared.write(std::sync::Arc::new(Token { value: 7 }));
@@ -66,7 +69,7 @@ pub fn mixed(
     }
     Token { value: 5 }
 }
-pub fn inspect(item: &Box<Token>, shared: &std::sync::Arc<Token>) -> i32 {
+pub fn inspect(item: &Box<Token>, shared: &SharedToken) -> i32 {
     item.value * 10 + shared.value
 }
 fn initialize(out: &mut MaybeUninit<Token>, n: i32) {
