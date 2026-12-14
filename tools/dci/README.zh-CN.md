@@ -391,7 +391,9 @@ python tools/dci/dci.py convert demo.dcib --module demo.native -o native.vyx
 
 如果原生接口需要 `T&` 或 `T*`，可在清单中用 `out_init` 指定具名类输出的初值。不可移动类型可用同类型纯右值，例如 `"Host::Init(item:out Pinned, n:i32)" = { out_init = { item = "test::Pinned(n)" } }`。也可用同一表中的 `expr` 指定调用表达式。构造表达式按输出声明顺序执行，可引用输入参数。已有绑定需重新提取契约和配套位码并重新编译消费端。见 [Pin、Init、Pack 与 Seed](../../tests/dci/ownership.toml)。
 
-原生方法通过 `T*` 或 `void*` 执行 placement new 时，用 `out_place = ["first", "second"]` 选择未初始化的类输出。提取时指定 `--placement-source placement.cpp`，生成 `api.dcib` 后用 `-ivfsoverlay dci-api.placement.json` 独立编译生产端。构造完成后才登记，失败时按完成顺序的逆序析构。自动跟踪要求在同线程的唯一类外方法定义中直接对输出形参执行单对象 placement new。已有二进制可通过 `flag` 传递原库的完成标志，或在异常时保证无活对象的前提下使用 `success`。完整用法和限制见 [原生指针与 placement new](../../DCI.md#原生指针与-placement-new)。
+原生方法通过 `T*` 或 `void*` 执行 placement new 时，用 `out_place = ["first", "second"]` 选择未初始化的类输出。对入口及构造辅助函数所在的每个翻译单元指定一次 `--placement-source`。Adapter 使用 Clang 和同版本 libclang 定位预处理后的构造表达式。生成 `api.dcib` 后，用同一份 `-ivfsoverlay dci-api.placement.json` 分别编译这些原始文件。生成的覆盖文件含展开后的源码和头文件，仅保存在构建目录。
+
+自动跟踪支持指针别名、跨文件辅助函数、模板、嵌套宏和显式调用的 `std::construct_at`。同线程的构造完成后，按地址和类型匹配当前调用的输出。失败时按成功构造的逆序析构。每个输出位置至多构造一次，析构由所有者负责。未列出的独立对象无法自动跟踪。已有二进制可通过 `flag` 传递原库的完成标志，或在异常时保证无活对象的前提下使用 `success`。完整用法和限制见 [原生指针与 placement new](../../DCI.md#原生指针与-placement-new)。
 
 保持 `dci-demo.bc` 与 `demo.dcib` 相邻。Vyxc 按契约校验声明和位码，展开成员表达式，并链接原始库和 C++ 运行库。程序无需携带这两个文件。见 [独立对象测试](../../tests/dci_members.py) 和 [Cacao 清单](../../stdlib/cacao/build/device.toml)。
 

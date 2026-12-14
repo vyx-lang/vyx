@@ -157,7 +157,7 @@ def read_api(paths):
     return types, methods
 
 
-def emit(types, methods, namespace, placement_jobs):
+def emit(types, methods, namespace, tracker):
     headers = ["#include <memory>", "#include <utility>", "#include <span>", "#include <vector>",
                "#include <string>", "#include <stdexcept>", "#include <cstdint>", OWNER_STORAGE]
     lines = []
@@ -188,7 +188,7 @@ def emit(types, methods, namespace, placement_jobs):
         drop = method == "drop"
         params, formals, setup, names = [], [], [], []
         guards, outputs, prepare, checks, publish = [], [], [], [], []
-        tracked, completed = {}, []
+        tracked, completed = [], []
 
         def param(name, ty, own):
             if not re.fullmatch(ID, name) or any(p["name"] == name for p in params):
@@ -206,7 +206,7 @@ def emit(types, methods, namespace, placement_jobs):
                         prepare.append(f"auto dci_out_{name} = DciOwner_{ty}::place();")
                         prepare.append(f"auto* const {name} = dci_out_{name}->address();")
                         if policy == "track":
-                            tracked[len(names)] = (name, types[ty]["native"])
+                            tracked.append(name)
                         elif policy == "flag":
                             if not re.search(rf"\bdci_live_{name}\b", expr):
                                 raise ValueError(f"out_place flag requires dci_live_{name} in expr")
@@ -254,10 +254,7 @@ def emit(types, methods, namespace, placement_jobs):
         if tracked:
             if expr:
                 raise ValueError("tracked out_place requires a direct member call")
-            job = cpp_placement.Placement(f"dci_place_{namespace}_{ordinal}", cls["object"], method, tracked)
-            placement_jobs.append(job)
-            headers.append(job.declaration())
-            prepare.extend(job.observe())
+            prepare.extend(tracker.observe(cls["object"], method, tracked))
             publish.append("dci_observer.publish();")
         if not expr:
             if mode == "::":
@@ -303,6 +300,8 @@ def emit(types, methods, namespace, placement_jobs):
         # All results already occupy their final allocations. Only transfer
         # the owner pointers once the whole payload has been validated.
         lines += [*completed, *checks, *publish, "return 0;", "} catch (...) { return -3; }", "}"]
+    if tracker.methods:
+        headers.append(tracker.declaration())
     for name in types:
         deferred = f"!std::is_default_constructible_v<Dci_{name}>" if name in deferred_candidates else "false"
         if name in placed_types:
@@ -330,11 +329,14 @@ def extract(request):
     includes = "\n".join(f'#include "{f}"' for f in files)
     # An older probe for the same manifest deletes a bare T*. Keep its
     # intrinsics distinct when old and new bitcode are linked together.
-    namespace = hashlib.sha256(repr(("inplace-out-v2", types, methods, triple)).encode()).hexdigest()[:16]
-    placement_jobs = []
-    source = includes + "\n" + emit(types, methods, namespace, placement_jobs)
     sources = request.many("placement_source")
-    if bool(sources) != bool(placement_jobs):
+    identity = ("inplace-out-v2", types, methods, triple)
+    if sources:
+        identity += ("address-tracking-v1", tuple(Path(path).name for path in sources))
+    namespace = hashlib.sha256(repr(identity).encode()).hexdigest()[:16]
+    tracker = cpp_placement.Placement(namespace, sources)
+    source = includes + "\n" + emit(types, methods, namespace, tracker)
+    if bool(sources) != bool(tracker.methods):
         raise ValueError("tracked out_place and --placement-source must be used together")
     args = [compiler, "--target=" + triple, "-std=" + request.get("std"), "-x", "c++",
             "-O1", "-fPIC" if not windows else "-fms-runtime-lib=dll", "-fexceptions", "-fcxx-exceptions"]
@@ -371,8 +373,8 @@ def extract(request):
                                 features=features),
                exports=dict(classes=list(types.values()), symbols=[], layouts=[], rejected_symbols=[]))
     output.parent.mkdir(exist_ok=True, parents=True)
-    if placement_jobs:
-        cpp_placement.overlay(placement_jobs, sources, args, output.with_name(f"dci-{stem}.placement"), run)
+    if tracker.methods:
+        tracker.overlay(args, output.with_name(f"dci-{stem}.placement"), run)
     artifact.write_bytes(bc)
     output.write_bytes(dcib.encode(doc))
     if request.debug_json:

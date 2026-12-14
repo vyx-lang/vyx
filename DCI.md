@@ -371,7 +371,7 @@ let (original, a, b, c) = Host::Pin(0)?;
 
 原库接收未初始化的 `T*` 或 `void*` 时，使用 `out_place` 指定哪些 `[values]` 类输出需要裸存储。每个输出都有独立的、按 `alignof(T)` 对齐的最终地址。即使类型有默认构造函数，Adapter 也跳过预构造。原生方法每个位置最多构造一次。需要写入已有对象的指针接口仍使用普通 `out` 或 `out_init`。
 
-[原生方法](tests/dci/placement.cpp) 的签名为 `int Host::Place(Pinned* first, void* second, Pinned* third, int mode)`。构造顺序是 third、second、first。以下清单选择自动跟踪。
+[原生方法](tests/dci/placement.cpp) 的签名为 `int Host::Place(Pinned* first, void* second, Pinned* third, int mode)`。正常路径先通过指针别名构造 third，再通过[独立编译的辅助函数](tests/dci/placement_helper.cpp)构造 second，最后用[头文件中的宏](tests/dci/placement_detail.hpp)构造 first。以下清单选择自动跟踪，Vyx 始终按声明顺序接收结果。
 
 ```toml
 "Host::Place(first:out Pinned, second:out Pinned, third:out Pinned, mode:i32) -> i32" = { out_place = ["first", "second", "third"] }
@@ -381,19 +381,23 @@ let (original, a, b, c) = Host::Pin(0)?;
 let (code, first, second, third) = Host::Place(0)?;
 ```
 
-在仓库根目录使用 Clang 单独编译生产端。下面以 Linux x86-64 为例。
+在仓库根目录使用 Clang 和同一工具链的 libclang 提取契约。用 `--placement-source` 列出入口及执行构造的所有翻译单元，头文件随所属翻译单元处理。下面以 Linux x86-64 为例。
 
 ```sh
 python3 tools/dci/dci.py adapter --language cpp tests/dci/ownership.hpp --compiler clang \
   --target x86_64-pc-linux-gnu --std c++20 --member-api tests/dci/ownership.toml \
-  --placement-source tests/dci/placement.cpp -o build/api.dcib
+  --placement-source tests/dci/placement.cpp --placement-source tests/dci/placement_helper.cpp \
+  -o build/api.dcib
 clang++ -std=c++20 -ivfsoverlay build/dci-api.placement.json -c tests/dci/placement.cpp -o build/placement.o
+clang++ -std=c++20 -ivfsoverlay build/dci-api.placement.json -c tests/dci/placement_helper.cpp -o build/helper.o
 clang++ -std=c++20 -c tests/dci/ownership.cpp -o build/ownership.o
 ```
 
-Adapter 用 Clang AST 定位 placement new。覆盖文件只在构建生产端时使用，保留原库源码、签名和符号。每个构造表达式正常完成后才记入当前线程的调用记录。构造函数自身抛异常时，C++ 清理已构造的子对象。调用抛异常或漏填输出时，Adapter 逆完成顺序析构已记录的对象。所有输出就绪后再交付所有权指针。漏用覆盖文件会在链接时缺少对应的跟踪符号。
+Adapter 先展开宏，再用 Clang AST 定位构造表达式。覆盖文件只在构建生产端时使用，原库源码、方法签名和原生符号保持不变。每个构造表达式成功后，按实际地址和原生类型匹配当前调用的输出。同一个辅助函数可以多次用于不同输出，其他地址的临时对象不计入输出。跟踪支持指针别名、跨翻译单元的辅助函数、模板、嵌套宏以及显式调用的 `std::construct_at`。
 
-自动跟踪要求同线程同步构造、唯一的类外方法定义，以及直接以输出形参为地址的单对象 placement new。允许指针类型转换。宏展开、通过别名或辅助函数构造、重复构造和原库自行销毁已记录对象均不在这条路径的契约内。可重复指定 `--placement-source`。源文件、相关头文件或预处理配置改变时重新提取，生产端编译使用相同配置。生成的 `.placement.*.cpp` 含生产端源码，只保存在构建目录中。
+构造函数自身抛异常时，C++ 清理已构造的子对象。调用抛异常或漏填输出时，Adapter 按成功构造顺序的逆序析构已记录的对象。例如辅助函数先构造 second，再构造 first，随后在返回前抛异常，Adapter 依次析构 first、second。所有输出就绪后才交付所有权指针。
+
+自动跟踪要求同线程同步构造、唯一的入口方法定义和每个位置至多一次单对象构造。原库不能自行销毁已登记的输出。每个已列出的翻译单元都要使用同一份覆盖文件编译，漏用时链接会缺少对应的跟踪符号。未列出的单独编译代码无法自动观察。源文件、相关头文件或预处理配置改变时重新提取，生产端编译使用相同配置。生成的 `.placement.*.cpp` 含预处理后的源码和头文件，只保存在构建目录中。
 
 已有二进制库可使用两种显式约定，均无需覆盖文件。
 

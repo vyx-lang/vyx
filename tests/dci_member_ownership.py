@@ -28,17 +28,18 @@ def verify(root, compiler, clang):
         return
     src = HERE / "dci"
     flags = ["-fms-runtime-lib=dll"] if "windows" in triple else []
-    run(clang, "--driver-mode=g++", "-std=c++20", *flags, "-c", src / "ownership.cpp", "-o", "producer.o")
+    cpp = (clang, "--driver-mode=g++", "-std=c++20", *flags)
     adapter = (*TOOL, "adapter", "--language", "cpp", src / "ownership.hpp", "--compiler", clang,
                "--target", triple, "--std", "c++20", "--member-api")
     placement = src / "placement.cpp"
-    original_cpp = placement.read_bytes()
-    run(*adapter, src / "ownership.toml", "--placement-source", placement, "-o", "api.dcib")
+    helper = src / "placement_helper.cpp"
+    tracked = ((placement, "placement.o"), (helper, "helper.o"))
+    files = (placement, helper, src / "placement_detail.hpp", src / "ownership.hpp", src / "ownership.cpp")
+    original_cpp = {p: p.read_bytes() for p in files}
+    run(*adapter, src / "ownership.toml", "--placement-source", placement,
+        "--placement-source", helper, "-o", "api.dcib")
     overlay = "dci-api.placement.json"
-    run(clang, "--driver-mode=g++", "-std=c++20", *flags, "-O2", "-ivfsoverlay", overlay,
-        "-c", placement, "-o", "placement.o")
-    assert placement.read_bytes() == original_cpp
-    objects = ("--link-obj", "producer.o", "--link-obj", "placement.o")
+    objects = ("--link-obj", "producer.o", "--link-obj", "placement.o", "--link-obj", "helper.o")
     run(*TOOL, "validate", "--strict", "api.dcib")
     convert = (*TOOL, "convert", "api.dcib", "--deny-rejected", "--module", "test.ownership")
     run(*convert, "-o", "api.vyx")
@@ -58,15 +59,20 @@ def verify(root, compiler, clang):
     run(*client, "--emit=llvm", "-O0", "-o", "debug.ll")
     ir = (root / "debug.ll").read_text()
     assert "@__dci_expr_" not in ir and all(name in ir for name in ("Split", "Take", "Pack", "Seed", "Pin", "Finish"))
-    run(*client, "--emit=exe", "-O0", *objects, "-o", "O0.exe")
     run(compiler, "api.vyx", "--emit=vyi", "-o", "api.vyi")
-    run(compiler, src / "ownership.vyx", "--interface", "api.vyi", "--emit=exe", "-O2",
-        *objects, "-o", "O2.exe")
+    interface = (compiler, src / "ownership.vyx", "--interface", "api.vyi")
+    for level, inputs in (("O0", client), ("O2", interface)):
+        run(*cpp, "-" + level, "-c", src / "ownership.cpp", "-o", "producer.o")
+        for file, obj in tracked:
+            run(*cpp, "-" + level, "-ivfsoverlay", overlay, "-c", file, "-o", obj)
+        run(*inputs, "--emit=exe", "-" + level, *objects, "-o", level + ".exe")
+    assert all(p.read_bytes() == content for p, content in original_cpp.items())
     # Linking an ordinary object for a tracked method must not silently lose
     # the successful-construction notifications on an exception path.
-    run(clang, "--driver-mode=g++", "-std=c++20", *flags, "-c", placement, "-o", "untracked.o")
-    run(*client, "--emit=exe", "-O0", "--link-obj", "producer.o", "--link-obj", "untracked.o",
-        "-o", "untracked.exe", expected=1, error="dci_place_")
+    for file, obj in tracked:
+        run(*cpp, "-c", file, "-o", "untracked.o")
+        missing = ["untracked.o" if name == obj else name for name in objects]
+        run(*client, "--emit=exe", "-O0", *missing, "-o", "untracked.exe", expected=1, error="dci_place_")
 
     for after in ("Host::Take(item,0)?; return item.Read();",
                   "let view = &item; Host::Take(item,0)?; return view.Read();"):
@@ -108,12 +114,12 @@ def verify(root, compiler, clang):
         (root / "bad.toml").write_text(bad)
         run(*adapter, "bad.toml", "-o", "bad.dcib", expected=2, error=error)
     run(*adapter, src / "ownership.toml", "-o", "bad.dcib", expected=2, error="--placement-source")
-    # An alias would hide the initialized slot on the throwing path.
-    alias = placement.read_text().replace('"ownership.hpp"', f'"{(src / "ownership.hpp").as_posix()}"')
-    alias = alias.replace("auto* b = new (second)", "void* other = second; auto* b = new (other)")
-    (root / "alias.cpp").write_text(alias)
-    run(*adapter, src / "ownership.toml", "--placement-source", "alias.cpp", "-o", "bad.dcib",
-        expected=2, error="must target a tracked parameter directly")
+    run(*adapter, src / "ownership.toml", "--placement-source", helper, "-o", "bad.dcib",
+        expected=2, error="one definition of test::Host::Place")
+    invalid = placement.read_text().replace('"placement_detail.hpp"', f'"{(src / "placement_detail.hpp").as_posix()}"')
+    (root / "array.cpp").write_text(invalid.replace("Ticket(n);", "Ticket[2];"))
+    run(*adapter, src / "ownership.toml", "--placement-source", "array.cpp", "-o", "bad.dcib",
+        expected=2, error="single-object placement new")
     for replacement, error in (('["dst","dst"]', "distinct out_place"),
                                ('["n"]', "out_place requires a class output"),
                                ('{dst="flag"}', "requires dci_live_dst"),
@@ -122,7 +128,7 @@ def verify(root, compiler, clang):
         (root / "bad.toml").write_text(bad)
         run(*adapter, "bad.toml", "-o", "bad.dcib", expected=2, error=error)
     for artifact in ("api.dcib", "dci-api.bc", "api.vyx", "api.vyi", "producer.o", "placement.o", "untracked.o",
-                     overlay, "dci-api.placement.0.cpp"):
+                     "helper.o", overlay, "dci-api.placement.0.cpp", "dci-api.placement.1.cpp"):
         (root / artifact).unlink()
     for level in ("O0", "O2"):
         run(root / (level + ".exe"), expected=42)

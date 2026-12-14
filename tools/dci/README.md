@@ -454,20 +454,25 @@ uninitialized, aligned storage for the named `[values]` outputs:
 "Host::Place(first:out Pinned, second:out Pinned, third:out Pinned, mode:i32) -> i32" = { out_place = ["first", "second", "third"] }
 ```
 
-Pass `--placement-source placement.cpp` to the adapter for each source file
-with tracked methods. When producing `api.dcib`, compile these original files
-with Clang and `-ivfsoverlay dci-api.placement.json`. Keep the generated
+Pass `--placement-source` once per translation unit, including separately
+compiled helpers. The adapter uses Clang and the matching libclang to locate
+construction sites after preprocessing. When producing `api.dcib`, compile
+each listed source with Clang and `-ivfsoverlay dci-api.placement.json`.
+The linker checks that every listed object used the overlay. Keep the generated
 `.placement.*.cpp` files private to the build directory. They contain producer
-source. Regenerate them after source, header or preprocessing changes.
-The method signature stays intact. Each placement expression records its
-address only after construction succeeds. On failure the calling thread
-destroys completed outputs in reverse completion order.
+source and expanded headers. Regenerate them after source, header or
+preprocessing changes. Native method signatures stay intact.
 
-Tracking requires a unique out-of-line method definition with direct
-single-object placement expressions on the output parameters. Construct each
-slot once on the calling thread. Pointer casts are supported. Macro expansion,
-aliases, construction in helpers and producer-side destruction require a
-different lifetime contract. For prebuilt objects, `out_place = { dst = "flag" }`
+Each completed construction is matched to the current call by address and
+native type. The [fixture](../../tests/dci/placement.cpp) uses pointer aliases,
+a [template helper in a different file](../../tests/dci/placement_helper.cpp),
+nested macros and qualified `std::construct_at` calls. If the helper throws
+after construction, cleanup runs in reverse completion order. Tracking
+requires a unique entry definition and single-object construction on the
+calling thread. Construct each output at most once and leave its destruction
+to the owner. Code in unlisted objects cannot be observed.
+
+For prebuilt objects, `out_place = { dst = "flag" }`
 exposes an initially false `dci_live_dst` in `expr` for the library's own
 completion flag. Use `{ dst = "success" }` only if normal return guarantees a
 live object and an exception leaves none. Raw bytes cannot reveal whether a
