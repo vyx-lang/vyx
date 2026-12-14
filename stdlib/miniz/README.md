@@ -1,10 +1,16 @@
 # std:miniz
 
+[包索引](../README.md) · [项目清单](Vyx.toml) · [完整用例](../../tests/stdlib_miniz.vyx)
+
 提供 zlib、裸 DEFLATE、CRC-32、Adler-32 和内存 ZIP 读写。随包编译 [miniz 3.1.2](https://github.com/richgel999/miniz/releases/tag/3.1.2) 合并版，Vyx 直接调用它的 C API。构建不需要另装 zlib、动态库或脚本工具。源码、许可证、发行包校验值位于 [vendor/miniz](vendor/miniz/UPSTREAM.txt)。
 
-在项目清单加入依赖，并将两项加入使用它们的目标。
+将以下两段保存为 `Vyx.toml` 和 `main.vyx`，执行 `vyxc run`。示例在内存中压缩文本、写入 ZIP 再取出。
 
 ```toml
+[project]
+name = "compression"
+default = "app"
+
 [dependencies]
 collections = "std:collections"
 miniz = "std:miniz"

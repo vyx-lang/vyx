@@ -345,6 +345,10 @@ if(BUILD_TESTING)
     set_tests_properties(driver.cuda_bundle PROPERTIES FIXTURES_REQUIRED bootstrapped)
     find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+            add_test(NAME docs.links COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/docs_links.py")
+        endif()
         add_test(NAME driver.options COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/driver_options.py" --compiler "${stage2}")
         set_tests_properties(driver.options PROPERTIES FIXTURES_REQUIRED bootstrapped)
@@ -441,6 +445,10 @@ if(BUILD_TESTING)
             --seed 2 --cases 1 --steps 1 --mir-opt=2 --llvm-opt=2
             --out "${bin}/test-output/combinations-optimized")
         if(VYX_TEST_NINJA)
+            add_test(NAME docs.examples COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/docs_examples.py" --compiler "${stage2}")
+            set_tests_properties(docs.examples PROPERTIES FIXTURES_REQUIRED bootstrapped
+                ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
             add_test(NAME build.stdlib_cli COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib_cli.py" --compiler "${stage2}")
             set_tests_properties(build.stdlib_cli PROPERTIES FIXTURES_REQUIRED bootstrapped

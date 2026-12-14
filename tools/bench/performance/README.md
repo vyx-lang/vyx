@@ -1,9 +1,15 @@
 # Vyx、C++ 与 Rust 的原生性能基准
 
+[首页](../../../README.md) · [源码构建](../../../docs/build.md) · [项目增量构建](../../../docs/projects.md#包构建脚本与缓存)
+
+下面的命令从仓库根目录执行，示例采用 Windows 的 `build/vyxc_stage2.exe`。Linux 和 macOS 使用 `build/vyxc_stage2`。请先完成当前提交的编译器构建，记录 `vyxc version`、宿主、编译参数和独立工具链版本。
+
+下文的表格和 JSON 记录的是各次实验所用的历史实现。当前[编译器](../../../compiler/driver)通过 [MLIR SDK](../../../runtime/mlir) 处理 IR，早期管道的计时不能直接当作当前版本的性能结果。
+
 ## Vyx 项目增量构建
 
 ```powershell
-python tools/bench/performance/incremental.py --compiler build-native-sdk/vyxc_stage2.exe --modules 12 --jobs 4 --repeats 3
+python tools/bench/performance/incremental.py --compiler build/vyxc_stage2.exe --modules 12 --jobs 4 --repeats 3
 ```
 
 默认生成 12 个库模块和 1 个入口模块，测量空构建目录下的首次构建、连续三次无改动构建、只改一个函数体后的构建和紧接着的一次无改动构建。每次计时包含完整的 `vyxc build`，输出编译和接口发布任务数。每轮都运行产物并检查退出码，运行时间不计入构建耗时。
@@ -13,7 +19,7 @@ python tools/bench/performance/incremental.py --compiler build-native-sdk/vyxc_s
 在配置好宿主链接器的终端执行。Windows 使用 x64 Developer PowerShell，传入实际的编译器路径。使用 rustup 时可用 `rustup which rustc` 找到发行版编译器，避免把 rustup 启动时间计入编译时间。
 
 ```powershell
-python tools/bench/performance/compare.py --vyxc build-native-sdk/vyxc_stage2.exe --cxx clang++ --rustc (rustup which rustc) --output results.json
+python tools/bench/performance/compare.py --vyxc build/vyxc_stage2.exe --cxx clang++ --rustc (rustup which rustc) --output results.json
 ```
 
 脚本对 O0、O1、O2、O3 分别测量，串行执行各组，每轮用固定随机种子打乱顺序。命令行、源文件散列、校验值、每次耗时和中位数均写入 JSON。
@@ -82,7 +88,7 @@ Intel Core Ultra 7 265KF，Windows 11 build 26340。Vyx 源码为 `71d764f`，�
 | 小程序 | 309.4 ms | 272.8 ms | 11.8% | 239.4 ms | 206.5 ms |
 | 256 个函数 | 545.7 ms | 418.5 ms | 23.3% | 322.4 ms | 391.8 ms |
 
-普通原生编译通过管道将降低后的 MLIR 送入翻译器，再将 LLVM IR 送入 Clang。需要重写异常处理 IR 的 DCI 编译在重写点保留文件。Windows 和 POSIX 都等待整条管道结束并检查每个子进程。对小程序的 O2 分步产物逐字节比较，三种 MLIR、汇编、位码与对象均一致，优化后的 LLVM 文本只有首行 `ModuleID` 注释改为 `<stdin>`。
+该次实验的普通原生编译通过管道将降低后的 MLIR 送入翻译器，再将 LLVM IR 送入 Clang。需要重写异常处理 IR 的 DCI 编译在重写点保留文件。Windows 和 POSIX 都等待整条管道结束并检查每个子进程。对小程序的 O2 分步产物逐字节比较，三种 MLIR、汇编、位码与对象均一致，优化后的 LLVM 文本只有首行 `ModuleID` 注释改为 `<stdin>`。
 
 将 `271addf` 的 84 个编译器源文件作为同一份输入，另测默认 O0 的 `--emit=mlir`。预热后五轮中位数从 4149 ms 变为 4063 ms，各轮输出的 SHA-256 相同。该测量覆盖前端与 MLIR 发射。
 
@@ -111,7 +117,7 @@ Windows x64、Intel Core Ultra 7 265KF，Vyx 源码 `334fa3d`、Rust 1.92.0、Cl
 从仓库根目录复现（`--vyxc` 指向带有同代 `vyx_runtime.a` 的编译器目录下的可执行文件）：
 
 ```sh
-python tools/bench/performance/dict/compare_dict.py --vyxc build-native-sdk/vyxc_stage2.exe --output dict-local.json
+python tools/bench/performance/dict/compare_dict.py --vyxc build/vyxc_stage2.exe --output dict-local.json
 ```
 
 [原始样本、四分位数与编译命令](dict/windows-x64-o2.json)

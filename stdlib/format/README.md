@@ -1,4 +1,8 @@
-# 终端颜色与文本对齐
+# std:format · 终端颜色与文本对齐
+
+[包索引](../README.md) · [项目清单](Vyx.toml) · [完整用例](../../tests/stdlib_format.vyx)
+
+构造插值文本用 [String](../README.md#字符串与切片)，下面的示例给已有文本添加样式和对齐。
 
 项目中声明 `format = "std:format"`，给目标添加 `deps = ["format"]`，再导入 `std.format`。只需系统 API 和 Vyx 运行库。
 

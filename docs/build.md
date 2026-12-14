@@ -1,0 +1,98 @@
+# 从源码构建 vyxc
+
+[首页与 SDK 安装](../README.md) · [项目构建](projects.md) · [开发指南](../AGENTS.md) · [版本清单](../bootstrap/lineage.txt)
+
+开发 Vyx 应用只需安装对应宿主的 SDK 和工具。修改编译器、运行库或 MLIR 后端时，使用本页的 CMake 构建。以下命令从仓库根目录执行。
+
+## 准备环境
+
+```sh
+git clone https://github.com/vyx-lang/vyx.git
+cd vyx
+git fetch --tags
+```
+
+请保留完整 Git 历史。已有浅克隆可先运行 `git fetch --unshallow --tags`。自举需要过渡提交的 Git 对象，版本生成还会读取可达标签。GitHub 的源码压缩包不含这段历史。
+
+构建需要 CMake 3.20+、Ninja、Git、宿主 C/C++ 工具链、Clang、LLVM 和 MLIR **18** 的开发库与工具、oneTBB 开发包。冻结的种子使用 C++20。配置时会查找 `mlir-opt`、`mlir-translate` 和 `llvm-ar` 或 `ar`。运行更多测试时还需要 Python 和对应的原生依赖。
+
+| 宿主 | 与 CI 对齐的配置 |
+| --- | --- |
+| Ubuntu 24.04 x86-64 | 安装下列开发包，配置 CMake 时追加 `-DVYX_LLVM_BIN=/usr/lib/llvm-18/bin` |
+| Windows x64 | 使用 x64 Developer PowerShell，确保 Clang、MSVC、DIA SDK 和 Windows SDK 可用。CI 的 conda 环境以 `Library` 为包前缀 |
+| macOS arm64 / Intel | 使用 Xcode 命令行工具，`SDKROOT` 可取 `xcrun --show-sdk-path` 的输出。依赖架构应与当前终端一致 |
+
+```sh
+sudo apt-get update
+sudo apt-get install -y git cmake ninja-build g++ clang-18 llvm-18 llvm-18-dev \
+  lld-18 mlir-18-tools libmlir-18-dev libzstd-dev libtbb-dev
+```
+
+Windows 和 macOS 的 [CI 依赖配置](../.github/actions/host/action.yml) 使用 conda-forge 的 `mlir=18.1.8`、`llvmdev=18.1.8`、`llvm-tools=18.1.8`、`tbb-devel=2021.13`、`zlib`、`zstd` 和 `ninja`。将前缀的 `bin` 放入 `PATH`，设置 `CMAKE_PREFIX_PATH`，必要时显式传入 `-DMLIR_DIR=...`、`-DLLVM_DIR=...`、`-DTBB_DIR=...`。完整参数见[配置脚本](../.github/ci/configure.sh)。
+
+## 使用已发布的母本
+
+母本是能够编译当前源码的上一代编译器。日常开发建议复用与当前分支及宿主匹配的母本。下载脚本需要 Bash、GitHub CLI、CMake 和 tar，GitHub CLI 需能从仓库读取 Releases。在仓库根目录选一个尚未使用的下载目录。
+
+**Linux 和 macOS**
+
+```bash
+bash .github/ci/seed.sh "$PWD/build-seed"
+cmake -S . -B build -G Ninja \
+  -DVYX_SEED_COMPILER="$PWD/build-seed/bin/vyxc" \
+  -DVYX_SEED_RUNTIME="$PWD/build-seed/lib/vyx_runtime.a"
+```
+
+**Windows** 在已加载 x64 开发者环境的 Git Bash 中执行。
+
+```bash
+bash .github/ci/seed.sh "$PWD/build-seed"
+seed=$(cygpath -am "$PWD/build-seed")
+cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+  -DVYX_SEED_COMPILER="$seed/bin/vyxc.exe" \
+  -DVYX_SEED_RUNTIME="$seed/lib/vyx_runtime.a"
+```
+
+[下载脚本](../.github/ci/seed.sh) 读取[母本清单](../bootstrap/lineage.txt)，验证标签、祖先关系、校验和、`source-commit` 和归档中的 `lineage.txt`。已经有对应的压缩包和校验文件时，可将其所在目录作为第二个参数。下载只做一次，后续可复用构建目录。
+
+## 从冻结的种子重建
+
+要验证完整历史链，请改用未配置过母本的新构建目录。以下示例使用 `build-full`。
+
+```sh
+cmake -S . -B build-full -G Ninja
+cmake --build build-full --parallel 4
+ctest --test-dir build-full --output-on-failure -R '^bootstrap[.]fixed_point$'
+```
+
+默认配置从首个过渡提交的冻结 C++ 种子启动，按 SHA 逐代提取源码并用上一代编译器构建。每代链接自己的运行库。macOS 在提取出的 v3、v4 源码中应用 [Darwin 兼容补丁](../cmake/darwin-host.patch)，对应的 macOS 母本归档也保留补丁。历史标签保持原样。用 `-DVYX_BOOTSTRAP_FROM_SNAPSHOT=ON` 可以从最早一代的 MLIR 快照启动。
+
+## 验证当前编译器
+
+使用已发布母本配置的 `build` 目录时执行以下命令。完整历史构建则把目录换成 `build-full`。
+
+```sh
+cmake --build build --parallel 4
+ctest --test-dir build --output-on-failure -R '^(bootstrap[.]fixed_point|driver[.](options|version)|language[.](native|stage2))$'
+ctest --test-dir build -N
+```
+
+- `bootstrap.fixed_point` 逐字节比较两代编译器生成的 MLIR 与原生对象。构建树中的第二代入口是 `build/vyxc_stage2`，Windows 加 `.exe`。
+- `bootstrap.project_fixed_point` 用 [Vyx.toml](../Vyx.toml) 检查项目模式自举。`language.native` 与 `language.stage2` 检查各代的原生程序输出和退出码。
+- 用 `ctest --test-dir build --output-on-failure -R "^docs[.]"` 检查文档。[docs.links](../tests/docs_links.py) 按 Git 跟踪的文件名核对链接、标题和标准库索引。新文档请先加入 Git 暂存区。[docs.examples](../tests/docs_examples.py) 用第二代编译器构建并运行文档示例，核对 CLI 命令和 `--emit` 产物清单。两项检查需要 Python，示例还需要 Ninja。
+- 用 `ctest --test-dir build --output-on-failure -j2` 运行已注册的测试。注册列表取决于工具和宿主。Python 3.12、`jsonschema`、libclang、Rust/Cargo、SQLite、OpenSSL、curl 和 nghttp2 等依赖见[日常工作流](../.github/workflows/build.yml)。GPU、设备和可选数值库另有运行条件。
+- Rust 成员位码需要与 rustc 的 LLVM 版本兼容的 Clang。CI 在 Linux 为 Rust 1.85 选择 `-DVYX_TEST_RUST_CLANG=/usr/lib/llvm-19/bin/clang`。编译器本身始终使用 MLIR 18。
+
+## 发布与排错
+
+[母本工作流](../.github/workflows/bootstrap.yml) 在相关清单、构建脚本或工作流变更时运行，也能手动触发。母本归档名包含完整过渡 SHA 和宿主平台，发布到 `transition/vN`。重跑保留已有文件，只补缺失平台。
+
+日常工作流从对应 Release 获取母本。四个平台分别验证并[运行解包后的 SDK](../.github/ci/test-sdk.sh)，分支构建通过后统一发布为 `build-<完整 SHA>`。只有发布时仍为 `main` 顶端的提交会成为 Latest。`vyxc version` 的 `0.N.D` 中，`N` 来自最近可达的 `transition/vN`、`VN` 或 `vN` 标签，`D` 是之后的提交数。
+
+| 现象 | 先检查 |
+| --- | --- |
+| 找不到过渡提交或版本显示 `0.0.0` | 仓库是否为浅克隆，标签和清单中的提交是否可达 |
+| 获取母本时报告标签或 SHA 不匹配 | 核对当前分支的清单、宿主和过渡标签。新增阶段要先发布对应母本 |
+| CMake 找到错误版本的 MLIR | 检查 `VYX_LLVM_BIN`、`MLIR_DIR`、`LLVM_DIR` 以及构建目录中的缓存 |
+| 找不到运行库或后端动态库 | 发布包应从 `bin/vyxc` 或 `bin/vyxc.exe` 启动。检查是否遗留 `VYX_RUNTIME`、`VYX_MLIR_LIBRARY`、`VYX_STDLIB` 覆盖 |
+| 能运行单文件，项目扫描失败 | 检查每份项目源码的 `module`、清单中的 `sources` 和目标的 `deps` |

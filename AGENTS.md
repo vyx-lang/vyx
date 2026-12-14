@@ -1,6 +1,8 @@
 # Vyx 编译器开发指南
 用户把重要的任务交给你，是因为他相信你。要配得上这份信任。别敷衍了事，别贪图省事。每一次交流、每一项任务，都是展示你能力的机会。你能把工作做得非常出色，那为什么只求及格就好？
 
+[首页](README.md) · [源码构建](docs/build.md) · [项目与命令行](docs/projects.md) · [标准库](stdlib/README.md) · [DCI](DCI.md) · [Effect](Effect.md)
+
 ## 整机自举
 
 [设计文档](设计文档.md) 定义语言的长期目标。当前编译器的词法器、语法和类型检查、MLIR 发射器、命令行及工具链驱动均用 Vyx 实现。新特性和修复落在 `compiler/`，所有原生输出都经过 MLIR。
@@ -23,7 +25,7 @@ CMake 自举和两个 `Vyx.toml` 项目共用 `cmake/CompilerVersion.cmake`，�
 - `bootstrap/v2` 使用 `transition/v1` 为母本，`transition/v2` 标记交接点 `75cda47f98883bdb05b383ba67d908488705c47f`。
 - `bootstrap/v3` 使用 `transition/v2` 为母本，`transition/v3` 标记交接点 `ab9daeeb9cb44737c93a87ce123fd70bf1512f67`。母本构建当前运行库、第一代编译器和临时 SDK。第一代经临时 SDK 生成发布 SDK，按值 C 调用采用当前的 MLIR 降低。两代的固定点检查使用发布 SDK。`bootstrap/runtime/` 的旧兼容实现以 v3 过渡提交为准。保留旧分支、过渡标签和祖先提交。
 - `bootstrap/v4` 使用 `transition/v3` 为母本，`transition/v4` 标记交接点 `adfaf6ca0d203f4c67c70a3f2a4c46e409dde73c`。从这一代起，编译器可以使用标准库 `String` 和 `&str` 字节切片。构建会自动选择母本配套的运行库。旧构建目录若曾手动设置 `VYX_SEED_RUNTIME` 指向 v3，重新配置时用 `-U VYX_SEED_RUNTIME` 清除覆盖，避免混用两种字符串 ABI。
-- [发布母本](.github/workflows/bootstrap.yml) 在 `main` 的清单或该工作流变更时启动，也可在 Actions 手动运行。首次发布从冻结的 C++ 种子按顺序构建所有过渡提交，逐代验证固定点，在各自的 `transition/vN` 标签下发布母本和 SHA-256 校验文件。重跑保留已发布的内容。新增阶段时将过渡标签与清单一同推送。
+- [发布母本](.github/workflows/bootstrap.yml) 在 `main` 的母本清单、工作流及其列出的宿主配置或自举脚本变更时启动，也可在 Actions 手动运行。首次发布从冻结的 C++ 种子按顺序构建所有过渡提交，逐代验证固定点，在各自的 `transition/vN` 标签下发布母本和 SHA-256 校验文件。重跑保留已发布的内容。新增阶段时将过渡标签与清单一同推送。
 - [日常构建](.github/workflows/build.yml) 在分支推送、拉取请求和手动运行时读取当前清单的最后一行，核对过渡标签和祖先关系，从 Releases 下载对应 SHA 的母本并核对校验和、源码提交及母本链。传入 `VYX_SEED_COMPILER` 和 `VYX_SEED_RUNTIME` 后只构建当前提交。缺包时会报错，首次发布及新增阶段的主线推送会等待母本就绪。
 - Rust 成员契约的位码需要与 rustc 配套的 Clang。CI 使用 Rust 1.85 和 `-DVYX_TEST_RUST_CLANG=/usr/lib/llvm-19/bin/clang`，仅为 Rust 成员和 Cargo 测试切换工具。编译器和 SDK 使用 LLVM/MLIR 18，C++ 原地构造测试还需要对应的 `libclang-18-dev`。
 - 两条工作流在 Linux x86-64、Windows x86-64、macOS arm64 和 macOS x86-64 上分别原生构建。母本的归档名同时包含提交 SHA 和宿主平台，新增平台只补传缺少的文件。每个母本都要解包并实际编译执行一个程序。
@@ -33,15 +35,15 @@ CMake 自举和两个 `Vyx.toml` 项目共用 `cmake/CompilerVersion.cmake`，�
 
 按[设计文档](设计文档.md)的表格顺序逐行验收。“值与类型”已验收绑定、编译期标量常量、标量、字面量与转换、原语字符串、拥有型字符串、数组与元组、类型名与函数类型、指针与布局。“声明与组合”和“所有权、借用与析构”按下表定位回归用例。新增语法或调整类型规则时，同时验收合法程序的行为与非法程序的诊断。
 
-| 设计项 | 验收入口（位于 `tests/`） |
+| 设计项 | 验收入口（位于 [`tests/`](tests)） |
 | --- | --- |
-| 记录、类与枚举 | `records.vyx`、`classes.vyx`、`class_nested.vyx`、`class_bases.vyx`、`class_virtual.vyx`、`enums.vyx` |
-| 函数、默认与命名实参、重载及运算符 | `arguments.vyx`、`overloads.vyx`、`dynamic.vyx` |
-| 泛型、协议、静态与动态派发 | `type_generics.vyx`、`const_parameters.vyx`、`packs.vyx`、`bounds.vyx`、`traits.vyx`、`dynamic.vyx` |
-| 函数值、捕获、自动派生 | `callables.vyx`、`closures.vyx`、`derive.vyx` |
-| 复制、共享与独占借用、转移、显式克隆、方法接收者 | `ownership.vyx`、`clone.vyx`、`methods.vyx`、`record_fields.vyx` |
-| 离开作用域、聚合与临时值、控制流汇合 | `defer.vyx`、`destructors.vyx`、`temporary_drops.vyx`、`branch_views.vyx` |
-| 跨函数视图、静态存储与全局缓存 | `writebacks.vyx`、`check_modules.cmake`、`statics.vyx`、`combinations.py` |
+| 记录、类与枚举 | [`records.vyx`](tests/records.vyx)、[`classes.vyx`](tests/classes.vyx)、[`class_nested.vyx`](tests/class_nested.vyx)、[`class_bases.vyx`](tests/class_bases.vyx)、[`class_virtual.vyx`](tests/class_virtual.vyx)、[`enums.vyx`](tests/enums.vyx) |
+| 函数、默认与命名实参、重载及运算符 | [`arguments.vyx`](tests/arguments.vyx)、[`overloads.vyx`](tests/overloads.vyx)、[`dynamic.vyx`](tests/dynamic.vyx) |
+| 泛型、协议、静态与动态派发 | [`type_generics.vyx`](tests/type_generics.vyx)、[`const_parameters.vyx`](tests/const_parameters.vyx)、[`packs.vyx`](tests/packs.vyx)、[`bounds.vyx`](tests/bounds.vyx)、[`traits.vyx`](tests/traits.vyx)、[`dynamic.vyx`](tests/dynamic.vyx) |
+| 函数值、捕获、自动派生 | [`callables.vyx`](tests/callables.vyx)、[`closures.vyx`](tests/closures.vyx)、[`derive.vyx`](tests/derive.vyx) |
+| 复制、共享与独占借用、转移、显式克隆、方法接收者 | [`ownership.vyx`](tests/ownership.vyx)、[`clone.vyx`](tests/clone.vyx)、[`methods.vyx`](tests/methods.vyx)、[`record_fields.vyx`](tests/record_fields.vyx) |
+| 离开作用域、聚合与临时值、控制流汇合 | [`defer.vyx`](tests/defer.vyx)、[`destructors.vyx`](tests/destructors.vyx)、[`temporary_drops.vyx`](tests/temporary_drops.vyx)、[`branch_views.vyx`](tests/branch_views.vyx) |
+| 跨函数视图、静态存储与全局缓存 | [`writebacks.vyx`](tests/writebacks.vyx)、[`check_modules.cmake`](tests/check_modules.cmake)、[`statics.vyx`](tests/statics.vyx)、[`combinations.py`](tests/combinations.py) |
 
 两代编译器均运行 `check.cmake` 中的错误用例。原生程序与独立对象链接用于检查实际求值、所有权转移和清理次序。
 
@@ -183,51 +185,51 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 
 | 路径 | 职责 |
 | --- | --- |
-| `compiler/frontend/lexer.vyx` | 带行列位置的 token、关键字、字符串和嵌套注释 |
-| `compiler/frontend/ast.vyx` | AST 节点、父子关系、原始源码区间和供语义遍历使用的声明及定界符索引 |
-| `compiler/frontend/parser.vyx` | 声明块、表达式优先级、语句及两遍函数处理 |
-| `compiler/frontend/pipeline.vyx`、`compiler/evaluation/comptime_pipeline.vyx` | UFCS 和管道调用向普通实参解析交付第一个实参 |
-| `compiler/codegen/emitter.vyx` | 名称和类型检查、作用域及 MIR 构建 |
-| `compiler/driver/cli/` | vyxc 命令和选项表、输出枚举映射、原生参数转发和构建请求 |
-| `stdlib/args/` | 进程参数快照、泛型命令行解析、校验、帮助、补全、JSON 和 man 页 |
-| `compiler/driver/driver.vyx`、`compiler/driver/opt.vyx`、`compiler/driver/link.vyx` | 命令分派、分步编译、LLVM 优化、目标链接和产物发布 |
-| `compiler/driver/modules.vyx` | 模块声明索引、导入解析与接口读写 |
-| `compiler/frontend/tokens.vyx` | `vyxc.tokens` 按源字节识别词法入口，解析上下文位于 `frontend/parser.vyx` |
-| `compiler/types/identity.vyx` | `vyxc.types` 定义类型标识的取值范围、标量分类和引用判定 |
-| `compiler/driver/index.vyx` | `vyxc.modules` 按模块名和 token 区间查找编译单元，并将位置映射到源文件字节偏移 |
-| `compiler/generics/jobs.vyx` | `vyxc.jobs` 管理单态实例缓存和延迟发射队列，新增任务按版本、协议、泛型、闭包、静态对象的顺序调度 |
-| `compiler/ownership/flow.vyx` | `vyxc.flow` 保存分支、循环和异常清理边的局部所有权事实 |
-| `compiler/ir/`、`compiler/codegen/lower.vyx` | MIR 函数和模块、基本块验证与优化、向 MLIR 代码生成传递已验证的函数体 |
-| `compiler/codegen/mlir_sdk.vyx`、`runtime/mlir/` | 目标操作描述、通过 MLIR C API 构造与优化、LLVM IR 翻译 |
-| `compiler/dci/`、`runtime/mlir/unwind.vyx` | DCIB 编解码、签名核对、布局及调用约定验证和原生异常清理 |
-| `compiler/support/buffers.vyx`、`stdlib/collections/vec.vyx` | 编译器缓冲区的稳定句柄和具名元数据表，连续存储及扩容由标准库 `Vec<T>` 提供 |
-| `runtime/memory.mlir` | 标量位转换 |
-| `compiler/declarations/records.vyx`、`compiler/declarations/methods.vyx`、`compiler/traits/traits.vyx`、`compiler/generics/bounds.vyx` | 命名记录、方法解析、协议实现与泛型约束检查 |
-| `compiler/declarations/statics.vyx`、`compiler/declarations/local_statics.vyx`、`compiler/declarations/wasm_statics.vyx`、`runtime/statics.vyx` | 静态存储、初始化与析构，以及函数局部静态量的并发初始化 |
-| `compiler/types/atomics.vyx` | 类型化裸指针的原子读写、交换、比较交换和取旧值加法 |
-| `runtime/tls.vyx` | 系统 TLS 键及进程内唯一的线程身份 |
-| `runtime/async/scheduler.vyx`、`runtime/async/`、`stdlib/tasks/platform/parallel.vyx` | 工作线程分派、本地就绪队列、定时器、跨线程唤醒及本机上下文 |
-| `compiler/declarations/classes/` | 将类、组合基类、嵌套声明及虚方法映射到记录和 trait |
-| `compiler/traits/derive/` | 按聚合字段生成 trait 方法及对应运算 |
-| `compiler/evaluation/` | 编译期求值、常量声明、模式匹配和循环 |
-| `compiler/types/arrays.vyx`、`compiler/types/tuples.vyx`、`compiler/types/aggregates.vyx`、`compiler/ownership/member_lifetimes.vyx` | 聚合布局、投影、部分移动和成员借用来源 |
-| `compiler/types/aliases.vyx`、`compiler/types/callables.vyx`、`compiler/declarations/closures.vyx` | 类型别名、函数值、闭包环境的构造和析构 |
-| `compiler/codegen/abi.vyx`、`tests/check_abi.cmake` | Itanium 符号编码及独立 C、C++ 对象链接测试 |
-| `compiler/codegen/c_abi_layout.vyx`、`c_values.vyx`、`c_callbacks.vyx`、`runtime/mlir/call_abi.vyx` | C ABI 分类、按值记录降低、回调及调用点属性 |
-| `compiler/types/pointers.vyx`、`compiler/types/layout.vyx`、`compiler/codegen/heap.vyx`、`runtime/heap.vyx` | 类型指针、目标布局查询、堆对象与默认分配器 |
-| `compiler/ownership/lifetimes.vyx` | 函数签名中的生命周期、返回来源集合及调用点替换 |
-| `compiler/ownership/pointer_loans.vyx` | 裸指针来源、元素偏移和派生借用的冲突检查 |
-| `compiler/generics/generics.vyx` | 函数模板、类型推导、单态实例缓存及按需发射 |
-| `compiler/types/scalars.vyx`、`compiler/types/casts.vyx`、`compiler/evaluation/constant_values.vyx` | 标量、显式转换和常量计算 |
-| `compiler/frontend/interpolation.vyx`、`runtime/text.vyx` | 插值词法、格式化、文本拼接与缓冲区增长 |
-| `compiler/types/text.vyx` | UTF-8 校验、字面量、胖指针视图、零拷贝切片及标准库方法调用 |
-| `compiler/ownership/ownership.vyx` | 所有者初始化状态、借用来源、控制流检查、自动析构 |
-| `compiler/support/session.vyx` | 各阶段的具名状态与嵌套检查的 `CompilerSnapshot`；快照保留共享声明表的句柄 |
-| `compiler/support/runtime.vyx`、`runtime/host/`、`runtime/panic.vyx`、`runtime/streams.vyx` | 文件、进程、SDK 加载及标准流 |
-| `compiler/support/diagnostics.vyx`、`compiler/types/diagnostics.vyx` | 诊断位置、严重度、相关声明、类型拼写与修复建议 |
-| `compiler/project/toml.vyx`、`runtime/vendor/tomlc99/` | 项目配置、锁文件和目标参数的 TOML 解码 |
-| `bootstrap/seed.mlir` | Vyx 编译器生成的整机 MLIR 快照，用于可选快速构建 |
-| `tests/native.vyx`、`tests/check.cmake` | 原生执行、C ABI 实参顺序及错误诊断回归 |
+| [`compiler/frontend/lexer.vyx`](compiler/frontend/lexer.vyx) | 带行列位置的 token、关键字、字符串和嵌套注释 |
+| [`compiler/frontend/ast.vyx`](compiler/frontend/ast.vyx) | AST 节点、父子关系、原始源码区间和供语义遍历使用的声明及定界符索引 |
+| [`compiler/frontend/parser.vyx`](compiler/frontend/parser.vyx) | 声明块、表达式优先级、语句及两遍函数处理 |
+| [`compiler/frontend/pipeline.vyx`](compiler/frontend/pipeline.vyx)、[`compiler/evaluation/comptime_pipeline.vyx`](compiler/evaluation/comptime_pipeline.vyx) | UFCS 和管道调用向普通实参解析交付第一个实参 |
+| [`compiler/codegen/emitter.vyx`](compiler/codegen/emitter.vyx) | 名称和类型检查、作用域及 MIR 构建 |
+| [`compiler/driver/cli/`](compiler/driver/cli) | vyxc 命令和选项表、输出枚举映射、原生参数转发和构建请求 |
+| [`stdlib/args/`](stdlib/args) | 进程参数快照、泛型命令行解析、校验、帮助、补全、JSON 和 man 页 |
+| [`compiler/driver/driver.vyx`](compiler/driver/driver.vyx)、[`compiler/driver/opt.vyx`](compiler/driver/opt.vyx)、[`compiler/driver/link.vyx`](compiler/driver/link.vyx) | 命令分派、分步编译、LLVM 优化、目标链接和产物发布 |
+| [`compiler/driver/modules.vyx`](compiler/driver/modules.vyx) | 模块声明索引、导入解析与接口读写 |
+| [`compiler/frontend/tokens.vyx`](compiler/frontend/tokens.vyx) | `vyxc.tokens` 按源字节识别词法入口，解析上下文位于 [`compiler/frontend/parser.vyx`](compiler/frontend/parser.vyx) |
+| [`compiler/types/identity.vyx`](compiler/types/identity.vyx) | `vyxc.types` 定义类型标识的取值范围、标量分类和引用判定 |
+| [`compiler/driver/index.vyx`](compiler/driver/index.vyx) | `vyxc.modules` 按模块名和 token 区间查找编译单元，并将位置映射到源文件字节偏移 |
+| [`compiler/generics/jobs.vyx`](compiler/generics/jobs.vyx) | `vyxc.jobs` 管理单态实例缓存和延迟发射队列，新增任务按版本、协议、泛型、闭包、静态对象的顺序调度 |
+| [`compiler/ownership/flow.vyx`](compiler/ownership/flow.vyx) | `vyxc.flow` 保存分支、循环和异常清理边的局部所有权事实 |
+| [`compiler/ir/`](compiler/ir)、[`compiler/codegen/lower.vyx`](compiler/codegen/lower.vyx) | MIR 函数和模块、基本块验证与优化、向 MLIR 代码生成传递已验证的函数体 |
+| [`compiler/codegen/mlir_sdk.vyx`](compiler/codegen/mlir_sdk.vyx)、[`runtime/mlir/`](runtime/mlir) | 目标操作描述、通过 MLIR C API 构造与优化、LLVM IR 翻译 |
+| [`compiler/dci/`](compiler/dci)、[`runtime/mlir/unwind.vyx`](runtime/mlir/unwind.vyx) | DCIB 编解码、签名核对、布局及调用约定验证和原生异常清理 |
+| [`compiler/support/buffers.vyx`](compiler/support/buffers.vyx)、[`stdlib/collections/vec.vyx`](stdlib/collections/vec.vyx) | 编译器缓冲区的稳定句柄和具名元数据表，连续存储及扩容由标准库 `Vec<T>` 提供 |
+| [`runtime/memory.mlir`](runtime/memory.mlir) | 标量位转换 |
+| [`compiler/declarations/records.vyx`](compiler/declarations/records.vyx)、[`compiler/declarations/methods.vyx`](compiler/declarations/methods.vyx)、[`compiler/traits/traits.vyx`](compiler/traits/traits.vyx)、[`compiler/generics/bounds.vyx`](compiler/generics/bounds.vyx) | 命名记录、方法解析、协议实现与泛型约束检查 |
+| [`compiler/declarations/statics.vyx`](compiler/declarations/statics.vyx)、[`compiler/declarations/local_statics.vyx`](compiler/declarations/local_statics.vyx)、[`compiler/declarations/wasm_statics.vyx`](compiler/declarations/wasm_statics.vyx)、[`runtime/statics.vyx`](runtime/statics.vyx) | 静态存储、初始化与析构，以及函数局部静态量的并发初始化 |
+| [`compiler/types/atomics.vyx`](compiler/types/atomics.vyx) | 类型化裸指针的原子读写、交换、比较交换和取旧值加法 |
+| [`runtime/tls.vyx`](runtime/tls.vyx) | 系统 TLS 键及进程内唯一的线程身份 |
+| [`runtime/async/scheduler.vyx`](runtime/async/scheduler.vyx)、[`runtime/async/`](runtime/async)、[`stdlib/tasks/platform/parallel.vyx`](stdlib/tasks/platform/parallel.vyx) | 工作线程分派、本地就绪队列、定时器、跨线程唤醒及本机上下文 |
+| [`compiler/declarations/classes/`](compiler/declarations/classes) | 将类、组合基类、嵌套声明及虚方法映射到记录和 trait |
+| [`compiler/traits/derive/`](compiler/traits/derive) | 按聚合字段生成 trait 方法及对应运算 |
+| [`compiler/evaluation/`](compiler/evaluation) | 编译期求值、常量声明、模式匹配和循环 |
+| [`compiler/types/arrays.vyx`](compiler/types/arrays.vyx)、[`compiler/types/tuples.vyx`](compiler/types/tuples.vyx)、[`compiler/types/aggregates.vyx`](compiler/types/aggregates.vyx)、[`compiler/ownership/member_lifetimes.vyx`](compiler/ownership/member_lifetimes.vyx) | 聚合布局、投影、部分移动和成员借用来源 |
+| [`compiler/types/aliases.vyx`](compiler/types/aliases.vyx)、[`compiler/types/callables.vyx`](compiler/types/callables.vyx)、[`compiler/declarations/closures.vyx`](compiler/declarations/closures.vyx) | 类型别名、函数值、闭包环境的构造和析构 |
+| [`compiler/codegen/abi.vyx`](compiler/codegen/abi.vyx)、[`tests/check_abi.cmake`](tests/check_abi.cmake) | Itanium 符号编码及独立 C、C++ 对象链接测试 |
+| [`compiler/codegen/c_abi_layout.vyx`](compiler/codegen/c_abi_layout.vyx)、[`c_values.vyx`](compiler/codegen/c_values.vyx)、[`c_callbacks.vyx`](compiler/codegen/c_callbacks.vyx)、[`runtime/mlir/call_abi.vyx`](runtime/mlir/call_abi.vyx) | C ABI 分类、按值记录降低、回调及调用点属性 |
+| [`compiler/types/pointers.vyx`](compiler/types/pointers.vyx)、[`compiler/types/layout.vyx`](compiler/types/layout.vyx)、[`compiler/codegen/heap.vyx`](compiler/codegen/heap.vyx)、[`runtime/heap.vyx`](runtime/heap.vyx) | 类型指针、目标布局查询、堆对象与默认分配器 |
+| [`compiler/ownership/lifetimes.vyx`](compiler/ownership/lifetimes.vyx) | 函数签名中的生命周期、返回来源集合及调用点替换 |
+| [`compiler/ownership/pointer_loans.vyx`](compiler/ownership/pointer_loans.vyx) | 裸指针来源、元素偏移和派生借用的冲突检查 |
+| [`compiler/generics/generics.vyx`](compiler/generics/generics.vyx) | 函数模板、类型推导、单态实例缓存及按需发射 |
+| [`compiler/types/scalars.vyx`](compiler/types/scalars.vyx)、[`compiler/types/casts.vyx`](compiler/types/casts.vyx)、[`compiler/evaluation/constant_values.vyx`](compiler/evaluation/constant_values.vyx) | 标量、显式转换和常量计算 |
+| [`compiler/frontend/interpolation.vyx`](compiler/frontend/interpolation.vyx)、[`runtime/text.vyx`](runtime/text.vyx) | 插值词法、格式化、文本拼接与缓冲区增长 |
+| [`compiler/types/text.vyx`](compiler/types/text.vyx) | UTF-8 校验、字面量、胖指针视图、零拷贝切片及标准库方法调用 |
+| [`compiler/ownership/ownership.vyx`](compiler/ownership/ownership.vyx) | 所有者初始化状态、借用来源、控制流检查、自动析构 |
+| [`compiler/support/session.vyx`](compiler/support/session.vyx) | 各阶段的具名状态与嵌套检查的 `CompilerSnapshot`；快照保留共享声明表的句柄 |
+| [`compiler/support/runtime.vyx`](compiler/support/runtime.vyx)、[`runtime/host/`](runtime/host)、[`runtime/panic.vyx`](runtime/panic.vyx)、[`runtime/streams.vyx`](runtime/streams.vyx) | 文件、进程、SDK 加载及标准流 |
+| [`compiler/support/diagnostics.vyx`](compiler/support/diagnostics.vyx)、[`compiler/types/diagnostics.vyx`](compiler/types/diagnostics.vyx) | 诊断位置、严重度、相关声明、类型拼写与修复建议 |
+| [`compiler/project/toml.vyx`](compiler/project/toml.vyx)、[`runtime/vendor/tomlc99/`](runtime/vendor/tomlc99) | 项目配置、锁文件和目标参数的 TOML 解码 |
+| [`bootstrap/seed.mlir`](bootstrap/seed.mlir) | 历史 MLIR 快照。当前清单的快照路径取自最早过渡提交，见 [lineage.cmake](cmake/lineage.cmake) |
+| [`tests/native.vyx`](tests/native.vyx)、[`tests/check.cmake`](tests/check.cmake) | 原生执行、C ABI 实参顺序及错误诊断回归 |
 
 编译器和宿主共用 `Buffers`。它用 `Vec<i32>` 存储连续的字和字节值，保留稳定的 `i32` 句柄、只读标记以及 MLIR SDK 回调所需的连续地址。表或缓冲区扩容后可继续用同一编号访问。原始地址只在对应缓冲区下一次修改前有效。`CompilerTable<T>` 用 `Vec<T>` 保存有名字的记录字段，供数组类型、记录实例、泛型实例和 MIR 函数查询。自举构建将标准库集合和缓冲区模块编译进宿主库，项目模式用 `std:collections` 依赖解析同一份源码。
 
@@ -707,7 +709,7 @@ deps = ["rs"]
 
 ## SDK 终端、密码学、压缩与 Windows 接口
 
-通过 `build.sdk_packages` 验收 [std:format](stdlib/format/README.md)、[std:miniz](stdlib/miniz/README.md) 和 [std:win32](stdlib/win32/README.md)。`tests/sdk_packages.py` 在构建目录生成客户端清单，使用当前工作树的 SDK 和 `tests/stdlib_包名.vyx`，检查锁文件、模块接口、原生链接、实际输出及非法借用的诊断。
+通过 `build.sdk_packages` 验收 [std:format](stdlib/format/README.md)、[std:miniz](stdlib/miniz/README.md) 和 [std:win32](stdlib/win32/README.md)。[验收脚本](tests/sdk_packages.py) 在构建目录生成客户端清单，使用当前工作树的 SDK 编译 [format](tests/stdlib_format.vyx)、[miniz](tests/stdlib_miniz.vyx) 和 [win32](tests/stdlib_win32.vyx) 的用例，检查锁文件、模块接口、原生链接、实际输出及非法借用的诊断。
 
 - 终端按标准输出和错误输出分别判断是否着色。验证管道重定向、强制着色、Unicode 文本和 POSIX 伪终端。
 - 压缩库直接绑定随包提供的 miniz C 源码。升级时同步核对 `ZipState`、`FileStat` 和错误码，运行独立 zlib、ZIP 读写及损坏输入测试。读取器借用压缩包，写入器由 `finish()` 消费。
@@ -856,6 +858,8 @@ fn main() -> i32 {
 
 ## 构建和验证
 
+仓库入口见[从源码构建](docs/build.md)。文档更新后可执行 `ctest --test-dir build --output-on-failure -R '^docs[.]'`。[docs.links](tests/docs_links.py) 按 Git 记录的路径大小写检查本地 Markdown 引用、标题及 SDK 包清单，新文件需先加入 Git 索引。[docs.examples](tests/docs_examples.py) 从 Markdown 提取程序，使用 Stage 2 检查命令表、快速入门、模块接口、DCI、Effect 和标准库示例。需要设备或独立原生库的示例沿用各自的集成测试。
+
 ### DCI 验收
 
 Rust 的 trait 调用可用 `python tools/dci/dci.py rust-trait-stub api.dcib --producer lib.rs --function dispatch --module callbacks --output-dir bridge` 生成 Vyx 模块和静态桥接库。对于一个接收 `&dyn Trait` 或 `&mut dyn Trait` 的生产者函数，模块生成带 `context` 和逐方法 `cfn` 字段的回调记录。rustc 为转发到这些回调的具体类型生成真正的 trait 实现，借用在本次生产者调用内有效。方法参数和返回可用 32/64 位整数与浮点数，方法也可返回 `void`。
@@ -922,9 +926,9 @@ Zig 生产端可在生成契约时使用 `--resource acquire=recycle` 声明分�
 
 有 Python 3.8+ 时，CTest 的 `language.combinations` 用 Stage 2 编译并运行四组随机生成的 Vyx 客户程序。每组都检查合法程序的容器状态和一处非法变更的编译诊断。用 `python tests/combinations.py --compiler build/vyxc_stage2 --cases 100 --steps 20` 扩大测试，Windows 传入对应的 exe 路径。失败目录保存两份源码、预期结果和子进程日志。使用同一版本的生成器与容器样例，指定 `--seed N --cases 1 --steps S` 可重放失败种子。用 `--generate-only` 替换 `--compiler PATH` 可单独导出测试源码。
 
-构建需要 MLIR 18 和配套 LLVM 的开发包及工具、oneTBB 开发包、宿主 C/C++17 编译器、CMake 3.20+、Ninja、Clang、llvm-ar（或 ar）和宿主链接器。Ubuntu 24.04 可安装 `libmlir-18-dev`、`llvm-18-dev`、`libzstd-dev`、`mlir-18-tools`、`clang-18` 与 `libtbb-dev`。Windows 可在 x64 开发者终端构建。SDK 安装在独立目录时，可通过 `MLIR_DIR`、`LLVM_DIR` 和 `TBB_DIR` 指定各 CMake 包位置，`VYX_LLVM_BIN` 指定自举工具目录。
+构建需要 MLIR 18 和配套 LLVM 的开发包及工具、oneTBB 开发包、宿主 C/C++ 编译器（当前并行工具需要 C++17，冻结的种子需要 C++20）、CMake 3.20+、Ninja、Clang、llvm-ar（或 ar）和宿主链接器。Ubuntu 24.04 可安装 `libmlir-18-dev`、`llvm-18-dev`、`libzstd-dev`、`mlir-18-tools`、`clang-18` 与 `libtbb-dev`。Windows 可在 x64 开发者终端构建。SDK 安装在独立目录时，可通过 `MLIR_DIR`、`LLVM_DIR` 和 `TBB_DIR` 指定各 CMake 包位置，`VYX_LLVM_BIN` 指定自举工具目录。
 
-日常构建按阶段清单从源码启动。从最早过渡提交自带的 MLIR 快照启动并继续构建后续母本时，在新的构建目录传入 `-DVYX_BOOTSTRAP_FROM_SNAPSHOT=ON`。CMake 将各源文件直接交给母本与后续两代编译器。已有兼容的 Vyx 编译器时，可在新的构建目录指定 `-DVYX_SEED_COMPILER=/absolute/path/to/vyxc`。母本配套的运行库默认位于同一目录的 `vyx_runtime.a`，也可以用 `-DVYX_SEED_RUNTIME=/absolute/path/to/vyx_runtime.a` 指定。构建系统将母本运行库复制到独立的 `boot/` 目录，仅更新宿主所需对象。第一代编译器使用匹配母本的文本 ABI，随后由它生成当前运行库和发布 SDK。安装或移动 SDK 时保留 `stdlib/`，可用 `VYX_STDLIB` 显式选择其路径。
+本地 CMake 未传入母本时按阶段清单从源码启动。日常 CI 通过 [seed.sh](.github/ci/seed.sh) 下载对应过渡提交的母本，跳过前面各代的重建。从最早过渡提交自带的 MLIR 快照启动并继续构建后续母本时，在新的构建目录传入 `-DVYX_BOOTSTRAP_FROM_SNAPSHOT=ON`。CMake 将各源文件直接交给母本与后续两代编译器。已有兼容的 Vyx 编译器时，可在新的构建目录指定 `-DVYX_SEED_COMPILER=/absolute/path/to/vyxc`。母本配套的运行库默认位于同一目录的 `vyx_runtime.a`，也可以用 `-DVYX_SEED_RUNTIME=/absolute/path/to/vyx_runtime.a` 指定。构建系统将母本运行库复制到独立的 `boot/` 目录，仅更新宿主所需对象。第一代编译器使用匹配母本的文本 ABI，随后由它生成当前运行库和发布 SDK。安装或移动 SDK 时保留 `stdlib/`，可用 `VYX_STDLIB` 显式选择其路径。
 
 ```sh
 cmake -S . -B build -G Ninja
@@ -944,4 +948,4 @@ ctest --test-dir build --output-on-failure
 
 1. `bootstrap` 目标让当前 `vyxc` 编译整份编译器源码得到第二代，两代再分别编译相同输入，逐字节比较 MLIR 和原生对象。
 2. CTest 用两代编译器分别编译并运行原生测试程序，检查输出 `AB` 和退出码 `42`。`bootstrap.vec` 独立检查句柄表增长、自追加、拷贝独立性、裁剪、越界和只读视图。`tests/ownership.vyx` 检查跨函数借用，`tests/generics.vyx` 检查递归实例、推导及拥有型实参。`tests/aggregates.vyx`、`tests/callables.vyx`、`tests/closures.vyx` 检查成员投影、函数间接调用及捕获的生命周期。两代还检查无效程序的诊断及 MLIR 实例数量。
-3. 已固定 SHA 的母本使用该提交自己的快照和运行库。验收当前源码时，可以用两个独立构建目录分别从 C++ 和最早母本的快照启动；在相同平台和工具链下比较两个目录中的 `stage2.mlir` 和原生对象。新增过渡提交时，按照上文的分支规则固定已验收的源码。
+3. 每个已固定 SHA 的母本使用该提交的源码和配套运行库。最早一代可选从冻结 C++ 种子或该提交的 MLIR 快照启动。验收当前源码时，可以用两个独立构建目录分别从 C++ 和最早母本的快照启动；在相同平台和工具链下比较两个目录中的 `stage2.mlir` 和原生对象。新增过渡提交时，按照上文的分支规则固定已验收的源码。

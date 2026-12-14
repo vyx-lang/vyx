@@ -1,8 +1,8 @@
 # DCI SDK — 架构与扩展指南
 
-DCI 工具链以 SDK 形式组织：**一个插件注册表（`dci_plugin.py`）+ 一组通过同一
-注册表接入的内建实现**。内建与第三方走完全相同的扩展 API，所以"内建怎么写的"
-就是"扩展怎么写"的模板。
+[工具用法](README.zh-CN.md) · [契约与消费边界](../../DCI.md) · [注册表](dci_plugin.py) · [插件示例](plugins/example_hello.py)
+
+内建命令、语言 Adapter 和 Stub 编译后端与第三方插件共用一个注册表。下文的命令从仓库根目录执行。安装后使用 `vyx-dci`，直接运行源码用 `python tools/dci/dci.py`。
 
 ```
 tools/dci/
@@ -34,8 +34,7 @@ tools/dci/
   `--` 透传、`--target` 兼容别名，以及**全部历史参数拼写**：`--cxx`/`--rustc`/
   `--zig`/`--clang`/`--crate-name`/`--rustc-arg`/`--zig-arg`/`-I`/`-j` …）。
   统一参数只是加规范名，历史拼写一律保留为别名（见 README「One parameter set」）。
-* 适配器实现模块的独立可调用性：门脚本直接调
-  `dci_adapter_msvc.py` / `merge_instance_layouts.py` / `verify_instance_layouts.py`。
+* 保留可独立调用的 [C++ Adapter](dci_adapter_msvc.py)、[实例布局合并](merge_instance_layouts.py)和[验证工具](verify_instance_layouts.py)。
 * `.dcib` 二进制格式与 schema（`dcib.py` / `schema/dci-1.0.schema.json`）。
 * 测试导入路径 `from tools.dci import X`。
 
@@ -64,7 +63,7 @@ register_command(CommandPlugin(
 ))
 ```
 
-立刻生效：`dci sign a.dcib`、`dci -h`、`dci plugins` 里都会出现。坏插件只会在
+重新启动 CLI 后，`vyx-dci sign a.dcib` 会打印文件名。用 `vyx-dci -h` 和 `vyx-dci plugins` 查看注册信息。坏插件只会在
 stderr 上告警并被跳过。该行为仅隔离插件发现错误：选择不存在的 Adapter/backend
 仍须失败，不能因此消费未验证契约、猜测布局或省略所需的实现制品。
 
@@ -108,11 +107,11 @@ register_adapter(AdapterPlugin(
 
 注册后自动获得：
 
-* `dci adapter --language swift ...` 分发，**参数表由你的声明组装**——`-h`、
-  用法行、`dci doctor` 都跟着变，核心代码一行不动；
+* `vyx-dci adapter --language swift ...` 分发，**参数表由你的声明组装**——`-h`、
+  用法行、`vyx-dci doctor` 都跟着变，核心代码一行不动；
 * 跨语言诊断：只有你声明的拼写在别的 `--language` 下会被拒绝（`--swiftc
   (--language swift)`），`--compiler` / `--namespace` 这类统一名自动共用；
-* 输入规则（`max_sources` / `input_noun`）与 `dci plugins` 列表。
+* 输入规则（`max_sources` / `input_noun`）与 `vyx-dci plugins` 列表。
 
 统一参数名在 `sdk_parameters.py` 的 `UNIFIED` 里，一个概念一行；用
 `param("<dest>", *别名)` 声明支持它。语言私有参数直接写 `OptionSpec`。
@@ -120,7 +119,7 @@ register_adapter(AdapterPlugin(
 适配器实现本体建议仍是一个可独立调用的模块（沿用 `dci_adapter_<lang>.py`
 惯例），SDK 只负责分发。
 
-### 真实项目接入要求（2026-10-01）
+### 项目集成与验收
 
 适配器应复放生产端实际构建环境，并保持公共协议与普通库名无关。
 当前 Rust Cargo 路径在 `rust_cargo.py` 捕获选定 package 的真实 rustc 调用及环境，
@@ -135,15 +134,10 @@ register_adapter(AdapterPlugin(
 - 生产端原始 public API 与真实依赖图；不为夹具库名添加 Consumer 分支。
 - 可验证的表示、ownership/lifecycle、失败模型与目标 ABI；证据不足时拒绝。
 - 契约及其实现制品、依赖和 provenance 一起更新；生成 bridge 明确计入制品。
-- 消费方按需实例闭合及生产端约束拒绝；实例补充目前最多三轮 job 重试，
-  不等同于完整全局闭包或 CGU 冻结协议。
-- AOT O0/O2 与独立原生 oracle，以及缓存失效、符号身份和失败诊断。
+- 以 `--emit=dci-requests` 提交消费方实际使用的实例，由生产端检查约束。检查布局不匹配和约束失败的诊断。
+- 对照独立编译的原生实现，检查 AOT 的 O0 与 O2、缓存失效、符号身份和错误清理。
 
-可参考 [Rust Cargo 门](../../probes/gates/dci-rust-ecosystem/README.md)、
-[C++ ICU 门](../../probes/gates/dci-cpp-ecosystem/README.md)、
-[原始 vector 门](../../probes/gates/dci-vector/README.md) 和
-[工业压测编排](../../probes/gates/dci-industrial/README.md)。这些结果覆盖具名场景，
-不宣称任意语言库接入或工业级完整性。JIT 是后续任务，当前以 AOT 为验收基准。
+使用[项目 Cargo 测试](../../tests/project_cargo.py)、[跨 crate 输出](../../tests/dci_rust_outputs.py)、[C++ 成员所有权](../../tests/dci_member_ownership.py)和[开放泛型](../../tests/dci_open_functions.py)作为可复现的集成范例。完整列表见[验收入口](../../DCI.md#7-排错与回归)。
 
 > **1.1.0 破坏性变更**：`AdapterPlugin` 的钩子签名由
 > `build_argv(args, headers, output, debug_json, target)` / `reject(args)` 改为
@@ -153,25 +147,26 @@ register_adapter(AdapterPlugin(
 
 ## 扩展点 3：新增 Stub 编译后端
 
-`stub_backend.py` 的 `compile` 分发走注册表，后端名与 Vyx 构建系统一致
-（内建：`clang-cpp`、`rustc`）：
+[stub_backend.py](stub_backend.py) 的 `compile` 分发走注册表。以下为注册示意，实际编译回调应读取 `args` 中的源文件、输出路径和编译参数并返回退出码。
 
 ```python
 from dci_plugin import StubBackendPlugin, register_stub_backend
 
 register_stub_backend(StubBackendPlugin(
     name="my-cc",
-    compile=lambda args: subprocess.run([...]).returncode,
+    compile=compile_source,  # 由插件实现 compile_source(args) -> int
     languages=("cpp",),
 ))
 ```
 
-## 分发式安装（pip）
+## 可编辑安装与插件分发
+
+在仓库根目录执行以下命令。可编辑安装会让 `vyx-dci` 直接读取当前工作树中的 Python 源码。修改入口点或依赖后要重新安装。
 
 ```bash
-pip install -e tools/dci          # 开发模式；console script: vyx-dci
-pip install "vyx-dci-sdk[validate]"   # 附带 jsonschema 校验支持
-vyx-dci doctor                     # 与 python tools/dci/dci.py doctor 等价
+python -m pip install -e "./tools/dci[validate]"
+vyx-dci doctor
+vyx-dci plugins --json
 ```
 
 安装形态下，第三方包用 importlib entry points 接入（无需碰 plugins/ 目录）：
@@ -187,14 +182,14 @@ swift = "my_pkg.dci:swift_adapter"
 
 ## 自省
 
-* `dci plugins` — 当前注册的适配器 / 命令 / 后端 + 来源（builtin / plugins /
+* `vyx-dci plugins` — 当前注册的适配器 / 命令 / 后端 + 来源（builtin / plugins /
   entry-point）。
-* `dci plugins --json` — 机器可读快照：`adapters[*].parameters` 是各语言声明的
+* `vyx-dci plugins --json` — 机器可读快照：`adapters[*].parameters` 是各语言声明的
   拼写，`parameters` 是**合并后的参数表**（每个 dest 的全部拼写、拥有它的语言、
   取值形态）。构建工具可据此生成补全脚本 —— 补全表与 CLI 不会各说各话。
 
 ## 版本
 
-SDK 版本定义在 `dci_plugin.py` 的 `SDK_VERSION`（`dci --version` 输出），
+SDK 版本定义在 `dci_plugin.py` 的 `SDK_VERSION`（`vyx-dci --version` 输出），
 `pyproject.toml` 的 `version` 需与其保持同步。契约格式版本独立演化
 （`CONTRACT_FORMAT` / schema），两者互不捆绑。

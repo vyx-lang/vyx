@@ -1,6 +1,10 @@
-# std.sqlite
+# std:sqlite
 
-在项目中依赖 `std:sqlite` 并导入 `use std.sqlite;`。Windows 链接 SDK 的 winsqlite3，其他目标链接 sqlite3。Android 需要提供目标 ABI 的 SQLite。
+[包索引](../README.md) · [项目清单](Vyx.toml) · [完整用例](../../tests/stdlib_sqlite.vyx)
+
+下例演示内存数据库和命名参数。需要模型映射时见 [std:orm](../orm/README.md)。
+
+在项目中依赖 `std:sqlite` 并导入 `use std.sqlite;`。Windows 使用 Windows SDK 的 `winsqlite3`，其他已配置的目标链接 `sqlite3`。Android 需要提供目标 ABI 的 SQLite。
 
 ```vyx
 fn example() -> Result<i64,SqlError> {

@@ -1,6 +1,6 @@
 # DCI tools
 
-[简体中文](README.zh-CN.md) · [Documentation](../../docs/README.md) · [DCI reference](../../docs/DCI_SPEC.md) · [Fact Semantic Ownership System](../../docs/MOSP.md)
+[简体中文](README.zh-CN.md) · [Vyx](../../README.md) · [DCI contract and implementation](../../DCI.md) · [Effect](../../Effect.md) · [Extension guide](EXTENDING.md)
 
 This directory contains producer Adapters, a contract-to-Vyx Converter, validation and encoding,
 Active Adapter sessions, and Stub backends. The unified command is
@@ -63,33 +63,40 @@ python tools/dci/dci.py doctor --language rust
 python tools/dci/dci.py plugins
 ```
 
-Equivalent entry points are the Windows `tools\dci\dci.cmd`,
-and the installed `vyx-dci` console command. Installation and plugin APIs are
-documented in [the SDK extension guide (Chinese)](EXTENDING.md).
+On Windows you can also use [dci.cmd](dci.cmd). To install the `vyx-dci` command and validation dependencies in a Python environment, run the following from the repository root. See the [extension guide (Chinese)](EXTENDING.md) for editable installs and the plugin API.
+
+```sh
+python -m pip install "./tools/dci[validate]"
+vyx-dci --version
+```
 
 ## Generate and inspect a contract
 
-The following example uses the repository's C++ open-generics provider:
+Start at the repository root with [vyxc](../../README.md#安装-sdk) on your PATH. If you skipped the installation above, run `python -m pip install "jsonschema>=4.18"` for strict validation. Python 3.10 also needs `tomli`. Save the following source as `answer.vyx`. Use fresh names for the generated files.
 
-```sh
-python tools/dci/dci.py adapter --language cpp tests/projects/dci_opengeneric/native/lib.hpp --toolchain clang -o contracts/native.dcib --debug-json
-python tools/dci/dci.py validate --strict contracts/native.dcib
-python tools/dci/dci.py inspect contracts/native.dcib
-python tools/dci/dci.py decode contracts/native.dcib contracts/native.dci.json
-python tools/dci/dci.py encode contracts/native.dci.json contracts/native.dcib
+```vyx
+module demo;
+export "dci" {
+    pub fn answer() -> i32 { return 42; }
+}
 ```
 
-A contract describes an implementation; generating it does not replace compiling
-and linking that implementation. Open-generic calls additionally require the
-Active Adapter configuration described below.
+```sh
+vyxc answer.vyx --emit=dcib -o answer.dcib
+python tools/dci/dci.py validate --strict answer.dcib
+python tools/dci/dci.py inspect answer.dcib
+python tools/dci/dci.py decode answer.dcib answer.json
+python tools/dci/dci.py encode answer.json roundtrip.dcib
+python tools/dci/dci.py convert answer.dcib --module native.demo -o binding.vyx
+vyxc binding.vyx --emit=vyi -o demo.vyi
+vyxc answer.vyx --emit=obj -o answer.o
+```
 
-`.dcib` is the canonical binary input to Vyx builds. JSON is for inspection,
-validation, and explicit conversion. Integers passing through the current cJSON
-model must remain in the exact range `±2^53`.
+`answer.dcib` describes the ABI. `answer.o` provides the code. The Converter writes a Vyx module with `@[dcib_import(...)]` and `extern "dci"` declarations. Vyxc checks those declarations against the contract when compiling the module. JSON is for inspection and explicit conversion. See the [end-to-end example](../../DCI.md#2-用-vyx-导出并调用两个函数) for linking a client.
 
 ### One parameter set
 
-`dci adapter` has one parameter per concept. The canonical spelling and the
+`vyx-dci adapter` has one parameter per concept. The canonical spelling and the
 per-language alias select the same value within that language. Use canonical
 names for shared concepts; language-specific aliases and options require their
 owning language:
@@ -111,20 +118,18 @@ Each language also declares what only it understands: C++ adds `--toolchain`,
 error that names its owner instead of being silently ignored:
 
 ```console
-$ dci adapter --language rust lib.rs --extractor clang++
-dci: error: adapter option(s) belong to another language adapter:
---extractor (--language cpp); this run is --language rust
+$ vyx-dci adapter --language rust tests/dci/ownership.rs --extractor clang++
+dci: error: adapter option(s) belong to another language adapter: --extractor (--language cpp); this run is --language rust
 ```
 
-`dci plugins --json` prints the merged table (`parameters`), which is exactly
+`vyx-dci plugins --json` prints the merged table (`parameters`), which is exactly
 what a plugin declares — see [EXTENDING.md](EXTENDING.md).
 
 ### C++ configuration
 
 #### Standalone Adapter and Converter
 
-DCI has an independent toolchain. Generate and validate a contract with the
-producer Adapter, then explicitly convert it to visible Vyx definitions:
+Substitute your own public headers and output paths in the commands below. The [complete C++ example](../../DCI.md#31-提取普通函数) includes source files, extraction, linking and execution.
 
 ```sh
 vyx-dci adapter --language cpp include/Api.hpp --toolchain clang -o contracts/Api.dcib
@@ -206,113 +211,14 @@ create a shortened-signature wrapper. `cpp_include` names original API headers.
 Defaults expanded by a different frontend or configuration are also rejected
 as call-site defaults; the native signature remains available with explicit arguments.
 
-The [Qt gate](../../probes/gates/dci-qt-counter/README.md) maintains visible
-definitions in `src/qt_widgets.vyx` and prepares its contract during project builds.
-`cpp-import Vyx.toml --target app --import widgets` prepares a named library
-independently of the target's automatic source import setting.
+#### Preparing a library during a project build
 
-#### Optional build preparation for declared exports
+Use [project hooks](../../docs/projects.md#包构建脚本与缓存) to run the Adapter with the target headers, flags and libraries. A checked-in binding can be compiled directly against the resulting contract. Rerun the Converter when updating declarations.
 
-A target's optional `dci_imports` list connects the original producer headers to a normal
-`vyxc build`. Configure a library once in `Vyx.toml`:
+- [std:logger](../../stdlib/logger/README.md) ships [its declarations](../../stdlib/logger/native/bindings.vyx) and [prepares the spdlog contract and template instances](../../stdlib/logger/build/prepare.vyx) at build time.
+- [std:cacao](../../stdlib/cacao/README.md) selects native classes and operations in [member tables](../../stdlib/cacao/build/device.toml). Its [bindings](../../stdlib/cacao/native/bindings.vyx) use `dci_feature` for SDK-specific declarations.
 
-```toml
-[target.app]
-type = "executable"
-entry = "src/main.vyx"
-dci_imports = ["widgets"]
-dci_stub_backend = "clang-cpp"
-# cxx, cxxflags and include_paths select the native toolchain as usual.
-
-[dci.import.widgets]
-module = "qt.widgets"
-contract = "contracts/qt_widgets.dcib"
-# Optional: use a maintained Converter file instead of cache-generated definitions.
-definitions = "src/qt_widgets.vyx"
-headers = ["native/widgets.hpp"]
-export_types = ["QWidget", "QPushButton"]
-ownership_headers = ["native/widgets_ownership.hpp"]
-# Optional Qt connection operation, selected explicitly:
-qt_connections = ["QAbstractButton::clicked(bool)"]
-profile = "qt"
-boundary = "shared_abi"
-```
-
-The compiler invokes `dci cpp-import Vyx.toml --target app` before collecting
-sources and adds the selected Vyx definition file and prepared native source to
-the build graph. `contract` defaults to `contracts/<import>.dcib`, outside the
-build cache. When `definitions` is supplied, it must name an existing Vyx file:
-the Adapter never rewrites it or generates a second module. Omit `definitions`
-to use the cache-generated Converter module, which references the project contract.
-The build system supplies the effective template and platform configuration;
-the adapter uses the same C++ flags and include paths as native compilation.
-The author must declare `export_types` / `export_functions`, or explicitly choose
-`export_all = true` for the supplied public-header scope. Application source is
-not scanned to select exports. A selected class exposes all its representable
-members, with measured base/layout dependencies; unused members are retained.
-Exact producer declarations supply signatures, bases, overloads and supported
-defaults. The Qt protocol checks the signals explicitly listed in
-`qt_connections` and materializes typed `on_<signal>` connection operations.
-Seeing a signal alone never enables a connection export. These are optional
-adapter operations, distinct from original native signal methods. The profile's
-callback state must outlive the connection; Qt sender/context destruction
-supplies disconnection, while unknown payload lifetimes are rejected.
-`ownership_headers` explicitly selects reusable library declarations, such as
-the SDK's `profiles/qt_widgets.hpp`; it is not enabled by the profile name. Facts
-can also be authored once in the public header's `dci-ownership` annotation.
-An unknown pointer lifetime is rejected with a diagnostic; it is never guessed.
-
-Project contracts live in `contracts/`; generated definitions, native
-materialization, dependency stamps and rejection reports live under
-`.cache/dci/<import>/`. Removing that cache does not remove the project contract
-or authored definitions; the next build prepares the missing artifacts from the
-existing contract, without AST extraction. A supplied offline Adapter contract
-is validated for schema, target ABI, exception boundary and selected exports;
-it is not rewritten. Missing measured Qt connection operations are diagnosed.
-Invalid or incompatible supplied contracts fail instead of being replaced.
-
-Preparation measures a contract when it is missing, when `cpp-import --force`
-is explicitly requested, or when a generated contract's recorded producer
-inputs changed. Generated contracts carry optional `source.preparation_inputs`
-with header content hashes and native configuration, independent of `.cache`.
-Compiler version annotations and DCI tool updates do not invalidate those facts.
-Plain offline contracts may omit this metadata; their provider manages library
-version freshness. C++ pointer ownership requires authoritative library
-facts; this pipeline does not invent lifetimes. Missing ABI facts and collapsed
-consumer overload identities are reported. Header dependencies, declared export
-scope, compilers and tool content determine cache validity. Changing application
-source cannot expand the scope or invalidate unchanged producer facts.
-
-`profile = "cpp"` is the default for ordinary C++ libraries. Python 3.11 includes
-the TOML reader; Python 3.10 uses the SDK's `tomli` dependency.
-This cache-generated definition mode is optional. A project maintaining explicit
-Converter definitions selects them with `definitions`, while keeping contract
-preparation in the normal build. Standalone Adapter/Converter commands remain
-available. See
-[the ordinary C++ project](../../tests/projects/dci_auto_import/README.md).
-The [export preparation gate](../../probes/gates/dci-auto-import/README.md) checks
-content invalidation, generated-output repair and author-controlled export scope.
-
-`--boundary shared_abi` declares a common C++ exception propagation ABI. It
-preserves exception identity and lets Vyx emit propagation and stack-object
-cleanup; this mode does not generate `translate_unwind.cpp`. It currently
-supports the implemented x86_64 MSVC / System V ABIs and requires compatible
-unwinding on both sides. The default `--boundary no_unwind` retains boundary
-catching and explicit error conversion.
-
-This option applies to C++ projects generally. Pass the library's original
-public header, for example:
-
-```powershell
-python tools/dci/dci.py adapter --language cpp include/Api.hpp --boundary shared_abi --triplet windows_x64 -o contracts/Api.dcib
-```
-
-The Vyx consumer emits exception propagation, object cleanup and required native
-bridges from the contract. Applications do not need handwritten `watch`,
-`throw` or `call_visible` test helpers, or a file named `exception_probe.hpp`.
-Those functions in the Qt regression fixture only inject exceptions and observe
-cleanup. Library ownership facts, destructor declarations and build/link
-configuration must still be supplied correctly.
+The standalone [`cpp-import` tool](cpp_auto_import.py) reads its own `[target.app]`, `dci_imports` and `[dci.import.name]` configuration. Run `python tools/dci/dci.py cpp-import --help` for its inputs. The Vyx project driver reads `[targets.app]` and invokes declared build hooks. It does not automatically run `cpp-import`.
 
 | Option | Purpose |
 |---|---|
@@ -341,57 +247,19 @@ not a requirement that the consuming compiler have the same version.
 
 ### Rust configuration
 
-```sh
-python tools/dci/dci.py adapter --language rust tests/projects/dci_opengeneric/native/lib.rs --namespace native_api --compiler rustc -o contracts/native_rust.dcib --debug-json
-```
-
-Use `--triplet` for the target, `--edition` for the edition, repeated
-`--compiler-arg` (`--rustc-arg`) for compiler arguments, and `--artifact` for
-represented native objects or libraries. `--deny-rejected` makes rejected
-exports fail generation, and `--export-instance TYPE<ARGS>` names a closed
-generic instance the host references (inside a Vyx build the instances are
-discovered from the consumer instead; see "Open generics and Active Adapters").
-
-Pass `Cargo.toml` or `--manifest-path` to the Rust adapter. Use `--package` to
-select a workspace package by name or full Cargo package ID.
+The [ownership fixture](../../tests/dci/ownership.rs) targets x86-64 Linux and Windows MSVC. Use rustc with its standard library and a Clang that can read its LLVM bitcode. On Windows the output archive can also be named `owners.lib`.
 
 ```sh
-python tools/dci/dci.py adapter --language rust --manifest-path probes/gates/dci-rust-ecosystem/native/Cargo.toml --package adler2 --item adler32_slice --locked --offline --target x86_64-pc-windows-msvc --emit-views --native-lib-out contracts/adler2.lib --artifact contracts/adler2.lib -o contracts/adler2.dcib
+python tools/dci/dci.py adapter --language rust tests/dci/ownership.rs --namespace owners --compiler rustc --native-lib-out owners.a --deny-rejected -o owners.dcib
+python tools/dci/dci.py validate --strict owners.dcib
+python tools/dci/dci.py convert owners.dcib --module test.owners -o owners.vyx
 ```
 
-For `&mut MaybeUninit<T>` outputs, the adapter uses Cargo's resolved graph
-and target artifacts to find writes in direct and transitive dependencies.
-Link the archive produced by `--native-lib-out`. Check `source.cargo.output_writers`
-in the `--debug-json` output for the instrumented packages. Standalone rustc
-builds can still specify each dependency with `--helper-rlib`.
+The Adapter measures native calls and public records with rustc. [Rust owners](../../DCI.md#rust-所有者) covers `Drop`, `Box<T>`, `Arc<T>` and `MaybeUninit<T>`. Regenerate the contract and matching archive when changing the target or producer ABI.
 
-Build systems can request `--cargo-build-info PATH` with `--manifest-path` and
-`--native-lib-out`. The JSON lists input paths, environment variable names,
-the optional bitcode filename, and rustc's ordered native link requirements.
-Reserve the adjacent `cargo-target/` directory for the adapter's persistent
-Cargo cache. Use a separate directory for each target and dependency.
-See [the Vyx project example](../../DCI.md#vyx-项目导入-cargo-库).
+For a [Cargo dependency in Vyx.toml](../../DCI.md#vyx-项目导入-cargo-库), `vyxc build` selects the package, extracts the contract, generates bindings and links the archive. For explicit builds, pass `--manifest-path`, `--package` and `--item`. Cargo handles `--features`, `--no-default-features`, `--locked` and `--offline`. `--cargo-build-info` records build inputs, environment and native link requirements. Keep the adjacent `cargo-target/` cache separate for each target and dependency.
 
-`--features`, `--no-default-features`,
-`--locked`, and `--offline` are replayed through Cargo; the adapter records the
-resolved dependency graph, build-script environment, and native artifacts
-instead of reconstructing `--extern` paths. `--item` selects public producer
-paths, `--opaque-type` requests a rustc-measured closed record plus its explicit
-drop operation, and `--emit-views` measures named consumer views for Rust fat
-references. `--native-lib-out` emits a native static library with linkable
-bridges for supported ordinary public functions. The locked Cargo fixture in
-[`probes/gates/dci-rust-ecosystem`](../../probes/gates/dci-rust-ecosystem/)
-exercises this path against `crc32fast` and `adler2`.
-The bridges are generated implementation artifacts; no handwritten C wrapper is
-required by the fixture. This is a measured subset, not an arbitrary-crate ABI
-or a bridge-free Rust call guarantee.
-
-The Adapter probes the selected rustc for layouts and ABI lowering. Its
-supported paths include C/system boundaries and measured Rust-native
-representations, references, fat pointers, and trait dispatch. These facts
-belong to that producer environment; they do not establish a stable ABI across
-rustc versions. Regenerate the contract and matching artifacts when the producer
-environment changes.
+For `&mut MaybeUninit<T>` outputs the Adapter finds writers in the resolved Cargo graph. Inspect `source.cargo.output_writers` in the debug JSON. Standalone rustc builds may pass `--helper-rlib`. See [cross-crate writes](../../tests/dci_rust_outputs.py) and [incremental builds](../../tests/project_cargo.py).
 
 The Converter generates DCI records for representable Rust structs with public
 fields and trivial destruction. It follows measured field offsets for default
@@ -529,79 +397,12 @@ the path does not perform a universal object-layout conversion.
 
 ### Function requests and record layouts
 
-The current [open-generics project](../../tests/projects/dci_opengeneric/README.md)
-distinguishes two requirements:
+1. Declare the complete fields, methods and generic signatures inside `extern "dci"`.
+2. Use `vyxc ... --emit=dci-requests -o calls.tsv` to collect instantiated signatures, native symbols and record layouts at the Vyx call sites. Consumer-defined `@[repr(C)]` types must meet the [layout requirements](../../DCI.md#33-谁完成实例化).
+3. Run `python tools/dci/dci.py close-functions --help` for the required arguments. The producer compiler checks constraints, instantiates the implementations and verifies the measured layouts.
+4. Link the resulting object or static library with the client and the producer runtime.
 
-- Generic function calls produce closed `.dci_open` requests for the external backend.
-- Generic records need size, alignment, and field offsets before Vyx emits code.
-  Their required instance layouts must already be present in the contract.
-
-Instance demand is consumer-driven: lowering records every generic instance it
-materializes (including one appearing only as the return type of a called method)
-as an `instance <type-text>` line in the `.dci_open` sidecar, and
-[`dci_close_instances.py`](dci_close_instances.py) asks the producer adapter to
-close exactly those instances into a supplementary `.dcib`; the build re-lowers
-against it after failed lowering, with at most three instance-closure rounds
-per compile job. This retry path is not a complete global semantic/artifact
-fixed point. No hand-written `--export-instance`
-list is needed inside a Vyx build — the flag remains the explicit request path
-(e.g. for a producer used outside Vyx, or as the closer's own retry when the
-producer rejects an instance as unmeasured). Because the same instance may be
-spelled the consumer's way, the producer's way, or with C++ primitive words, the
-closer canonicalizes names (whitespace, module prefixes, `unsigned int` -> `u32`)
-before matching. A multi-root request arrives as one newline-joined
-`--descriptor` value; each root is decoded separately.
-
-The [original vector gate](../../probes/gates/dci-vector/README.md) starts with
-only `<vector>` and an open Vyx `std.vector<T>` declaration. The consumer writes
-`var a = std.vector<i32>{1,2,3,4,5};`; it does not import a pre-exported concrete
-vector API. `@[dci_list_init(true)]` asks the producer to check C++ brace
-construction, including narrowing rejection. The generated construction entry
-and original member symbols remain explicit parts of the boundary.
-
-The SDK 1.1 parameter registry exposes Rust instance-layout and Active request
-options through the unified CLI when `--language rust` is selected:
-
-```sh
-python tools/dci/dci.py adapter --language rust tests/projects/dci_opengeneric/native/lib.rs --namespace open_generic --export-instance "Pair2<i32,f64>" --export-active-requests -o contracts/open_generic.dcib
-```
-
-When a project uses producer-to-consumer spelling mappings or additional instance
-layout declarations, merge and then verify them with the producer compiler:
-
-```sh
-python tools/dci/merge_instance_layouts.py contracts/open_generic.dcib tests/projects/dci_opengeneric/dci/instance_layouts.json
-python tools/dci/verify_instance_layouts.py contracts/open_generic.dcib tests/projects/dci_opengeneric/dci/instance_layouts.json --lang rust --provider tests/projects/dci_opengeneric/native/lib.rs
-```
-
-The merger modifies the contract in place. Merging declarations is not evidence
-that the producer uses those layouts; the verification step supplies that check.
-For the project's complete instance list and generation commands, use
-[run_vyx.sh](../../tests/projects/dci_opengeneric/run_vyx.sh).
-
-### Build configuration
-
-The project selects `dci_stub_backend = "external"` and provides:
-
-| Manifest key | Meaning |
-|---|---|
-| `dci_stub_backend_tool` | Backend executable, such as `python` |
-| `dci_stub_backend_tool_args` | Backend script and `--provider` source |
-| `dci_stub_backend_source_extension` | Generated source suffix, such as `rs` or `cpp` |
-| `dci_stub_backend_dependencies` | Scripts, provider sources, and configuration affecting the output |
-| `dci_stub_backend_version` | Backend version/configuration cache salt |
-| `dci_stub_backend_capabilities` | Capabilities provided, including `emit-source` and `compile-object` |
-
-See the complete [Vyx.toml](../../tests/projects/dci_opengeneric/Vyx.toml).
-From that project directory, build the Rust or C++ target:
-
-```sh
-vyxc build --target dci_opengeneric
-vyxc build --target dci_opengeneric_cpp
-```
-
-The targets use different producer contracts. Their call sites can share a shape;
-their contract identities and artifacts remain separate.
+The [Pair example](../../DCI.md#32-在-vyx-中声明记录和方法) shows the full command sequence. [Open-function tests](../../tests/dci_open_functions.py) cover C++ and Rust, type packs and invalid layouts. `dci_close_instances.py` is a separate utility. The current driver emits the explicit `dci-requests` format.
 
 ### Protocol and artifact APIs
 
@@ -618,97 +419,19 @@ materialization must not publish partial output.
 
 ## Lifecycle, failure, and Stub behavior
 
-- `dci-ownership` annotations state ownership facts that cannot be inferred.
-- Rust `dci-lifecycle` annotations bind copy/move/destroy operations to symbols.
-  Nontrivial values require lifecycle evidence in addition to layout compatibility.
-- `profile.lifecycle_binding = automatic` enables the supported Vyx local
-  copy/move/cleanup transformations. It does not provide full control-flow ownership analysis.
-- Owning pointer-represented DCI locals release their module-allocated storage
-  after destruction. Inline records receive destruction without heap release;
-  borrowed parameters retain the producer's ownership.
-- `no_unwind` is the default boundary. `translated` uses a producer-compiled
-  translator. AOT `shared_abi` implements actual C++ propagation on x86_64
-  Windows MSVC (`dci.eh.msvc-cxx.v1`) and x86_64 Linux
-  (`dci.eh.itanium-cxx.v1`). Participating frames clean completed scoped objects
-  in reverse construction order; failed DCI construction releases storage
-  without calling its destructor. The native exception identity is preserved.
-  A destructor throwing during unwind terminates. Unknown ABI/version/target,
-  nonparticipating callers and unsupported cleanup signatures fail closed.
-  This does not synthesize general catch/throw. Rust panic, Zig error and
-  `longjmp` require their own supported boundary policy. JIT acceptance is deferred.
-- `exports.stub_requests` describes required bridges. Supported
-  `forward_direct` and `reverse_override` requests have Consumer synthesis paths;
-  other operations require a backend with the corresponding capability.
-- Contracts that cross an unwind boundary may opt into the obligation graph
-  with `profile.obligation_mode = "required"` and a root `obligations` object
-  (`version`, `lifecycle`, `exceptions`, and `edges`). Lifecycle entries bind
-  required cleanup symbols; exception entries bind the propagation ABI and
-  cleanup policy; edges connect facts emitted by different producer modules.
-  `dci validate` and `dci_validate.py` merge all input documents and reject
-  missing nodes, conflicting declarations, dependency cycles, or a
-  `shared_abi` exception without a `cleanup-before-propagate` edge.
+See [direct native members](#direct-native-members) for transfer, sharing and output rules. The [C++ override tests](../../tests/dci_classes.py) use `class-stub` to create a native subclass. The [multilanguage tests](../../tests/dci_multilanguage.py) use `rust-trait-stub` to route trait calls back to Vyx. Build the Stub with the producer toolchain and link its implementation.
 
-See the [current implementation reference](../../docs/DCI_SPEC.md) for boundaries
-and source/test references.
+The default boundary forbids unwinding. Shared C++ unwinding requires compatible contract facts and a matching `--dci-unwind` ABI on x86-64 Windows MSVC or Linux. See [exception handling and cleanup](../../DCI.md#56-异常与非本地控制流). The independent validator can check cross-module obligation graphs. Direct consumption rejects nonempty graphs and profiles requiring graph validation.
 
 ## Tools and validation
 
-| Tool | Purpose |
-|---|---|
-| `dci.py` | Adapter dispatch, validation, inspection, codec, diagnostics |
-| `dci_adapter_cpp.py` | C++ entry point; implementation in `dci_adapter_msvc.py` |
-| `dci_adapter_rust.py`, `dci_adapter_zig.py` | Rust and Zig producers |
-| `dci_validate.py` | Schema and semantic contract checks |
-| `dci_obligations.py` | Cross-module lifecycle/exception fact graph and fail-closed checks |
-| `../effect_manifest.py` | Effect manifest and `MOSP-DCI-EXPORT` provenance inspection |
-| `dcib.py` | Canonical encoding/decoding |
-| `merge_instance_layouts.py`, `verify_instance_layouts.py` | Instance spelling/layout merge and producer verification |
-| `dci_close_instances.py` | Build-internal closer: turns `.dci_open` `instance` requests into producer-closed facts (supplementary `.dcib`) |
-| `dci_plugin.py` | Command, Adapter, and backend registration |
+The [schema](schema/dci-1.0.schema.json) describes the contract structure. [dcib.py](dcib.py) encodes and decodes the container. [dci_validate.py](dci_validate.py) validates producer facts. [Vyxc](../../compiler/dci) checks the specific target, signature, layout and lifecycle used by the program. Verify the linked result against an independently compiled producer.
 
-CLI tools expose `--help`. Example protocol and codec checks:
-
-`VYX_DCI_EXPORT_OUT` selects the SDK compiler's data-only export sidecar.  Before
-using it to generate a bridge, run `python tools/effect_manifest.py
-validate-dci-export <sidecar> --manifest <same-build-manifest>`;
-`inspect-dci-export <sidecar> --json` reports the
-sealed EffectPlan fingerprint and authorized declaration rows.  The sidecar
-does not itself assert a C++/Rust/Zig ABI or layout.
+After [configuring a build](../../docs/build.md), list the tests available for the host and run the DCI and Cargo suites.
 
 ```sh
-python -m unittest tools.dci.tests.test_dcib tools.dci.tests.test_active_protocol tools.dci.tests.test_artifact_bundle tools.dci.tests.test_dci_adapter_parameters
+ctest --test-dir build -N -R '^(language[.]dci_|build[.](cargo|logger|cacao)$)'
+ctest --test-dir build --output-on-failure -R '^(language[.]dci_|build[.]cargo$)'
 ```
 
-Producer and Consumer tests additionally need their toolchains and compiler
-artifacts. See [tests/](tests/), the
-[open-generics project](../../tests/projects/dci_opengeneric/README.md), and
-[DCI specification](../../docs/DCI_SPEC.md).
-
-Build caches include contract content and backend dependencies. When a script
-is passed through `dci_stub_backend_tool_args`, list it in
-`dci_stub_backend_dependencies` as well; a tool name such as `python` does not
-identify the script's contents.
-
-## AOT ecosystem and pressure gates
-
-Build the SDK compiler from the current source tree first and use
-`bootstrap_compiler/out/vyxc.exe` as the tested Consumer with its matching
-backend/runtime. The Release SDK compiler in PATH supplies Stage 0 for the
-initial self-host build. From the repository root on Windows:
-
-```powershell
-./probes/gates/dci-vector/run.ps1 -Compiler bootstrap_compiler/out/vyxc.exe
-./probes/gates/dci-cpp-ecosystem/run.ps1 -Compiler bootstrap_compiler/out/vyxc.exe
-./probes/gates/dci-rust-ecosystem/run.ps1 -Compiler bootstrap_compiler/out/vyxc.exe
-./probes/gates/dci-exceptions/run.ps1 -Compiler bootstrap_compiler/out/vyxc.exe
-./probes/gates/dci-industrial/run.ps1 -Compiler bootstrap_compiler/out/vyxc.exe -Repeat 2 -Scale 2 -Parallel 3
-```
-
-The [industrial runner](../../probes/gates/dci-industrial/README.md) records
-status, child wall time, logs and sampled process-tree RSS. Missing RSS is
-recorded as unavailable, and exit 77 is a skip. It composes real fixtures and
-regressions; it does not certify industrial readiness. Linux shared propagation
-has a separate [WSL gate](../../probes/gates/dci-exceptions/run-linux.ps1).
-Required DCI project gates remain `dci_cpp_trait`, `dci_rust_trait`,
-`dci_multilang` and `dci_zig_abi`. The old `dci_spdlog` project and `gate-c`
-fixture were retired; do not use them as acceptance commands.
+The [regression map](../../DCI.md#7-排错与回归) describes the fixtures. See [Cacao](../../stdlib/cacao/README.md) and [logger](../../stdlib/logger/README.md) for optional hardware and source dependencies.

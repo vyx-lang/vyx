@@ -1,4 +1,8 @@
-# std.http2
+# std:http2
+
+[包索引](../README.md) · [项目清单](Vyx.toml) · [完整用例](../../tests/stdlib_http2.vyx)
+
+准备目标平台的 nghttp2 开发库和 [std:network 的原生依赖](../network/README.md)。需要 gRPC 消息帧与状态处理时，使用 [std:grpc](../grpc/README.md)。
 
 在项目的依赖和目标中加入 `std:http2` 和 `std:network`。HTTP/2 和 gRPC 共享 nghttp2 的帧处理、HPACK、流控和会话回调。HTTP/1.1 用户可以只链接 `std:network`。
 

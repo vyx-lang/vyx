@@ -1,5 +1,9 @@
 # std:win32
 
+[包索引](../README.md) · [项目清单](Vyx.toml) · [完整用例](../../tests/stdlib_win32.vyx)
+
+[DLL 加载](library.vyx)、[文本转换](text.vyx)和[系统接口](system.vyx)位于同一个包中。
+
 在 `Vyx.toml` 的 `[dependencies]` 中加入 `win32 = "std:win32"`，再把 `"win32"` 加入目标的 `deps`。Windows 目标自动链接 Kernel32，所有系统调用由 Vyx 通过 `extern "system"` 直接绑定。
 
 `supported()` 在 Windows 返回 `true`，在 Linux、Android、Darwin、FreeBSD 和 Wasm 返回 `false`。其他接口仅在 Windows 编译。跨平台程序请用 `@[platform(windows)]` 标记使用 Windows 接口的声明或模块。

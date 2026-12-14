@@ -1,4 +1,8 @@
-# std.orm
+# std:orm
+
+[包索引](../README.md) · [项目清单](Vyx.toml) · [完整用例](../../tests/stdlib_orm.vyx)
+
+下例是模块内的函数片段。表映射使用 [std.serde](../serde/README.md) 派生，事务和连接由 [std.sqlite](../sqlite/README.md) 提供。
 
 在项目中加入 `std:orm`、`std:sqlite`、`std:serde` 和 `std:collections`。在模块中导入这四个包。
 

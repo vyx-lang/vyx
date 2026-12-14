@@ -1,4 +1,6 @@
-# std:std
+# std:std · 分配、位操作、语义版本与反射
+
+[包索引](../README.md) · [项目清单](Vyx.toml) · [完整用例](../../tests/stdlib_reflect.vyx)
 
 在项目的 `[dependencies]` 中加入 `base = "std:std"`，将 `base` 列入目标的 `deps`。按需导入下列模块。它们共用一个包，不依赖数学库或第三方原生库。
 
@@ -60,5 +62,7 @@ fn main() -> i32 {
 `satisfies` 接受完整版本、`*`、`=`、`>`、`>=`、`<`、`<=`、`^`、`~`。空格或逗号表示约束交集。预发布版本必须由至少一项相同主次补丁号的预发布约束明确选中。非法约束返回 `Err`。
 
 ## 反射
+
+字段和方法用 `@[reflect]` 登记。可直接查看[编译期记录与运行时调用](../../Effect.md#6-反射的编译期与运行期)和[按成员 ID 绑定的示例](../../tests/stdlib_inventory.vyx)。
 
 `use std.reflect;` 导入 `fields::<T>()`、`methods::<T>()` 和 `abiName::<T>()`。成员表可以通过 `find(name)` 查找已登记的公开成员，详见 [反射回归示例](../../tests/stdlib_reflect.vyx)。

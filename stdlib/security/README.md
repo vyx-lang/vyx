@@ -1,5 +1,9 @@
 # std:security
 
+[包索引](../README.md) · [项目清单](Vyx.toml) · [完整用例](../../tests/stdlib_security.vyx)
+
+需要 TLS 连接时请使用 [std.network](../network/README.md#tls)。本包提供可直接调用的密码学原语。
+
 项目在 `[dependencies]` 中声明 `security = "std:security"`，目标中添加 `deps = ["security"]`。在需要显式使用 `Vec<u8>` 的模块里，另加 `std:collections` 并导入 `std.collections`。
 
 本包通过 Vyx FFI 调用 OpenSSL 3 的 `libcrypto`。Windows 目标链接 `libcrypto.lib`，使用动态库时需部署对应的 DLL。Linux、Android、macOS 和 FreeBSD 目标链接 `-lcrypto`。库不在默认搜索目录时，可在应用目标的 `link_args` 中添加 `"-L路径"`。交叉编译时须提供目标平台的库。

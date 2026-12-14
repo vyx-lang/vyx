@@ -1,6 +1,14 @@
-# 时间、随机数、UUID 与 URL
+# std:core · 智能指针、时间、随机数、UUID 与 URL
+
+[包索引](../README.md) · [项目清单](Vyx.toml) · [完整用例](../../tests/stdlib_core_values.vyx)
 
 项目依赖 `core = "std:core"`，源码用 `use std.core;`。所有示例中的 `?` 将错误交给调用者。
+
+## 智能指针
+
+[Pointer.vyx](Pointer.vyx) 中的 `Box<T>::new(value)` 独占堆对象，`into_inner()` 移出载荷。`Rc<T>` 用于单线程共享所有权，`clone()` 增加强引用，`downgrade()` 生成 `Weak<T>`。最后一个强引用释放后，`upgrade()` 返回 `None`。跨线程共享使用 [std.sync 的 Arc 和 WeakArc](../sync/README.md)。见[析构与借用测试](../../tests/stdlib_pointer.vyx)。
+
+内建 `str` 和默认导入的 `String` 见[字符串与切片](../README.md#字符串与切片)。
 
 ## 时间
 

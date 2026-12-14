@@ -1,5 +1,9 @@
 # std:cacao
 
+[包索引](../README.md) · [项目清单](Vyx.toml) · [完整用例](../../tests/stdlib_cacao_api.vyx)
+
+[原生声明](native/bindings.vyx) 随包发布，[构建脚本](build/prepare.cmake)按所选 SDK 准备契约。当前图形包的目标配置只覆盖 Windows 和 Linux。编译器的 macOS SDK 不包含 macOS 图形后端。
+
 在 `Vyx.toml` 的 `[dependencies]` 加上 `graphics = "std:cacao"`，在目标的 `deps` 加入 `"graphics"`。导入 `use std.cacao;` 即可按 [Cacao 的 C++ 接口](https://github.com/NGLSG/Cacao/blob/c6808ef93e02990c70341b4f229d929d6e6fbee1/include/Cacao.hpp) 使用实例、设备、资源和命令。需要直接操作 `Vec` 和 `Dict` 时加上 `std:collections` 依赖并导入 `std.collections`。
 
 ## 运行三角形

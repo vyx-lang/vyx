@@ -1,4 +1,8 @@
-# std.grpc
+# std:grpc
+
+[包索引](../README.md) · [项目清单](Vyx.toml) · [完整用例](../../tests/stdlib_grpc.vyx)
+
+除 nghttp2 外，还需准备 [std:network 的原生依赖](../network/README.md)。协议互通由[独立客户端](../../tests/network.py)验证。
 
 在项目中加入 `std:grpc`、`std:network` 和 `std:collections`，提供 nghttp2 开发库。本包通过 [std.http2](../http2/README.md) 使用共享 HTTP/2 会话，负责 gRPC 消息长度、状态尾部和错误消息。请求体和响应体为应用自行编码的 Protobuf 字节，无需手工添加五字节前缀。
 

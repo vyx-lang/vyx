@@ -1,4 +1,8 @@
-# std.args
+# std:args
+
+[包索引](../README.md) · [项目清单](Vyx.toml) · [完整用例](../../tests/stdlib_cli.vyx)
+
+[vyxc 的选项表](../../compiler/driver/cli/schema.vyx) 也使用这个包。Bash 补全兼容 macOS 自带的 Bash 3.2，见[补全测试](../../tests/stdlib_cli.py)。
 
 `Args` 保存进程启动时的 UTF-8 参数。用 `CliSchema<K>` 定义选项，`Args::parse(&cli)` 返回 `Result<CliMatches<K>, String>`。调用方决定如何显示错误、打印帮助和设置退出码。
 

@@ -1,8 +1,10 @@
 # DCI（声明式编译器接口）
 
-[语言设计](设计文档.md) · [Effect 与事实语义所有权](Effect.md) · [独立工具链](tools/dci/README.zh-CN.md) · [契约 Schema](tools/dci/schema/dci-1.0.schema.json)
+[首页](README.md) · [项目构建](docs/projects.md) · [语言设计](设计文档.md) · [Effect 与事实语义所有权](Effect.md) · [独立工具链](tools/dci/README.zh-CN.md) · [契约 Schema](tools/dci/schema/dci-1.0.schema.json)
 
-本文对照 2026-12-13 的仓库实现。前半部分说明怎样构建、调用和验证，后半部分列出 DCI Core 1.0 的契约要求与 Vyxc 当前支持的子集。二进制容器版本为 DCIB v1。工具发布版本、容器版本和契约版本各自独立。
+[从 Vyx 发布接口](#2-用-vyx-导出并调用两个函数) · [C++ 开放泛型](#3-用生产端-adapter-接入-c-与开放泛型) · [Rust 与 Cargo](#vyx-项目导入-cargo-库) · [生命周期](#55-生命周期与所有权) · [诊断与回归](#7-排错与回归)
+
+本文说明当前编译器可以消费的 DCI Core 1.0 子集。二进制容器为 DCIB v1。[工具链版本](tools/dci/pyproject.toml)、容器版本和契约版本各自独立。
 
 DCI 让编译器在**编译期**根据生产端提供的事实生成原生调用。`.dcib` 说明“调用哪个符号、怎样传值、谁负责释放、异常能否越界”。链接器仍然需要实现这些符号的对象或库。部署时保留程序依赖的动态库和运行库，使用者无需分发 `.dcib`、Converter 或 Python。
 
@@ -279,7 +281,9 @@ sources = ["src/main.vyx"]
 deps = ["math"]
 ```
 
-运行 `vyxc build --locked` 时，Rust Adapter 使用 Cargo.lock 和目标平台解析依赖，生成 `api.dcib`、配套的 `native.a` 及契约需要的位码。Converter 从契约生成 `bindings.vyx`。Vyxc 将声明作为普通模块编译，最终链接静态库以及 rustc 报告的系统库。运行程序无需 Cargo、Python 或契约文件。
+这段配置需合并到已有 `[project]` 的清单中。首次构建前准备好 Rust 工具链、Clang、Python 与 DCI 工具。项目构建器使用 [cargo.cmake](cmake/project/cargo.cmake) 管理原生制品。依赖表中的 `offline = true` 只限制 Cargo 的联网解析。`vyxc resolve --update` 管理 Vyx 自己的包版本。
+
+已有有效的锁文件后运行 `vyxc build --locked`，Rust Adapter 使用 Cargo.lock 和目标平台解析依赖，生成 `api.dcib`、配套的 `native.a` 及契约需要的位码。Converter 从契约生成 `bindings.vyx`。Vyxc 将声明作为普通模块编译，最终链接静态库以及 rustc 报告的系统库。运行程序无需 Cargo、Python 或契约文件。
 
 Adapter 的 `--cargo-build-info PATH` 将输入文件、相关环境变量名称、位码文件名和原生链接要求写入独立 JSON。该文件与同目录下的 `cargo-target/` 属于构建缓存。声明 Cargo 依赖的项目自动传入这个选项。同一配置下未变的依赖直接复用，缺少产物或输入变化会重新提取。自定义 `build.rs` 应通过 `cargo:rerun-if-changed` 和 `cargo:rerun-if-env-changed` 标记它读取的文件和环境变量。参见 [项目增量构建与 Cargo 依赖](AGENTS.md#项目增量构建与-cargo-依赖) 和 [双平台验收](tests/project_cargo.py)。
 
@@ -554,7 +558,7 @@ Core 面向有稳定原生 ABI 的端点。JIT 只有在调用前已产生可验
 
 | 验收入口 | 重点 |
 | --- | --- |
-| [dci_blocks.py](tests/dci_blocks.py) | 批量声明、完整签名、接口迁移、契约移走后的独立运行 |
+| [dci_blocks.py](tests/dci_blocks.py) | 批量声明、完整签名、接口迁移、移走契约后的独立运行，以及 AArch64 聚合参数和返回值的不同传递宽度 |
 | [dci_direct.py](tests/dci_direct.py) | 二进制解析、指针和直接调用、无 Python 消费 |
 | [dci_records.py](tests/dci_records.py)、[dci_packed_records.py](tests/dci_packed_records.py) | 聚合、嵌套、packing 与独立生产端双向调用 |
 | [dci_native_values.py](tests/dci_native_values.py)、[dci_unwind.py](tests/dci_unwind.py) | 非平凡值、清理责任、异常传播与重试 |
@@ -562,10 +566,12 @@ Core 面向有稳定原生 ABI 的端点。JIT 只有在调用前已产生可验
 | [dci_open_functions.py](tests/dci_open_functions.py) | 类型包、方法、`repr(C)` 实参、请求合并和布局反例 |
 | [dci_classes.py](tests/dci_classes.py)、[dci_operators.py](tests/dci_operators.py) | 子类覆写、状态回收、运算符与下标 |
 | [dci_rust_impl.py](tests/dci_rust_impl.py)、[dci_multilanguage.py](tests/dci_multilanguage.py) | 导入记录上的 `impl`、trait 回调、借用视图和资源 |
+| [dci_rust_ownership.py](tests/dci_rust_ownership.py)、[dci_rust_outputs.py](tests/dci_rust_outputs.py) | 按值接收者、Box、Arc、Drop、跨线程和跨 crate 写入、panic 时逆序清理 |
+| [project_cargo.py](tests/project_cargo.py) | 选择依赖、增量提取、缓存失效和静态链接 |
 | [logger.py](tests/logger.py) | 下载或离线构建、自动提取、模板选择、增量构建和直接链接 |
 
 在已配置的 CMake 构建目录运行下列命令，把 `build` 换成本地目录。可用 `ctest -N` 核对实际注册项。部分用例依赖 rustc、Zig 等外部工具链。日志用例需启用 `VYX_LOGGER_TESTS=1` 或设置 `VYX_SPDLOG_ARCHIVE`。
 
 ```sh
-ctest --test-dir build --output-on-failure -R '^(language[.]dci_|build[.]logger$)'
+ctest --test-dir build --output-on-failure -R '^(language[.]dci_|build[.](cargo|logger)$)'
 ```

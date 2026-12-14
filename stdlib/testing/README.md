@@ -1,5 +1,9 @@
 # std:testing
 
+[包索引](../README.md) · [项目清单](Vyx.toml) · [完整用例](../../tests/stdlib_testing.vyx)
+
+用 `vyxc run` 运行测试目标，入口返回 `report.exit_code()` 后，CI 可根据程序退出码判断成败。
+
 这个包用 Vyx 编写，依赖 `std:core` 的单调时钟、`std:collections` 的向量和 `std:algorithm` 的排序。测试与基准都编译成普通的 Vyx 程序。把下面的清单和第一个示例分别保存为 `Vyx.toml` 和 `tests.vyx`，运行 `vyxc run --target tests`。
 
 ```toml

@@ -1,6 +1,8 @@
-# std.network
+# std:network
 
-项目加入 `std:network`，按需加上 `std:collections` 和 `std:tasks`。链接 OpenSSL 的 ssl 和 crypto，Windows 使用 libssl 和 libcrypto。支持 Windows Winsock 与 Linux 套接字，主机参数接受 IPv4、IPv6 地址或 DNS 名。DNS 解析是同步的。监听端口 0 由系统分配，用 `local_addr()?.port()` 读取。
+[包索引](../README.md) · [项目清单](Vyx.toml) · [完整用例](../../tests/stdlib_network.vyx)
+
+项目加入 `std:network`，按需加上 `std:collections` 和 `std:tasks`。目标需要 OpenSSL 和 libcurl。Linux 链接 `ssl`、`crypto`、`curl`，Windows 链接 `ws2_32`、`libssl`、`libcrypto`、`libcurl`。支持 Windows Winsock 与 Linux 套接字，主机参数接受 IPv4、IPv6 地址或 DNS 名。DNS 解析是同步的。监听端口 0 由系统分配，用 `local_addr()?.port()` 读取。
 
 ```vyx
 use std.network;

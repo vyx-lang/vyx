@@ -1,5 +1,9 @@
 # std:logger
 
+[包索引](../README.md) · [项目清单](Vyx.toml) · [完整用例](../../tests/stdlib_logger.vyx)
+
+[准备脚本](build/prepare.vyx)在构建期提取目标契约。[Vyx 导入声明](native/bindings.vyx)随包发布，编译时由 Vyxc 核对。
+
 在项目中声明一次依赖，执行 `vyxc build` 即可构建。
 
 ```toml

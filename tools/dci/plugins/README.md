@@ -1,13 +1,12 @@
 # DCI SDK plugins directory
 
-Every `*.py` directly inside this directory is imported once when the DCI CLI
-starts (files starting with `_` are skipped).  A plugin registers itself at
-import time through the decorators in `dci_plugin.py`; anything it registers
-shows up in `dci plugins` and in `dci -h` immediately.
+The [DCI registry](../dci_plugin.py) imports Python files directly in this directory at CLI startup, in filename order. Files starting with `_` are skipped. A plugin runs as normal Python code during discovery. Only install plugins you trust.
 
-A broken plugin is reported on stderr and skipped — it can never take the
-core CLI down (fail-open).
+Start with [example_hello.py](example_hello.py). From the repository root run the following commands.
 
-See `../EXTENDING.md` for the full API, including pip-installed plugins via
-the `vyx_dci.commands` / `vyx_dci.adapters` / `vyx_dci.backends` entry-point
-groups.
+```sh
+python tools/dci/dci.py plugins --json
+python tools/dci/dci.py hello --name SDK
+```
+
+Import exceptions are reported to standard error. Check the registered commands and adapters before relying on a plugin. The [extension guide](../EXTENDING.md) describes the `vyx_dci.commands`, `vyx_dci.adapters` and `vyx_dci.backends` entry-point groups and the installed `vyx-dci` command.

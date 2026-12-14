@@ -1,0 +1,129 @@
+# Vyx 项目与命令行
+
+[首页](../README.md) · [标准库](../stdlib/README.md) · [编译器构建](build.md) · [命令定义](../compiler/driver/cli/schema.vyx)
+
+## 第一个带依赖的项目
+
+运行 `vyxc new totals`，进入 `totals` 目录，用下面两个文件替换模板。项目名、目标名、依赖别名和源码模块名可以各自命名。
+
+**Vyx.toml**
+
+```toml
+[project]
+name = "totals"
+version = "0.1.0"
+default = "app"
+
+[dependencies]
+containers = "std:collections"
+
+[targets.app]
+kind = "exe"
+sources = ["src/**/*.vyx"]
+deps = ["containers"]
+```
+
+**src/main.vyx**
+
+```vyx
+module app;
+use std.collections;
+
+fn main() -> i32 {
+    var values = Vec<i32>::new();
+    values.push(19);
+    values.push(23);
+    var total = 0;
+    for value in &values {
+        total += *value;
+    }
+    print("${total}\n");
+    return 0;
+}
+```
+
+```sh
+vyxc run --target app
+vyxc metadata
+vyxc build --target app -O2 -j4 --artifact-file product.txt
+vyxc build --target app -O2 -j4 --artifact-file product.txt
+```
+
+第一条命令打印 `42`。`metadata` 输出解析后的包图。最后两行使用相同配置，第二次可以复用第一次的构建结果。`product.txt` 记录单个目标产物的绝对路径。默认构建目录是项目下的 `.vyx/build`，用 `--build-dir DIR` 可单独指定。也可在父目录执行 `vyxc run --manifest totals/Vyx.toml -- arg1 arg2`。
+
+## 模块和目标
+
+- `[dependencies]` 中的 `containers` 是清单内的别名。目标通过 `deps` 使用它。源码中的 `use std.collections;` 取自库的 `module` 声明。仅写入 `[dependencies]` 不会自动将名称引入源码。
+- 每个参加项目扫描的 Vyx 源文件都要写 `module`。同一模块可以拆到多个文件。`sources` 按列出顺序收集文件，每个通配符内部按路径排序。`pub` 公开声明，默认可见性为私有。
+- `use app.model as model;` 为模块取别名。导入前缀后可省略该前缀，剩余路径不唯一时要以别名或更长路径区分。详见[模块测试](../tests/check_modules.cmake)。
+- `--target` 选择清单目标，可重复传入。`--triplet` 选择机器和 ABI。`--target-cpu`、`--sysroot` 分别设置处理器和目标系统根。`run` 用于当前宿主可执行的单个程序。
+
+| `kind` | 产物与配置 |
+| --- | --- |
+| `exe` | 可执行程序，默认类型 |
+| `static`、`shared`、`object` | 静态库、共享库、对象文件。`sources` 可包含 Vyx、C 和 C++ 文件 |
+| `prebuilt` | `artifact` 指定已有原生库，`interfaces` 可列出配套的 `.vyi` |
+| `wasm` | 独立 Wasm 模块，默认 `wasm32-unknown-unknown`，用 `exports` 指定导出符号 |
+| `nvptx` | PTX 及宿主启动头文件，默认 `nvptx64-nvidia-cuda`，用 `kernels` 指定内核符号 |
+
+原生系统差异可写在 `[targets.app.systems.windows]` 等表中，选择额外源码和 `libs`。裸库名交给链接器搜索，`./lib/example.a` 按所属清单目录解析。`[systems.linux]` 可提供系统默认值，`[platforms."aarch64-linux-android24"]` 可覆盖特定三元组的设置。实际配置见 [std.io](../stdlib/io/Vyx.toml)、[std.network](../stdlib/network/Vyx.toml) 和[系统配置测试](../tests/project_systems.py)。
+
+## 包、构建脚本与缓存
+
+依赖可选 `std:包名`、相对 `path`、`git` 加完整 `rev` 或注册表中的 `package` 加 `version`。用 `target` 指定依赖包中的目标。`--registry` 或 `VYX_REGISTRY` 指定注册表，`vyxc publish` 向该注册表发布当前 Git 提交。参见[注册表测试](../tests/package_registry.py)。
+
+| 操作 | 命令 |
+| --- | --- |
+| 解析版本并写入 `Vyx.lock` | `vyxc resolve` |
+| 重新选择满足约束的版本 | `vyxc resolve --update` |
+| 要求锁文件与当前清单一致 | `vyxc build --locked` |
+| 读取包和传递依赖 | `vyxc metadata` |
+
+`[build-dependencies]` 提供宿主构建依赖。`[scripts.名称]` 声明脚本的 `sources`、`deps` 和 `args`，`[hooks]` 把脚本分配到各阶段。同一阶段按数组顺序执行，出错时停止。脚本拥有普通宿主程序的权限，构建陌生项目时请先检查脚本和依赖。
+
+```text
+pre-build → pre-configure → post-configure → pre-compile
+          → post-compile → pre-link → post-link → post-build
+```
+
+需要参与模块扫描的源码应在 `pre-configure` 或更早生成。`@build/` 指向本次构建目录。[编译器项目](../Vyx.toml) 用这个机制生成版本模块。[日志库](../stdlib/logger/Vyx.toml) 在构建前准备 spdlog 和 DCI 契约。[Cargo 依赖](../DCI.md#vyx-项目导入-cargo-库) 则由项目构建器自动提取契约、生成绑定并链接。
+
+每次构建仍会执行已声明的钩子。输入不变时可跳过扫描和配置，单个模块的实现变化会重编该模块，公开接口变化会使其消费者失效。保留 `.vyx/` 可复用构建和包缓存。详见[缓存实现](../cmake/project/cache.cmake)和[增量基准](../tools/bench/performance/README.md)。
+
+## 单文件和分步产物
+
+下面的命令从仓库根目录运行，使用已安装的 `vyxc`。`tests/native.vyx` 运行后打印 `AB`，并以 42 退出。
+
+```sh
+vyxc tests/native.vyx --emit=syntax
+vyxc tests/native.vyx --stop-after-parse -o native.ast
+vyxc tests/native.vyx --stop-after-sema -o native.mir
+vyxc tests/native.vyx --emit=mir --mir-opt=2 -o optimized.mir
+vyxc tests/native.vyx --emit=lowered-mlir -o native.mlir
+vyxc tests/native.vyx --emit=llvm --llvm-opt=2 -o native.ll
+vyxc tests/native.vyx -c -o native.o
+```
+
+| 要查看的内容 | `--emit` 的取值 |
+| --- | --- |
+| 语法、源码区间、类型和控制流 | `syntax`、`ast`、`mir`、`hir`（未优化 MIR 的兼容名） |
+| MLIR 和 LLVM 阶段 | `mlir`（默认）、`opt-mlir`、`lowered-mlir`、`llvm`、`bc` |
+| 原生产物 | `asm`、`obj`、`exe`、`cpp`（含目标汇编的 C++ 翻译单元） |
+| 模块、属性和跨语言事实 | `deps`、`vyi`、`effects`、`dcib`、`dci-requests` |
+
+`-O0` 至 `-O3` 设置整体优化级别。`--mir-opt` 和 `--llvm-opt` 可以分别覆盖。`--module-source` 注册模块源码，`--interface` 加载指定接口，`--interface-root` 指定接口搜索目录。消费接口时仍要链接实现。参见 [Effect 的源码和接口对照](../Effect.md#22-对比源码与接口)和 [DCI 双端示例](../DCI.md#2-用-vyx-导出并调用两个函数)。
+
+## 查询驱动能力
+
+```sh
+vyxc --help
+vyxc help --json
+vyxc help link
+vyxc build --check-args -kj4 --target=one --target two
+vyxc completion bash
+vyxc man opt
+```
+
+`--check-args` 只检查参数并输出解析结果。`completion` 支持 `bash`、`zsh`、`fish`、`powershell`。应用可复用同一套 [std.args](../stdlib/args/README.md)。
+
+独立优化与链接使用 `vyxc opt` 和 `vyxc link`。`vyxc jit` 和 `vyxc repl` 需要配套的 LLVM `lli`。Web 工具入口为 `vyxc web`，设备端还提供 `vyxc ptx-link` 和 `vyxc cuda-bundle`。每个子命令都可加 `--help` 查询实际参数。

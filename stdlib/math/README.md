@@ -1,13 +1,15 @@
-# Vyx 数值计算
+# std:math · 标量与定形状数值运算
+
+[包索引](../README.md) · [项目清单](Vyx.toml) · [完整用例](../../tests/stdlib_math.vyx)
 
 只依赖 `std:math` 即可使用标量数学函数和定形状运算。标量函数通过 Vyx C FFI 调用系统数学库，Linux 使用 libm，Windows 使用 CRT。额外的数值计算库按 SDK 包选择，链接项由包的 `Vyx.toml` 传递给最终目标。
 
 | SDK 包 | 模块 | 链接库 | 主要接口 |
 | --- | --- | --- | --- |
 | `std:math` | `std.math` | 系统数学库 | 标量数学函数、`Vector`、`Matrix`、`Tensor` |
-| `std:numerics` | `std.numerics` | OpenBLAS、GSL、SLEEF | 统计、直线拟合、方程求根、特殊函数、BLAS 和 SIMD 逐元素函数 |
-| `std:fft` | `std.fft` | FFTW 双精度 | 一维复数 `fft` 和 `ifft` |
-| `std:ode` | `std.ode` | SUNDIALS 6 的 ARKODE 和串行 N_Vector | 非刚性常微分方程初值问题 `solve_ivp` |
+| [`std:numerics`](../numerics/README.md) | `std.numerics` | OpenBLAS、GSL、SLEEF | 统计、直线拟合、方程求根、特殊函数、BLAS 和 SIMD 逐元素函数 |
+| [`std:fft`](../fft/README.md) | `std.fft` | FFTW 双精度 | 一维复数 `fft` 和 `ifft` |
+| [`std:ode`](../ode/README.md) | `std.ode` | SUNDIALS 6 的 ARKODE 和串行 N_Vector | 非刚性常微分方程初值问题 `solve_ivp` |
 
 ## 基础标量数学
 
