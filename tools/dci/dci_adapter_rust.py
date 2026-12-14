@@ -4962,6 +4962,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--emit-views", action="store_true", help="measure explicitly named consumer views for native Rust slices and str")
     parser.add_argument("--native-lib-out", help="compile the measured producer to a static library")
     parser.add_argument("--provider-rlib", help="independently compiled Rust library for native owner operations")
+    parser.add_argument("--helper-rlib", action="append", default=[],
+                        help="linked dependency containing output writes, with sibling LLVM IR (repeatable)")
     parser.add_argument("-o", "--output", required=True, help="output .dcib or diagnostic JSON")
     parser.add_argument("--debug-json-out", help="also write readable diagnostic JSON")
     parser.add_argument("--rustc", help="rustc executable; defaults to RUSTC/PATH")
@@ -5025,7 +5027,7 @@ def main(argv: list[str] | None = None) -> int:
             rustc_args = CargoRustcArgs([*cargo.args, *rustc_args], cargo.environment)
         edition = args.edition or (cargo.edition if cargo else inferred_edition(root))
         import rust_members
-        if args.provider_rlib or rust_members.required(crate, args, TypeSystem(crate, target, crate_name)):
+        if args.provider_rlib or args.helper_rlib or rust_members.required(crate, args, TypeSystem(crate, target, crate_name)):
             return rust_members.extract(root, crate, crate_name, rustc, identity, target, edition, rustc_args, args)
         document, stub_source = build_contract(
             root, crate, crate_name, rustc, identity, target, edition,

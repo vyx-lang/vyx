@@ -249,7 +249,9 @@ let (result, first, second, third) = Token::build(5)?;
 let item = one()?;
 ```
 
-生产端应在当前线程上对每个输出调用一次 `MaybeUninit::write`，写完后保留对象，等待交付。Adapter 在 rustc 内联前记录成功写入的实际地址，宏、别名和同 crate 辅助函数都可使用。panic 返回 `Err(-3)`，正常返回但漏写返回 `Err(-5)`。两种情况都按完成顺序的逆序析构已写入的对象。跨线程写入、裸指针写入、直接赋值、重复初始化、移出已写入的值及其他 crate 内的写入不属于此协议。
+生产端对每个输出完整写入一次 `T`，可以用 `slot.write(value)` 或 `unsafe { slot.as_mut_ptr().write(value) }`。取得指针本身不会登记构造。允许宏、指针别名和跨 crate 的辅助函数，也可以通过 `std::thread::scope` 将不同的输出交给工作线程。工作线程须遵守 Rust 的 `Send` 和独占借用规则，在调用正常返回或展开离开前结束对输出的访问。禁止后台线程留存输出地址、分字段拼装、直接赋值、重复初始化或移走已写入的值。
+
+同一契约的所有写入点共享按输出地址索引的登记表。写入成功时记录完成序号，并发写入按取得序号的先后排序。panic 传播到调用边界时返回 `Err(-3)`，正常返回但漏写时返回 `Err(-5)`。两种情况都会先撤销本次调用的全部登记，再按完成序号从大到小析构已写入的对象。例如依次写入第三项和第一项后 panic，只析构第一项和第三项。成功时所有权交给 Vyx，返回元组的顺序仍以声明为准。
 
 Adapter 自动构建时使用 `--native-lib-out` 指定带写入跟踪的静态库，默认与契约同目录同名，后缀为 `.a`。独立编译时保留同一次 rustc 构建的 rlib、静态库和 LLVM IR，三者放在一起。以下命令从仓库根目录运行，目标与当前 rustc 宿主一致。
 
@@ -259,7 +261,16 @@ python tools/dci/dci.py adapter --language rust tests/dci/rust_outputs.rs --name
 python tools/dci/dci.py convert outputs.dcib --module test.outputs -o outputs.vyx
 ```
 
-链接 `observed.a`。Adapter 使用 Clang 和 `llvm-ar` 替换输出库内的单个生产端代码生成单元，保留原始源码、IR、rlib 和静态库。误链接未跟踪的库将缺少契约配对符号 `__dci_swap_*`。用 [独立编译和回滚测试](tests/dci_rust_outputs.py) 验收。
+跨 crate 写入时，对实际执行写入的每个辅助 crate 追加一次 `--helper-rlib`。将 `libwriter.rlib` 与同次生成的 `writer.ll` 放在一起。主 crate 与辅助 crate 要使用相同的 rustc 和目标，均保留内联前的 IR。辅助 crate 中的公开载荷类型可以直接出现在输出签名里。以下示例还用 Rust 线程并发调用 Vyx 的测试入口 `check_outputs`。
+
+```sh
+rustc tests/dci/rust_output_helper.rs --crate-name writer --edition=2021 --crate-type=rlib --emit=llvm-ir,link -Cpanic=unwind -Ccodegen-units=1 -Copt-level=0 -Cno-prepopulate-passes
+rustc tests/dci/rust_parallel_outputs.rs --crate-name parallel --edition=2021 --crate-type=rlib,staticlib --extern writer=libwriter.rlib --emit=llvm-ir,link -Cpanic=unwind -Ccodegen-units=1 -Copt-level=0 -Cno-prepopulate-passes
+python tools/dci/dci.py adapter --language rust tests/dci/rust_parallel_outputs.rs --namespace parallel --provider-rlib libparallel.rlib --helper-rlib libwriter.rlib --native-lib-out parallel-observed.a -o parallel.dcib
+python tools/dci/dci.py convert parallel.dcib --module test.parallel -o parallel.vyx
+```
+
+链接 `--native-lib-out` 生成的静态库。Adapter 使用 Clang 和 `llvm-ar` 替换其中有写入点的代码生成单元，加入同一份 Rust 登记表，保留原始源码、IR、rlib 和静态库。误链接未跟踪的库将缺少契约配对符号 `__dci_register_*`。用 [独立编译和回滚测试](tests/dci_rust_outputs.py) 验收，Windows 下追加 `--wsl` 可交叉编译 Linux x86-64 产物并在 WSL 中链接运行。
 
 | 生产端机制 | 构建入口与公开接口 | 约束 |
 | --- | --- | --- |

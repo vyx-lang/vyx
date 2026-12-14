@@ -75,8 +75,9 @@ def required(crate, args, types):
 
 
 class Operations:
-    def __init__(self, crate, types, suffix):
+    def __init__(self, crate, types, suffix, helpers):
         self.crate, self.types, self.suffix = crate, types, suffix
+        self.helpers = helpers
         self.classes, self.functions, self.lines = {}, [], []
         self.sites = set()
         self.tracked = False
@@ -98,6 +99,9 @@ class Operations:
             return self.owner(kind + "_" + base, f"{SMART[kind]}<{native}>", kind)
         path = self.types.resolve_path(text, context)
         record = self.crate.records.get(path)
+        if record is None and len(path) > 1 and path[0] in self.helpers:
+            # rustc checks visibility and the exact type against both rlibs.
+            return self.owner(path[-1], "::".join(path), "value")
         if record is None or record.generic or not record.public:
             raise ValueError(f"unsupported native Rust owner {text!r}")
         return self.owner(path[-1], "provider::" + "::".join(path), "value")
@@ -262,9 +266,17 @@ def extract(root, crate, name, rustc, identity, target, edition, rustc_args, arg
     if not triple.startswith("x86_64-") or not ("msvc" in triple or "linux" in triple):
         raise rust.RustAdapterError(f"unsupported native member target: {triple}")
     output = Path(args.output).resolve()
-    suffix = hashlib.sha256(repr((name, identity, triple, list(rustc_args),
-                                 [p.read_bytes() for p in crate.files])).encode()).hexdigest()[:16]
-    ops = Operations(crate, rust.TypeSystem(crate, target, name), suffix)
+    helpers = rust_outputs.helpers(args.helper_rlib)
+    if name in helpers or "provider" in helpers:
+        raise rust.RustAdapterError("Rust output helper conflicts with the provider crate")
+    dependencies = []
+    digest = hashlib.sha256(repr((name, identity, triple, list(rustc_args),
+                                 [p.read_bytes() for p in crate.files])).encode())
+    for helper, (rlib, helper_ir) in sorted(helpers.items()):
+        dependencies.extend(["--extern", f"{helper}={rlib}", "-L", f"dependency={rlib.parent}"])
+        digest.update(helper_ir.read_bytes())
+    suffix = digest.hexdigest()[:16]
+    ops = Operations(crate, rust.TypeSystem(crate, target, name), suffix, helpers)
     rejected = []
     selected = {item.removeprefix("crate::") for item in args.item}
     for f in crate.functions:
@@ -281,6 +293,8 @@ def extract(root, crate, name, rustc, identity, target, edition, rustc_args, arg
     if (args.deny_rejected and rejected) or not (ops.classes or ops.functions):
         raise rust.RustAdapterError(f"rejected Rust operations: {rejected}")
     source = ops.source()
+    if helpers and not ops.tracked:
+        raise rust.RustAdapterError("--helper-rlib requires a MaybeUninit output")
     if any("panic=abort" in arg for arg in rustc_args):
         raise rust.RustAdapterError("native Rust owners require -Cpanic=unwind")
     with tempfile.TemporaryDirectory(prefix="dci-rust-owners-") as work:
@@ -308,11 +322,11 @@ def extract(root, crate, name, rustc, identity, target, edition, rustc_args, arg
                 flags = ["-Copt-level=0", "-Ccodegen-units=1", "-Cno-prepopulate-passes", "--emit=llvm-ir,link"]
                 ir_path = temp / f"{name}.ll"
             run(rustc, str(root), "--crate-name", name, "--crate-type=rlib,staticlib", "--edition", edition,
-                "--target", triple, "-Cpanic=unwind", *rustc_args, *flags, "--out-dir", str(temp))
+                "--target", triple, "-Cpanic=unwind", *rustc_args, *dependencies, *flags, "--out-dir", str(temp))
             archive = temp / library
         (temp / "expressions.rs").write_text(source, encoding="utf8")
         run(rustc, "expressions.rs", "--crate-name", f"dci_{suffix}", "--crate-type=lib", "--edition=2021",
-            "--target", triple, "--extern", "provider=" + str(provider), "-Cpanic=unwind", "-Copt-level=1",
+            "--target", triple, "--extern", "provider=" + str(provider), *dependencies, "-Cpanic=unwind", "-Copt-level=1",
             "-Ccodegen-units=1", "--emit=llvm-ir", "-o", "ops.ll")
         ir = ops.expressions((temp / "ops.ll").read_text(encoding="utf8"))
         (temp / "inline.ll").write_text(ir, encoding="utf8")
@@ -320,7 +334,11 @@ def extract(root, crate, name, rustc, identity, target, edition, rustc_args, arg
             "-emit-llvm", "-c", "inline.ll", "-o", "inline.bc")
         bc = (temp / "inline.bc").read_bytes()
         if ops.tracked:
-            rust_outputs.instrument_archive(run, temp, ir_path, archive, native, suffix, triple)
+            inputs = {name: ir_path, **{helper: ir for helper, (_, ir) in helpers.items()}}
+            originals = [provider, archive, *inputs.values(), *(rlib for rlib, _ in helpers.values())]
+            if native in originals:
+                raise rust.RustAdapterError("output archive would overwrite a Rust instrumentation input")
+            rust_outputs.instrument_archive(run, temp, rustc, inputs, archive, native, suffix, triple)
         elif not args.provider_rlib:
             shutil.copyfile(archive, native)
     artifact = output.with_name(f"dci-{suffix}.bc")

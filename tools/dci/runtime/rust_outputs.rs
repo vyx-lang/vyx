@@ -1,101 +1,79 @@
-// Producer-side output transaction. The observer runs synchronously after a
-// MaybeUninit::write returns, even inside a helper or a macro expansion.
-use std::ptr;
-
+// The expression owns the final storage and all cleanup. Worker threads
+// publish only completion numbers through the producer's shared registry.
 extern "C" {
-    #[link_name = "__dci_swap_SUFFIX"]
-    fn swap_active(next: *mut Frame) -> *mut Frame;
+    #[link_name = "__dci_register_SUFFIX"]
+    fn register(address: usize);
+    #[link_name = "__dci_finish_SUFFIX"]
+    fn finish(address: usize) -> i64;
 }
 
 struct Slot {
     address: *mut u8,
     destroy: unsafe fn(*mut u8),
-    previous: Option<usize>,
-    live: bool,
+    order: i64,
 }
 
 impl Slot {
     fn new<T>(address: *mut T) -> Self {
         Self {
             address: address.cast(),
-            destroy: |p| unsafe { ptr::drop_in_place(p.cast::<T>()) },
-            previous: None,
-            live: false,
+            destroy: |p| unsafe { std::ptr::drop_in_place(p.cast::<T>()) },
+            order: 0,
         }
     }
 }
 
-#[repr(C)]
-struct Frame {
-    notify: unsafe extern "C" fn(*mut Frame, *mut u8),
-    slots: *mut Slot,
-    count: usize,
-    last: Option<usize>,
-    completed: usize,
-    duplicate: bool,
-}
+struct Active<'s>(&'s mut [Slot]);
 
-unsafe extern "C" fn written(frame: *mut Frame, address: *mut u8) {
-    let frame = &mut *frame;
-    for index in 0..frame.count {
-        let slot = &mut *frame.slots.add(index);
-        if slot.address == address {
-            if slot.live {
-                frame.duplicate = true;
-                return;
-            }
-            slot.live = true;
-            slot.previous = frame.last;
-            frame.last = Some(index);
-            frame.completed += 1;
-            return;
-        }
-    }
-}
-
-struct Active(*mut Frame);
-impl Drop for Active {
+impl Drop for Active<'_> {
     fn drop(&mut self) {
-        unsafe {
-            swap_active(self.0);
+        // All scoped workers have joined, including during unwinding.
+        // Detach every address before running any user destructor.
+        for slot in &mut *self.0 {
+            slot.order = unsafe { finish(slot.address as usize) };
         }
     }
 }
 
-impl Frame {
-    fn new(slots: &mut [Slot]) -> Self {
+struct Frame<'s> {
+    slots: &'s mut [Slot],
+    committed: bool,
+}
+
+impl<'s> Frame<'s> {
+    fn new(slots: &'s mut [Slot]) -> Self {
         Self {
-            notify: written,
-            slots: slots.as_mut_ptr(),
-            count: slots.len(),
-            last: None,
-            completed: 0,
-            duplicate: false,
+            slots,
+            committed: false,
         }
     }
 
     unsafe fn invoke<R>(&mut self, call: impl FnOnce() -> R) -> R {
-        // The frame stays on this stack until the previous observer is
-        // restored. In particular, detach before entering any destructor.
-        let _scope = Active(swap_active(self));
+        for slot in &*self.slots {
+            register(slot.address as usize);
+        }
+        let _scope = Active(self.slots);
         call()
     }
 
     fn complete(&self) -> bool {
-        !self.duplicate && self.completed == self.count
+        self.slots.iter().all(|slot| slot.order > 0)
     }
+
     fn commit(&mut self) {
-        self.last = None;
+        self.committed = true;
     }
 }
 
-impl Drop for Frame {
+impl Drop for Frame<'_> {
     fn drop(&mut self) {
-        while let Some(index) = self.last {
-            unsafe {
-                let slot = &mut *self.slots.add(index);
-                self.last = slot.previous;
-                (slot.destroy)(slot.address);
+        if !self.committed {
+            self.slots
+                .sort_unstable_by_key(|slot| slot.order.unsigned_abs());
+            for slot in self.slots.iter().rev() {
+                if slot.order != 0 {
+                    unsafe { (slot.destroy)(slot.address) };
+                }
             }
         }
     }

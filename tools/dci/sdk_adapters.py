@@ -266,6 +266,8 @@ _RUST_PARAMETERS: tuple[OptionSpec, ...] = (
                help="measure native Rust borrow views"),
     OptionSpec(dest="provider_rlib", flags=("--provider-rlib",), metavar="PATH",
                help="read managed Rust operations from this independently built rlib"),
+    OptionSpec(dest="helper_rlib", flags=("--helper-rlib",), kind="append", metavar="PATH",
+               help="track output writes in a linked Rust dependency with sibling LLVM IR (repeatable)"),
     OptionSpec(dest="native_lib_out", flags=("--native-lib-out",), metavar="PATH",
                help="build the measured Rust library with linkable bridge entries"),
     OptionSpec(
@@ -307,6 +309,8 @@ def _rust_build_argv(request: AdapterRequest) -> list[str]:
         argv.append("--emit-views")
     if request.has("provider_rlib"):
         argv.extend(["--provider-rlib", request.get("provider_rlib")])
+    for helper in request.many("helper_rlib"):
+        argv.extend(["--helper-rlib", helper])
     if request.has("native_lib_out"):
         argv.extend(["--native-lib-out", request.get("native_lib_out")])
     for artifact in request.artifacts:
