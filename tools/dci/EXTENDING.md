@@ -125,10 +125,10 @@ register_adapter(AdapterPlugin(
 适配器应复放生产端实际构建环境，并保持公共协议与普通库名无关。
 当前 Rust Cargo 路径在 `rust_cargo.py` 捕获选定 package 的真实 rustc 调用及环境，
 包含依赖、features/cfg、proc macros、build scripts 与 `OUT_DIR`，供布局和 ABI 探针复用。
-`dci_adapter_rust.py` 的 `--manifest-path`、`--package`、`--item`、`--opaque-type`、
-`--emit-views`、`--native-lib-out` 是独立入口选项，尚未声明到统一 SDK 参数表。
-后续接入统一 CLI 应继续使用 `OptionSpec`/`AdapterRequest`，并覆盖无 positional
-source 的 Cargo 输入规则，不能只透传参数却仍访问 `request.sources[0]`。
+统一 CLI 使用 `OptionSpec` 和 `AdapterRequest`，Rust 插件通过 `source_option="manifest_path"`
+接收无位置参数的 Cargo 项目。对 `MaybeUninit` 输出，按 Cargo 包 ID 遍历目标的普通依赖，
+核对实际产物并复用各库的 rustc 调用。用 `tests/dci_rust_outputs.py` 验收跨包写入、
+依赖别名、同名库和并发回滚。
 
 扩展验收应包含：
 

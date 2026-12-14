@@ -261,7 +261,7 @@ fn discard_panic(p: Box<dyn std::any::Any + Send>) {
         return ir
 
 
-def extract(root, crate, name, rustc, identity, target, edition, rustc_args, args):
+def extract(root, crate, name, rustc, identity, target, edition, rustc_args, args, cargo=None):
     triple = target.triple
     if not triple.startswith("x86_64-") or not ("msvc" in triple or "linux" in triple):
         raise rust.RustAdapterError(f"unsupported native member target: {triple}")
@@ -275,8 +275,20 @@ def extract(root, crate, name, rustc, identity, target, edition, rustc_args, arg
     for helper, (rlib, helper_ir) in sorted(helpers.items()):
         dependencies.extend(["--extern", f"{helper}={rlib}", "-L", f"dependency={rlib.parent}"])
         digest.update(helper_ir.read_bytes())
+    aliases = set(helpers)
+    if cargo:
+        aliases.update(cargo.externs)
+        digest.update(repr((cargo.provenance["package_id"], cargo.provenance["features"],
+                            cargo.provenance["lock_sha256"])).encode())
+        # Edits to path dependencies need not change Cargo.lock. Pair the
+        # registry with the actual compiled inputs, including such edits.
+        for unit in sorted(cargo.libraries, key=lambda unit: unit.library.name):
+            with unit.library.open("rb") as library:
+                while chunk := library.read(1 << 20):
+                    digest.update(chunk)
+        rustc_args = rust.CargoRustcArgs([*cargo.args, *rustc_args], cargo.environment)
     suffix = digest.hexdigest()[:16]
-    ops = Operations(crate, rust.TypeSystem(crate, target, name), suffix, helpers)
+    ops = Operations(crate, rust.TypeSystem(crate, target, name), suffix, aliases)
     rejected = []
     selected = {item.removeprefix("crate::") for item in args.item}
     for f in crate.functions:
@@ -297,6 +309,16 @@ def extract(root, crate, name, rustc, identity, target, edition, rustc_args, arg
         raise rust.RustAdapterError("--helper-rlib requires a MaybeUninit output")
     if any("panic=abort" in arg for arg in rustc_args):
         raise rust.RustAdapterError("native Rust owners require -Cpanic=unwind")
+    discovered = []
+    expression_deps = list(dependencies)
+    if cargo:
+        if ops.tracked:
+            discovered = cargo.output_dependencies()
+        for alias, library in cargo.externs.items():
+            expression_deps.extend(["--extern", f"{alias}={library}"])
+        for flag, path in zip(cargo.args, cargo.args[1:]):
+            if flag == "-L":
+                expression_deps.extend([flag, path])
     with tempfile.TemporaryDirectory(prefix="dci-rust-owners-") as work:
         temp = Path(work)
         env = rust.probe_environment(root, temp, rustc_args)
@@ -326,7 +348,7 @@ def extract(root, crate, name, rustc, identity, target, edition, rustc_args, arg
             archive = temp / library
         (temp / "expressions.rs").write_text(source, encoding="utf8")
         run(rustc, "expressions.rs", "--crate-name", f"dci_{suffix}", "--crate-type=lib", "--edition=2021",
-            "--target", triple, "--extern", "provider=" + str(provider), *dependencies, "-Cpanic=unwind", "-Copt-level=1",
+            "--target", triple, "--extern", "provider=" + str(provider), *expression_deps, "-Cpanic=unwind", "-Copt-level=1",
             "-Ccodegen-units=1", "--emit=llvm-ir", "-o", "ops.ll")
         ir = ops.expressions((temp / "ops.ll").read_text(encoding="utf8"))
         (temp / "inline.ll").write_text(ir, encoding="utf8")
@@ -338,7 +360,9 @@ def extract(root, crate, name, rustc, identity, target, edition, rustc_args, arg
             originals = [provider, archive, *inputs.values(), *(rlib for rlib, _ in helpers.values())]
             if native in originals:
                 raise rust.RustAdapterError("output archive would overwrite a Rust instrumentation input")
-            rust_outputs.instrument_archive(run, temp, rustc, inputs, archive, native, suffix, triple)
+            writers = rust_outputs.instrument_archive(run, temp, rustc, inputs, archive, native, suffix, triple, discovered)
+            if cargo:
+                cargo.provenance["output_writers"] = writers
         elif not args.provider_rlib:
             shutil.copyfile(archive, native)
     artifact = output.with_name(f"dci-{suffix}.bc")
@@ -353,6 +377,10 @@ def extract(root, crate, name, rustc, identity, target, edition, rustc_args, arg
                     member_code=dict(format="llvm-expression-v1", file=artifact.name, crc32=binascii.crc32(bc)),
                     exports=dict(classes=list(ops.classes.values()), operations=ops.functions,
                                  symbols=[], layouts=[], rejected_symbols=rejected))
+    if cargo:
+        document["source"]["cargo"] = cargo.provenance | dict(
+            requested_features=args.features, no_default_features=args.no_default_features,
+            offline=args.offline, locked=args.locked)
     artifact.parent.mkdir(parents=True, exist_ok=True)
     artifact.write_bytes(bc)
     rust.write_contract(document, output, Path(args.debug_json_out) if args.debug_json_out else None)

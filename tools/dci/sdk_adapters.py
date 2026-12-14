@@ -262,6 +262,14 @@ _RUST_PARAMETERS: tuple[OptionSpec, ...] = (
     param("compiler", "--rustc", doctor=True, help="rustc to probe (default: discovered)"),
     param("compiler_arg", "--rustc-arg"),
     param("namespace", "--crate-name"),
+    param("manifest_path", metavar="PATH", help="Cargo.toml for the Rust producer and its dependencies"),
+    param("package", help="Cargo package name or exact package ID"),
+    param("features", kind="append", help="enable Cargo features (repeatable)"),
+    param("no_default_features", kind="flag", help="disable the default Cargo features"),
+    param("offline", kind="flag", help="resolve Cargo dependencies offline"),
+    param("locked", kind="flag", help="require an up-to-date Cargo.lock"),
+    param("item", kind="append", help="select a public Rust item (repeatable)"),
+    param("opaque_type", kind="append", help="measure an opaque Rust record (repeatable)"),
     OptionSpec(dest="emit_views", flags=("--emit-views",), kind="flag",
                help="measure native Rust borrow views"),
     OptionSpec(dest="provider_rlib", flags=("--provider-rlib",), metavar="PATH",
@@ -293,7 +301,22 @@ _RUST_PARAMETERS: tuple[OptionSpec, ...] = (
 
 
 def _rust_build_argv(request: AdapterRequest) -> list[str]:
-    argv: list[str] = [str(request.sources[0].resolve()), "--output", str(request.output)]
+    source = request.sources[0].resolve()
+    manifest = request.get("manifest_path")
+    if manifest or source.name == "Cargo.toml":
+        manifest = Path(manifest).expanduser().resolve() if manifest else source
+        argv = ["--manifest-path", str(manifest)]
+        if source != manifest:
+            argv.insert(0, str(source))
+    else:
+        argv = [str(source)]
+    argv.extend(["--output", str(request.output)])
+    for option in ("package", "features", "item", "opaque_type"):
+        for value in request.many(option):
+            argv.extend(["--" + option.replace("_", "-"), value])
+    for flag in ("no_default_features", "offline", "locked"):
+        if request.has(flag):
+            argv.append("--" + flag.replace("_", "-"))
     argv.extend(["--target", request.target])
     if request.has("edition"):
         argv.extend(["--edition", request.get("edition")])
@@ -358,7 +381,8 @@ register_adapter(AdapterPlugin(
     run=_rust_run,
     doctor=_rust_doctor,
     max_sources=1,
-    input_noun="crate-root .rs",
+    input_noun="crate-root .rs or Cargo.toml",
+    source_option="manifest_path",
 ))
 
 

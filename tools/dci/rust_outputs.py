@@ -62,11 +62,17 @@ def observe(ir, suffix):
     return result, count
 
 
-def instrument_archive(run, temp, rustc, inputs, archive, native, suffix, triple):
+def instrument_archive(run, temp, rustc, inputs, archive, native, suffix, triple, discovered=()):
     ar = shutil.which("llvm-ar") or "llvm-ar"
     members = run(ar, "t", str(archive)).stdout.splitlines()
     replacements = []
-    for name, ir_path in inputs.items():
+    writers = []
+    units = [(name, path, None) for name, path in inputs.items()]
+    units.extend((dep.crate_name, dep.ir, dep) for dep in discovered)
+    for name, ir_path, dep in units:
+        # Cargo can compile a declared dependency which rustc never links.
+        if dep and not any(m.startswith(dep.ir.stem + ".") for m in members):
+            continue
         ir = ir_path.read_text(encoding="utf8")
         identity = re.search(r"^; ModuleID = '([\w.-]+)'$", ir, re.M)
         if (not identity or not identity[1].startswith(name + ".")
@@ -83,6 +89,8 @@ def instrument_archive(run, temp, rustc, inputs, archive, native, suffix, triple
         run("clang", "--target=" + triple, "-x", "ir", "-O1", "-fPIC" if "linux" in triple else "-fms-runtime-lib=dll",
             "-c", str(path), "-o", objects[0])
         replacements.append(objects[0])
+        if dep:
+            writers.append(dict(package_id=dep.package_id, crate_name=name, write_definitions=count))
     if not replacements:
         raise RustAdapterError("out requires observable MaybeUninit::write or *mut T::write in the provider "
                                "or a --helper-rlib, compile with -Copt-level=0 -Cno-prepopulate-passes -Ccodegen-units=1")
@@ -99,3 +107,4 @@ def instrument_archive(run, temp, rustc, inputs, archive, native, suffix, triple
     shutil.copyfile(archive, result)
     run(ar, "r", str(result), *replacements, obj)
     shutil.copyfile(result, native)
+    return sorted(writers, key=lambda writer: writer["package_id"])

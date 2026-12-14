@@ -352,13 +352,18 @@ exports fail generation, and `--export-instance TYPE<ARGS>` names a closed
 generic instance the host references (inside a Vyx build the instances are
 discovered from the consumer instead; see "Open generics and Active Adapters").
 
-For a real Cargo package, use the standalone Rust adapter's `--manifest-path`
-and select the package with `--package`. These Cargo-specific flags are not yet
-declared by the unified SDK CLI's Rust parameter registry. For example:
+Pass `Cargo.toml` or `--manifest-path` to the Rust adapter. Use `--package` to
+select a workspace package by name or full Cargo package ID.
 
 ```sh
-python tools/dci/dci_adapter_rust.py --manifest-path probes/gates/dci-rust-ecosystem/native/Cargo.toml --package adler2 --item adler32_slice --locked --offline --target x86_64-pc-windows-msvc --emit-views --native-lib-out contracts/adler2.lib --artifact contracts/adler2.lib -o contracts/adler2.dcib
+python tools/dci/dci.py adapter --language rust --manifest-path probes/gates/dci-rust-ecosystem/native/Cargo.toml --package adler2 --item adler32_slice --locked --offline --target x86_64-pc-windows-msvc --emit-views --native-lib-out contracts/adler2.lib --artifact contracts/adler2.lib -o contracts/adler2.dcib
 ```
+
+For `&mut MaybeUninit<T>` outputs, the adapter uses Cargo's resolved graph
+and target artifacts to find writes in direct and transitive dependencies.
+Link the archive produced by `--native-lib-out`. Check `source.cargo.output_writers`
+in the `--debug-json` output for the instrumented packages. Standalone rustc
+builds can still specify each dependency with `--helper-rlib`.
 
 `--features`, `--no-default-features`,
 `--locked`, and `--offline` are replayed through Cargo; the adapter records the

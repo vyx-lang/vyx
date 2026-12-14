@@ -1,6 +1,7 @@
 """Verify native Rust MaybeUninit handoff and rollback, including independent helper crates."""
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import shlex
@@ -11,6 +12,56 @@ import tempfile
 SOURCE = Path(__file__).resolve().parent / "dci"
 SDK = SOURCE.parents[1] / "tools" / "dci"
 DCI = sys.executable, SDK / "dci.py"
+
+
+def cargo_workspace(root, run):
+    """Two renamed edges with distinct packages exporting the same lib name."""
+    manifest = root / "cargo workspace" / "Cargo.toml"
+    base = manifest.parent
+    base.mkdir()
+    manifest.write_text('[workspace]\nresolver="2"\nmembers=["api","relay","writer","other","off"]\n')
+
+    def package(folder, name, library, source, extra=""):
+        directory = base / folder
+        directory.mkdir()
+        (directory / "Cargo.toml").write_text(
+            f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2021"\n'
+            f'[lib]\nname="{library}"\npath="lib.rs"\n' + extra)
+        (directory / "lib.rs").write_text(source)
+
+    package("api", "test-producer", "parallel", (SOURCE / "rust_parallel_outputs.rs").read_text(), """
+[dependencies]
+writer = { package = "test-relay", path = "../relay", optional = true }
+test-off = { path = "../off", optional = true }
+[features]
+default = ["dep:test-off"]
+outputs = ["dep:writer"]
+[build-dependencies]
+test-other = { path = "../other" }
+[dev-dependencies]
+test-off = { path = "../off" }
+""")
+    (base / "api" / "build.rs").write_text("""
+fn main() {
+    test_other::run();
+    std::fs::File::create_new("build-ran").expect("build script ran twice");
+}
+""")
+    package("relay", "test-relay", "writer_impl", """
+pub use storage::*;
+pub fn direct(slot: &mut std::mem::MaybeUninit<Ticket>, value: i32, lane: i32) {
+    slot.write(storage::ticket(value, lane));
+}
+""", """
+[dependencies]
+storage = { package = "test-writer", path = "../writer" }
+""")
+    package("writer", "test-writer", "writer_impl", (SOURCE / "rust_output_helper.rs").read_text())
+    package("other", "test-other", "test_other",
+            "pub fn run() { let mut slot = std::mem::MaybeUninit::uninit(); slot.write(1); }")
+    package("off", "test-off", "test_off", 'compile_error!("disabled dependency built");')
+    run("cargo", "generate-lockfile", "--manifest-path", manifest, "--offline")
+    return manifest
 
 
 def verify(root, args, parallel):
@@ -101,6 +152,28 @@ def verify(root, args, parallel):
     run(*adapter)
     exercise("auto", "-O2", "--module-source", "api.vyx")
     assert snapshot() == original
+    if parallel:
+        # Start with no standalone rlibs, LLVM IR, bindings or previous archive.
+        root = root / "cargo-only"
+        root.mkdir()
+        manifest = cargo_workspace(root, run)
+        entry = ("--manifest-path", manifest) if msvc else (manifest,)
+        run(*DCI, "adapter", "--language", "rust", *entry, "--package", "test-producer",
+            "--features", "outputs", "--no-default-features", "--locked", "--offline",
+            "--compiler", args.rustc, "--target", target, "--deny-rejected", "--native-lib-out", "observed.a",
+            "--debug-json", "cargo.json", "-o", "api.dcib")
+        cargo = json.loads((root / "cargo.json").read_text())["source"]["cargo"]
+        assert cargo["features"] == ["outputs"], cargo
+        writers = cargo["output_writers"]
+        assert len(writers) == 2 and {d["crate_name"] for d in writers} == {"writer_impl"}, cargo
+        assert len({d["package_id"] for d in writers}) == 2, writers
+        assert (manifest.parent / "api" / "build-ran").is_file()
+        assert not (manifest.parent / "target").exists()
+        run(*DCI, "validate", "--strict", "api.dcib")
+        run(*DCI, "convert", "api.dcib", "--module", "test.parallel", "-o", "api.vyx")
+        exercise("cargo-O0", "-O0", "--module-source", "api.vyx")
+        run(compiler, "api.vyx", "--emit=vyi", "-o", "api.vyi")
+        exercise("cargo-O2", "-O2", "--interface", "api.vyi")
 
 
 if __name__ == "__main__":

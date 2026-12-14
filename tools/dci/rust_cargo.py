@@ -1,8 +1,8 @@
 """Replay the compiler environment selected by Cargo, without reconstructing it.
 
 Cargo owns dependency resolution, feature/cfg selection, proc macros, build
-scripts and OUT_DIR.  A small native rustc wrapper records the selected package's
-actual invocation; adapter probes reuse those arguments and that environment.
+scripts and OUT_DIR.  A small native rustc wrapper records actual target library
+invocations so probes and output tracking can reuse their arguments and environment.
 No library names, feature lists or dependency search paths are guessed here.
 """
 from __future__ import annotations
@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from dataclasses import dataclass
+from graphlib import TopologicalSorter
 from pathlib import Path
 import subprocess
 import tempfile
@@ -19,6 +21,32 @@ from typing import Sequence
 
 class CargoError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class OutputDependency:
+    package_id: str
+    crate_name: str
+    library: Path
+    ir: Path
+
+
+def _runtime_graph(metadata, root):
+    """Follow normal edges only. Keep Cargo IDs distinct across renames and versions."""
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+    graph = {}
+    pending = [root]
+    while pending:
+        current = pending.pop()
+        if current in graph:
+            continue
+        graph[current] = set()
+        for dep in nodes[current]["deps"]:
+            if any(kind["kind"] in (None, "normal") for kind in dep["dep_kinds"]):
+                graph[current].add(dep["pkg"])
+                pending.append(dep["pkg"])
+    del graph[root]
+    return graph
 
 
 class CargoRustcArgs(list[str]):
@@ -44,12 +72,23 @@ fn quote(s: &str) -> String {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let selected = env::var("VYX_DCI_CAPTURE_CRATE").unwrap();
-    let matches = args.windows(2).any(|a| a[0] == "--crate-name" && a[1] == selected);
-    if matches {
+    let target = env::var("VYX_DCI_CAPTURE_TARGET").unwrap();
+    let target_lib = args.windows(2).any(|a| a[0] == "--target" && a[1] == target)
+        && args.windows(2).any(|a| a[0] == "--crate-type" && matches!(a[1].as_str(), "lib" | "rlib"));
+    let matches = target_lib && args.windows(2).any(|a| a[0] == "--crate-name" && a[1] == selected)
+        && env::var_os("CARGO_MANIFEST_DIR") == env::var_os("VYX_DCI_CAPTURE_DIR");
+    if matches || (target_lib && env::var_os("VYX_DCI_CAPTURE_LIBS").is_some()) {
+        let mut capture = std::path::PathBuf::from(env::var_os("VYX_DCI_CAPTURE_FILE").unwrap());
+        if !matches {
+            // Cargo's per-unit suffix distinguishes versions and feature sets.
+            let name = args.windows(2).find(|a| a[0] == "--crate-name").unwrap();
+            let suffix = args.iter().find_map(|a| a.strip_prefix("extra-filename=")).unwrap_or("");
+            capture.set_file_name(format!("{}{}.json", name[1], suffix));
+        }
         let arguments = args.iter().skip(1).map(|a| quote(a)).collect::<Vec<_>>().join(",");
         let environment = env::vars().map(|(k, v)| format!("{}:{}", quote(&k), quote(&v))).collect::<Vec<_>>().join(",");
         let data = format!("{{\"rustc\":{},\"arguments\":[{}],\"environment\":{{{}}},\"cwd\":{}}}", quote(&args[0]), arguments, environment, quote(&env::current_dir().unwrap().to_string_lossy()));
-        fs::write(env::var("VYX_DCI_CAPTURE_FILE").unwrap(), data).unwrap();
+        fs::write(capture, data).unwrap();
     }
     let status = Command::new(&args[0]).args(&args[1..]).status().unwrap();
     exit(status.code().unwrap_or(1));
@@ -94,7 +133,7 @@ class CargoContext:
         if no_default_features:
             options.append("--no-default-features")
         environment = dict(os.environ, RUSTC=rustc)
-        metadata = json.loads(_run(["cargo", "metadata", "--format-version", "1",
+        metadata = json.loads(_run(["cargo", "metadata", "--format-version", "1", "--filter-platform", target,
                                     *options], environment=environment).stdout)
         if package:
             selected = [p for p in metadata["packages"]
@@ -106,48 +145,103 @@ class CargoContext:
             raise CargoError(f"Cargo package selection {package!r} is ambiguous or absent; "
                              "select its exact package ID with --package")
         self.package = selected[0]
-        targets = [t for t in self.package["targets"] if "lib" in t["kind"]]
+        targets = [t for t in self.package["targets"] if {"lib", "rlib"}.intersection(t["kind"])]
         if len(targets) != 1:
             raise CargoError("selected Cargo package must have exactly one library target")
         self.root = Path(targets[0]["src_path"]).resolve()
         self.crate_name = targets[0]["name"].replace("-", "_")
         self.edition = str(self.package["edition"])
+        self.target = target
+        self.runtime_graph = _runtime_graph(metadata, self.package["id"])
         wrapper_source = self.work / "capture.rs"
         wrapper_source.write_text(_WRAPPER, encoding="utf-8")
         wrapper = self.work / ("capture.exe" if os.name == "nt" else "capture")
         _run([rustc, "--edition", "2021", str(wrapper_source), "-o", str(wrapper)])
-        capture = self.work / "invocation.json"
         environment.update(RUSTC_WRAPPER=str(wrapper),
                            VYX_DCI_CAPTURE_CRATE=self.crate_name,
-                           VYX_DCI_CAPTURE_FILE=str(capture))
-        # rustc, rather than build, guarantees the selected package is invoked
-        # even when its dependencies already exist in the Cargo cache.
-        _run(["cargo", "rustc", *options, "--package", self.package["id"], "--lib",
-              "--target", target, "--target-dir", str(self.work / "target"),
-              "--", "--emit=llvm-ir,metadata,link"], environment=environment)
+                           VYX_DCI_CAPTURE_DIR=str(Path(self.package["manifest_path"]).parent),
+                           VYX_DCI_CAPTURE_TARGET=target)
+        if self._temp and self.runtime_graph:
+            environment.update(VYX_DCI_CAPTURE_LIBS="1", CARGO_INCREMENTAL="0")
+        capture = self.work / "invocation.json"
+        environment["VYX_DCI_CAPTURE_FILE"] = str(capture)
+        result = _run(["cargo", "rustc", *options, "--package", self.package["id"], "--lib",
+                       "--target", target, "--target-dir", str(self.work / "target"),
+                       "--message-format=json-render-diagnostics", "--", "--emit=llvm-ir,metadata,link"],
+                      environment=environment)
         if not capture.is_file():
             raise CargoError("Cargo did not invoke the selected package's rustc")
-        invocation = json.loads(capture.read_text(encoding="utf-8"))
-        arguments = self._replay_arguments(invocation["arguments"])
+        invocation = self._invocation(capture)
         self.environment = invocation["environment"]
-        # The adapter itself invokes rustc; recursively using its wrapper is
-        # unnecessary and would overwrite the recorded Cargo authority.
-        for name in ("RUSTC_WRAPPER", "VYX_DCI_CAPTURE_CRATE", "VYX_DCI_CAPTURE_FILE",
-                     "CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"):
-            self.environment.pop(name, None)
-        self.args = CargoRustcArgs(arguments, self.environment)
-        resolve = metadata.get("resolve") or {}
+        self.args = CargoRustcArgs(self._replay_arguments(invocation["arguments"]), self.environment)
+        artifacts = [msg for msg in map(json.loads, result.stdout.splitlines())
+                     if msg["reason"] == "compiler-artifact"]
+        self.libraries = self._runtime_libraries(artifacts)
         self.provenance = {
             "manifest_path": str(self.manifest), "package_id": self.package["id"],
             "name": self.package["name"], "version": self.package["version"],
             "source": self.package.get("source"),
-            "features": next((n["features"] for n in resolve.get("nodes", [])
-                              if n["id"] == self.package["id"]), []),
+            "features": next((unit["features"] for unit in artifacts
+                              if unit["package_id"] == self.package["id"]
+                              and unit["target"]["name"] == self.crate_name), []),
             "packages": [{"id": p["id"], "source": p.get("source"),
                           "manifest_sha256": _digest(Path(p["manifest_path"]))}
                          for p in metadata["packages"]],
             "lock_sha256": _digest(Path(metadata["workspace_root"]) / "Cargo.lock"),
         }
+
+    @staticmethod
+    def _invocation(capture: Path):
+        invocation = json.loads(capture.read_text(encoding="utf-8"))
+        for name in ("RUSTC_WRAPPER", "VYX_DCI_CAPTURE_CRATE", "VYX_DCI_CAPTURE_FILE",
+                     "VYX_DCI_CAPTURE_DIR", "VYX_DCI_CAPTURE_TARGET", "VYX_DCI_CAPTURE_LIBS",
+                     "CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"):
+            invocation["environment"].pop(name, None)
+        return invocation
+
+    @property
+    def externs(self) -> dict[str, Path]:
+        # Use rustc's local names, which can differ from both package and lib names.
+        result = {}
+        for flag, value in zip(self.args, self.args[1:]):
+            if flag == "--extern" and value.endswith(".rlib") and "=" in value:
+                alias, path = value.split("=", 1)
+                result[alias] = Path(path)
+        return result
+
+    def _runtime_libraries(self, artifacts) -> list[OutputDependency]:
+        """Intersect the resolved graph with target artifacts from this Cargo invocation."""
+        units = {}
+        for artifact in artifacts:
+            package_id = artifact["package_id"]
+            if package_id not in self.runtime_graph:
+                continue
+            for filename in artifact["filenames"]:
+                library = Path(filename).resolve()
+                if library.suffix != ".rlib" or not library.is_relative_to(self.work / "target" / self.target):
+                    continue
+                ir = library.with_name(library.stem.removeprefix("lib") + ".ll")
+                units.setdefault(package_id, []).append(OutputDependency(
+                    package_id, artifact["target"]["name"], library, ir))
+        return [unit for package_id in TopologicalSorter(self.runtime_graph).static_order()
+                for unit in units.get(package_id, ())]
+
+    def output_dependencies(self) -> list[OutputDependency]:
+        """Replay target rustc units in dependency order in our private build.
+        Cargo has already executed build scripts and selected cfgs and OUT_DIR.
+        Do not run them again or change the producer's own target directory.
+        """
+        for unit in self.libraries:
+            capture = self.work / (unit.ir.stem + ".json")
+            if not capture.is_file():
+                raise CargoError(f"missing Cargo rustc invocation for {unit.package_id}")
+            invocation = self._invocation(capture)
+            _run([invocation["rustc"], *invocation["arguments"], "--emit=llvm-ir", "-Copt-level=0",
+                  "-Ccodegen-units=1", "-Cno-prepopulate-passes", "-Cdebuginfo=0", "-Cpanic=unwind"],
+                 environment=invocation["environment"], cwd=Path(invocation["cwd"]))
+            if not unit.ir.is_file():
+                raise CargoError(f"Cargo did not produce matching LLVM IR for {unit.package_id}")
+        return self.libraries
 
     def declarations(self, rustc: str, target: str):
         """Ask the pinned compiler for expanded syntax and reachable public APIs.

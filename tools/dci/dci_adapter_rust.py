@@ -5023,12 +5023,12 @@ def main(argv: list[str] | None = None) -> int:
             raise RustAdapterError(f"invalid crate name {crate_name!r}")
         crate = cargo_declarations(cargo, rustc, triple) if cargo else RustParser(root).parse()
         rustc_args = list(args.rustc_arg) + list(extra)
-        if cargo:
-            rustc_args = CargoRustcArgs([*cargo.args, *rustc_args], cargo.environment)
         edition = args.edition or (cargo.edition if cargo else inferred_edition(root))
         import rust_members
         if args.provider_rlib or args.helper_rlib or rust_members.required(crate, args, TypeSystem(crate, target, crate_name)):
-            return rust_members.extract(root, crate, crate_name, rustc, identity, target, edition, rustc_args, args)
+            return rust_members.extract(root, crate, crate_name, rustc, identity, target, edition, rustc_args, args, cargo)
+        if cargo:
+            rustc_args = CargoRustcArgs([*cargo.args, *rustc_args], cargo.environment)
         document, stub_source = build_contract(
             root, crate, crate_name, rustc, identity, target, edition,
             rustc_args, args.artifact, args.deny_rejected, args.export_instance,

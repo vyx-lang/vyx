@@ -111,7 +111,12 @@ def command_adapter(args: argparse.Namespace) -> int:
             f"no adapter registered for --language {language!r}; "
             f"registered: {', '.join(sorted(ADAPTERS))}"
         )
-    sources = resolve_sources(args.headers, args.include)
+    headers = args.headers
+    if not headers and not args.include and plugin.source_option:
+        named_input = getattr(args, plugin.source_option, None)
+        if named_input:
+            headers = [named_input]
+    sources = resolve_sources(headers, args.include)
     rejection = (
         adapter_input_error(language, sources)
         or adapter_option_conflicts(language, getattr(args, "raw_argv", ()))

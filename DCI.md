@@ -261,7 +261,22 @@ python tools/dci/dci.py adapter --language rust tests/dci/rust_outputs.rs --name
 python tools/dci/dci.py convert outputs.dcib --module test.outputs -o outputs.vyx
 ```
 
-跨 crate 写入时，对实际执行写入的每个辅助 crate 追加一次 `--helper-rlib`。将 `libwriter.rlib` 与同次生成的 `writer.ll` 放在一起。主 crate 与辅助 crate 要使用相同的 rustc 和目标，均保留内联前的 IR。辅助 crate 中的公开载荷类型可以直接出现在输出签名里。以下示例还用 Rust 线程并发调用 Vyx 的测试入口 `check_outputs`。
+#### Cargo 自动发现输出依赖
+
+对 Cargo 项目，直接向 Rust Adapter 传入 `Cargo.toml` 或 `--manifest-path <路径>`。工作区用 `--package` 选择库包，支持包名和完整 Cargo 包 ID。下面的命令为工作区中的 `my-api` 生成契约、配套静态库和 Vyx 声明。
+
+```sh
+python tools/dci/dci.py adapter --language rust --manifest-path Cargo.toml --package my-api --target x86_64-pc-windows-msvc --locked --native-lib-out observed.a --debug-json api.json -o api.dcib
+python tools/dci/dci.py convert api.dcib --module foreign.api -o api.vyx
+```
+
+Linux x86-64 使用 `--target x86_64-unknown-linux-gnu`。可以用 `--features`、`--no-default-features` 和 `--offline` 控制依赖解析。Adapter 从选定包沿普通依赖边遍历直接和间接依赖，再与目标平台实际构建的 rlib 及最终链接的对象核对。包重命名和多个同名库通过 Cargo 包 ID 和编译单元区分。只用于构建、开发或宿主过程宏的依赖不会加入输出跟踪。
+
+Adapter 在自己的构建目录中复用 Cargo 选定的 rustc 参数、工作目录和构建脚本环境，生成内联前的 IR，给含有写入点的对象加入跟踪。无需逐个传 `--helper-rlib`。在 `api.json` 的 `source.cargo.output_writers` 中可检查实际跟踪的依赖包 ID、库名和写入函数定义数。运行时仍只链接配套静态库和系统库。
+
+#### 独立 rustc 构建
+
+在 Cargo 之外独立编译时，对实际执行写入的每个辅助 crate 追加一次 `--helper-rlib`。将 `libwriter.rlib` 与同次生成的 `writer.ll` 放在一起。主 crate 与辅助 crate 要使用相同的 rustc 和目标，均保留内联前的 IR。辅助 crate 中的公开载荷类型可以直接出现在输出签名里。以下示例还用 Rust 线程并发调用 Vyx 的测试入口 `check_outputs`。
 
 ```sh
 rustc tests/dci/rust_output_helper.rs --crate-name writer --edition=2021 --crate-type=rlib --emit=llvm-ir,link -Cpanic=unwind -Ccodegen-units=1 -Copt-level=0 -Cno-prepopulate-passes

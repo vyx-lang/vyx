@@ -325,12 +325,13 @@ python tools/dci/dci.py adapter --language rust tests/projects/dci_opengeneric/n
 实体时生成失败，`--export-instance TYPE<ARGS>` 点名宿主引用的闭合泛型实例
 （在 Vyx 构建内实例由消费方自动发现，见「开放泛型与 Active Adapter」）。
 
-真实 Cargo package 当前使用独立 Rust Adapter 的 `--manifest-path` 与 `--package`。
-Cargo 专用参数尚未注册到统一 SDK CLI 的 Rust 参数表。示例：
+统一 CLI 的 Rust Adapter 接受 `Cargo.toml` 或 `--manifest-path`，工作区通过 `--package` 选择包名或完整包 ID。
 
 ```sh
-python tools/dci/dci_adapter_rust.py --manifest-path probes/gates/dci-rust-ecosystem/native/Cargo.toml --package adler2 --item adler32_slice --locked --offline --target x86_64-pc-windows-msvc --emit-views --native-lib-out contracts/adler2.lib --artifact contracts/adler2.lib -o contracts/adler2.dcib
+python tools/dci/dci.py adapter --language rust --manifest-path probes/gates/dci-rust-ecosystem/native/Cargo.toml --package adler2 --item adler32_slice --locked --offline --target x86_64-pc-windows-msvc --emit-views --native-lib-out contracts/adler2.lib --artifact contracts/adler2.lib -o contracts/adler2.dcib
 ```
+
+签名包含 `&mut MaybeUninit<T>` 时，Adapter 自动从 Cargo 依赖图和目标产物中找到执行写入的直接或间接依赖。用 `--native-lib-out` 指定配套静态库，`--debug-json` 输出中的 `source.cargo.output_writers` 列出实际跟踪的依赖。独立 rustc 构建仍可用 `--helper-rlib` 逐个指定。详见 [Cargo 自动发现输出依赖](../../DCI.md#cargo-自动发现输出依赖)。
 
 `--features`、`--no-default-features`、`--locked`、`--offline` 交由 Cargo 执行。
 Adapter 复放 Cargo 实际选择的依赖图、build-script 环境和原生产端编译参数，

@@ -459,6 +459,8 @@ class AdapterPlugin:
     max_sources: int | None = None
     input_noun: str = "source input"
     origin: str = "builtin"
+    # Optional named input in place of a positional source (e.g. Cargo.toml).
+    source_option: str | None = None
 
 
 @dataclass
