@@ -263,6 +263,7 @@ _RUST_PARAMETERS: tuple[OptionSpec, ...] = (
     param("compiler_arg", "--rustc-arg"),
     param("namespace", "--crate-name"),
     param("manifest_path", metavar="PATH", help="Cargo.toml for the Rust producer and its dependencies"),
+    param("cargo_build_info", metavar="PATH", help="publish Cargo inputs and native link requirements as JSON"),
     param("package", help="Cargo package name or exact package ID"),
     param("features", kind="append", help="enable Cargo features (repeatable)"),
     param("no_default_features", kind="flag", help="disable the default Cargo features"),
@@ -311,7 +312,7 @@ def _rust_build_argv(request: AdapterRequest) -> list[str]:
     else:
         argv = [str(source)]
     argv.extend(["--output", str(request.output)])
-    for option in ("package", "features", "item", "opaque_type"):
+    for option in ("package", "features", "item", "opaque_type", "cargo_build_info"):
         for value in request.many(option):
             argv.extend(["--" + option.replace("_", "-"), value])
     for flag in ("no_default_features", "offline", "locked"):

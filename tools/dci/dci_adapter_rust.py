@@ -1977,7 +1977,7 @@ def copy_crate_tree(root: Path, destination: Path) -> Path:
     target_dir = destination / "source"
 
     def ignore(directory: str, names: list[str]) -> set[str]:
-        ignored = {name for name in names if name in {"target", ".git", ".cache", "__pycache__"}}
+        ignored = {name for name in names if name in {"target", ".git", ".vyx", ".cache", "__pycache__"}}
         return ignored
 
     shutil.copytree(source_dir, target_dir, ignore=ignore)
@@ -2008,7 +2008,9 @@ def cargo_declarations(cargo: CargoContext, rustc: str, target: str) -> ParsedCr
     """Import the producer-expanded declarations and compiler-proven public API."""
     expanded, exports = cargo.declarations(rustc, target)
     crate = RustParser(expanded).parse()
-    crate.files = sorted(cargo.root.parent.rglob("*.rs"))
+    crate.files = sorted(path for path in cargo.root.parent.rglob("*.rs")
+                         if not {"target", ".git", ".vyx"}.intersection(path.relative_to(cargo.root.parent).parts)
+                         and not path.is_relative_to(cargo.target_dir))
     canonical_to_exposed: dict[tuple[str, ...], list[tuple[str, ...]]] = {}
     for exposed, canonical in exports.items():
         canonical_to_exposed.setdefault(canonical, []).append(exposed)
@@ -4952,6 +4954,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("crate_root", nargs="?", help="Rust crate root (.rs); optional with --manifest-path")
     parser.add_argument("--manifest-path", help="Cargo manifest selecting the real producer environment")
+    parser.add_argument("--cargo-build-info", help="write Cargo input paths and rustc native link requirements as JSON")
     parser.add_argument("--package", help="Cargo package name or exact package ID, including a dependency")
     parser.add_argument("--features", action="append", default=[], help="Cargo feature selection; repeat as needed")
     parser.add_argument("--no-default-features", action="store_true")
@@ -5004,11 +5007,14 @@ def main(argv: list[str] | None = None) -> int:
         if not triple:
             raise RustAdapterError("cannot determine rustc host; pass --target")
         target = target_info(rustc, triple)
+        if args.cargo_build_info and (not args.manifest_path or not args.native_lib_out or args.provider_rlib):
+            raise RustAdapterError("--cargo-build-info requires --manifest-path and a generated --native-lib-out")
         if args.manifest_path:
+            project_target = Path(args.cargo_build_info).resolve().parent / "cargo-target" if args.cargo_build_info else None
             cargo = CargoContext(Path(args.manifest_path), package=args.package,
                                  rustc=rustc, target=triple, features=args.features,
                                  no_default_features=args.no_default_features,
-                                 offline=args.offline, locked=args.locked)
+                                 offline=args.offline, locked=args.locked, project_target=project_target)
             root = cargo.root
             if args.crate_root and Path(args.crate_root).resolve() != root:
                 raise RustAdapterError("crate_root does not match the selected Cargo library")
@@ -5057,7 +5063,8 @@ def main(argv: list[str] | None = None) -> int:
                                        native_bridge_source(crate, document), encoding="utf-8")
                 # A staticlib alone can internalize Rust items. Requesting the
                 # rlib in the same compilation preserves their measured names.
-                run_checked([rustc, str(native_root), "--crate-name", crate_name,
+                report = ["--print=native-static-libs"] if args.cargo_build_info else []
+                compiled = run_checked([rustc, str(native_root), "--crate-name", crate_name, *report,
                              "--crate-type", "rlib,staticlib", "--edition", edition,
                              "--target", target.triple, "-C", "panic=abort",
                              "--out-dir", str(temp), *rustc_args],
@@ -5065,6 +5072,8 @@ def main(argv: list[str] | None = None) -> int:
                             env=probe_environment(root, temp, rustc_args), timeout=300)
                 archive = crate_name + ".lib" if "msvc" in target.triple else "lib" + crate_name + ".a"
                 shutil.copyfile(temp / archive, native)
+                if cargo:
+                    cargo.write_build_info(args.cargo_build_info, compiled.stderr)
         output = Path(args.output).expanduser()
         debug = Path(args.debug_json_out).expanduser() if args.debug_json_out else None
         write_contract(document, output, debug)

@@ -501,6 +501,13 @@ if(BUILD_TESTING)
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_build.py" --compiler "${stage2}"
                     --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}")
                 set_tests_properties(build.project PROPERTIES FIXTURES_REQUIRED bootstrapped)
+                find_program(VYX_TEST_CARGO cargo)
+                if(VYX_TEST_RUSTC AND VYX_TEST_CARGO)
+                    add_test(NAME build.cargo COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_cargo.py" --compiler "${stage2}")
+                    set_tests_properties(build.cargo PROPERTIES FIXTURES_REQUIRED bootstrapped
+                        ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA};VYX_CLANG=${VYX_CLANG}")
+                endif()
                 add_test(NAME build.packages COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_packages.py" --compiler "${stage2}"
                     --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}")

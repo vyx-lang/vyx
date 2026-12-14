@@ -666,6 +666,32 @@ sysroot = "sdk/android/sysroot"
 
 项目模块接口、Vyx 对象、C 和 C++ 翻译单元均通过 `runtime/parallel/` 的 oneTBB 任务图调度。`-j` 限制单次构建的并发回调数。每个 Vyx 编译任务使用独立编译器进程，接口内容不变时保留时间戳，依赖它的消费者可复用已有对象。项目支持 `-O0` 至 `-O3` 与独立的 `--mir-opt`、`--llvm-opt`，编译产物按目标和优化配置缓存。CMake 与 Ninja 编排依赖和增量构建，归档与链接通过 `vyxc link` 调用目标工具。开发 Vyx 线程库时继续采用 oneTBB 后端，宿主构建器与目标程序分别使用适合各自 ABI 的库。
 
+### 项目增量构建与 Cargo 依赖
+
+`vyxc build` 在目标工作目录中保存模块扫描结果、任务图和每个任务上次成功检查的时间。输入内容未变时跳过依赖扫描与 CMake 配置。首次扫描和变更扫描会合并多个文件交给 `--emit=deps`，多文件输出为按输入顺序排列的 JSON 字符串数组，单文件保留原有文本格式。改动函数实现会重编所属模块，只有发布的接口发生变化时才会触发依赖它的模块重编。构建钩子仍按声明执行。
+
+在 `Vyx.toml` 中声明 Cargo 库，再将依赖别名放入目标的 `deps`。以下项目可在 `src/main.vyx` 里写 `use native.math;` 并直接调用导入的 `add`。
+
+```toml
+[project]
+name = "client"
+default = "app"
+
+[dependencies.rs]
+cargo = "rust/Cargo.toml"
+package = "math-api"
+module = "native.math"
+items = ["add"]
+
+[targets.app]
+sources = ["src/main.vyx"]
+deps = ["rs"]
+```
+
+`cargo` 指向相对清单目录的 Cargo.toml 或其父目录。工作区用 `package` 选包，允许完整包 ID。省略 `module` 时用依赖别名，省略 `items` 时提取 Adapter 支持的公开项目。可配置字符串数组 `features` 和布尔值 `default-features`、`locked`、`offline`。命令行 `--locked` 也传给 Cargo。Rust 包的版本解析由 Cargo.lock 管理。`[build-dependencies.别名]` 可供宿主构建脚本在自己的 `deps` 中引用。
+
+只有选中相应依赖的目标需要 Cargo、rustc、rustdoc、与 rustc 产物兼容的 Clang 和独立 DCI 工具链。可用 `VYX_DCI_TOOL` 指定 `dci.py` 路径，`VYX_PYTHON` 指定其解释器。工作目录下 `cargo/<别名>/` 保存契约、绑定、静态库及 Cargo 编译缓存。重复构建时校验源文件、锁文件、工具链、构建脚本声明的输入及产物，命中缓存时跳过 Adapter、Converter 和 Cargo。用 `build.project` 和 `build.cargo` 验收。
+
 ## SDK 测试框架
 
 测试项目依赖 `std:testing` 后用 `use std.testing;` 导入。将测试作为普通可执行目标运行。`TestSuite` 注册具名函数和拥有静态捕获的闭包，`run(prefix, repeat)` 返回独立的报告。全部通过返回 0，断言失败返回 1，没有执行用例返回 2。可调用 `to_json()`、`to_junit()` 导出结果。`Mock<A,R>` 保存移入的实参并按顺序提供借用。`benchmark` 使用单调时钟，预热和校准都不计入样本。用 `tests/stdlib_testing.vyx` 和 `build.stdlib` 验收，详见 [std:testing](stdlib/testing/README.md)。

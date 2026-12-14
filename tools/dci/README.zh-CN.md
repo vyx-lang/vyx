@@ -327,6 +327,8 @@ python tools/dci/dci.py adapter --language rust tests/projects/dci_opengeneric/n
 
 统一 CLI 的 Rust Adapter 接受 `Cargo.toml` 或 `--manifest-path`，工作区通过 `--package` 选择包名或完整包 ID。
 
+构建系统可以配合 `--manifest-path` 和 `--native-lib-out` 传入 `--cargo-build-info PATH`，读取 JSON 中的输入路径、环境变量名、可选位码文件名和 rustc 给出的原生链接库顺序。Adapter 将同目录下的 `cargo-target/` 用作专属 Cargo 缓存。每个目标和依赖使用独立目录。详见 [Vyx 项目导入 Cargo 库](../../DCI.md#vyx-项目导入-cargo-库)。
+
 ```sh
 python tools/dci/dci.py adapter --language rust --manifest-path probes/gates/dci-rust-ecosystem/native/Cargo.toml --package adler2 --item adler32_slice --locked --offline --target x86_64-pc-windows-msvc --emit-views --native-lib-out contracts/adler2.lib --artifact contracts/adler2.lib -o contracts/adler2.dcib
 ```

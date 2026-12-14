@@ -343,7 +343,9 @@ def extract(root, crate, name, rustc, identity, target, edition, rustc_args, arg
             if ops.tracked:
                 flags = ["-Copt-level=0", "-Ccodegen-units=1", "-Cno-prepopulate-passes", "--emit=llvm-ir,link"]
                 ir_path = temp / f"{name}.ll"
-            run(rustc, str(root), "--crate-name", name, "--crate-type=rlib,staticlib", "--edition", edition,
+            if args.cargo_build_info:
+                flags.append("--print=native-static-libs")
+            compiled = run(rustc, str(root), "--crate-name", name, "--crate-type=rlib,staticlib", "--edition", edition,
                 "--target", triple, "-Cpanic=unwind", *rustc_args, *dependencies, *flags, "--out-dir", str(temp))
             archive = temp / library
         (temp / "expressions.rs").write_text(source, encoding="utf8")
@@ -384,5 +386,7 @@ def extract(root, crate, name, rustc, identity, target, edition, rustc_args, arg
     artifact.parent.mkdir(parents=True, exist_ok=True)
     artifact.write_bytes(bc)
     rust.write_contract(document, output, Path(args.debug_json_out) if args.debug_json_out else None)
+    if cargo and args.cargo_build_info:
+        cargo.write_build_info(args.cargo_build_info, compiled.stderr, bitcode=artifact.name)
     print(f"Rust DCI adapter OK: {output} ({len(ops.classes)} owners, {len(rejected)} rejected)")
     return 0

@@ -261,6 +261,28 @@ python tools/dci/dci.py adapter --language rust tests/dci/rust_outputs.rs --name
 python tools/dci/dci.py convert outputs.dcib --module test.outputs -o outputs.vyx
 ```
 
+#### Vyx 项目导入 Cargo 库
+
+项目可在 `Vyx.toml` 中指定 Cargo 清单和要导入的库包。目标按 `deps` 选择依赖，Vyx 源码按 `module` 导入。下面的目标可写 `use native.math;`。
+
+```toml
+[dependencies.math]
+cargo = "rust/Cargo.toml"
+package = "my-api"
+module = "native.math"
+features = ["fast"]
+default-features = false
+items = ["add"]
+
+[targets.app]
+sources = ["src/main.vyx"]
+deps = ["math"]
+```
+
+运行 `vyxc build --locked` 时，Rust Adapter 使用 Cargo.lock 和目标平台解析依赖，生成 `api.dcib`、配套的 `native.a` 及契约需要的位码。Converter 从契约生成 `bindings.vyx`。Vyxc 将声明作为普通模块编译，最终链接静态库以及 rustc 报告的系统库。运行程序无需 Cargo、Python 或契约文件。
+
+Adapter 的 `--cargo-build-info PATH` 将输入文件、相关环境变量名称、位码文件名和原生链接要求写入独立 JSON。该文件与同目录下的 `cargo-target/` 属于构建缓存。声明 Cargo 依赖的项目自动传入这个选项。同一配置下未变的依赖直接复用，缺少产物或输入变化会重新提取。自定义 `build.rs` 应通过 `cargo:rerun-if-changed` 和 `cargo:rerun-if-env-changed` 标记它读取的文件和环境变量。参见 [项目增量构建与 Cargo 依赖](AGENTS.md#项目增量构建与-cargo-依赖) 和 [双平台验收](tests/project_cargo.py)。
+
 #### Cargo 自动发现输出依赖
 
 对 Cargo 项目，直接向 Rust Adapter 传入 `Cargo.toml` 或 `--manifest-path <路径>`。工作区用 `--package` 选择库包，支持包名和完整 Cargo 包 ID。下面的命令为工作区中的 `my-api` 生成契约、配套静态库和 Vyx 声明。

@@ -1,5 +1,6 @@
 """End-to-end tests through the installed-style vyxc project commands."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -64,6 +65,14 @@ post-build = ["post.vyx"]
         "post.vyx": 'extern "C" {fn putchar(c:i32)->i32;} fn main()->i32 {putchar(81);putchar(10);return 0;}',
     }.items():
         (root / filename).write_text(text)
+    # A batch has the same per-file imports and attributes as independent scans.
+    scan = root / "scan.vyx"
+    scan.write_text('module bindings; @[dcib_import("api.dcib")] extern "dci" { pub fn answer()->i32; }')
+    paths = [scan, root / "src/main.vyx", root / "parts/a.vyx"]
+    expected = [run(path, "--emit=deps") for path in paths]
+    assert "dci api.dcib" in expected[0] and "dci " not in expected[1]
+    assert json.loads(run(*paths, "--emit=deps")) == expected
+    assert "overwrite" in run(*paths, "--emit=deps", "-o", paths[-1], code=1)
     log = run("build", "-j4", "--artifact-file", "product.txt")
     assert "P" in log.splitlines() and "Q" in log.splitlines(), log
     exe = Path((root / "product.txt").read_text().strip())
@@ -80,6 +89,12 @@ post-build = ["post.vyx"]
     edited.write_text(edited.read_text().replace("38", "39"))
     log = run("build")
     assert "Compiling Vyx module util" in log and "Compiling Vyx module app" not in log, log
+    assert subprocess.run([exe, "argument"]).returncode == 43
+    log = run("build")
+    assert "Publishing" not in log and "Compiling" not in log and "Configuring" not in log, log
+    edited.write_text(edited.read_text() + "\npub fn extra_value()->i32 {return 0;}")
+    log = run("build")
+    assert "Compiling Vyx module app" in log, log
     assert subprocess.run([exe, "argument"]).returncode == 43
     manifest.write_text(config.replace('kind = "static"', 'kind = "shared"'))
     run("run", "--", "argument", code=43)

@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shlex
 from dataclasses import dataclass
 from graphlib import TopologicalSorter
 from pathlib import Path
@@ -90,7 +92,15 @@ fn main() {
         let data = format!("{{\"rustc\":{},\"arguments\":[{}],\"environment\":{{{}}},\"cwd\":{}}}", quote(&args[0]), arguments, environment, quote(&env::current_dir().unwrap().to_string_lossy()));
         fs::write(capture, data).unwrap();
     }
-    let status = Command::new(&args[0]).args(&args[1..]).status().unwrap();
+    let mut command = Command::new(&args[0]);
+    command.args(&args[1..]);
+    if !matches && target_lib && env::var_os("VYX_DCI_PROJECT_IR").is_some() {
+        // In project builds Cargo caches this pair as one unit. Keeping
+        // pre-inlining IR avoids replaying unchanged dependency invocations.
+        command.args(["--emit=llvm-ir", "-Copt-level=0", "-Ccodegen-units=1",
+                      "-Cno-prepopulate-passes", "-Cdebuginfo=0", "-Cpanic=unwind"]);
+    }
+    let status = command.status().unwrap();
     exit(status.code().unwrap_or(1));
 }
 '''
@@ -112,7 +122,8 @@ class CargoContext:
     def __init__(self, manifest: Path, *, package: str | None, rustc: str,
                  target: str, features: Sequence[str] = (),
                  no_default_features: bool = False, offline: bool = False,
-                 locked: bool = False, work_root: Path | None = None):
+                 locked: bool = False, work_root: Path | None = None,
+                 project_target: Path | None = None):
         self.manifest = Path(manifest).resolve()
         if not self.manifest.is_file():
             raise CargoError(f"Cargo manifest not found: {self.manifest}")
@@ -134,7 +145,7 @@ class CargoContext:
             options.append("--no-default-features")
         environment = dict(os.environ, RUSTC=rustc)
         metadata = json.loads(_run(["cargo", "metadata", "--format-version", "1", "--filter-platform", target,
-                                    *options], environment=environment).stdout)
+                                    *options], environment=environment, cwd=self.manifest.parent).stdout)
         if package:
             selected = [p for p in metadata["packages"]
                         if p["name"] == package or p["id"] == package]
@@ -152,6 +163,13 @@ class CargoContext:
         self.crate_name = targets[0]["name"].replace("-", "_")
         self.edition = str(self.package["edition"])
         self.target = target
+        self.project_build = project_target is not None
+        self.target_dir = project_target.resolve() if self.project_build else self.work / "target"
+        self.workspace = Path(metadata["workspace_root"])
+        self.package_dirs = {p["id"]: Path(p["manifest_path"]).parent for p in metadata["packages"]}
+        if self.project_build:
+            self.input_state = self.target_dir / "vyx-sources.json"
+            self._refresh_backdated_inputs(environment, offline, locked)
         self.runtime_graph = _runtime_graph(metadata, self.package["id"])
         wrapper_source = self.work / "capture.rs"
         wrapper_source.write_text(_WRAPPER, encoding="utf-8")
@@ -161,22 +179,30 @@ class CargoContext:
                            VYX_DCI_CAPTURE_CRATE=self.crate_name,
                            VYX_DCI_CAPTURE_DIR=str(Path(self.package["manifest_path"]).parent),
                            VYX_DCI_CAPTURE_TARGET=target)
-        if self._temp and self.runtime_graph:
+        emit = "--emit=llvm-ir,metadata,link"
+        if self.project_build:
+            environment.update(VYX_DCI_PROJECT_IR="1", CARGO_INCREMENTAL="0")
+            # Root probes need the current configuration and environment
+            # even when Cargo reuses all dependencies and build scripts.
+            emit = f"--emit=metadata,link,llvm-ir={self.work / 'provider.ll'}"
+        elif self._temp and self.runtime_graph:
             environment.update(VYX_DCI_CAPTURE_LIBS="1", CARGO_INCREMENTAL="0")
         capture = self.work / "invocation.json"
         environment["VYX_DCI_CAPTURE_FILE"] = str(capture)
         result = _run(["cargo", "rustc", *options, "--package", self.package["id"], "--lib",
-                       "--target", target, "--target-dir", str(self.work / "target"),
-                       "--message-format=json-render-diagnostics", "--", "--emit=llvm-ir,metadata,link"],
-                      environment=environment)
+                       "--target", target, "--target-dir", str(self.target_dir),
+                       "--message-format=json-render-diagnostics", "--", emit],
+                      environment=environment, cwd=self.manifest.parent)
         if not capture.is_file():
             raise CargoError("Cargo did not invoke the selected package's rustc")
         invocation = self._invocation(capture)
         self.environment = invocation["environment"]
         self.args = CargoRustcArgs(self._replay_arguments(invocation["arguments"]), self.environment)
-        artifacts = [msg for msg in map(json.loads, result.stdout.splitlines())
+        messages = list(map(json.loads, result.stdout.splitlines()))
+        artifacts = [msg for msg in messages
                      if msg["reason"] == "compiler-artifact"]
         self.libraries = self._runtime_libraries(artifacts)
+        self.build_messages = messages
         self.provenance = {
             "manifest_path": str(self.manifest), "package_id": self.package["id"],
             "name": self.package["name"], "version": self.package["version"],
@@ -195,9 +221,103 @@ class CargoContext:
         invocation = json.loads(capture.read_text(encoding="utf-8"))
         for name in ("RUSTC_WRAPPER", "VYX_DCI_CAPTURE_CRATE", "VYX_DCI_CAPTURE_FILE",
                      "VYX_DCI_CAPTURE_DIR", "VYX_DCI_CAPTURE_TARGET", "VYX_DCI_CAPTURE_LIBS",
-                     "CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"):
+                     "VYX_DCI_PROJECT_IR", "CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"):
             invocation["environment"].pop(name, None)
         return invocation
+
+    def _refresh_backdated_inputs(self, environment, offline, locked):
+        """Cargo normally compares mtimes. A restored file may have older
+        timestamps despite a content change detected by the project driver.
+        Invalidate just the affected packages in the private target tree."""
+        if not self.input_state.is_file():
+            return
+        checked = self.input_state.stat().st_mtime_ns
+        state = json.loads(self.input_state.read_text(encoding="utf8"))
+        owners = {directory.resolve(): key for key, directory in self.package_dirs.items()}
+        dirty = set()
+        for filename, previous in state["sources"].items():
+            path = Path(filename)
+            if path.is_file() and path.stat().st_mtime_ns <= checked and _digest(path) != previous:
+                owner = next((owners[parent] for parent in path.parents if parent in owners), None)
+                if owner:
+                    dirty.add(owner)
+        for package, ir in state["ir"].items():
+            if package in self.package_dirs and not Path(ir).is_file():
+                dirty.add(package)
+        if dirty:
+            args = ["cargo", "clean", "--manifest-path", str(self.manifest),
+                    "--target-dir", str(self.target_dir), "--target", self.target]
+            if offline:
+                args.append("--offline")
+            if locked:
+                args.append("--locked")
+            for package in sorted(dirty):
+                args.extend(["-p", package])
+            _run(args, environment=environment, cwd=self.manifest.parent)
+
+    def write_build_info(self, destination, stderr, *, bitcode=""):
+        """Publish link requirements and build inputs separately from the ABI."""
+        if not destination:
+            return
+        line = next((line.split("native-static-libs:", 1)[1] for line in stderr.splitlines()
+                     if "native-static-libs:" in line), None)
+        if line is None:
+            raise CargoError("rustc did not report native-static-libs")
+        inputs = {self.manifest, self.workspace / "Cargo.lock", self.workspace / "Cargo.toml"}
+        variables = set()
+        for directory in self.manifest.parents:
+            inputs.update(directory / name for name in (".cargo/config", ".cargo/config.toml",
+                                                         "rust-toolchain", "rust-toolchain.toml"))
+        home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+        inputs.update([home / "config", home / "config.toml"])
+        for message in self.build_messages:
+            package = self.package_dirs.get(message.get("package_id"))
+            if not package:
+                continue
+            inputs.add(package / "Cargo.toml")
+            if message["reason"] == "compiler-artifact":
+                inputs.add(Path(message["target"]["src_path"]))
+            if message["reason"] != "build-script-executed":
+                continue
+            output = Path(message["out_dir"]).parent / "output"
+            watched = False
+            for row in output.read_text(encoding="utf8", errors="replace").splitlines():
+                directive = re.match(r"cargo::?rerun-if-(env-)?changed=(.+)", row)
+                if directive:
+                    watched = True
+                    if directive[1]:
+                        variables.add(directive[2])
+                    else:
+                        inputs.add(package / directive[2])
+            if not watched:
+                inputs.add(package)
+        # rustc's dep-info contains module parts, include! / include_bytes!
+        # inputs, and the names of variables read by env! and option_env!.
+        for depfile in self.target_dir.rglob("*.d"):
+            for row in depfile.read_text(encoding="utf8", errors="replace").splitlines():
+                if row.startswith("# env-dep:"):
+                    variable = row[10:].split("=", 1)[0]
+                    if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", variable):
+                        variables.add(variable)
+                elif row.endswith(":") and ": " not in row:
+                    path = Path(row[:-1].replace("\\ ", " "))
+                    if path.is_absolute():
+                        inputs.add(path)
+                    else:
+                        inputs.add(self.workspace / path)
+                        for directory in self.package_dirs.values():
+                            if (directory / path).is_file():
+                                inputs.add(directory / path)
+        data = dict(libraries=shlex.split(line), bitcode=bitcode, environment=sorted(variables),
+                    inputs=sorted({p.resolve().as_posix() for p in inputs
+                                   if not p.resolve().is_relative_to(self.work)
+                                   and not p.resolve().is_relative_to(self.target_dir)}))
+        state = dict(sources={path: _digest(Path(path)) for path in data["inputs"] if Path(path).is_file()},
+                     ir={unit.package_id: str(unit.ir) for unit in self.libraries})
+        pending = self.input_state.with_suffix(".tmp")
+        pending.write_text(json.dumps(state), encoding="utf8")
+        pending.replace(self.input_state)
+        Path(destination).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf8")
 
     @property
     def externs(self) -> dict[str, Path]:
@@ -218,7 +338,7 @@ class CargoContext:
                 continue
             for filename in artifact["filenames"]:
                 library = Path(filename).resolve()
-                if library.suffix != ".rlib" or not library.is_relative_to(self.work / "target" / self.target):
+                if library.suffix != ".rlib" or not library.is_relative_to(self.target_dir / self.target):
                     continue
                 ir = library.with_name(library.stem.removeprefix("lib") + ".ll")
                 units.setdefault(package_id, []).append(OutputDependency(
@@ -232,6 +352,10 @@ class CargoContext:
         Do not run them again or change the producer's own target directory.
         """
         for unit in self.libraries:
+            if self.project_build:
+                if not unit.ir.is_file():
+                    raise CargoError(f"missing Cargo output IR for {unit.package_id} in {self.target_dir}")
+                continue
             capture = self.work / (unit.ir.stem + ".json")
             if not capture.is_file():
                 raise CargoError(f"missing Cargo rustc invocation for {unit.package_id}")

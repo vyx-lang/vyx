@@ -79,13 +79,22 @@ static int launch(const Batch& batch, const Job& job) {
 static int perform(int index, void *context) {
     auto& batch = *static_cast<Batch*>(context);
     const auto& job = batch.jobs.at(index);
-    bool dirty = !fs::exists(job.output);
+    // A published interface keeps its timestamp when a private edit leaves
+    // the API unchanged. Record the last successful check separately.
+    const auto checked = fs::u8path(job.script + ".checked");
+    bool dirty = !fs::exists(fs::u8path(job.output)) || !fs::exists(checked);
+    const auto previous = dirty ? fs::file_time_type::min() : fs::last_write_time(checked);
     for (const auto& input : job.inputs)
-        if (!fs::exists(input) || (!dirty && fs::last_write_time(input) > fs::last_write_time(job.output))) dirty = true;
+        if (!dirty && (!fs::exists(fs::u8path(input)) || fs::last_write_time(fs::u8path(input)) > previous)) dirty = true;
     if (!dirty) return 0;
     if (!batch.gate.enter()) return 1;
     try {
+        const auto started = fs::file_time_type::clock::now();
         int status = launch(batch, job);
+        if (status == 0) {
+            if (!std::ofstream(checked)) throw std::runtime_error("cannot record completed build task");
+            fs::last_write_time(checked, started);
+        }
         batch.gate.finish(status == 0);
         return status;
     } catch (...) {

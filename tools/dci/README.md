@@ -365,6 +365,13 @@ Link the archive produced by `--native-lib-out`. Check `source.cargo.output_writ
 in the `--debug-json` output for the instrumented packages. Standalone rustc
 builds can still specify each dependency with `--helper-rlib`.
 
+Build systems can request `--cargo-build-info PATH` with `--manifest-path` and
+`--native-lib-out`. The JSON lists input paths, environment variable names,
+the optional bitcode filename, and rustc's ordered native link requirements.
+Reserve the adjacent `cargo-target/` directory for the adapter's persistent
+Cargo cache. Use a separate directory for each target and dependency.
+See [the Vyx project example](../../DCI.md#vyx-项目导入-cargo-库).
+
 `--features`, `--no-default-features`,
 `--locked`, and `--offline` are replayed through Cargo; the adapter records the
 resolved dependency graph, build-script environment, and native artifacts

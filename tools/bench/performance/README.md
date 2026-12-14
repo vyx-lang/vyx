@@ -1,5 +1,15 @@
 # Vyx、C++ 与 Rust 的原生性能基准
 
+## Vyx 项目增量构建
+
+```powershell
+python tools/bench/performance/incremental.py --compiler build-native-sdk/vyxc_stage2.exe --modules 12 --jobs 4 --repeats 3
+```
+
+默认生成 12 个库模块和 1 个入口模块，测量空构建目录下的首次构建、连续三次无改动构建、只改一个函数体后的构建和紧接着的一次无改动构建。每次计时包含完整的 `vyxc build`，输出编译和接口发布任务数。每轮都运行产物并检查退出码，运行时间不计入构建耗时。
+
+## 三种语言的单文件构建和运行
+
 在配置好宿主链接器的终端执行。Windows 使用 x64 Developer PowerShell，传入实际的编译器路径。使用 rustup 时可用 `rustup which rustc` 找到发行版编译器，避免把 rustup 启动时间计入编译时间。
 
 ```powershell
