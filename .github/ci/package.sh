@@ -42,7 +42,12 @@ pack() {
                     if [[ -f $bin/$dll ]]; then cp "$bin/$dll" "$dir/bin/"; fi
                 done
                 ;;
-            macos-*) bundle_macho "$dir/$mlir" "$dir" ;;
+            macos-*)
+                bundle_macho "$dir/$mlir" "$dir"
+                if [[ $name != "$sdk_asset" && $depth -le 3 ]]; then
+                    cp cmake/darwin-host.patch "$dir/"
+                fi
+                ;;
         esac
         if [[ -n ${VYX_CI_LICENSES:-} ]]; then cp -R "$VYX_CI_LICENSES/." "$dir/licenses/"; fi
         git archive "$sha" -- stdlib | tar -xf - -C "$dir"

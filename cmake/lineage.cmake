@@ -4,23 +4,6 @@ function(vyx_build_lineage)
     include(ExternalProject)
     find_package(Git REQUIRED)
     string(REPLACE ";" "|" prefix_path "${CMAKE_PREFIX_PATH}")
-    set(transition_clang "${VYX_CLANG}")
-    if(APPLE)
-        # The frozen v3 package host and v3/v4 layout probes request strict
-        # X/Open headers. Darwin only exposes flock and LOCK_EX with extensions.
-        # Supply that feature macro at compile time, leaving the Git archives intact.
-        set(transition_clang "${CMAKE_BINARY_DIR}/transitions/clang")
-        file(CONFIGURE OUTPUT "${transition_clang}" CONTENT [=[#!/bin/sh
-for input do
-    case "$input" in
-        */bootstrap/runtime/package_host.c|*/runtime/host/layout.c)
-            exec "@VYX_CLANG@" -D_DARWIN_C_SOURCE "$@" ;;
-    esac
-done
-exec "@VYX_CLANG@" "$@"
-]=] @ONLY NEWLINE_STYLE LF)
-        file(CHMOD "${transition_clang}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
-    endif()
     set(previous "")
     foreach(revision IN LISTS transitions)
         string(LENGTH "${revision}" length)
@@ -46,6 +29,17 @@ exec "@VYX_CLANG@" "$@"
             set(dependencies "")
         endif()
         set(root "${CMAKE_BINARY_DIR}/transitions/${revision}")
+        set(host_patch "")
+        if(APPLE AND (revision STREQUAL "ab9daeeb9cb44737c93a87ce123fd70bf1512f67" OR
+                      revision STREQUAL "adfaf6ca0d203f4c67c70a3f2a4c46e409dde73c"))
+            # Backport only the Darwin header and static-borrow fixes to the
+            # extracted v3/v4 build inputs. Keep the historical Git trees frozen.
+            set(host_patch "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/darwin-host.patch")
+            file(SHA256 "${host_patch}" patch_digest)
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${host_patch}")
+        else()
+            set(patch_digest "")
+        endif()
         set(mother "${root}/build/vyxc_stage2${exe}")
         ExternalProject_Add("transition-${revision}"
             PREFIX "${root}"
@@ -53,10 +47,11 @@ exec "@VYX_CLANG@" "$@"
             BINARY_DIR "${root}/build"
             LIST_SEPARATOR "|"
             DOWNLOAD_COMMAND "${CMAKE_COMMAND}" "-Dgit=${GIT_EXECUTABLE}" "-Drepo=${CMAKE_SOURCE_DIR}"
-                "-Dsha=${revision}" "-Ddest=<SOURCE_DIR>" -P "${CMAKE_SOURCE_DIR}/cmake/export-commit.cmake"
+                "-Dsha=${revision}" "-Ddest=<SOURCE_DIR>" "-Dhost_patch=${host_patch}" "-Dpatch_digest=${patch_digest}"
+                -P "${CMAKE_SOURCE_DIR}/cmake/export-commit.cmake"
             UPDATE_COMMAND ""
             CMAKE_ARGS ${seed_options} "-DVYX_MLIR_OPT=${VYX_MLIR_OPT}"
-                "-DVYX_MLIR_TRANSLATE=${VYX_MLIR_TRANSLATE}" "-DVYX_CLANG=${transition_clang}"
+                "-DVYX_MLIR_TRANSLATE=${VYX_MLIR_TRANSLATE}" "-DVYX_CLANG=${VYX_CLANG}"
                 "-DCMAKE_PREFIX_PATH:STRING=${prefix_path}" "-DMLIR_DIR=${MLIR_DIR}"
                 "-DLLVM_DIR=${LLVM_DIR}" "-Dzstd_DIR=${zstd_DIR}" "-DTBB_DIR=${TBB_DIR}"
                 "-DVYX_AR=${VYX_AR}" "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"

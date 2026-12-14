@@ -39,8 +39,12 @@ case "$1" in
             version="v$((i + 1))"
             parent="frozen C++ seed"
             if ((i > 0)); then parent=${mothers[i-1]}; fi
+            extra=
+            if ((i == 2 || i == 3)); then
+                extra=" macOS archives include darwin-host.patch for file locking and static borrow compatibility."
+            fi
             publish "transition/$version" "$sha" "vyxc-seed-$sha" "Vyx bootstrap $version" \
-                "$platforms. LLVM/MLIR 18. Source $sha. Parent $parent. Stage 1 and 2 MLIR and objects verified." \
+                "$platforms. LLVM/MLIR 18. Source $sha. Parent $parent. Stage 1 and 2 MLIR and objects verified.$extra" \
                 --verify-tag --prerelease --latest=false
         done
         ;;

@@ -27,6 +27,7 @@ CMake 自举和两个 `Vyx.toml` 项目共用 `cmake/CompilerVersion.cmake`，�
 - [日常构建](.github/workflows/build.yml) 在分支推送、拉取请求和手动运行时读取当前清单的最后一行，核对过渡标签和祖先关系，从 Releases 下载对应 SHA 的母本并核对校验和、源码提交及母本链。传入 `VYX_SEED_COMPILER` 和 `VYX_SEED_RUNTIME` 后只构建当前提交。缺包时会报错，首次发布及新增阶段的主线推送会等待母本就绪。
 - Rust 成员契约的位码需要与 rustc 配套的 Clang。CI 使用 Rust 1.85 和 `-DVYX_TEST_RUST_CLANG=/usr/lib/llvm-19/bin/clang`，仅为 Rust 成员和 Cargo 测试切换工具。编译器和 SDK 使用 LLVM/MLIR 18，C++ 原地构造测试还需要对应的 `libclang-18-dev`。
 - 两条工作流在 Linux x86-64、Windows x86-64、macOS arm64 和 macOS x86-64 上分别原生构建。母本的归档名同时包含提交 SHA 和宿主平台，新增平台只补传缺少的文件。每个母本都要解包并实际编译执行一个程序。
+- 在 macOS 上，CMake 只对构建目录内解出的 v3、v4 源码应用 [Darwin 兼容补丁](cmake/darwin-host.patch)，以启用文件锁声明并避免持有全局缓存的独占借用调用符号解析器。对应的母本包内含同一份补丁。原始 Git 提交和过渡标签保持不变。
 - 固定点、宿主测试和安装包验证通过后，分支构建将四个 SDK 发布到同一个 `build-<完整提交 SHA>`。Windows 入口是 `bin/vyxc.exe`，在具备 Clang 和 MSVC 工具链的 x64 开发者终端使用。Unix 入口是 `bin/vyxc`，macOS 需安装 Xcode 命令行工具。项目模式使用 CMake 和 Ninja。仅当前 `main` 的产物标记为 Latest，拉取请求只做验证。
 - 手动复现日常构建时在仓库根目录运行 `bash .github/ci/seed.sh /tmp/vyx-seed`，配置 CMake 时传入 `-DVYX_SEED_COMPILER=/tmp/vyx-seed/bin/vyxc -DVYX_SEED_RUNTIME=/tmp/vyx-seed/lib/vyx_runtime.a`。Windows 使用 Git Bash，传给 CMake 的编译器路径要加上 `.exe`。本地默认构建保留从源码逐代重建能力。
 

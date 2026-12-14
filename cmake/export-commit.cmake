@@ -3,3 +3,13 @@ execute_process(COMMAND "${git}" archive --format=tar "--output=${archive}" "${s
     WORKING_DIRECTORY "${repo}" COMMAND_ERROR_IS_FATAL ANY)
 file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${dest}")
 file(REMOVE "${archive}")
+if(host_patch)
+    file(SHA256 "${host_patch}" actual)
+    if(NOT actual STREQUAL patch_digest)
+        message(FATAL_ERROR "Host patch changed. Reconfigure before building.")
+    endif()
+    message(STATUS "Applying ${host_patch} (${actual}) to extracted ${sha}")
+    get_filename_component(parent "${dest}" DIRECTORY)
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${parent}"
+        "${git}" apply "${host_patch}" WORKING_DIRECTORY "${dest}" COMMAND_ERROR_IS_FATAL ANY)
+endif()
