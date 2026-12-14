@@ -562,6 +562,7 @@ if(BUILD_TESTING)
         set_tests_properties(build.numeric_sdk PROPERTIES FIXTURES_REQUIRED bootstrapped)
     endif()
     add_test(NAME bootstrap.vec COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${compiler}"
+        "-DCLANG=${VYX_CLANG}"
         "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}" "-DEXE=${exe}" "-DBUFFERS=${buffer_interface}"
         "-DCOLLECTIONS=${collection_interface}" "-DRUNTIME=${VYX_RUNTIME}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_vec.cmake")
     add_test(NAME language.itanium COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"

@@ -2,8 +2,10 @@ set(work "${CMAKE_CURRENT_BINARY_DIR}/test-output/vec")
 file(MAKE_DIRECTORY "${work}")
 
 set(program "${work}/test${EXE}")
+execute_process(COMMAND "${CLANG}" -std=c11 -c "${ROOT}/tests/storage_threads.c" -o "${work}/threads.o"
+                COMMAND_ERROR_IS_FATAL ANY)
 execute_process(COMMAND "${COMPILER}" "${ROOT}/tests/vec.vyx" --interface "${BUFFERS}" --interface "${COLLECTIONS}"
-    --link-obj "${RUNTIME}" --emit=exe -o "${program}"
+    --link-obj "${work}/threads.o" --link-obj "${RUNTIME}" --emit=exe -o "${program}"
                 COMMAND_ERROR_IS_FATAL ANY)
 function(check expected message)
     execute_process(COMMAND "${program}" ${ARGN} RESULT_VARIABLE status

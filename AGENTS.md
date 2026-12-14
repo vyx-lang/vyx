@@ -186,7 +186,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | 路径 | 职责 |
 | --- | --- |
 | [`compiler/frontend/lexer.vyx`](compiler/frontend/lexer.vyx) | 带行列位置的 token、关键字、字符串和嵌套注释 |
-| [`compiler/frontend/ast.vyx`](compiler/frontend/ast.vyx) | AST 节点、父子关系、原始源码区间和供语义遍历使用的声明及定界符索引 |
+| [`compiler/frontend/ast.vyx`](compiler/frontend/ast.vyx) | 带类型的 AST 对象树、原始源码区间和定界符索引 |
 | [`compiler/frontend/parser.vyx`](compiler/frontend/parser.vyx) | 声明块、表达式优先级、语句及两遍函数处理 |
 | [`compiler/frontend/pipeline.vyx`](compiler/frontend/pipeline.vyx)、[`compiler/evaluation/comptime_pipeline.vyx`](compiler/evaluation/comptime_pipeline.vyx) | UFCS 和管道调用向普通实参解析交付第一个实参 |
 | [`compiler/codegen/emitter.vyx`](compiler/codegen/emitter.vyx) | 名称和类型检查、作用域及 MIR 构建 |
@@ -529,11 +529,15 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 已有依赖源码时也可运行 `vyxc client.vyx --module-source app.views=views.vyx --emit=exe -o client`。两代编译器都要运行 `language.modules` 测试，覆盖分离链接、返回借用、方法写回、私有依赖身份和析构。当前跨模块静态存储访问采用保守检查。类、trait、interface 和协议实现可通过接口分离编译。具体方法由实现模块提供，泛型方法和协议默认方法的函数体随接口发布。模块头中的 `pub use shapes;`、`pub use Number = shapes.Counter;` 和 `pub use shapes as original;` 分别重导出公开声明、指定声明别名和模块别名。消费端仍须满足原声明的可见性。跨模块构造、动态派发、泛型约束和多层重导出由 `tests/check_public_contracts.cmake` 验收。
 
+## 编译器存储
+
+每次驱动调用先用 `StorageScope::enter()` 建立存储作用域。AST 节点和其他可复制记录按页分配，地址在该次调用结束前稳定。具名表与宿主缓冲区随作用域释放。宿主 ABI 与旧列表的数字句柄只在当前作用域有效，不能传给其他线程或带到下次编译。嵌套调用返回后恢复外层存储。用 `bootstrap.vec` 验收跨页分配、嵌套调用、四个并发线程的隔离和非法访问诊断。
+
 ## 项目构建与线程后端
 
 用 `vyxc file.vyx --emit=syntax` 检查单个源文件的 token、定界符分组和注释。每行依次列出节点编号、父节点编号、种类、起始字节和结束字节。区间按原始 UTF-8 文件计数，包含起点并排除终点。普通注释和文档注释分别标记为 `comment` 和 `doc`。
 
-`--emit=ast` 和 `--stop-after-parse` 解析给定源码的原始语法，支持多个文件。每个 `file` 行给出文件编号及路径，后续节点依次给出节点编号、父节点编号、种类、起止字节和语法锚点字节。节点编号以文件为单位，区间以原始 UTF-8 字节计数。缺少或错配的定界符对应 `error` 节点。原始 AST 保留平台属性和异步声明，正常编译在模块展开后的 token 上构建同一种树，使用其声明区间和定界符索引完成语义遍历。
+`--emit=ast` 和 `--stop-after-parse` 解析给定源码的原始语法，支持多个文件。每个 `file` 行给出文件编号及路径，后续节点依次给出节点编号、父节点编号、种类、起止字节和语法锚点字节。节点编号以文件为单位，区间以原始 UTF-8 字节计数。缺少或错配的定界符对应 `error` 节点。原始 AST 保留平台属性和异步声明，正常编译在模块展开后的 token 上构建同一种树，沿根节点的子节点和兄弟链遍历声明。节点类型由 `AstKind` 表示，直接通过 `*AstNode` 关联父节点和子节点，只有序列化时才分配前序编号。
 
 `--emit=mir` 查看类型、实参、符号、借用、移动、清理、投影和基本块。MIR 输出中的 `source` 行记录函数的源码路径及 UTF-8 字节区间，`site` 行记录语义事实的编号和对应语句的起始字节。`--stop-after-sema` 输出零优化级别的 MIR，`--emit=hir` 是该输出的兼容入口。
 

@@ -42,13 +42,160 @@ pub enum CompilerRecordKind {
     DciExport, DciExportReference, DciCallNode, DciTarget, DciRecordBinding, DciOpenRecord, DciLayout, DcibNode, DcibEntry,
     SerdeOptions,
 }
-static var buffer_entries: *Vec<BufferEntry> = null;
+// Only the host ABI and legacy word lists need ambient handle lookup. Keep
+// their namespace on the calling thread, with a stack for nested invocations.
+// The compiler's semantic context is passed independently of this storage.
+@[platform(windows)]
+extern "system" {
+    fn TlsAlloc() -> u32;
+    fn TlsGetValue(key: u32) -> rawptr;
+    fn TlsSetValue(key: u32, value: rawptr) -> i32;
+}
+@[platform(windows)]
+fn storage_key() -> u32 {
+    static let key: u32 = TlsAlloc();
+    if (key == 4294967295u32) { rt_panic("cannot allocate compiler storage key"); }
+    return key;
+}
+@[platform(windows)]
+fn current_storage() -> *CompilerStorage { return TlsGetValue(storage_key()) as *CompilerStorage; }
+@[platform(windows)]
+fn select_storage(storage: *CompilerStorage) -> void {
+    if (TlsSetValue(storage_key(), storage as rawptr) == 0) { rt_panic("cannot select compiler storage"); }
+}
+
+@[platform(darwin, macos, ios, tvos, watchos)]
+type StorageKey = usize;
+@[platform(linux, android, freebsd, netbsd, openbsd)]
+type StorageKey = u32;
+@[platform(linux, android, freebsd, netbsd, openbsd, darwin, macos, ios, tvos, watchos)]
+extern "C" {
+    fn pthread_key_create(key: *StorageKey, destructor: rawptr) -> i32;
+    fn pthread_getspecific(key: StorageKey) -> rawptr;
+    fn pthread_setspecific(key: StorageKey, value: rawptr) -> i32;
+}
+@[platform(linux, android, freebsd, netbsd, openbsd, darwin, macos, ios, tvos, watchos)]
+fn create_storage_key() -> StorageKey {
+    var key: StorageKey = 0;
+    if (pthread_key_create(ptr_from_ref(&mut key), null) != 0) { rt_panic("cannot allocate compiler storage key"); }
+    return key;
+}
+@[platform(linux, android, freebsd, netbsd, openbsd, darwin, macos, ios, tvos, watchos)]
+fn storage_key() -> StorageKey { static let key: StorageKey = create_storage_key(); return key; }
+@[platform(linux, android, freebsd, netbsd, openbsd, darwin, macos, ios, tvos, watchos)]
+fn current_storage() -> *CompilerStorage { return pthread_getspecific(storage_key()) as *CompilerStorage; }
+@[platform(linux, android, freebsd, netbsd, openbsd, darwin, macos, ios, tvos, watchos)]
+fn select_storage(storage: *CompilerStorage) -> void {
+    if (pthread_setspecific(storage_key(), storage as rawptr) != 0) { rt_panic("cannot select compiler storage"); }
+}
+
+struct StorageCleanup { data: rawptr, release: cfn(rawptr) -> void }
+struct TemporaryFiles { paths: i32, clean: cfn(i32) -> void }
+struct CompilerStorage {
+    parent: *CompilerStorage,
+    entries: Vec<BufferEntry>,
+    pages: Vec<HostBuffer>,
+    next: *u8,
+    remaining: usize,
+    cleanup: Vec<StorageCleanup>,
+    temporary_paths: i32,
+}
+
+fn active_storage() -> *CompilerStorage {
+    let storage = current_storage();
+    if (ptr_is_null(storage)) { rt_panic("compiler storage is not active"); }
+    return storage;
+}
+
+extern "C" { fn atexit(callback: cfn() -> void) -> i32; }
+
+fn run_cleanup(action: StorageCleanup) -> i32 { action.release(action.data); return 0; }
+
+fn close_storage(storage: *CompilerStorage) -> void {
+    if (current_storage() != storage) { rt_panic("compiler storage closed out of order"); }
+    let parent = storage[0].parent;
+    while (!storage[0].cleanup.is_empty()) {
+        let done = match storage[0].cleanup.pop() { case Some(action) => run_cleanup(action), case None => 0 };
+    }
+    select_storage(parent);
+    delete(storage);
+}
+
+// Fatal diagnostics call exit. Keep the normal scope and this fallback on
+// the same teardown path so temporary files never outlive their path table.
+fn close_on_exit() -> void {
+    while (!ptr_is_null(current_storage())) { close_storage(current_storage()); }
+}
+
+pub struct StorageScope { storage: *CompilerStorage }
+impl StorageScope {
+    pub fn enter() -> Self {
+        static let registered: i32 = atexit(close_on_exit);
+        if (registered != 0) { rt_panic("cannot register compiler storage cleanup"); }
+        let storage = new(CompilerStorage { parent: current_storage(), entries: Vec<BufferEntry>::with_capacity(16),
+            pages: Vec<HostBuffer>::new(), next: null, remaining: 0, cleanup: Vec<StorageCleanup>::new(), temporary_paths: 0 });
+        select_storage(storage);
+        return Self { storage: storage };
+    }
+    pub fn drop(&mut self) -> void { close_storage(self.storage); }
+}
+
+fn release_with_storage(data: rawptr, release: cfn(rawptr) -> void) -> void {
+    let storage = active_storage();
+    storage[0].cleanup.push(StorageCleanup { data: data, release: release });
+}
+
+pub fn temporary_file_list(clean: cfn(i32) -> void) -> i32 {
+    let storage = active_storage();
+    if (storage[0].temporary_paths == 0) {
+        let paths = Buffers::create();
+        storage[0].temporary_paths = paths;
+        let files = store_record(TemporaryFiles { paths: paths, clean: clean });
+        release_with_storage(files as rawptr, [](data: rawptr) {
+            let list = ptr_read(data as *TemporaryFiles);
+            list.clean(list.paths);
+        });
+    }
+    return storage[0].temporary_paths;
+}
+
+// Copy records need no individual destructor. Pages never move, even when
+// the page directory grows. No ID lookup is needed for typed tree edges.
+fn allocate_record(size: usize, alignment: usize) -> rawptr {
+    var storage = active_storage();
+    let arena = ptr_borrow_mut(storage, &mut storage);
+    let mask = alignment - 1;
+    if (size > (0usize - 1usize) - mask) { rt_panic("compiler allocation overflow"); }
+    if (arena.remaining < size + mask) {
+        var bytes = 65536usize;
+        if (size + mask > bytes) { bytes = size + mask; }
+        let page = HostBuffer::allocate(bytes);
+        arena.next = page.data; arena.remaining = bytes;
+        arena.pages.push(page);
+    }
+    let start = arena.next;
+    let bits = ptr_read((ptr_from_ref(&start) as rawptr) as *usize);
+    let padding = (0usize - bits) & mask;
+    let result = ptr_offset(start, padding);
+    arena.next = ptr_offset(result, size);
+    arena.remaining -= padding + size;
+    return result as rawptr;
+}
+pub fn store_record<T>(value: T) -> *T where T: Copy {
+    let address = allocate_record(sizeof::<T>(), alignof::<T>()) as *T;
+    ptr_write(address, value);
+    return address;
+}
 
 // Typed compiler tables share storage across speculative state snapshots.
 // The compilation owns the table for the lifetime of its symbol and type IDs.
 pub struct CompilerTable<T> where T: Copy { pub storage: *Vec<T> }
 impl<T> CompilerTable<T> where T: Copy {
-    pub fn new() -> Self { return Self { storage: new(Vec<T>::new()) }; }
+    pub fn new() -> Self {
+        let storage = new(Vec<T>::new());
+        release_with_storage(storage as rawptr, [](data: rawptr) { delete(data as *Vec<T>); });
+        return Self { storage: storage };
+    }
     pub fn empty() -> Self { return Self { storage: null }; }
 
     pub fn len(&self) -> i32 {
@@ -89,7 +236,7 @@ impl<T> CompilerTable<T> where T: Copy {
     }
 }
 
-// The compiler and its host share process-local IDs. Each ID keeps referring
+// The compiler and its host share invocation-local IDs. Each ID keeps referring
 // to the same entry after the table or that entry's Vec grows.
 pub struct Buffers {}
 impl Buffers {
@@ -99,9 +246,8 @@ impl Buffers {
     }
 
     fn allocate(entry: BufferEntry) -> i32 {
-        if (ptr_is_null(buffer_entries)) { buffer_entries = new(Vec<BufferEntry>::with_capacity(16)); }
-        var root = buffer_entries;
-        let entries = ptr_borrow_mut(root, &mut root);
+        let root = active_storage();
+        let entries = &mut root[0].entries;
         let index = entries.len();
         if (index == 2147483647usize) { return rt_panic("too many compiler buffers"); }
         entries.push(entry);
@@ -109,7 +255,7 @@ impl Buffers {
     }
 
     pub fn new_record<T>(value: T, kind: CompilerRecordKind, name: i32 = 0) -> i32 where T: Copy {
-        let record = new(value);
+        let record = store_record(value);
         return Self::allocate(BufferEntry { words: Vec<i32>::new(), frozen: true,
             record: record as rawptr, name: name, kind: kind });
     }
@@ -135,9 +281,9 @@ impl Buffers {
     }
 
     fn entry(id: i32) -> *BufferEntry {
-        let root = buffer_entries;
-        if (id <= 0 || ptr_is_null(root)) { rt_panic("invalid buffer handle"); }
-        let entries = ptr_borrow(root, &root);
+        let root = active_storage();
+        if (id <= 0) { rt_panic("invalid buffer handle"); }
+        let entries = &root[0].entries;
         if (id as usize > entries.len()) { rt_panic("invalid buffer handle"); }
         return ptr_offset(entries.as_ptr(), (id - 1) as usize);
     }
