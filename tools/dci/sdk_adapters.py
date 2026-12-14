@@ -264,6 +264,8 @@ _RUST_PARAMETERS: tuple[OptionSpec, ...] = (
     param("namespace", "--crate-name"),
     OptionSpec(dest="emit_views", flags=("--emit-views",), kind="flag",
                help="measure native Rust borrow views"),
+    OptionSpec(dest="provider_rlib", flags=("--provider-rlib",), metavar="PATH",
+               help="read managed Rust operations from this independently built rlib"),
     OptionSpec(dest="native_lib_out", flags=("--native-lib-out",), metavar="PATH",
                help="build the measured Rust library with linkable bridge entries"),
     OptionSpec(
@@ -303,6 +305,8 @@ def _rust_build_argv(request: AdapterRequest) -> list[str]:
         argv.extend(["--stub-out", str(request.stub_out)])
     if request.has("emit_views"):
         argv.append("--emit-views")
+    if request.has("provider_rlib"):
+        argv.extend(["--provider-rlib", request.get("provider_rlib")])
     if request.has("native_lib_out"):
         argv.extend(["--native-lib-out", request.get("native_lib_out")])
     for artifact in request.artifacts:

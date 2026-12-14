@@ -553,29 +553,35 @@ def member_parameter_plan(params: list[dict[str, Any]]) -> str:
 def native_member_errors(document: dict[str, Any]) -> list[str]:
     """Check identities, loans and destruction edges across class declarations."""
     entries = document["exports"].get("classes")
-    if not entries and "member_code" not in document:
+    operations = document["exports"].get("operations", [])
+    if not entries and not operations and "member_code" not in document:
         return []
     profile = document.get("profile")
     if (not isinstance(profile, dict) or profile.get("id") != "native-members-v1"
-            or not isinstance(document.get("member_code"), dict) or not isinstance(entries, list) or not entries):
-        return ["native member profile requires member_code and exported classes"]
+            or not isinstance(document.get("member_code"), dict) or not isinstance(entries, list)
+            or not isinstance(operations, list) or not (entries or operations)):
+        return ["native member profile requires member_code and exported operations or classes"]
     classes = {c["name"] for c in entries if isinstance(c, dict) and isinstance(c.get("name"), str)}
     if len(classes) != len(entries):
         return ["invalid or duplicate native class"]
     shared = {c["name"] for c in entries if c.get("shared") is True}
-    scalars = {"i32", "u32", "i64", "u64", "f32", "f64", "rawptr", "*u8"}
+    scalars = {"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "isize", "usize", "bool",
+               "f32", "f64", "rawptr", "*u8"}
     errors = []
     seen = set()
-    for cls in entries:
-        name = cls["name"]
-        alignment, size = cls.get("alignment"), cls.get("size")
-        if (not isinstance(alignment, int) or alignment <= 0 or alignment & (alignment - 1)
-                or not isinstance(size, int) or size <= 0 or size % alignment):
-            errors.append(f"{name}: inconsistent native layout")
-        life, members = cls.get("lifecycle"), cls.get("members")
-        if not isinstance(life, dict) or not isinstance(members, list):
-            errors.append(f"{name}: missing native class lifecycle or members")
-            continue
+    for cls in [*entries, None]:
+        if cls is None:
+            name, members = "operations", operations
+        else:
+            name = cls["name"]
+            alignment, size = cls.get("alignment"), cls.get("size")
+            if (not isinstance(alignment, int) or alignment <= 0 or alignment & (alignment - 1)
+                    or not isinstance(size, int) or size <= 0 or size % alignment):
+                errors.append(f"{name}: inconsistent native layout")
+            life, members = cls.get("lifecycle"), cls.get("members")
+            if not isinstance(life, dict) or not isinstance(members, list):
+                errors.append(f"{name}: missing native class lifecycle or members")
+                continue
         drops = []
         for op in members:
             if not isinstance(op, dict):
@@ -592,6 +598,8 @@ def native_member_errors(document: dict[str, Any]) -> list[str]:
                 errors.append(f"{path}: invalid member signature")
                 continue
             receiver = op.get("receiver")
+            if (cls is None) != (op.get("kind") == "function") or (cls is None and receiver != "static"):
+                errors.append(f"{path}: incompatible operation scope")
             if receiver != "static" and (not params or params[0].get("name") != "self"
                     or params[0].get("type") != name or params[0].get("ownership") != receiver):
                 errors.append(f"{path}: incompatible receiver")
@@ -628,7 +636,7 @@ def native_member_errors(document: dict[str, Any]) -> list[str]:
                     errors.append(f"{path}: invalid destructor")
             elif op.get("name") == "drop" or op.get("boundary") != "translate":
                 errors.append(f"{path}: invalid member boundary")
-        if drops != [life.get("destroy")]:
+        if cls is not None and drops != [life.get("destroy")]:
             errors.append(f"{name}: expected one matching destructor")
     return errors
 

@@ -228,7 +228,15 @@ Vyxc 只做 Vyx 侧类型推导、单态实例选择和请求收集。`.dcib` �
 
 当契约里的 `abi.physical` 为 `llvm-ccc-v1`，源语言的调用约定保留在 `calling_convention`。Adapter 对照实际 LLVM 函数核验接收者、参数和结果的传递方式。Vyxc 检查语义签名和布局，按寄存器拆分、间接参数或隐藏返回槽生成 MLIR。借用实参保留共享和独占权限。普通直接调用使用 `panic=abort`，不允许跨边界展开。
 
-Rust 符号包含编译器生成的哈希。独立构建时请使用相同的 rustc、目标、crate 名、版本与编译选项；优化后须保留要导出的函数。见 [Rust 记录及原生调用测试](tests/dci_rust_impl.py) 中两侧一致的 `-Copt-level=2 -Clink-dead-code`。也可以给 Adapter 传 `--native-lib-out` 同时产出静态库。
+Rust 符号包含编译器生成的哈希。独立构建时请使用相同的 rustc、目标、crate 名、版本与编译选项。优化后须保留要导出的函数。见 [Rust 记录及原生调用测试](tests/dci_rust_impl.py) 中两侧一致的 `-Copt-level=2 -Clink-dead-code`。也可以给 Adapter 传 `--native-lib-out` 同时产出静态库。
+
+### Rust 所有者
+
+当公开接口包含具有显式 `Drop` 的记录、`Box<T>` 或 `Arc<T>`，Rust Adapter 在 x86-64 Windows MSVC 和 Linux 目标选择 `native-members-v1`。该路径使用标准库、`panic=unwind` 和能读取 rustc 所用 LLVM IR 的 Clang。Adapter 使用独立的 Rust crate 编译调用表达式。编译 Vyx 时内联这些表达式，运行时只需链接生产端静态库和 rustc 列出的系统库。生产端无需手写导出函数。
+
+可通过 `--native-lib-out owners.a` 构建生产端，也可用 `rustc --crate-name owners --crate-type=rlib,staticlib -Cpanic=unwind --edition=2021 provider.rs` 独立编译，再向 Adapter 传 `--provider-rlib libowners.rlib` 并链接对应的静态库。契约中的自由函数和成员函数均返回 `Result<成功值,i32>`，panic 对应 `Err(-3)`。Rust 的析构函数必须保证不发生 panic。
+
+记录和 `Box<T>` 按值交付时消耗 Vyx 所有者，`&self`、`&mut self` 保留借用权限。接收 `Arc<T>` 的操作在 Vyx 接受共享借用，调用前克隆一份强引用交给 Rust。接收 `&Arc<T>` 时直接借用。用 `a.retain()?` 可在 Vyx 显式持有第二份强引用。示例见 [Rust 库](tests/dci/ownership.rs) 和 [Vyx 调用方](tests/dci/rust_ownership.vyx)。
 
 | 生产端机制 | 构建入口与公开接口 | 约束 |
 | --- | --- | --- |

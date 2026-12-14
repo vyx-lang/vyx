@@ -1,0 +1,263 @@
+"""Rust producer for native-members-v1. The application crate is a separate rustc input."""
+from __future__ import annotations
+
+import binascii
+import hashlib
+from pathlib import Path
+import re
+import shutil
+import tempfile
+
+import dci_adapter_rust as rust
+from dci_validate import member_parameter_plan
+
+SCALARS = set("i8 u8 i16 u16 i32 u32 i64 u64 isize usize bool f32 f64".split())
+SMART = {"Box": "std::boxed::Box", "Arc": "std::sync::Arc"}
+SHARED = {"Arc"}
+
+
+def spelling(tokens):
+    return re.sub(r"'[a-zA-Z_]\w*", "", "".join(t.value for t in tokens))
+
+
+def required(crate, args):
+    # Preserve explicitly selected view, opaque, active and annotated protocols.
+    if (args.emit_views or args.export_active_requests or args.export_instance or args.opaque_type
+            or rust.discover_lifecycle_annotations(crate.files)):
+        return False
+    for f in crate.functions:
+        if not f.public or f.generic or f.abi.lower() != "rust":
+            continue
+        if f.path[:-1] in crate.drop_types:
+            return True
+        for tokens in [f.return_tokens, *(p.type_tokens for p in f.params)]:
+            names = {t.value for t in tokens}
+            if names & (set(SMART) | {"MaybeUninit"}) or any(path[-1] in names for path in crate.drop_types):
+                return True
+    return False
+
+
+class Operations:
+    def __init__(self, crate, types, suffix):
+        self.crate, self.types, self.suffix = crate, types, suffix
+        self.classes, self.functions, self.lines = {}, [], []
+        self.sites = set()
+
+    def owner(self, name, native, kind):
+        if name in self.classes and self.classes[name]["native"] != native:
+            raise ValueError(f"ambiguous Rust owner name {name}")
+        self.classes.setdefault(name, dict(name=name, native=native, shared=kind in SHARED, members=[]))
+        return name
+
+    def value(self, text, context):
+        if text in SCALARS:
+            return text
+        smart = re.fullmatch(r"(?:[a-zA-Z_]\w*::)*(Box|Arc)<(.+)>", text)
+        if smart:
+            kind, inner = smart.groups()
+            base = self.value(inner, context)
+            native = self.native(base)
+            return self.owner(kind + "_" + base, f"{SMART[kind]}<{native}>", kind)
+        path = self.types.resolve_path(text, context)
+        record = self.crate.records.get(path)
+        if record is None or record.generic or not record.public:
+            raise ValueError(f"unsupported native Rust owner {text!r}")
+        return self.owner(path[-1], "provider::" + "::".join(path), "value")
+
+    def native(self, name):
+        return self.classes[name]["native"] if name in self.classes else name
+
+    def operation(self, owner, name, params, result, call):
+        drop = call is None
+        receiver = params[0]["ownership"] if params and params[0]["name"] == "self" else "static"
+        members = self.classes[owner]["members"] if owner else self.functions
+        if any(m["name"] == name for m in members):
+            raise ValueError(f"duplicate Rust operation {name}")
+        site = f"__dci_expr_{member_parameter_plan(params)}{self.suffix}_{len(self.sites)}"
+        self.sites.add(site)
+        ret = dict(type=result, ownership="owned" if result in self.classes else "copy")
+        members.append(dict(name=name, receiver=receiver, params=params, access="public", intrinsic=site,
+                            kind="destructor" if drop else "member" if owner else "function",
+                            boundary="no_unwind" if drop else "translate", **{"return": ret}))
+        if drop:
+            self.classes[owner]["lifecycle"] = dict(storage="stable", destruction="operation",
+                                                    copy="forbidden", move="transfer", destroy=site)
+            self.lines.append(f"""#[no_mangle] pub unsafe fn {site}(slot: *mut *mut {self.native(owner)}) {{
+                if let Err(_) = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(*slot)))) {{
+                    std::process::abort();
+                }}
+            }}""")
+            return
+        formals, take, body, arguments = [], [], [], []
+        for i, p in enumerate(params):
+            name, flow = p["type"], p["ownership"]
+            ty = self.native(name)
+            arg = f"p{i}"
+            if name in self.classes:
+                formals.append(f"{arg}: *mut *mut {ty}")
+                if flow == "move":
+                    # Take responsibility for all consumed owners before the
+                    # first clone or other operation that might unwind.
+                    take.append(f"let owned{i} = Box::from_raw(*{arg});")
+                    arguments.append(f"*owned{i}")
+                elif flow == "share":
+                    arguments.append(f"Clone::clone(&**{arg})")
+                else:
+                    arguments.append(("&mut " if flow == "borrow_mut" else "&") + f"**{arg}")
+            else:
+                formals.append(f"{arg}: {ty}")
+                arguments.append(arg)
+        expr = f"{call}({', '.join(arguments)})"
+        if result == "void":
+            body.append(expr + ";")
+        else:
+            native = self.native(result)
+            carrier = f"*mut {native}" if result in self.classes else native
+            formals.append(f"ret: *mut {carrier}")
+            body.append(f"let value: {native} = {expr};")
+            value = "Box::into_raw(Box::new(value))" if result in self.classes else "value"
+            body.append(f"ret.write({value});")
+        self.lines.append(f"""#[no_mangle] pub unsafe fn {site}({', '.join(formals)}) -> i32 {{
+            {' '.join(take)}
+            match catch_unwind(AssertUnwindSafe(move || {{
+                {' '.join(body)}
+                0i32
+            }})) {{
+                Ok(status) => status,
+                Err(payload) => {{ discard_panic(payload); -3 }}
+            }}
+        }}""")
+
+    def add(self, function):
+        if function.generic or function.variadic:
+            raise ValueError("expected a closed Rust operation")
+        owner = ""
+        if function.path[:-1] in self.crate.records:
+            owner = self.value("::".join(function.path[:-1]), ())
+        args = []
+        for p in function.params:
+            text = spelling(p.type_tokens)
+            ref = "&mut" if text.startswith("&mut") else "&" if text.startswith("&") else ""
+            ty = self.value(text[len(ref):], function.type_context)
+            if ty in SCALARS:
+                if ref:
+                    raise ValueError("scalar references require a measured direct call")
+                flow = "copy"
+            elif ref:
+                flow = "borrow_mut" if ref == "&mut" else "borrow"
+            else:
+                flow = "share" if self.classes[ty]["shared"] else "move"
+            args.append(dict(name=p.name, type=ty, ownership=flow))
+        result = spelling(function.return_tokens)
+        ty = "void" if result in ("", "()") else self.value(result, function.type_context)
+        self.operation(owner, function.name, args, ty, "provider::" + "::".join(function.path))
+
+    def source(self):
+        for name, cls in self.classes.items():
+            if cls["shared"]:
+                borrow = dict(name="self", type=name, ownership="borrow")
+                self.operation(name, "retain", [borrow], name, "Clone::clone")
+            param = dict(name="self", type=name, ownership="borrow_mut")
+            self.operation(name, "drop", [param], "void", None)
+            for label, query in (("size", "size_of"), ("alignment", "align_of")):
+                self.lines.append(f'#[no_mangle] pub fn dci_{label}_{name}()->usize {{'
+                                  f'std::mem::{query}::<{cls["native"]}>() }}')
+        return "\n".join(["""extern crate provider;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+fn discard_panic(p: Box<dyn std::any::Any + Send>) {
+    if let Err(second) = catch_unwind(AssertUnwindSafe(move || drop(p))) {
+        std::mem::forget(second);
+    }
+}""", *self.lines])
+
+    def expressions(self, ir):
+        aliases = rust.llvm_aliases(ir)
+        for name, cls in self.classes.items():
+            for label in ("size", "alignment"):
+                probe = rust.llvm_resolve_alias(f"dci_{label}_{name}", aliases)
+                cls[label] = rust.constant_return(ir, probe)
+                if not cls[label]:
+                    raise rust.RustAdapterError(f"zero-sized owner {name} is not supported")
+        # Expressions are inlined into the consuming unit. No DCI entry point
+        # or layout probe is exported by either native object.
+        ir = re.sub(r"^define [^\n]*@dci_(?:size|alignment)_\w+\([^\n]*\n.*?^\}\n", "", ir, flags=re.M | re.S)
+        ir = re.sub(r"^@dci_(?:size|alignment)_\w+ = .*", "", ir, flags=re.M)
+        def inline(match):
+            self.sites.remove(match[2])
+            return f"define available_externally {match[1]}@{match[2]}{match[3]} alwaysinline"
+        ir = re.sub(r"^define (?:dso_local )?([^@\n]*)@(__dci_expr_\w+)(\([^\n]*\)(?: unnamed_addr)?)",
+                    inline, ir, flags=re.M)
+        if self.sites:
+            raise rust.RustAdapterError(f"missing native Rust expressions: {sorted(self.sites)}")
+        return ir
+
+
+def extract(root, crate, name, rustc, identity, target, edition, rustc_args, args):
+    triple = target.triple
+    if not triple.startswith("x86_64-") or not ("msvc" in triple or "linux" in triple):
+        raise rust.RustAdapterError(f"unsupported native member target: {triple}")
+    output = Path(args.output).resolve()
+    suffix = hashlib.sha256(repr((name, identity, triple, list(rustc_args),
+                                 [p.read_bytes() for p in crate.files])).encode()).hexdigest()[:16]
+    ops = Operations(crate, rust.TypeSystem(crate, target, name), suffix)
+    rejected = []
+    selected = {item.removeprefix("crate::") for item in args.item}
+    for f in crate.functions:
+        path = "::".join(f.path)
+        if not f.public or f.path == ("main",) or (args.item and path not in selected):
+            continue
+        selected.discard(path)
+        try:
+            ops.add(f)
+        except ValueError as exc:
+            rejected.append(dict(name=path, selector=path, reason=str(exc)))
+    if selected:
+        raise rust.RustAdapterError(f"unknown Rust items: {sorted(selected)}")
+    if (args.deny_rejected and rejected) or not (ops.classes or ops.functions):
+        raise rust.RustAdapterError(f"rejected Rust operations: {rejected}")
+    source = ops.source()
+    if any("panic=abort" in arg for arg in rustc_args):
+        raise rust.RustAdapterError("native Rust owners require -Cpanic=unwind")
+    with tempfile.TemporaryDirectory(prefix="dci-rust-owners-") as work:
+        temp = Path(work)
+        env = rust.probe_environment(root, temp, rustc_args)
+        def run(*command):
+            return rust.run_checked(command, cwd=temp, env=env, timeout=300)
+        if args.provider_rlib:
+            provider = Path(args.provider_rlib).resolve(strict=True)
+            if args.native_lib_out:
+                raise rust.RustAdapterError("supply the matching native archive when using --provider-rlib")
+        else:
+            provider = temp / f"lib{name}.rlib"
+            run(rustc, str(root), "--crate-name", name, "--crate-type=rlib,staticlib", "--edition", edition,
+                "--target", triple, "-Cpanic=unwind", *rustc_args, "--out-dir", str(temp))
+            archive = temp / (name + ".lib" if "msvc" in triple else f"lib{name}.a")
+            native = Path(args.native_lib_out).resolve() if args.native_lib_out else output.with_suffix(".a")
+            native.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(archive, native)
+        (temp / "expressions.rs").write_text(source, encoding="utf8")
+        run(rustc, "expressions.rs", "--crate-name", f"dci_{suffix}", "--crate-type=lib", "--edition=2021",
+            "--target", triple, "--extern", "provider=" + str(provider), "-Cpanic=unwind", "-Copt-level=1",
+            "-Ccodegen-units=1", "--emit=llvm-ir", "-o", "ops.ll")
+        ir = ops.expressions((temp / "ops.ll").read_text(encoding="utf8"))
+        (temp / "inline.ll").write_text(ir, encoding="utf8")
+        run(shutil.which("clang") or "clang", "--target=" + triple, "-x", "ir", "-Xclang", "-disable-llvm-passes",
+            "-emit-llvm", "-c", "inline.ll", "-o", "inline.bc")
+        bc = (temp / "inline.bc").read_bytes()
+    artifact = output.with_name(f"dci-{suffix}.bc")
+    document = dict(dci="1.0", kind="abi",
+                    source=dict(language="rust", compiler=identity, crate_name=name, edition=edition,
+                                crate_root=str(root), adapter=dict(name=rust.ADAPTER_NAME, version=rust.ADAPTER_VERSION)),
+                    target=dict(triple=triple, architecture=target.architecture, pointer_width=target.pointer_width,
+                                endianness=target.endianness, abi_family=target.abi_family, object_format=target.object_format),
+                    profile=dict(id="native-members-v1", version="1.0", level="L3", conformance="feature_subset",
+                                 consumer_modes=["direct"]),
+                    control_flow=dict(default_boundary="no_unwind"),
+                    member_code=dict(format="llvm-expression-v1", file=artifact.name, crc32=binascii.crc32(bc)),
+                    exports=dict(classes=list(ops.classes.values()), operations=ops.functions,
+                                 symbols=[], layouts=[], rejected_symbols=rejected))
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_bytes(bc)
+    rust.write_contract(document, output, Path(args.debug_json_out) if args.debug_json_out else None)
+    print(f"Rust DCI adapter OK: {output} ({len(ops.classes)} owners, {len(rejected)} rejected)")
+    return 0

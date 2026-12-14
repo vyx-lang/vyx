@@ -650,7 +650,7 @@ def rewrite_receiver_params(params: list[ParamDecl], owner: str) -> list[ParamDe
             for token in param.type_tokens
         ]
         compact = re.sub(r"'[A-Za-z_][A-Za-z0-9_]*", "", re.sub(r"\s+", "", tokens_text(tokens)))
-        if index == 0 and compact == "self":
+        if index == 0 and compact in ("self", "mutself"):
             rewritten.append(ParamDecl("self", lex_rust(owner)))
             continue
         if index == 0 and compact == "&self":
@@ -4933,6 +4933,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--opaque-type", action="append", default=[], help="measure a public native record while keeping its fields private")
     parser.add_argument("--emit-views", action="store_true", help="measure explicitly named consumer views for native Rust slices and str")
     parser.add_argument("--native-lib-out", help="compile the measured producer to a static library")
+    parser.add_argument("--provider-rlib", help="independently compiled Rust library for native owner operations")
     parser.add_argument("-o", "--output", required=True, help="output .dcib or diagnostic JSON")
     parser.add_argument("--debug-json-out", help="also write readable diagnostic JSON")
     parser.add_argument("--rustc", help="rustc executable; defaults to RUSTC/PATH")
@@ -4995,6 +4996,9 @@ def main(argv: list[str] | None = None) -> int:
         if cargo:
             rustc_args = CargoRustcArgs([*cargo.args, *rustc_args], cargo.environment)
         edition = args.edition or (cargo.edition if cargo else inferred_edition(root))
+        import rust_members
+        if args.provider_rlib or rust_members.required(crate, args):
+            return rust_members.extract(root, crate, crate_name, rustc, identity, target, edition, rustc_args, args)
         document, stub_source = build_contract(
             root, crate, crate_name, rustc, identity, target, edition,
             rustc_args, args.artifact, args.deny_rejected, args.export_instance,

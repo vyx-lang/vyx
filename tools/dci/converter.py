@@ -411,34 +411,34 @@ def consumer_exports(document):
     return rewrite(exports)
 
 
+def member_declaration(method):
+    formals = []
+    results = []
+    if method["return"]["type"] != "void":
+        results.append(method["return"]["type"])
+    for arg in method["params"]:
+        if arg["ownership"] == "out":
+            results.append(arg["type"])
+            continue
+        loan = {"borrow": "&", "borrow_mut": "&mut ", "copy": "", "move": "", "share": "&"}[arg["ownership"]]
+        value = arg["name"]
+        formals.append(loan + value if value == "self" else f'{value}: {loan}{arg["type"]}')
+    drop = method["kind"] == "destructor"
+    payload = results[0] if len(results) == 1 else "(" + ",".join(results) + ")"
+    ret = "void" if drop else f"Result<{payload},i32>"
+    prefix = "" if drop else "pub "
+    return f'{prefix}fn {method["name"]}({", ".join(formals)}) -> {ret};'
+
+
 def emit_member_import(document, module, contract):
     out = [f"module {module};", "", f'@[dcib_import("{contract}")]', 'extern "dci" {']
     for cls in document["exports"]["classes"]:
         out.append(f'    // {cls["native"]}')
         out.append(f'    public {cls["name"]} {{')
         out.append('        _native: *u8,')
-        for method in cls["members"]:
-            formals = []
-            results = []
-            if method["return"]["type"] != "void":
-                results.append(method["return"]["type"])
-            for arg in method["params"]:
-                if arg["ownership"] == "out":
-                    results.append(arg["type"])
-                    continue
-                loan = {"borrow": "&", "borrow_mut": "&mut ", "copy": "", "move": "",
-                        "share": "&"}[arg["ownership"]]
-                value = arg["name"]
-                if value == "self":
-                    formals.append(loan + value)
-                else:
-                    formals.append(f'{value}: {loan}{arg["type"]}')
-            drop = method["kind"] == "destructor"
-            payload = results[0] if len(results) == 1 else "(" + ",".join(results) + ")"
-            ret = "void" if drop else f"Result<{payload},i32>"
-            prefix = "" if drop else "pub "
-            out.append(f'        {prefix}fn {method["name"]}({", ".join(formals)}) -> {ret};')
+        out.extend("        " + member_declaration(method) for method in cls["members"])
         out.append('    }')
+    out.extend("    " + member_declaration(op) for op in document["exports"].get("operations", []))
     return "\n".join([*out, "}", ""])
 
 
