@@ -87,6 +87,18 @@ else()
     project(VyxProject LANGUAGES NONE)
     set(CMAKE_C_OUTPUT_EXTENSION .o)
 endif()
+# GNU ld writes unescaped spaces in its Make depfile. Ninja then treats
+# pieces of a library path as missing files and relinks on every build.
+# Keep CMake's declared target and archive dependencies in these graphs.
+if(CMAKE_C_COMPILER_LINKER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_LINKER_ID STREQUAL "GNU")
+    set(link_inputs "${CMAKE_BINARY_DIR}" "${compiler}" "${runtime}" ${profile_libraries} ${profile_link_args})
+    foreach(k IN LISTS selected)
+        list(APPEND link_inputs ${libraries_${k}} ${artifact_${k}} ${link_args_${k}})
+    endforeach()
+    if(link_inputs MATCHES " ")
+        set(CMAKE_LINK_DEPENDS_USE_LINKER FALSE)
+    endif()
+endif()
 set(probe "${CMAKE_BINARY_DIR}/layout.c")
 stable_write("${probe}" "const int layout[]={sizeof(void*)*8,_Alignof(void*),_Alignof(__UINT8_TYPE__),_Alignof(__UINT16_TYPE__),_Alignof(__UINT32_TYPE__),_Alignof(__UINT64_TYPE__),_Alignof(float),_Alignof(double)};")
 execute_process(COMMAND "${clang}" ${flags} -S -emit-llvm "${probe}" -o - OUTPUT_VARIABLE ir COMMAND_ERROR_IS_FATAL ANY)

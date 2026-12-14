@@ -44,6 +44,7 @@ def library(driver):
     else:
         candidates = []
         for name in ("libclang.so.1", "libclang.so"):
+            candidates.append(binary.parent.parent / "lib" / name)
             path = subprocess.check_output([driver, "-print-file-name=" + name], text=True).strip()
             if Path(path).is_absolute():
                 candidates.append(Path(path))

@@ -102,7 +102,8 @@ libs = ["./exact.a"]
     assert main["systems"][system]["libs"] == ["vyx_named"]
     assert main["targets"]["app"]["systems"][system]["deps"] == ["link_provider", "vendor"]
     run("run", "-j2", status=42)
-    assert "no work to do" in run("build", "-j2")
+    warm = run("build", "-j2")
+    assert "no work to do" in warm, warm
     archive(exact, "exact_answer", 4)
     run("run", "-j2", status=43)
 

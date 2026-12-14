@@ -384,19 +384,26 @@ if(BUILD_TESTING)
             find_program(VYX_TEST_RUSTC rustc)
             set(open_rust_args)
             if(VYX_TEST_RUSTC)
+                # Rust member contracts contain bitcode. Its producer and
+                # reader must understand the IR version used by rustc.
+                set(VYX_TEST_RUST_CLANG "${VYX_CLANG}" CACHE FILEPATH "Clang matching rustc for DCI bitcode tests")
+                get_filename_component(rust_clang_dir "${VYX_TEST_RUST_CLANG}" DIRECTORY)
+                set(rust_env "VYX_CLANG=${VYX_TEST_RUST_CLANG}")
+                if(NOT VYX_TEST_RUST_CLANG STREQUAL VYX_CLANG)
+                    cmake_path(CONVERT "$ENV{PATH}" TO_CMAKE_PATH_LIST rust_path)
+                    list(PREPEND rust_path "${rust_clang_dir}")
+                    cmake_path(CONVERT "${rust_path}" TO_NATIVE_PATH_LIST rust_path)
+                    string(REPLACE ";" "\\;" rust_path "${rust_path}")
+                    list(APPEND rust_env "PATH=${rust_path}")
+                endif()
                 set(open_rust_args --rustc "${VYX_TEST_RUSTC}")
-                add_test(NAME language.dci_rust_impl COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_rust_impl.py" --compiler "${stage2}"
-                    --clang "${VYX_CLANG}" --rustc "${VYX_TEST_RUSTC}")
-                set_tests_properties(language.dci_rust_impl PROPERTIES FIXTURES_REQUIRED bootstrapped)
-                add_test(NAME language.dci_rust_ownership COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_rust_ownership.py" --compiler "${stage2}"
-                    --clang "${VYX_CLANG}" --rustc "${VYX_TEST_RUSTC}")
-                set_tests_properties(language.dci_rust_ownership PROPERTIES FIXTURES_REQUIRED bootstrapped)
-                add_test(NAME language.dci_rust_outputs COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_rust_outputs.py" --compiler "${stage2}"
-                    --clang "${VYX_CLANG}" --rustc "${VYX_TEST_RUSTC}")
-                set_tests_properties(language.dci_rust_outputs PROPERTIES FIXTURES_REQUIRED bootstrapped)
+                foreach(suite IN ITEMS rust_impl rust_ownership rust_outputs)
+                    add_test(NAME language.dci_${suite} COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_${suite}.py" --compiler "${stage2}"
+                        --clang "${VYX_TEST_RUST_CLANG}" --rustc "${VYX_TEST_RUSTC}")
+                    set_tests_properties(language.dci_${suite} PROPERTIES FIXTURES_REQUIRED bootstrapped
+                        ENVIRONMENT "${rust_env}")
+                endforeach()
             endif()
             add_test(NAME language.dci_open_functions COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/dci_open_functions.py" --compiler "${stage2}"
@@ -513,7 +520,7 @@ if(BUILD_TESTING)
                     add_test(NAME build.cargo COMMAND "${Python3_EXECUTABLE}"
                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_cargo.py" --compiler "${stage2}")
                     set_tests_properties(build.cargo PROPERTIES FIXTURES_REQUIRED bootstrapped
-                        ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA};VYX_CLANG=${VYX_CLANG}")
+                        ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA};${rust_env}")
                 endif()
                 add_test(NAME build.packages COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_packages.py" --compiler "${stage2}"

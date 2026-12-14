@@ -1892,7 +1892,8 @@ def discover_rustc(explicit: str | None = None) -> str:
     candidate = explicit or os.environ.get("RUSTC", "") or "rustc"
     path = Path(candidate).expanduser()
     if path.is_file():
-        return str(path.resolve())
+        # rustup chooses its proxy command by argv[0]. Keep the rustc symlink.
+        return str(path.absolute())
     found = shutil.which(candidate)
     if found:
         return found
