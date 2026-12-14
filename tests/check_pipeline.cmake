@@ -227,11 +227,35 @@ file(WRITE "${dir}/join.vyx" [[fn choose(x:i32)->i32 {
     var flag=1; if(x>0){flag=2;}else{flag=2;}
     if(flag==2){return 42;} return 37491;
 }]])
+file(WRITE "${dir}/terminators.vyx" [[fn store(i: usize, dst: &mut i32) -> void {
+    let values = [41, 42];
+    *dst = values[i];
+    return;
+}
+fn main() -> i32 {
+    var n=0;
+    store(1,&mut n);
+    if (n == 42) { return n; }
+    return 0;
+}
+]])
 file(WRITE "${dir}/empty-arms.vyx" [[extern "C" { fn putchar(c:i32)->i32; }
 fn spin()->void { for (;;) {} }
 fn main()->i32 { if(putchar(65)==0){}else{} return 42; }
 ]])
 foreach(level IN ITEMS 0 2)
+    execute_process(COMMAND "${COMPILER}" "${dir}/terminators.vyx" "--mir-opt=${level}" --emit=mir
+        OUTPUT_VARIABLE terms COMMAND_ERROR_IS_FATAL ANY)
+    if(NOT terms MATCHES "  return\n" OR NOT terms MATCHES "  return %v[0-9]+ : i32\n"
+       OR NOT terms MATCHES "  unreachable\n" OR NOT terms MATCHES "  branch %v[0-9]+ bb[0-9]+ bb[0-9]+\n")
+        message(FATAL_ERROR "Incorrect MIR terminators at level ${level}: ${terms}")
+    endif()
+    execute_process(COMMAND "${COMPILER}" "${dir}/terminators.vyx" "--mir-opt=${level}" --llvm-opt=0
+        --emit=exe -o "${dir}/terminators.exe" COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${dir}/terminators.exe" RESULT_VARIABLE result TIMEOUT 10)
+    if(NOT result STREQUAL "42")
+        message(FATAL_ERROR "Unexpected result with MIR terminators at level ${level}: ${result}")
+    endif()
     execute_process(COMMAND "${COMPILER}" "${dir}/empty-arms.vyx" "--mir-opt=${level}" --emit=mir
         OUTPUT_VARIABLE arms COMMAND_ERROR_IS_FATAL ANY)
     if(NOT arms MATCHES "call putchar" OR (level EQUAL 0 AND NOT arms MATCHES "branch %v")

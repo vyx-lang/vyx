@@ -553,7 +553,7 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 检查器核对回边与循环入口的移动、初始化和成员借用状态，并检查向聚合自身、静态存储或裸指针写入的借用。析构或 `defer` 读取的借用保留到清理点。数组和迭代器持有的借用保留到对应的循环退出，包含以 `break` 或 `return` 结束的路径。静态存储的调用效果在跨函数汇总时复核。所有权检查先于常量传播，输出格式及优化等级不影响检查。只解析语法或导出 AST 时不运行语义检查。用 `tests/ownership.vyx` 和 `tests/check.cmake` 覆盖分支、循环回边、覆盖写入、诊断位置和出错时保留已有文件。
 
-语义检查和单态化完成后交付 `CheckedMirModule`，用类型化的表直接持有 `CheckedMirBody`。每个函数包含 SSA 类型、基本块、指令范围和已验证的终结指令。Codegen 读取已验证的函数，按目标 ABI 生成 MLIR 基本块，并释放已消费的块缓冲区。底层指令与 ABI 辅助入口复用目标操作描述。AST 和 MIR 输出在 Codegen 前交付。
+语义检查和单态化完成后交付 `CheckedMirModule`，用类型化的表直接持有 `CheckedMirBody`。每个函数包含 SSA 类型、基本块、指令范围和已验证的终结指令。`MirTerminator` 的各个变体分别承载跳转目标、条件分支或返回值。验证器拒绝尚未封闭的块，并把有效目标解析成 `FlowEdges`，供借用检查、常量传播和可达性分析使用。Codegen 读取已验证的函数，按目标 ABI 生成 MLIR 基本块，并释放已消费的块缓冲区。底层指令与 ABI 辅助入口复用目标操作描述。AST 和 MIR 输出在 Codegen 前交付。
 `--mir-opt=0` 保留初始控制流。正级别在 MIR 的可执行边上传播 `i32` 和 `bool` 常量，同一局部存储在各条可达路径取得相同常量时可以折叠后续读取。取过地址的存储保守处理。MIR 折叠已知条件、跳过仅含无条件跳转的中转块，随后剔除不可达块。条件求值产生的调用仍会执行。原生降低前还会运行 MLIR 优化。`--llvm-opt=0..3` 独立选择 LLVM 优化级别，正级别由 `vyxc` 通过 LLVM C API 运行对应流水线。新版 Clang 生成的 DCI 异常适配 IR 若使用 LLVM 18 无法读取的语法，由配套的 Clang 完成优化。用 `driver.pipeline` 对照各阶段产物和程序行为。
 
 `vyxc opt input.ll --passes 'function(mem2reg,instcombine)' --emit=bc -o optimized.bc` 直接运行 LLVM SDK 流水线。输入也可为 bitcode，输出可选 `--emit=llvm`。用 `-O0` 至 `-O3` 选择 LLVM 预设流水线，省略时为 `-O2`。`.mlir` 输入使用 MLIR SDK，可以输出优化后的 MLIR，也可用 `--emit=llvm` 降低并翻译。Android 应用运行库用这一入口降低 `memory.mlir`。优化验证输入和结果，成功后交付产物。
