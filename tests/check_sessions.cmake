@@ -5,6 +5,8 @@ fn step(n:i32, ok:bool) -> i32 { if (ok) { return n; } return 0; }
 fn indirect(f:cfn(i32)->i32, n:i32) -> i32 { return f(n); }
 fn widen(n:i32) -> i64 { return n as i64; }
 fn nth(p:*i32, i:usize) -> i32 { return p[i]; }
+fn skip() -> i32 { var x = 0; for (;; x = 50 + 1) { break; } return x; }
+fn bare() -> i32 { var x = 0; for (;;) { break; } return x; }
 ]])
 file(WRITE "${work}/right.vyx" "fn right(x: i32) -> i32 { let r = &x; return *r; }\n")
 set(program "${CMAKE_CURRENT_BINARY_DIR}/test-sessions${EXE}")

@@ -536,7 +536,7 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 [`driver/main.vyx`](compiler/driver/main.vyx) 创建 `CompilerSession`，并把它传给驱动。需要读取上下文的函数接收 `cx: &CompilerSession`，更新会话字段时使用 `cx: &mut CompilerSession`。会话参数放在必填参数末尾、可选参数之前。独立算法只接收其所需的输入。解析器、声明、类型、控制流、诊断、目标和 SDK 缓存均属于会话。
 
-同一个会话的嵌套检查用 `CompilerSnapshot::capture(cx)` 和 `saved.restore(cx)` 保存和恢复当前状态。快照共享底层表，推测解析时需要单独隔离可能改写的表。跨编译请求要创建新会话。[`bootstrap.sessions`](tests/compiler_sessions.vyx) 在同一线程和同一存储作用域交错编译两份源码，检查符号、游标、语法树、MIR 和目标选择。
+同一个会话的嵌套检查用 `CompilerSnapshot::capture(cx)` 和 `saved.restore(cx)` 保存和恢复当前状态。普通快照共享底层表。重载候选和无入边的计数循环更新子句用 `CompilerSnapshot::probe(cx)` 隔离局部绑定、SSA 值和函数入口，再用 `saved.restore(cx)` 回滚。这样即使循环体必定退出，更新子句仍会报告类型错误，也不会改变后续活跃代码的 SSA 编号。跨编译请求要创建新会话。[`bootstrap.sessions`](tests/compiler_sessions.vyx) 在同一线程和同一存储作用域交错编译两份源码，检查符号、游标、语法树、MIR 和目标选择。
 
 每次驱动调用先用 `StorageScope::enter()` 建立存储作用域。AST 节点和其他可复制记录按页分配，地址在该次调用结束前稳定。具名表与宿主缓冲区随作用域释放。宿主 ABI 与旧列表的数字句柄只在当前作用域有效，不能传给其他线程或带到下次编译。嵌套调用返回后恢复外层存储。用 `bootstrap.vec` 验收跨页分配、嵌套调用、四个并发线程的隔离和非法访问诊断。
 

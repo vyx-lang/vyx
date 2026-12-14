@@ -156,6 +156,7 @@ reject([[fn bad() -> void { 'a: while (true) { continue 'b; } }]] "matching labe
 reject([[fn bad() -> void { 'a: while (true) { 'a: for (;;) { break; } } }]] "duplicate active")
 reject([[fn bad() -> void { for (var i = 0; i; i = i + 1) {} }]] "expected bool, found i32")
 reject([[fn bad(s: String) -> void { for (;;) { let gone = s; continue; } }]] "backedge")
+reject([[fn bad() -> void { var x = 0; for (;; x = true) { break; } }]] "expected i32, found bool")
 reject([[fn bad(s: String, flag: bool) -> String { while (flag) { let gone = s; break; } return s; }]] "moved")
 reject([[fn bad() -> i32 { for (var i = 0; i < 1; i = i + 1) {} return i; }]] "unknown value")
 reject([[struct Counter {} impl Counter { fn next(&mut self) -> i32 { return 1; } }
