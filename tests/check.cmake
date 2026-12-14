@@ -455,6 +455,10 @@ reject("fn f() -> i32 { var x=1; let r=&x; var i=0; while(i<2){ i+=*r; x=3; } i 
 reject("fn f(b:bool) -> i32 { var x=1; let r=&x; if(b){x=2;} return *r; }" "owner is borrowed")
 reject("fn f(n:i32) -> i32 { var x=1; let r=&x; var i=0; while(i<n){ i+=*r; x=3; continue; } i }" "owner is borrowed")
 reject("fn f(b:bool) -> i32 { var x=1; var y=2; var r=&x; x=3; if(b){r=&y;} *r }" "owner is borrowed")
+reject("fn f() -> i32 { var v=[1,2]; for x in &v { v[1]=3; break; } v[1] }" "owner is borrowed")
+reject("fn f() -> i32 { var v=[1,2]; for x in &mut v { v[1]=3; } v[1] }" "owner is borrowed")
+reject("fn f() -> i32 { var v=[1,2]; for x in &mut v { return v[1]; } v[1] }" "owner is exclusively borrowed")
+reject("fn f() -> i32 { var v=[1,2]; for x in &v { while(true){ v[1]=3; break; } break; } v[1] }" "owner is borrowed")
 
 # Every semantic output checks the original CFG, including dead arms at -O2.
 file(WRITE "${work}/loan.vyx" "fn f() -> i32 { var x=1; let view=&x; if(false){ x=2; } return *view; }\n")
