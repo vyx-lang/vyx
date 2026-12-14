@@ -22,6 +22,7 @@ CMake 自举和两个 `Vyx.toml` 项目共用 `cmake/CompilerVersion.cmake`，�
 - 当变更开始需要当前母本尚不能解析的语法或语义时，先在仍兼容的线上提交并验证能处理新源码的编译器。将这个最后兼容的提交标记为下一份过渡提交，再在下一代清单末尾追加它的完整 SHA。先提交编译器能力，再提交依赖该能力的编译器源码。
 - `bootstrap/v2` 使用 `transition/v1` 为母本，`transition/v2` 标记交接点 `75cda47f98883bdb05b383ba67d908488705c47f`。
 - `bootstrap/v3` 使用 `transition/v2` 为母本，`transition/v3` 标记交接点 `ab9daeeb9cb44737c93a87ce123fd70bf1512f67`。母本构建当前运行库、第一代编译器和临时 SDK。第一代经临时 SDK 生成发布 SDK，按值 C 调用采用当前的 MLIR 降低。两代的固定点检查使用发布 SDK。`bootstrap/runtime/` 的旧兼容实现以 v3 过渡提交为准。保留旧分支、过渡标签和祖先提交。
+- `bootstrap/v4` 使用 `transition/v3` 为母本，`transition/v4` 标记交接点 `adfaf6ca0d203f4c67c70a3f2a4c46e409dde73c`。从这一代起，编译器可以使用标准库 `String` 和 `&str` 字节切片。构建会自动选择母本配套的运行库。旧构建目录若曾手动设置 `VYX_SEED_RUNTIME` 指向 v3，重新配置时用 `-U VYX_SEED_RUNTIME` 清除覆盖，避免混用两种字符串 ABI。
 - GitHub Actions 对推送、拉取请求和手动运行执行默认构建、固定点及语言测试，随后上传带源码 SHA、母本清单和运行库的 Linux x86-64 压缩包。包内入口为 `bin/vyxc`，使用 LLVM/MLIR 18 工具。新阶段可先在开发分支验证，向主线合并同时需要更新对应清单。
 
 按[设计文档](设计文档.md)的表格顺序逐行验收。“值与类型”已验收绑定、编译期标量常量、标量、字面量与转换、原语字符串、拥有型字符串、数组与元组、类型名与函数类型、指针与布局。“声明与组合”和“所有权、借用与析构”按下表定位回归用例。新增语法或调整类型规则时，同时验收合法程序的行为与非法程序的诊断。
@@ -181,7 +182,8 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | `compiler/frontend/parser.vyx` | 声明块、表达式优先级、语句及两遍函数处理 |
 | `compiler/frontend/pipeline.vyx`、`compiler/evaluation/comptime_pipeline.vyx` | UFCS 和管道调用向普通实参解析交付第一个实参 |
 | `compiler/codegen/emitter.vyx` | 名称和类型检查、作用域及 MIR 构建 |
-| `compiler/driver/cli/` | 命令和选项表、通用参数解析、类型化结果、帮助、补全、man 页和构建请求 |
+| `compiler/driver/cli/` | vyxc 命令和选项表、输出枚举映射、原生参数转发和构建请求 |
+| `stdlib/args/` | 进程参数快照、泛型命令行解析、校验、帮助、补全、JSON 和 man 页 |
 | `compiler/driver/driver.vyx`、`compiler/driver/opt.vyx`、`compiler/driver/link.vyx` | 命令分派、分步编译、LLVM 优化、目标链接和产物发布 |
 | `compiler/driver/modules.vyx` | 模块声明索引、导入解析与接口读写 |
 | `compiler/frontend/tokens.vyx` | `vyxc.tokens` 按源字节识别词法入口，解析上下文位于 `frontend/parser.vyx` |
@@ -789,7 +791,9 @@ CSV 通过 `csv_decode(text, delimiter)` 与 `csv_encode(&table, delimiter)` 读
 
 ## 编译器命令行
 
-在 `compiler/driver/cli/schema.vyx` 的 `DriverCatalog` 和 `DriverSchema` 维护子命令、选项、别名、允许值、重复规则、冲突及示例。泛型入口 `parse_cli<K>` 按原顺序保存位置参数和选项。用 `CliArgs<DriverKey>` 读取标志、整数、单值和列表，输出格式、优化产物和链接类型按枚举传递。项目和 Web 后端读取已验证的 JSON 请求。新增选项时在表中提供示例值，用 `driver.options` 验收。
+在 `compiler/driver/cli/schema.vyx` 的 `DriverCatalog` 注册子命令、选项、别名、允许值、重复规则、冲突和示例。驱动使用 `std.args` 的 `CliSchema<DriverKey>`，用 `scan` 识别帮助请求，再用 `validate` 检查执行条件。`CliMatches<DriverKey>` 保留实参原始顺序，输出格式、优化产物和链接类型按枚举传递。项目和 Web 后端读取 `parsed_json` 产生的请求。新增选项时在表中提供示例值，用 `driver.options` 验收。
+
+两个 `Vyx.toml` 目标依赖 `std:args`。CMake 自举通过 `compiler/sources.cmake` 注册同一包的 `cli_*.vyx`，由宿主入口提供参数向量。通用解析和文档生成代码只依赖 `std.collections`，以便在编译 `std.io` 前构建驱动。
 
 | 命令 | 结果 |
 | --- | --- |
@@ -804,6 +808,10 @@ CSV 通过 `csv_decode(text, delimiter)` 与 `csv_encode(&table, delimiter)` 读
 ## SDK 命令行参数
 
 在 `[dependencies]` 声明 `args = "std:args"`，把 `"args"` 加入目标的 `deps`。源码中用 `use std.args;` 导入。进入 `main` 后，首次调用 `Args` 的静态方法时从 `std.io.args()` 建立只读快照。后续调用在各模块和线程共享这份存储，不需要初始化或手工释放。
+
+需要类型化解析、帮助、补全或手册时，用 `CliSchema<K>` 注册命令和选项，通过 `Args::parse(&cli)` 读取进程参数，或用 `cli.parse(&words)` 解析自备参数。见 [std.args 使用示例](stdlib/args/README.md)。用 `build.stdlib_cli` 验收独立 SDK 项目和 Shell 补全。
+
+对于只查询单个选项的程序，下列静态方法会按需建立简单索引。
 
 ```vyx
 module app;

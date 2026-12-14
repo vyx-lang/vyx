@@ -106,11 +106,8 @@ set(vyx_compiler_sources
     dci/bindings.vyx
     dci/open.vyx
     dci/contracts.vyx
-    driver/cli/parser.vyx
     driver/cli/schema.vyx
     driver/cli/request.vyx
-    driver/cli/documents.vyx
-    driver/cli/completion.vyx
     driver/driver.vyx
     driver/opt.vyx
     driver/link.vyx
@@ -129,6 +126,11 @@ set(vyx_compiler_sources
 set(vyx_buffer_source support/buffers.vyx)
 
 set(vyx_import_sources
+    ../stdlib/args/cli_schema.vyx
+    ../stdlib/args/cli_parser.vyx
+    ../stdlib/args/cli_help.vyx
+    ../stdlib/args/cli_json.vyx
+    ../stdlib/args/cli_completion.vyx
     generics/jobs.vyx
     driver/index.vyx
     types/identity.vyx

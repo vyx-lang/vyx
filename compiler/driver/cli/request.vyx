@@ -1,97 +1,100 @@
 module vyxc.core;
+use std.args;
+use std.collections;
 use vyxc.buffers;
 
-fn cli_validate(schema: DriverSchema, args: CliArgs<DriverKey>) -> void {
-    let cmd = schema.command;
-    let count = Buffers::len(args.operands);
-    if (args.has(DriverKey::Version)) {
-        if (count != 0) { rt_fatal(text_bytes("vyxc version takes no arguments")); }
-        return;
-    }
-    if (args.has(DriverKey::DriverCommand)) {
-        if (args.index(DriverKey::DriverCommand) != (args.has(DriverKey::Check) as i32)) {
-            rt_fatal(text_bytes("link: --driver-command must precede the tool and its arguments"));
-        }
-        return;
-    }
-    var input_count = count;
-    if (cmd.action == DriverAction::Link) { input_count += Buffers::len(args.all(DriverKey::Object)); }
-    if (input_count < cmd.minimum || (cmd.maximum >= 0 && count > cmd.maximum)) {
-        if (cmd.maximum == 0) {
-            let message = overload_copy(cmd.name); append(message, " takes no arguments"); rt_fatal(message);
-        }
-        let message = Buffers::create(); append(message, "expected arguments for ");
-        cli_usage(message, schema); rt_fatal(message);
-    }
-    if (Buffers::len(cmd.modes) > 0 && !Buffers::contains_text(cmd.modes, Buffers::get(args.operands, 0))) {
-        let message = Buffers::create(); append(message, "expected ");
-        cli_join(message, cmd.modes, " or "); rt_fatal(message);
-    }
+extern "C" { fn rt_stdout_binary() -> i32; }
+
+// CMake also builds the compiler before the std.io platform objects exist.
+// Decode the host argv here and retain it for the native process launcher.
+fn driver_arguments(argc: i32, argv: rawptr) -> Result<Vec<String>, String> {
+    var args = Vec<String>::with_capacity(argc as usize);
     var i = 0;
-    while (i < schema.options.len()) {
-        let spec = schema.options.get(i); i += 1;
-        if (spec.required && !args.has(spec.key)) { pkg_error("missing required option: ", spec.name); }
+    while (i < argc) {
+        let data = ptr_read(ptr_offset(argv as **u8, i as usize));
+        let count = strlen(data);
+        var bytes = Vec<u8>::with_capacity(count);
+        var j = 0usize;
+        while (j < count) { bytes.push(data[j]); j += 1; }
+        let decoded = String::from_utf8(bytes);
+        let valid = match &decoded { case Ok(_) => true, default => false };
+        if (!valid) { return Err(String::from("vyxc: invalid UTF-8 in process arguments")); }
+        args.push(match decoded { case Ok(text) => text, default => String::new() });
+        i += 1;
     }
-    i = 0;
-    while (i < schema.conflicts.len()) {
-        let conflict = schema.conflicts.get(i); i += 1;
-        if (args.has(conflict.left) && args.has(conflict.right)) { rt_fatal(conflict.message); }
+    return Ok(args);
+}
+
+// The backend still accepts compiler buffer handles. Keep the parsed result
+// in std.args until a backend actually requests text or an ordered argument.
+struct DriverArgs { cli: CliMatches<DriverKey>, output: DriverOutput, argc: i32, argv: rawptr }
+struct DriverItem { key: DriverKey, raw: i32, name: i32 }
+impl DriverArgs {
+    fn item(&self, i: usize) -> DriverItem {
+        let entry = self.cli.items.at(i);
+        let name = if (entry.name.len() == 0) { 0 } else { text_bytes(entry.name.as_str()) };
+        let raw = match entry.value { case CliValue::Flag => 0, default => text_bytes(entry.raw.as_str()) };
+        return DriverItem { key: entry.key, raw: raw, name: name };
+    }
+    fn operand(&self, index: usize) -> i32 { return text_bytes(self.cli.operands.at(index).as_str()); }
+    fn index(&self, key: DriverKey) -> i32 {
+        return match self.cli.index(key) { case Some(i) => i as i32, default => -1 };
+    }
+    fn text(&self, key: DriverKey, fallback: i32 = 0) -> i32 {
+        return match self.cli.text(key) { case Some(s) => text_bytes(s), default => fallback };
+    }
+    fn integer(&self, key: DriverKey, fallback: i32 = -1) -> i32 {
+        return match self.cli.integer(key) { case Some(n) => n, default => fallback };
+    }
+    fn all(&self, key: DriverKey) -> i32 {
+        let out = Buffers::create();
+        let words = self.cli.all(key);
+        var i = 0usize;
+        while (i < words.len()) { push_text(out, words.at(i).as_str()); i += 1; }
+        return out;
+    }
+    fn forward(&self, out: i32) -> void {
+        var i = self.cli.tail_start as i32;
+        while (i < self.argc) { Buffers::push(out, rt_arg(self.argv, i)); i += 1; }
     }
 }
 
-fn cli_join(out: i32, list: i32, separator: &str) -> void {
-    var i = 0;
-    while (i < Buffers::len(list)) {
-        if (i > 0) { append(out, separator); }
-        Buffers::append(out, Buffers::get(list, i)); i += 1;
-    }
-}
-fn cli_json_list(out: i32, list: i32) -> void {
-    append(out, "["); var i = 0;
-    while (i < Buffers::len(list)) {
-        if (i > 0) { append(out, ","); }
-        pkg_quote(out, Buffers::get(list, i)); i += 1;
-    }
-    append(out, "]");
-}
-
-// The public check mode and CMake backends use the same typed JSON. Application
-// arguments never pass through CMake or its list and variable expansion rules.
-fn cli_json(schema: DriverSchema, args: CliArgs<DriverKey>, show_tail: bool) -> i32 {
-    let out = Buffers::create(); append(out, "{\"command\":"); pkg_quote(out, schema.command.name);
-    append(out, ",\"operands\":"); cli_json_list(out, args.operands);
-    append(out, ",\"options\":{"); var i = 0; var comma = false;
-    while (i < schema.options.len()) {
-        let spec = schema.options.get(i); i += 1;
-        let slot = args.index(spec.key);
-        if (slot < 0) { continue; }
-        let item = args.items.get(slot);
-        if (Buffers::equal(spec.name, item.name) == 0) { continue; }
-        if (comma) { append(out, ","); } comma = true;
-        pkg_quote(out, pkg_part(spec.name, 2, Buffers::len(spec.name))); append(out, ":");
-        if (spec.repeat == CliRepeat::Append) { cli_json_list(out, args.all(spec.key)); }
-        elif (spec.kind == CliType::Flag) { append(out, "true"); }
-        elif (spec.kind == CliType::Level || spec.kind == CliType::Count) { number(out, args.integer(spec.key)); }
-        else { pkg_quote(out, item.raw); }
-    }
-    append(out, "}");
-    if (show_tail) {
-        let tail = Buffers::create(); args.forward(tail);
-        append(out, ",\"tail\":"); cli_json_list(out, tail);
-    }
-    append(out, "}\n");
-    return out;
-}
-fn cli_request_file(schema: DriverSchema, args: CliArgs<DriverKey>) -> i32 {
-    var i = 0;
-    while (i < args.items.len()) {
-        let raw = args.items.get(i).raw; i += 1;
-        if (raw == 0) { continue; }
+// Only arguments destined for CMake need the path restriction. The tail is
+// passed directly to the child, outside CMake's list and variable syntax.
+fn cli_request_file(catalog: &DriverCatalog, args: &DriverArgs) -> i32 {
+    var i = 0usize;
+    while (i < args.cli.items.len()) {
+        let raw = args.cli.items.at(i).raw.as_str();
+        i += 1;
         var j = 0;
-        while (j < Buffers::len(raw)) {
-            let c = Buffers::get(raw, j); j += 1;
-            if (c == 59 || c == 10 || c == 13) { pkg_error("unsupported character in path: ", raw); }
+        while (j < str_len(raw)) {
+            let c = str_byte(raw, j); j += 1;
+            if (c == 59 || c == 10 || c == 13) { pkg_error("unsupported character in path: ", text_bytes(raw)); }
         }
     }
-    let path = rt_temp(); rt_write(path, cli_json(schema, args, false)); return path;
+    let path = rt_temp();
+    rt_write(path, text_bytes(catalog.cli.parsed_json(&args.cli, false).as_str()));
+    return path;
+}
+
+fn cli_documents(spec: &CliSpec, action: DriverAction, args: &CliMatches<DriverKey>) -> i32 {
+    if (action == DriverAction::Completion || action == DriverAction::Man) {
+        if (rt_stdout_binary() < 0) { return rt_fatal(text_bytes("cannot set binary output mode")); }
+    }
+    if (action == DriverAction::Completion) {
+        return match spec.completion(args.operands.at(0).as_str()) {
+            case Ok(script) => rt_stdout(text_bytes(script.as_str())),
+            case Err(e) => rt_fatal(text_bytes(e.as_str()))
+        };
+    }
+    var command: Option<usize> = None;
+    if (args.operands.len() > 0) {
+        let name = args.operands.at(0).as_str();
+        command = spec.find_command(name);
+        if (match command { case None => true, default => false }) { return pkg_error("unknown command: ", text_bytes(name)); }
+    }
+    if (args.has(DriverKey::Json)) { return rt_stdout(text_bytes(spec.json(command).as_str())); }
+    if (action == DriverAction::Man) { return rt_stdout(text_bytes(spec.man(command).as_str())); }
+    let index = match command { case Some(n) => n, default => 0usize };
+    return rt_stdout(text_bytes(spec.help(index).as_str()));
 }
