@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Identify the running machine independently of any requested build target.
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) host_id=linux-x86_64 ;;
@@ -10,7 +11,7 @@ if [[ -n ${VYX_CI_HOST:-} && $VYX_CI_HOST != "$host_id" ]]; then
     echo "Expected $VYX_CI_HOST, got $host_id" >&2
     exit 1
 fi
-exe= obj=o mlir=lib/libvyx_mlir.so
+exe='' obj=o mlir=lib/libvyx_mlir.so
 scratch=${RUNNER_TEMP:-/tmp}
 case "$host_id" in
     windows-*)

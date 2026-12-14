@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Copy non-system Mach-O dependencies from the build prefix and make every
 # reference relative to its loader. Sign only after changing install names.
 bundle_macho() {

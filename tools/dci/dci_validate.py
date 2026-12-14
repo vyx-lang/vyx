@@ -248,6 +248,7 @@ def append_abi_value_lowering_errors(
     layouts: Any = None,
     aliases: dict[str, str] | None = None,
     pointer_width: Any = None,
+    parameter_triple: Any = None,
 ) -> None:
     if not isinstance(lowering, dict):
         return
@@ -296,7 +297,21 @@ def append_abi_value_lowering_errors(
                 coerce_size = type_ref_byte_size(
                     coerce_to, layouts, aliases or {}, pointer_width
                 )
-                if coerce_size is not None and size != coerce_size:
+                # AAPCS64 rounds small integer-class aggregate arguments up
+                # to one X register. The payload and return keep their size.
+                padded_argument = (
+                    isinstance(parameter_triple, str)
+                    and parameter_triple.startswith(("arm64-", "aarch64-"))
+                    and pointer_width == 64
+                    and isinstance(source_type, dict)
+                    and source_type.get("kind") in ("class", "record")
+                    and source_type.get("reference") == "value"
+                    and source_size == size < 8
+                    and coerce_to.get("kind") == "primitive"
+                    and coerce_to.get("name") in ("i64", "u64")
+                    and coerce_size == 8
+                )
+                if coerce_size is not None and size != coerce_size and not padded_argument:
                     errors.append(
                         f"{path}.coerce_to: target width is {coerce_size} bytes but "
                         f"lowering size is {size}"
@@ -809,6 +824,7 @@ def semantic_errors(document: dict[str, Any], strict: bool) -> list[str]:
                     exported_layouts,
                     alias_targets,
                     pointer_width,
+                    parameter_triple=root_target.get("triple") if isinstance(root_target, dict) else None,
                 )
             missing_indices = sorted(set(range(len(params))) - seen_indices)
             if missing_indices:

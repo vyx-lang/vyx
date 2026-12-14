@@ -32,6 +32,7 @@ $line = 'color-tool paint --qui'
                 continue
             if shell == "bash":
                 code = script + r"""
+enable -n mapfile 2>/dev/null || :
 COMP_WORDS=(color-tool paint --mode gr); COMP_CWORD=3; _color_tool
 printf '%s\n' "${COMPREPLY[@]}"
 COMP_WORDS=(color-tool paint --qui); COMP_CWORD=2; _color_tool

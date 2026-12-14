@@ -50,6 +50,27 @@ static_assert(answer() + bias() == 40);
     assert symbols["increment"]["link_name"] == "increment"
     assert symbols["offset"]["link_name"] == "offset"
 
+    # On arm64 the four-byte Counter travels in an eight-byte argument
+    # register, while its return carrier stays i32. Check this on every host.
+    arm = root / "arm64.dcib"
+    run(compiler, "provider.vyx", "--emit=dcib", "-o", arm,
+        environment=dict(env, VYX_TARGET_TRIPLE="arm64-apple-darwin24",
+                         VYX_TARGET_LAYOUT="64,8,1,2,4,8,4,8,0"))
+    run(*DCI_TOOL, "validate", "--strict", arm)
+    doc = dcib.decode(arm.read_bytes())
+    abi = next(s["abi"] for s in doc["exports"]["symbols"] if s["name"] == "increment")
+    item = abi["parameters"][0]
+    assert item["size"] == 4 and item["coerce_to"]["name"] == "i64"
+    assert abi["return"]["coerce_to"]["name"] == "i32"
+    bad = root / "bad-width.dcib"
+    for slot, wrong in ((abi["return"], "i64"), (item, "f64"), (item, "i16")):
+        carrier = slot["coerce_to"]
+        saved = carrier["name"]
+        carrier["name"] = wrong
+        bad.write_bytes(dcib.encode(doc))
+        run(*DCI_TOOL, "validate", "--strict", bad, expected=1, error="target width")
+        carrier["name"] = saved
+
     write("api.vyx", """module host_api;
 @[dcib_import("contracts/native.dcib")]
 extern "dci" {
