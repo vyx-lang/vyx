@@ -4,6 +4,23 @@ function(vyx_build_lineage)
     include(ExternalProject)
     find_package(Git REQUIRED)
     string(REPLACE ";" "|" prefix_path "${CMAKE_PREFIX_PATH}")
+    set(transition_clang "${VYX_CLANG}")
+    if(APPLE)
+        # The frozen v3 package host and v3/v4 layout probes request strict
+        # X/Open headers. Darwin only exposes flock and LOCK_EX with extensions.
+        # Supply that feature macro at compile time, leaving the Git archives intact.
+        set(transition_clang "${CMAKE_BINARY_DIR}/transitions/clang")
+        file(CONFIGURE OUTPUT "${transition_clang}" CONTENT [=[#!/bin/sh
+for input do
+    case "$input" in
+        */bootstrap/runtime/package_host.c|*/runtime/host/layout.c)
+            exec "@VYX_CLANG@" -D_DARWIN_C_SOURCE "$@" ;;
+    esac
+done
+exec "@VYX_CLANG@" "$@"
+]=] @ONLY NEWLINE_STYLE LF)
+        file(CHMOD "${transition_clang}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+    endif()
     set(previous "")
     foreach(revision IN LISTS transitions)
         string(LENGTH "${revision}" length)
@@ -39,7 +56,7 @@ function(vyx_build_lineage)
                 "-Dsha=${revision}" "-Ddest=<SOURCE_DIR>" -P "${CMAKE_SOURCE_DIR}/cmake/export-commit.cmake"
             UPDATE_COMMAND ""
             CMAKE_ARGS ${seed_options} "-DVYX_MLIR_OPT=${VYX_MLIR_OPT}"
-                "-DVYX_MLIR_TRANSLATE=${VYX_MLIR_TRANSLATE}" "-DVYX_CLANG=${VYX_CLANG}"
+                "-DVYX_MLIR_TRANSLATE=${VYX_MLIR_TRANSLATE}" "-DVYX_CLANG=${transition_clang}"
                 "-DCMAKE_PREFIX_PATH:STRING=${prefix_path}" "-DMLIR_DIR=${MLIR_DIR}"
                 "-DLLVM_DIR=${LLVM_DIR}" "-Dzstd_DIR=${zstd_DIR}" "-DTBB_DIR=${TBB_DIR}"
                 "-DVYX_AR=${VYX_AR}" "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"

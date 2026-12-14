@@ -2,6 +2,9 @@
 #ifndef _WIN32
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
 #endif
 #include <errno.h>
 #include <limits.h>
