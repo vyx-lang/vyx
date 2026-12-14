@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # This file is sourced from the root of a full checkout, including tags.
 set -euo pipefail
+source .github/ci/platform.sh
 die() { echo "::error::$*" >&2; exit 1; }
 head_sha=$(git rev-parse HEAD)
 [[ $head_sha == "${GITHUB_SHA:-$head_sha}" ]] || die "Checkout does not match this run"
@@ -13,7 +14,7 @@ while IFS= read -r revision || [[ -n $revision ]]; do
     ref="refs/tags/transition/v$stage"
     [[ $(git rev-parse --verify "$ref^{commit}") == "$revision" ]] || die "Tag $ref does not match $revision"
     if ((stage > 1)); then
-        parent=${mothers[-1]}
+        parent=${mothers[stage-2]}
         if [[ $parent == "$revision" ]] || ! git merge-base --is-ancestor "$parent" "$revision"; then
             die "Broken ancestry at transition/v$stage"
         fi
@@ -29,5 +30,5 @@ if [[ $branch =~ ^bootstrap/v[0-9]+$ ]]; then
     [[ $branch == "bootstrap/v$((stage + 1))" ]] || die "Wrong parent count on $branch"
 fi
 seed_tag="transition/v$stage"
-seed_name() { printf 'vyxc-seed-%s-linux-x86_64.tar.gz' "$1"; }
+seed_name() { printf 'vyxc-seed-%s-%s.tar.gz' "$1" "${2:-$host_id}"; }
 echo "Using $seed_tag ($mother) for $head_sha" >&2

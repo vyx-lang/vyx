@@ -28,11 +28,11 @@ fi
 (
     cd "$assets"
     # Do not accept a checksum file that selects a different path.
-    [[ $(cat "$seed_asset.sha256") == "$(sha256sum "$seed_asset")" ]] || die "Seed checksum mismatch"
-    tar -xzf "$seed_asset" --no-same-owner -C "$dest"
+    [[ $(cat "$seed_asset.sha256") == "$(checksum "$seed_asset")" ]] || die "Seed checksum mismatch"
+    tar -xzf "$seed_asset" -C "$dest"
 )
 [[ $(cat "$dest/source-commit") == "$mother" ]] || die "Wrong compiler in $seed_asset"
-[[ -x "$dest/bin/vyxc" && -x "$dest/bin/vyxc-native" && -s "$dest/lib/vyx_runtime.a" ]] ||
+[[ -x "$dest/bin/vyxc$exe" && -x "$dest/bin/vyxc-native$exe" && -s "$dest/lib/vyx_runtime.a" ]] ||
     die "Incomplete compiler in $seed_asset"
 if ((stage > 1)); then
     printf '%s\n' "${mothers[@]:0:stage-1}" | cmp - "$dest/lineage.txt"
@@ -40,5 +40,5 @@ else
     [[ ! -s $dest/lineage.txt ]] || die "Unexpected parent for v1"
 fi
 if ((stage >= 3)); then
-    [[ -s $dest/lib/libvyx_mlir.so ]] || die "Missing MLIR library for $seed_tag"
+    [[ -s $dest/$mlir ]] || die "Missing MLIR library for $seed_tag"
 fi
