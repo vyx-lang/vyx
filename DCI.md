@@ -228,6 +228,8 @@ Vyxc 只做 Vyx 侧类型推导、单态实例选择和请求收集。`.dcib` �
 
 当契约里的 `abi.physical` 为 `llvm-ccc-v1`，源语言的调用约定保留在 `calling_convention`。Adapter 对照实际 LLVM 函数核验接收者、参数和结果的传递方式。Vyxc 检查语义签名和布局，按寄存器拆分、间接参数或隐藏返回槽生成 MLIR。借用实参保留共享和独占权限。普通直接调用使用 `panic=abort`，不允许跨边界展开。
 
+对字段公开且可平凡析构的 Rust 记录，Adapter 让 rustc 检查具体类型是否实现 `Copy`。实现时，按值传参后可以继续使用原变量。没有实现时，契约写入 `copy_semantics = "forbidden"`，按值传参和 `self` 调用会移动原值。Vyxc 在聚合字段、借用和泛型的 `Copy` 约束中遵守同一规则，移动不引入额外析构。
+
 Rust 符号包含编译器生成的哈希。独立构建时请使用相同的 rustc、目标、crate 名、版本与编译选项。优化后须保留要导出的函数。见 [Rust 记录及原生调用测试](tests/dci_rust_impl.py) 中两侧一致的 `-Copt-level=2 -Clink-dead-code`。也可以给 Adapter 传 `--native-lib-out` 同时产出静态库。
 
 ### Rust 所有者

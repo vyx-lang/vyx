@@ -386,6 +386,7 @@ class ProbeFact:
     returned: ProbeLowering
     rust_param: ProbeLowering | None = None
     rust_returned: ProbeLowering | None = None
+    copyable: bool = False
 
 
 MULTI_PUNCT = (
@@ -1262,6 +1263,7 @@ class RustParser:
 
 
 PRIMITIVE_SIZES = {
+    "bool": 1,
     "i8": 1, "u8": 1,
     "i16": 2, "u16": 2,
     "i32": 4, "u32": 4, "f32": 4,
@@ -1433,7 +1435,7 @@ class TypeSystem:
             return RustType("primitive", spelling, name=short)
         if short in {"isize", "usize"}:
             return RustType("primitive", spelling, name=short)
-        if short in {"bool", "i128", "u128"}:
+        if short in {"i128", "u128"}:
             return RustType("unsupported", spelling, name=short)
         if short in KNOWN_C_ALIASES:
             return RustType("primitive", spelling, name=KNOWN_C_ALIASES[short])
@@ -2305,6 +2307,18 @@ def probe_source(crate: ParsedCrate, records: Sequence[tuple[tuple[str, ...], li
         declared_record = crate.records.get(path)
         rust_path = declared_record.rust_path if declared_record is not None \
             else "crate::" + "::".join(path)
+        # Inherent lookup wins over the fallback trait only when rustc
+        # proves Copy for this concrete instantiation. No attribute guessing.
+        append_probe(path, f"""
+#[allow(dead_code)]
+#[unsafe(no_mangle)]
+pub fn {prefix}_copy_{probe_index}() -> usize {{
+    struct Probe<T>(core::marker::PhantomData<T>);
+    trait Fallback {{ fn copyable(&self) -> usize; }}
+    impl<T> Fallback for Probe<T> {{ #[inline(always)] fn copyable(&self) -> usize {{ 0 }} }}
+    impl<T: core::marker::Copy> Probe<T> {{ #[inline(always)] fn copyable(&self) -> usize {{ 1 }} }}
+    Probe::<{rust_path}>(core::marker::PhantomData).copyable()
+}}""")
         for declaration in [
             f'#[unsafe(no_mangle)] pub extern "C" fn {prefix}_size_{probe_index}() -> usize '
             f'{{ core::mem::size_of::<{rust_path}>() }}',
@@ -2783,6 +2797,7 @@ def compile_probes(root: Path, crate: ParsedCrate,
                                 pointer_width=target.pointer_width, returned=True),
             rust_param,
             rust_returned,
+            path in fields_by_path and bool(constant_return(ir, llvm_resolve_alias(f"{prefix}_copy_{index}", aliases))),
         )
     return facts, ir
 
@@ -4064,6 +4079,13 @@ def build_contract(root: Path, crate: ParsedCrate, crate_name: str, rustc: str,
                                target, edition, rustc_args)
     identity_ir = compile_identity_ir(root, crate, crate_name, rustc, target, edition, rustc_args)
     identity_functions = llvm_functions(identity_ir)
+    # Optimized native methods can be aliases of another public item.
+    # Keep the original link name, but verify against the folded definition.
+    aliases = llvm_aliases(identity_ir)
+    for alias in aliases:
+        definition = llvm_resolve_alias(alias, aliases)
+        if definition in identity_functions:
+            identity_functions[alias] = identity_functions[definition]
     mangled_by_path = rustc_symbol_paths(identity_functions, crate_name)
     ir_functions = llvm_functions(ir)
     ir_functions.update(identity_functions)
@@ -4122,10 +4144,10 @@ def build_contract(root: Path, crate: ParsedCrate, crate_name: str, rustc: str,
         else:
             lifecycle_json = {
                 "ownership_model": "value",
-                "copy_semantics": "trivial",
+                "copy_semantics": "trivial" if fact.copyable else "forbidden",
                 "move_semantics": "trivial",
                 "destruction": "trivial",
-                "moved_from_state": "valid",
+                "moved_from_state": "valid" if fact.copyable else "unspecified",
                 "operations": {},
             }
             is_pod = True
@@ -4472,11 +4494,17 @@ def build_contract(root: Path, crate: ParsedCrate, crate_name: str, rustc: str,
                 if value.kind == "reference":
                     param["type"].update(reference="reference", reference_kind="lvalue",
                                          pointee=types.type_json(value.element))
+                elif (value.kind == "record" and not facts[types.decl_path_for(value)].copyable
+                      and not ownership_rule):
+                    param["ownership"] = "move"
                 if plan["passing"] == "direct":
                     plan["attributes"] = re.findall(r"\b(?:signext|zeroext)\b", fragments[cursor])
                 cursor += len(plan["registers"]) if plan["passing"] == "split" else 1
             if return_lowering.passing == "direct":
                 abi_json["return"]["attributes"] = re.findall(r"\b(?:signext|zeroext)\b", signature[0])
+            if (returned.kind == "record" and not facts[types.decl_path_for(returned)].copyable
+                    and not ownership_rule.get("return")):
+                returned_json["ownership"] = "owned"
         if has_receiver:
             owner_name = types.dci_name(function.path[:-1])
             receiver = parsed_params[0]

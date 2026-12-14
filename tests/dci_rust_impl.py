@@ -51,6 +51,19 @@ pub fn add(x:i32,y:i32) -> i32 { x.wrapping_add(y) }
 pub fn adjust(value:&mut Stat, other:&Stat) { value.sum = value.sum.wrapping_add(other.sum); }
 pub fn rotate(s:Stat) -> Stat { Stat { sum:s.count, count:s.sum } }
 pub fn narrow(x:u8) -> i8 { x as i8 }
+pub fn positive(x:isize) -> bool { x > 0 }
+pub fn count(x:usize) -> usize { x.wrapping_add(2) }
+pub struct Linear { pub value: i32 }
+impl Linear {
+    pub fn new(value:i32) -> Self { Self { value } }
+    pub fn finish(self) -> i32 { self.value }
+}
+pub fn forward(x:Linear) -> Linear { x }
+#[derive(Clone, Copy)]
+pub struct Wide { pub a:i64, pub b:i64, pub c:i64 }
+impl Wide {
+    pub fn shifted(self, n:i64) -> Self { Self { a:self.a.wrapping_add(n), ..self } }
+}
 pub struct Private { hidden: i32 }
 #[no_mangle]
 pub extern "C" fn make_stat(sum: i32, count: i32) -> Stat { Stat { sum, count } }
@@ -106,6 +119,7 @@ pub fn read_rank(value: &dyn Rank) -> i32 { return value.rank(); }
         (root / "main.vyx").write_text("""module client;
 use native.records;
 use native.extensions;
+fn duplicate<T>(x:T)->T where T:Copy { let other=x; return x; }
 fn main() -> i32 {
     var s = make_stat(10, 3);
     s.grow(4);
@@ -121,6 +135,12 @@ fn main() -> i32 {
     let b = rotate(Stat::pair(1, 20));
     adjust(&mut a, &b);
     if (a.consume(6) != 42) { return 6; }
+    if (a.consume(6) != 42 || !positive(1isize) || count(40usize) != 42) { return 7; }
+    let ticket = Linear::new(42);
+    if (forward(ticket).finish() != 42) { return 8; }
+    let wide = Wide {a: 40, b: 2, c: 3};
+    let shifted = duplicate(wide).shifted(2);
+    if (shifted.a != 42 || shifted.b != 2 || shifted.c != 3 || wide.a != 40) { return 9; }
     return 42;
 }
 """, encoding="utf8")
@@ -137,6 +157,17 @@ impl Reading { fn drop(&mut self) -> void {} }
 """, encoding="utf8")
         rejected = run(compiler, "invalid.vyx", "--interface", "records.vyi", "--emit=vyi", "-o", "invalid.vyi", expected=1)
         assert "cannot add a destructor to a DCI record" in rejected.stderr, rejected.stderr
+        for body, message in (
+            ("let x=Linear::new(42); x.finish(); return x.finish();", "moved"),
+            ("let x=Linear::new(42); forward(x); return x.finish();", "moved"),
+            ("let x=Linear::new(42); let r=&x; return r.finish();", "non-Copy"),
+            ("let p=(Linear::new(42), 1); p.0.finish(); return p.0.finish();", "moved"),
+            ("return duplicate(Linear::new(42)).finish();", "does not implement required trait"),
+        ):
+            (root / "bad.vyx").write_text("module bad; use native.records; "
+                                          "fn duplicate<T>(x:T)->T where T:Copy { return x; } fn f()->i32{" + body + "}")
+            bad = run(compiler, "bad.vyx", "--interface", "records.vyi", "--emit=mir", expected=1)
+            assert message in bad.stderr, bad.stderr
         (root / "provider.dcib").unlink()
         run(root / "app.exe", expected=42)
 
