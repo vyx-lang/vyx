@@ -120,13 +120,33 @@ static_assert(text_probe());
 """
 
 
+def expression_case(seed):
+    # A separate generator keeps the original sequence of container cases
+    # reproducible. All intermediates fit in i32 and every shift is positive.
+    rng = random.Random(f"expr-{seed}")
+    x = rng.randint(512, 1023)
+    a, b, c, d = (rng.randint(1, 15) for _ in range(4))
+    shift, back = rng.randint(1, 5), rng.randint(1, 3)
+    mask, toggle, bits = (rng.randint(1, 4095) for _ in range(3))
+    base = x - a - (b * c) + d
+    shifted = (base << shift) >> back
+    expected = ((shifted & mask) ^ toggle) | bits
+    return f"""
+fn expression_probe(x: i32) -> i32 {{
+    return x - {a} - {b} * {c} + {d} << {shift} >> {back} & {mask} ^ {toggle} | {bits};
+}}
+static_assert(expression_probe({x}) == {expected});
+""", f"expression_probe({x}) != {expected}"
+
+
 def generate(seed, steps):
     rng = random.Random(seed)
     fixture = Path(__file__).with_name("container_foundation.vyx").read_text(encoding="utf-8")
     library, marker, _ = fixture.partition("fn main()")
     if not marker:
         raise ValueError("container fixture has no main entry point")
-    lines = [library, SUPPORT, comptime_method_case(seed), text_reborrow_case(seed),
+    probe, mismatch = expression_case(seed)
+    lines = [library, SUPPORT, probe, comptime_method_case(seed), text_reborrow_case(seed),
              "fn retained<'a,'b>(x: &'a str, y: &'b str, writer: &dyn Writer) -> &'a str {",
              '    var d = Views { keep: x, change: y };',
              '    let callback = set_view;']
@@ -156,16 +176,21 @@ def generate(seed, steps):
     for _ in range(rng.randint(1, 5)):
         emit(rng.choice(("d.set(y);", "set_view(&mut d, y, 2);",
                          "callback(&mut d, y, 1);", "writer.put(&mut d, y);")))
-    mutations.append((len(lines), "return d.change;", "declared lifetime"))
+    before_envelope = len(lines)
     emit("let env = Envelope {views:d, other:y};")
     emit("let reader = keep_view;")
-    mutations.append((len(lines), "return env.other;", "declared lifetime"))
+    before_return = len(lines)
     emit(rng.choice(("return env.views.kept();", "return reader(&env.views);",
                      "return keep_view(&env.views);",
                      "return Views {keep:env.views.keep, change:y}.kept();")))
+    # A return inserted before the original tail makes it unreachable, so
+    # statement validation would fail before MIR lifetime checking runs.
+    mutations.append((slice(before_envelope, len(lines)), "return d.change;", "declared lifetime"))
+    mutations.append((slice(before_return, len(lines)), "return env.other;", "declared lifetime"))
     lines.extend(["}", "fn main() -> i32 {", "    let setter = Setter {};"])
     check("method_probe() != 42")
     check("!text_probe()")
+    check(mismatch)
     # Hold a shared text view through an exclusive aggregate. The paired
     # mutation writes to the borrowed member while its view is still live.
     shapes = (
@@ -306,7 +331,8 @@ def generate(seed, steps):
     lines.extend(["    putchar(75); return 0;", "}", ""])
     positive = "\n".join(lines)
     position, statement, diagnostic = rng.choice(mutations)
-    lines.insert(position, "    " + statement)
+    target = position if isinstance(position, slice) else slice(position, position)
+    lines[target] = ["    " + statement]
     return positive, "\n".join(lines), diagnostic
 
 

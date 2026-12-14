@@ -41,6 +41,19 @@ set(ast_addition "${CMAKE_MATCH_1}")
 if(NOT ast MATCHES "[0-9]+\t${ast_addition}\tbinary\t[0-9]+\t[0-9]+\t${ast_times}\n")
     message(FATAL_ERROR "Multiplication did not bind more tightly than addition: ${ast}")
 endif()
+# Long left spines must not be cut off by the nesting guard for groups.
+string(REPEAT " - 1" 320 chain)
+file(WRITE "${dir}/chain.vyx"
+    "const K = 362${chain};\nfn long(n:i32) -> i32 { static_assert(K == 42); return n${chain}; }\n")
+execute_process(COMMAND "${COMPILER}" "${dir}/chain.vyx" --stop-after-sema
+    OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${COMPILER}" "${SOURCE}/ast_expressions.vyx" --emit=ast
+    OUTPUT_VARIABLE structured COMMAND_ERROR_IS_FATAL ANY)
+foreach(kind IN ITEMS match arm argument lambda conditional index array)
+    if(NOT structured MATCHES "\t${kind}\t")
+        message(FATAL_ERROR "Missing expression node ${kind}")
+    endif()
+endforeach()
 file(WRITE "${dir}/bad-sema.vyx" "fn f()->i32 { return missing(); }\n")
 execute_process(COMMAND "${COMPILER}" "${dir}/bad-sema.vyx" --emit=ast
     OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)

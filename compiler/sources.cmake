@@ -25,6 +25,8 @@ set(vyx_compiler_sources
     declarations/wasm_statics.vyx
     frontend/lexer.vyx
     frontend/ast.vyx
+    frontend/expressions.vyx
+    frontend/lower_expressions.vyx
     frontend/async.vyx
     frontend/syntax.vyx
     frontend/pipeline.vyx

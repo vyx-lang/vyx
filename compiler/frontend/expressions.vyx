@@ -1,0 +1,273 @@
+module vyxc.core;
+use vyxc.tokens;
+use vyxc.types;
+use vyxc.buffers;
+use std.collections;
+
+// A spelling may start an operand or continue the preceding one. In particular
+// '(' introduces a group or a call, '*' a dereference or a product, and '<'
+// may open a type list. Preserve both roles until the enclosing node is known.
+derive(Eq)
+enum AstHead {
+    Invalid, Name, Null, Await, Try, Fail, Match, Comptime, Conditional,
+    TypeOf, GetType, Derived, SerdeResult, Lambda, Array, Group, Borrow,
+    Dereference, Unary, Boolean, Integer, Float, Character, Text, Interpolation,
+}
+derive(Eq)
+enum AstTail { End, Call, Specialize, Member, Method, TupleMember, Index, Propagate, Cast, Binary, And, Or, Pipe, Assign }
+struct AstOperation { op: i32, tail: AstTail, power: i32 }
+struct AstLeaf {
+    source: SourceToken, head: AstHead, tail: AstTail,
+    op: i32, next: i32, power: i32, range: i32, expression: *AstNode,
+}
+
+fn syntax_name(source: TokenStream, pos: i32, name: i32) -> AstHead {
+    if (equals(name, "null")) { return AstHead::Null; }
+    if (equals(name, "await")) { return AstHead::Await; }
+    if (equals(name, "try")) { return AstHead::Try; }
+    if (equals(name, "fail")) { return AstHead::Fail; }
+    if (equals(name, "match")) { return AstHead::Match; }
+    if (equals(name, "comptime")) { return AstHead::Comptime; }
+    if (pos + 4 < source.end() && equals(name, "getType") && source.at(pos + 4).kind == LPAREN) {
+        return AstHead::GetType;
+    }
+    if (pos + 8 < source.end() && equals(name, "Type") && source.at(pos + 4).kind == 46 &&
+        annotation_word(source, pos + 8, "of")) { return AstHead::TypeOf; }
+    return AstHead::Name;
+}
+
+fn syntax_head(source: TokenStream, pos: i32, spelling: SourceToken) -> AstHead {
+    let kind = spelling.kind;
+    if (kind == NAME) { return syntax_name(source, pos, spelling.value); }
+    if (kind == IF) { return AstHead::Conditional; }
+    if (kind == DERIVE_VALUE) { return AstHead::Derived; }
+    if (kind == DERIVE_SERDE_RESULT) { return AstHead::SerdeResult; }
+    if (kind == LPAREN) { return AstHead::Group; }
+    if (kind == LBRACKET) {
+        var p = pos + 4;
+        while (p < source.end()) {
+            let k = source.at(p).kind;
+            if (k == RBRACKET && p + 4 < source.end() && source.at(p + 4).kind == LPAREN) { return AstHead::Lambda; }
+            if (k != NAME && k != AMP && k != MUT && k != COMMA) { break; }
+            p += 4;
+        }
+        return AstHead::Array;
+    }
+    if (kind == AMP) { return AstHead::Borrow; }
+    if (kind == STAR) { return AstHead::Dereference; }
+    if (is_unary_operator(kind)) { return AstHead::Unary; }
+    if (kind == TRUE || kind == FALSE) { return AstHead::Boolean; }
+    if (kind == NUMBER) { return AstHead::Integer; }
+    if (kind == FLOATING) { return AstHead::Float; }
+    if (kind == CHARACTER) { return AstHead::Character; }
+    if (kind == STRING) { return AstHead::Text; }
+    if (kind == TEXT_START) { return AstHead::Interpolation; }
+    return AstHead::Invalid;
+}
+
+fn syntax_tail(source: TokenStream, pos: i32, kind: i32, power: i32) -> AstTail {
+    if (power > 0) { return AstTail::Binary; }
+    if (kind == LPAREN) { return AstTail::Call; }
+    if (kind == LBRACKET) { return AstTail::Index; }
+    if (kind == 46 && pos + 4 < source.end() && source.at(pos + 4).kind == NAME) {
+        if (pos + 8 < source.end()) {
+            let next = source.at(pos + 8).kind;
+            if (next == LPAREN || next == COLON || next == VERSION_SELECTOR) { return AstTail::Method; }
+        }
+        return AstTail::Member;
+    }
+    if (kind == TUPLE_INDEX) { return AstTail::TupleMember; }
+    if (kind == 63) { return AstTail::Propagate; }
+    if (kind == COLON && pos + 8 < source.end() && source.at(pos + 4).kind == COLON && source.at(pos + 8).kind == LT) {
+        return AstTail::Specialize;
+    }
+    if (kind == AS) { return AstTail::Cast; }
+    if (kind == PIPE) { return AstTail::Pipe; }
+    if (kind == LOGICAL_OR) { return AstTail::Or; }
+    if (kind == LOGICAL_AND) { return AstTail::And; }
+    if (assignment_token(kind)) { return AstTail::Assign; }
+    return AstTail::End;
+}
+
+impl AstTree {
+    // Synthetic declarations, iterator calls and derive expansions share the
+    // arena. Index a completed addition once, retaining earlier source offsets.
+    fn extend(&self) -> void {
+        let source = self.tokens; let end = source.end();
+        let leaves = self.leaves; let groups = self.groups;
+        var p = leaves.len() * 4;
+        var stack = Vec<i32>::new();
+        while (p < end) {
+            let spelling = source.at(p);
+            let kind = spelling.kind;
+            var op = kind; var next = p + 4;
+            if (kind == GT && next < end) {
+                let second = source.at(next);
+                if (second.kind == GT && second.line == spelling.line && second.column == spelling.column + 1) {
+                    op = SHR; next += 4;
+                }
+            }
+            let power = precedence(op);
+            leaves.push(AstLeaf { source: spelling, head: syntax_head(source, p, spelling),
+                tail: syntax_tail(source, p, op, power), op: op, next: next, power: power, range: -1, expression: null });
+            groups.push(-1);
+            if (ast_close(kind) != 0) { stack.push(p); }
+            elif (kind == TEXT_RANGE && !stack.is_empty()) {
+                let open = *stack.at(stack.len() - 1) / 4;
+                var group = leaves.get(open);
+                if (group.tail == AstTail::Index) { group.range = p; leaves.set(open, group); }
+            } elif (ast_is_close(kind)) {
+                if (!stack.is_empty() && ast_close(leaves.get(*stack.at(stack.len() - 1) / 4).source.kind) == kind) {
+                    let first = match stack.pop() { case Some(pos) => pos, default => -1 };
+                    groups.set(first / 4, p); groups.set(p / 4, first);
+                } elif (p < self.limit) { AstNode::create(self.root, AstKind::Error, p, p + 4, p); }
+            }
+            p += 4;
+        }
+        while (!stack.is_empty()) {
+            let first = match stack.pop() { case Some(pos) => pos, default => -1 };
+            if (first < self.limit) { AstNode::create(self.root, AstKind::Error, first, first + 4, first); }
+        }
+    }
+    fn leaf(&self, pos: i32) -> AstLeaf {
+        if (pos >= self.leaves.len() * 4) { self.extend(); }
+        return self.leaves.get(pos / 4);
+    }
+    fn at(&self, pos: i32) -> SourceToken { return self.leaf(pos).source; }
+    fn end(&self) -> i32 { return self.leaves.len() * 4; }
+    fn forget(&self, pos: i32) -> void {
+        if (self.end() > pos) {
+            self.leaves.truncate(pos / 4);
+            self.groups.truncate(pos / 4);
+        }
+    }
+}
+
+fn expression_leaf(cx: &CompilerSession, offset: i32 = 0) -> AstLeaf {
+    return cx.parser.ast.leaf(cx.parser.cursor + offset);
+}
+
+fn statement_spelling(pos: i32, cx: &CompilerSession) -> SourceToken {
+    var spelling = cx.parser.ast.at(pos);
+    if (pos == cx.parser.update_end) { spelling.kind = SEMI; }
+    return spelling;
+}
+
+impl AstLeaf {
+    fn ends_expression(&self) -> bool { return self.tail == AstTail::End || self.tail == AstTail::Assign; }
+    fn ends_operand(&self) -> bool {
+        return self.tail == AstTail::End || self.tail == AstTail::Assign || self.tail == AstTail::And ||
+            self.tail == AstTail::Or || self.tail == AstTail::Pipe;
+    }
+    fn numeric(&self) -> bool { return self.head == AstHead::Integer || self.head == AstHead::Float; }
+}
+
+// Most expression roots are indexed while the file tree is built. Control
+// headers, delayed argument fragments and synthesized code can be requested
+// independently. Use the same parser and arena for those roots.
+impl AstTree {
+    fn remember(&self, node: *AstNode) -> void {
+        if (ptr_is_null(node)) { return; }
+        let first = node[0].first;
+        let leaves = self.leaves;
+        var at = leaves.get(first / 4);
+        if (ptr_is_null(at.expression) || at.expression[0].end <= node[0].end) {
+            at.expression = node; leaves.set(first / 4, at);
+        }
+    }
+
+    fn fragment_end(&self, start: i32, before_block: bool, cx: &mut CompilerSession) -> i32 {
+        var pos = start; var matches = 0; var branch = false; var record_body = -1;
+        let limit = self.end();
+        while (pos < limit) {
+            let leaf = self.leaf(pos); let k = leaf.source.kind;
+            if (k == 0 || k == SEMI || k == COMMA || k == TEXT_PART || ast_is_close(k) ||
+                leaf.tail == AstTail::Assign || k == TEXT_RANGE) { break; }
+            var previous = 0; if (pos > start) { previous = self.at(pos - 4).kind; }
+            if (k == NAME && previous != 46 && previous != COLON) {
+                if (leaf.head == AstHead::Match) { matches += 1; }
+                if (equals(leaf.source.value, "elif") || leaf.head == AstHead::Comptime) { branch = true; }
+            }
+            if (k == IF || k == ELSE || leaf.head == AstHead::Lambda) { branch = true; }
+            if (k == LBRACE) {
+                if (!branch && pos != record_body && (matches != 0 || before_block) && !self.record_body(pos, cx)) {
+                    if (matches == 0) { break; }
+                    matches -= 1;
+                }
+                branch = false;
+            }
+            if (k == LT && pos > start) {
+                let after = self.expression_type_arguments(start, pos, limit);
+                if (after > pos) {
+                    if (after < limit && self.at(after).kind == LBRACE) { record_body = after; }
+                    pos = after; continue;
+                }
+            }
+            pos = self.step(pos);
+        }
+        return pos;
+    }
+
+    fn record_body(&self, pos: i32, cx: &mut CompilerSession) -> bool {
+        if (pos < 4 || self.at(pos - 4).kind != NAME) { return false; }
+        let name = self.at(pos - 4).value;
+        if (equals(name, "Self") && type_id(cx.declarations.method_owner).is_record()) { return true; }
+        return record_decl(name, cx) != 0 || find(cx.types.aliases, module_type_name(name, cx)) != 0;
+    }
+
+    fn expression_at(&self, start: i32, before_block: bool, cx: &mut CompilerSession) -> *AstNode {
+        let leaf = self.leaf(start);
+        if (!ptr_is_null(leaf.expression) && !before_block) { return leaf.expression; }
+        let end = self.fragment_end(start, before_block, cx);
+        if (!ptr_is_null(leaf.expression) && leaf.expression[0].end == end) { return leaf.expression; }
+        if (end <= start) { return AstNode::create(null, AstKind::Error, start, start, start); }
+        // A fragment may revisit a nested block. Its block index must never be
+        // appended to the source-ordered list used for declaration traversal.
+        var fragment = *self;
+        fragment.blocks = CompilerTable<*AstNode>::empty();
+        let owner = AstNode::create(null, AstKind::Expr, start, end, start);
+        fragment.expression(owner, start, end, 0);
+        return owner[0].first_child;
+    }
+}
+
+fn expression_root(before_block: bool, cx: &mut CompilerSession) -> *AstNode {
+    let tree = cx.parser.ast;
+    return tree.expression_at(cx.parser.cursor, before_block, cx);
+}
+
+// Resolve the primary of a call or projection through its receiver edges.
+// The leaf table carries the spelling even for a synthesized operand.
+fn operand_syntax(operand: *AstNode, cx: &CompilerSession) -> AstLeaf {
+    var node = operand;
+    if (ptr_is_null(node)) { return expression_leaf(cx); }
+    while (node[0].kind == AstKind::Call || node[0].kind == AstKind::Index ||
+           node[0].kind == AstKind::Member || node[0].kind == AstKind::Try) {
+        let child = node[0].first_child;
+        if (ptr_is_null(child) || child[0].first != node[0].first) { break; }
+        node = child;
+    }
+    return cx.parser.ast.leaf(node[0].first);
+}
+
+// Walk the left spine in evaluation order. A method or a pack fold may have
+// consumed part of it under the selected receiver's passing convention.
+struct AstWalk { root: *AstNode, operand: *AstNode, next: *AstNode }
+impl AstWalk {
+    fn begin(root: *AstNode) -> Self {
+        var node = root;
+        while (!ptr_is_null(node) && node[0].kind == AstKind::Binary) { node = node[0].first_child; }
+        var next: *AstNode = null;
+        if (!ptr_is_null(node) && node != root) { next = node[0].parent; }
+        return Self { root: root, operand: node, next: next };
+    }
+
+    fn operator_node(&mut self, cx: &CompilerSession) -> *AstNode {
+        while (!ptr_is_null(self.next) && self.next[0].anchor < cx.parser.cursor) {
+            if (self.next == self.root) { self.next = null; }
+            else { self.next = self.next[0].parent; }
+        }
+        if (!ptr_is_null(self.next) && self.next[0].anchor == cx.parser.cursor) { return self.next; }
+        return null;
+    }
+}

@@ -1,0 +1,142 @@
+module vyxc.core;
+use vyxc.buffers;
+use vyxc.types;
+
+derive(Eq)
+enum ExpressionMode { Runtime, Constant, Dimension, Shape }
+
+struct ExpressionLowering { mode: ExpressionMode, expected: i32 }
+
+impl ExpressionLowering {
+    fn expression(&self, minimum: i32, before_block: bool, cx: &mut CompilerSession) -> i32 {
+        let root = expression_root(before_block, cx);
+        if (minimum > 1 || self.dimensions()) { return self.arithmetic(root, minimum, cx); }
+        let stages = if (cx.has_pipeline) { pipeline_stages(root, cx) } else { 0 };
+        if (stages != 0) {
+            if (self.mode == ExpressionMode::Runtime) { return parse_pipeline(root[0].first, stages, self.expected, cx); }
+            return ct_pipe_source(stages, self.expected, cx);
+        }
+        let value = self.logical(root, true, cx);
+        if (self.mode == ExpressionMode::Constant) { return ct_dyn_coerce(value, self.expected, cx); }
+        return value;
+    }
+
+    fn dimensions(&self) -> bool { return self.mode == ExpressionMode::Dimension || self.mode == ExpressionMode::Shape; }
+
+    // Both evaluators visit the same tree. Only the runtime path creates
+    // basic blocks. Comptime still checks the type of the skipped operand.
+    fn logical(&self, root: *AstNode, allow_or: bool, cx: &mut CompilerSession) -> i32 {
+        var walk = AstWalk::begin(root);
+        var left = self.arithmetic(root, 1, cx);
+        while (true) {
+            let node = walk.operator_node(cx);
+            if (ptr_is_null(node)) { break; }
+            let syntax = node[0].operation[0];
+            if (syntax.tail != AstTail::And && (!allow_or || syntax.tail != AstTail::Or)) { break; }
+            let rhs = node[0].last_child;
+            cx.parser.cursor = rhs[0].first;
+            if (self.mode == ExpressionMode::Runtime) {
+                left = ExpressionParser::short_circuit(left, syntax.op, rhs, cx);
+            } else {
+                let truth = const_as(left, BOOL, cx); let prior = cx.evaluation.skip;
+                let disjunction = syntax.tail == AstTail::Or;
+                if (disjunction == (truth != 0)) { cx.evaluation.skip = 1; }
+                let operand = ExpressionLowering { mode: self.mode, expected: BOOL };
+                let value = if (disjunction) { operand.logical(rhs, false, cx) } else { operand.arithmetic(rhs, 1, cx) };
+                let right = const_as(value, BOOL, cx); cx.evaluation.skip = prior;
+                left = if (disjunction) { const_bool(truth + right != 0) } else { const_bool(truth * right != 0) };
+            }
+        }
+        return left;
+    }
+
+    fn first_operand(&self, root: *AstNode, minimum: i32, cx: &mut CompilerSession) -> i32 {
+        let context = operand_context(self.expected, root);
+        if (self.dimensions()) { return dimension_atom(context, cx, root); }
+        if (self.mode == ExpressionMode::Constant) {
+            let groups = grouped_text_place(minimum, false, cx, true);
+            if (groups > 0) { return grouped_text_operand(groups, cx, true); }
+            return ct_operand(context, cx, false, 0, minimum, root);
+        }
+        let prior = cx.parser.op_minimum; cx.parser.op_minimum = minimum;
+        let operand = ExpressionParser { expected: context };
+        let parser = ExpressionParser { expected: self.expected };
+        let left = parser.suffix(operand.primary(cx, null, root), cx);
+        cx.parser.op_minimum = prior;
+        return left;
+    }
+
+    fn arithmetic(&self, root: *AstNode, minimum: i32, cx: &mut CompilerSession) -> i32 {
+        var walk = AstWalk::begin(root);
+        let runtime = self.mode == ExpressionMode::Runtime;
+        var loans = 0;
+        if (runtime) { loans = Buffers::len(cx.ownership.temp_loans); }
+        var left = self.first_operand(walk.operand, minimum, cx);
+        while (true) {
+            let node = walk.operator_node(cx);
+            if (ptr_is_null(node)) { break; }
+            let syntax = node[0].operation[0];
+            if (syntax.tail == AstTail::Cast) {
+                cx.parser.cursor = node[0].last_child[0].first;
+                let ty = TypeParser::local(cx);
+                if (runtime) { left = cast_operand(left, ty, node[0].first_child, cx); }
+                elif (self.dimensions()) {
+                    cast_allowed(dimension_info(left).ty, ty, cx);
+                    left = dimension_node(AS, ty, left, 0, cx);
+                } else { left = cast_constant(left, ty, cx); }
+                continue;
+            }
+            if (syntax.tail != AstTail::Binary || syntax.power < minimum) { break; }
+            if (self.mode == ExpressionMode::Shape && (syntax.op == GT || syntax.op == SHR)) { break; }
+            if (runtime && call_operator_type(value_type(left, cx), cx)) {
+                left = value_method(left, self.expected, cx); continue;
+            }
+            let rhs = node[0].last_child;
+            cx.parser.cursor = rhs[0].first;
+            let op = syntax.op;
+            if (!self.dimensions() && vx_accept(ELLIPSIS, cx) != 0) {
+                if (runtime) { left = fold_pack(left, op, cx); }
+                else { need_infix(op, cx); left = ct_fold(ct_pack(vx_read_name(cx), cx), op, left, false, cx); }
+                continue;
+            }
+            if (runtime) {
+                left = arithmetic_operand(op, left, cx, loans);
+                let right_loans = Buffers::len(cx.ownership.temp_loans);
+                let text = text_view_type(value_type(left, cx)) && text_operation(op);
+                let right = if (text) { text_operand(syntax.power + 1, cx) }
+                    else { self.right(rhs, syntax.power + 1, value_type(left, cx), cx) };
+                left = vx_binary(op, left, right, cx, right_loans);
+                if (text) { Buffers::truncate(cx.ownership.temp_loans, loans); }
+            } elif (self.dimensions()) {
+                let ty = dimension_info(left).ty;
+                let right = self.right(rhs, syntax.power + 1, ty, cx);
+                check_type(dimension_info(right).ty, ty, cx);
+                var result = ty;
+                if (syntax.power < 3) { result = BOOL; }
+                elif (!type_id(ty).is_numeric()) { return fail("expected numeric constant", cx); }
+                left = dimension_node(op, result, left, right, cx);
+            } else {
+                left = ct_arithmetic_operand(op, left, cx);
+                if (is_string(constant_value(left).ty, cx) && text_operation(op)) {
+                    if (cx.evaluation.skip == 0) { left = new_constant(STR, ct_string_bytes(left, cx)); }
+                    else { left = ct_zero(STR, cx); }
+                }
+                if (text_view_type(constant_value(left).ty) && text_operation(op)) {
+                    let held = ct_loan_mark(cx); ct_loan_hold(left, cx);
+                    let right = ct_text_operand(syntax.power + 1, cx);
+                    left = ct_apply_binary(op, left, right, cx); ct_loan_release(held, cx);
+                } else {
+                    let right = self.right(rhs, syntax.power + 1, constant_value(left).ty, cx);
+                    left = ct_apply_binary(op, left, right, cx);
+                }
+            }
+        }
+        if (!runtime) { return left; }
+        if (type_id(self.expected).is_dynamic()) { return dyn_coerce(left, self.expected, cx); }
+        return coerce_borrow(left, self.expected, cx);
+    }
+    fn right(&self, node: *AstNode, minimum: i32, wanted: i32, cx: &mut CompilerSession) -> i32 {
+        let operand = ExpressionLowering { mode: self.mode, expected: wanted };
+        return operand.arithmetic(node, minimum, cx);
+    }
+}

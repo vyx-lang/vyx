@@ -1012,6 +1012,7 @@ reject("struct B<const N: i32> { x: [i32; N] } fn bad(x: B<-1>) -> i32 { return 
 run_example(bughunt)
 run_example(supertraits)
 run_example(pipeline)
+run_example(ast_expressions)
 run_example(ufcs_borrows)
 reject([[fn touch(n: &mut i32) -> void { *n = 1; }
 fn bad() -> void { let n = 0; n.touch(); }]] "mutable receiver requires var")
