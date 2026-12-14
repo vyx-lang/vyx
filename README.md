@@ -97,6 +97,6 @@ vyxc help build
 
 ## 编译器与发布
 
-源码依次经过 [AST](compiler/frontend/ast.vyx)、[MIR](compiler/ir)、[代码生成](compiler/codegen) 和 [MLIR SDK](runtime/mlir)。`--emit=hir` 保留为未优化 MIR 的兼容入口。用 `vyxc help --json` 查看当前二进制实际接受的命令、参数和示例。
+每次编译都有独立的 [CompilerSession](compiler/support/session.vyx)。前端从 [AST 对象树](compiler/frontend/ast.vyx) 遍历声明并构建 [MIR](compiler/ir)。[借用检查器](compiler/ownership/checker.vyx) 在优化前沿控制流检查所有权，检查通过的函数再进入[代码生成](compiler/codegen)和 [MLIR SDK](runtime/mlir)。`--emit=hir` 保留为未优化 MIR 的兼容入口。用 `vyxc help --json` 查看当前二进制实际接受的命令、参数和示例。
 
 [母本工作流](.github/workflows/bootstrap.yml) 从冻结的 C++ 种子逐代构建并验证[过渡提交](bootstrap/lineage.txt)。[日常工作流](.github/workflows/build.yml) 下载清单中最后一个母本，验证固定点并用安装包重新构建编译器。四个平台通过后，分支构建发布到同一提交对应的 Release。拉取请求只验证。

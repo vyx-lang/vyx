@@ -110,6 +110,7 @@ set(vyx_compiler_sources
     driver/cli/schema.vyx
     driver/cli/request.vyx
     driver/driver.vyx
+    driver/main.vyx
     driver/opt.vyx
     driver/link.vyx
     driver/c_abi.vyx
