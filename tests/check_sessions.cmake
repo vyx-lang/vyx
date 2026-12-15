@@ -7,6 +7,10 @@ fn widen(n:i32) -> i64 { return n as i64; }
 fn nth(p:*i32, i:usize) -> i32 { return p[i]; }
 fn skip() -> i32 { var x = 0; for (;; x = 50 + 1) { break; } return x; }
 fn bare() -> i32 { var x = 0; for (;;) { break; } return x; }
+trait Diamond: BranchA + BranchB {}
+trait BranchA: Base {}
+trait BranchB: Base {}
+trait Base { fn id(&self) -> i32; }
 ]])
 file(MAKE_DIRECTORY "${work}/left.vyx.link")
 file(WRITE "${work}/left.vyx.link/keep" "existing")
@@ -31,7 +35,21 @@ fn wrong_scope(ids: SymbolTable<TypeAlias>, function: SymbolId<FunctionInfo>) ->
 ]])
 execute_process(COMMAND "${COMPILER}" "${work}/mixed-id.vyx" ${INPUTS} --stop-after-sema
                 RESULT_VARIABLE status ERROR_VARIABLE message OUTPUT_QUIET)
-if(NOT status STREQUAL "1" OR NOT message MATCHES "mixed-id.vyx:4:" OR
+if(NOT status STREQUAL "1" OR NOT message MATCHES "mixed-id.vyx:4:.*E0301" OR
         NOT message MATCHES "TypeAlias" OR NOT message MATCHES "FunctionInfo")
     message(FATAL_ERROR "Expected incompatible symbol ID diagnostic, got ${status} ${message}")
+endif()
+
+# IDs must also remain distinct after a successful lookup, outside insert().
+file(WRITE "${work}/mixed-lookup.vyx" [[module vyxc.core;
+use vyxc.buffers;
+fn wrong_member(info: TraitInfo, name: i32) -> SymbolId<TraitInfo> {
+    return info.members.named(name);
+}
+]])
+execute_process(COMMAND "${COMPILER}" "${work}/mixed-lookup.vyx" ${INPUTS} --stop-after-sema
+                RESULT_VARIABLE status ERROR_VARIABLE message OUTPUT_QUIET)
+if(NOT status STREQUAL "1" OR NOT message MATCHES "mixed-lookup.vyx:4:.*E0301" OR
+        NOT message MATCHES "TraitMember" OR NOT message MATCHES "TraitInfo")
+    message(FATAL_ERROR "Expected incompatible trait member diagnostic, got ${status} ${message}")
 endif()
