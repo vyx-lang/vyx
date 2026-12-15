@@ -7,6 +7,8 @@ fn widen(n:i32) -> i64 { return n as i64; }
 fn nth(p:*i32, i:usize) -> i32 { return p[i]; }
 fn skip() -> i32 { var x = 0; for (;; x = 50 + 1) { break; } return x; }
 fn bare() -> i32 { var x = 0; for (;;) { break; } return x; }
+fn width_id(n:i32) -> i32 { return n; }
+fn width_id(n:i64) -> i64 { return n; }
 trait Diamond: BranchA + BranchB {}
 trait BranchA: Base {}
 trait BranchB: Base {}
@@ -57,5 +59,13 @@ expect_mixed_symbols(mixed-binding LocalBinding CtBinding [[module vyxc.core;
 use vyxc.buffers;
 fn wrong_local(source: SymbolId<CtBinding>, cx: &mut CompilerSession) -> i32 {
     return load_local(source, cx);
+}
+]])
+
+# A selected overload is a signature, not the group's declaration.
+expect_mixed_symbols(mixed-overload OverloadGroup OverloadSignature [[module vyxc.core;
+use vyxc.buffers;
+fn wrong_overload(group: OverloadGroup) -> SymbolId<OverloadGroup> {
+    return group.entries.get(0);
 }
 ]])
