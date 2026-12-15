@@ -51,6 +51,7 @@ class Derived<T>: api.Base<([T; 2], T)>, Marker {}
 impl<T> api.Read for api.Boxed<[T; 2]> {}
 impl<T> api.Base<([T; 2], T)> {}
 fn apply<Ts...>(v: Ts..., values: (Ts...), item: &dyn Read) -> Ts[0] { let x: matrix<f32,2,3> = data_zeros::<matrix<f32,2,3>>(); return v[0] as Ts[0]; }
+fn reflect() { let meta = Type.of(fn([u8; 4]) -> *api.Value); }
 fn closure() { let f = [&mut base, offset](n: &i64) -> bool { return true; }; }
 parallel async fn shape(x: api.model.Pair<i32, i64>) -> [i32; 2] { return [0, 0]; }
 ]])
@@ -66,7 +67,7 @@ foreach(edge IN ITEMS "function,generics" "generics,lifetime_parameter" "generic
         "generics,const_parameter" "const_parameter,type_scalar" "type_parameter,type_spread"
         "function,where" "where,constraint" "constraint,type_name" "impl,generics"
         "record,type_name" "impl,type_name" "type_array,binary" "type_fn_once,type_tuple" "type_borrow,type_dyn"
-        "binary,type_name" "function,type_array" "expression,type_arguments" "lambda,captures" "captures,capture"
+        "binary,type_name" "function,type_array" "expression,type_arguments" "call,type_fn" "binding,type_name" "lambda,captures" "captures,capture"
         "block,variant" "variant,variant_field" "variant_field,type_fn" "variant_field,type_array" "variant_field,type_pointer"
         "lambda,parameters" "parameters,parameter" "parameter,type_spread" "lambda,type_scalar")
     string(REPLACE "," ";" path "${edge}")
