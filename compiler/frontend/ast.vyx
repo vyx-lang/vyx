@@ -11,21 +11,21 @@ enum AstKind {
     File, Module, Use, Function, Record, Trait, Impl, Extern, Export, Alias,
     Attribute, Binding, Return, Control, Block, Parameters, Member, Expr, Name,
     Literal, Binary, Unary, Call, Index, Group, Assign, Token, Error, Parameter, Try,
-    Match, Arm, Conditional, Lambda, Array, Interpolation, NamedArgument, Range,
+    Match, Arm, Conditional, Lambda, Array, Interpolation, NamedArgument, Range, TypeSyntax, TypeExpansion, TypeLifetime,
 }
 
 // All edges refer to objects in the same compilation arena. Parent and sibling
 // edges are non-owning. Traversal and destruction require no recursive drops.
 struct AstNode {
     kind: AstKind, first: i32, end: i32, anchor: i32,
-    operation: *AstOperation,
+    operation: *AstOperation, type_node: *AstType,
     parent: *AstNode, first_child: *AstNode, last_child: *AstNode, next_sibling: *AstNode,
 }
 
 impl AstNode {
     fn create(parent: *AstNode, kind: AstKind, first: i32, end: i32, anchor: i32) -> *AstNode {
         let node = store_record(AstNode { kind: kind, first: first, end: end, anchor: anchor,
-            operation: null, parent: null, first_child: null, last_child: null, next_sibling: null });
+            operation: null, type_node: null, parent: null, first_child: null, last_child: null, next_sibling: null });
         Self::attach(parent, node);
         return node;
     }
@@ -49,7 +49,7 @@ struct AstTree {
     tokens: TokenStream,
     limit: i32,
     groups: CompilerTable<i32>,
-    leaves: CompilerTable<AstLeaf>,
+    leaves: CompilerTable<*AstLeaf>,
     blocks: CompilerTable<*AstNode>,
     root: *AstNode,
 }
@@ -72,7 +72,7 @@ impl AstTree {
         while (tokens.at(limit).kind != 0) { limit += 4; }
         let root = AstNode::create(null, AstKind::File, 0, limit, 0);
         let tree = Self { tokens: tokens, limit: limit, groups: CompilerTable<i32>::new(),
-            leaves: CompilerTable<AstLeaf>::new(), blocks: CompilerTable<*AstNode>::new(), root: root };
+            leaves: CompilerTable<*AstLeaf>::new(), blocks: CompilerTable<*AstNode>::new(), root: root };
         tree.extend();
         tree.sequence(root, 0, limit, AstScope::Items, 0); return tree;
     }
@@ -91,8 +91,8 @@ impl AstTree {
 
     // Bodies can be revisited out of order, e.g. for generic instances.
     // The statement lists are indexed in source order, once per opening brace.
-    fn block_at(&self, tokens: TokenStream, pos: i32) -> *AstNode {
-        if (!self.tokens.same_as(tokens)) { return null; }
+    fn block_at(&self, root: *AstNode, pos: i32) -> *AstNode {
+        if (self.root != root) { return null; }
         let blocks = self.blocks;
         var lo = 0; var hi = blocks.len();
         while (lo < hi) {
@@ -127,7 +127,7 @@ impl AstTree {
         while (p < end) {
             let attribute = self.attribute_end(p);
             if (attribute > p) { p = attribute; }
-            elif (visibility_prefix(self.tokens, p) || self.word(p, "async") || self.word(p, "comptime")
+            elif (is_visibility(self.at(p)) || self.word(p, "async") || self.word(p, "comptime")
                 || self.word(p, "static") || self.word(p, "virtual") || self.word(p, "override")) { p = p + 4; }
             else { break; }
         }
@@ -160,6 +160,10 @@ impl AstTree {
         var p = first;
         while (p < end) {
             let k = self.kind(p);
+            if (k == LT && scope == AstScope::Members && kind != AstKind::Expr) {
+                let after = self.type_arguments(p, end);
+                if (after > p) { p = after; continue; }
+            }
             if (k == SEMI || (scope == AstScope::Members && k == COMMA)) { return p + 4; }
             let next = self.step(p);
             if (braced && k == LBRACE && next > p + 4) {
@@ -210,6 +214,15 @@ impl AstTree {
         var signature = kind == AstKind::Function || kind == AstKind::Export;
         while (p < end) {
             let k = self.kind(p); let after = self.group_end(p);
+            let typed = (k == ARROW && !signature) || (k == ASSIGN && kind == AstKind::Alias) ||
+                (k == COLON && (kind == AstKind::Member || kind == AstKind::Binding) && self.kind(p + 4) != COLON);
+            if (typed && p + 4 < end) {
+                let target = self.type_at(p + 4);
+                if (target[0].kind != TypeKind::Error && target[0].end <= end) {
+                    self.part(node, p, end, depth); self.attach_type(node, target);
+                    p = target[0].end; continue;
+                }
+            }
             if (after > p && k == LBRACE) {
                 var block = node;
                 if (kind != AstKind::Block || p != head) { block = AstNode::create(node, AstKind::Block, p, after, p); }
@@ -246,7 +259,15 @@ impl AstTree {
         while (anchor + 4 < end && self.kind(anchor) != NAME) { anchor = anchor + 4; }
         let node = AstNode::create(parent, AstKind::Parameter, first, end, anchor);
         let signature_end = if (initializer >= 0) { initializer } else { end };
-        self.fragment(node, first, signature_end, depth + 1);
+        var tail = first;
+        if (self.kind(anchor + 4) == COLON && anchor + 8 < signature_end) {
+            let target = self.type_at(anchor + 8);
+            if (target[0].kind != TypeKind::Error && target[0].end <= signature_end) {
+                self.fragment(node, first, anchor + 8, depth + 1);
+                self.attach_type(node, target); tail = target[0].end;
+            }
+        }
+        self.fragment(node, tail, signature_end, depth + 1);
         if (initializer >= 0) { self.expression(node, initializer + 4, end, depth + 1); }
     }
 
@@ -285,7 +306,31 @@ impl AstTree {
     fn fragment(&self, parent: *AstNode, first: i32, end: i32, depth: i32) -> void {
         if (depth >= AST_NESTING_LIMIT) { AstNode::create(parent, AstKind::Token, first, end, first); return; }
         var p = first;
-        while (p < end) { p = self.part(parent, p, end, depth); }
+        while (p < end) {
+            if (self.kind(p) == LT && p > first && (self.kind(p - 4) == NAME || self.kind(p - 4) == COLON)) {
+                let after = self.type_arguments(p, end);
+                if (after > p) {
+                    let args = self.angle_arguments(p, depth);
+                    if (args[0].kind == TypeKind::Arguments && args[0].end == after) {
+                        self.attach_type(parent, args); p = after; continue;
+                    }
+                }
+            }
+            if (parent[0].kind == AstKind::Lambda) {
+                if (self.kind(p) == LPAREN && self.group_end(first) == p && self.group_end(p) > p) {
+                    let after = self.group_end(p);
+                    let params = AstNode::create(parent, AstKind::Parameters, p, after, p);
+                    self.parameters(params, p + 4, after - 4, depth + 1); p = after; continue;
+                }
+                if (self.kind(p) == ARROW) {
+                    let result = self.type_at(p + 4);
+                    if (result[0].kind != TypeKind::Error && result[0].end <= end) {
+                        self.attach_type(parent, result); p = result[0].end; continue;
+                    }
+                }
+            }
+            p = self.part(parent, p, end, depth);
+        }
     }
 
     fn part(&self, parent: *AstNode, pos: i32, end: i32, depth: i32) -> i32 {
@@ -420,7 +465,14 @@ impl AstTree {
             let pos = left[0].end; let op = self.leaf(pos);
             let rank = Self::operator_level(op.op);
             if (rank < minimum) { break; }
-            let right = self.infix_tree(op.next, end, depth, rank + 1);
+            var right: *AstNode = null;
+            if (op.tail == AstTail::Cast) {
+                let target = self.type_at(op.next);
+                if (target[0].kind != TypeKind::Error && target[0].end <= end) {
+                    right = self.attach_type(null, target);
+                }
+            }
+            if (ptr_is_null(right)) { right = self.infix_tree(op.next, end, depth, rank + 1); }
             let kind = if (op.tail == AstTail::Assign) { AstKind::Assign } else { AstKind::Binary };
             let node = AstNode::create(null, kind, first, right[0].end, pos);
             node[0].operation = store_record(AstOperation { op: op.op, tail: op.tail, power: op.power });
@@ -488,6 +540,7 @@ fn ast_node_name(kind: AstKind) -> &'static str {
         case AstKind::Name => "name", case AstKind::Literal => "literal", case AstKind::Binary => "binary", case AstKind::Unary => "unary",
         case AstKind::Call => "call", case AstKind::Index => "index", case AstKind::Group => "group", case AstKind::Assign => "assign",
         case AstKind::Parameter => "parameter", case AstKind::Try => "try",
+        case AstKind::TypeSyntax => "type", case AstKind::TypeLifetime => "lifetime", case AstKind::TypeExpansion => "type_spread",
         case AstKind::Match => "match", case AstKind::Arm => "arm", case AstKind::Conditional => "conditional",
         case AstKind::Lambda => "lambda", case AstKind::Array => "array", case AstKind::Interpolation => "interpolation",
         case AstKind::NamedArgument => "argument", case AstKind::Range => "range",
@@ -503,7 +556,7 @@ fn ast_source_start(tokens: TokenStream, lines: i32, pos: i32) -> i32 {
 fn write_source_ast(out: i32, path: i32, file_id: i32, cx: &mut CompilerSession) -> void {
     let source = rt_read(path, cx);
     cx.parser.path = path; cx.parser.source = source; cx.parser.tokens = TokenStream::new();
-    cx.parser.position = 0; cx.parser.cursor = 0; cx.ast_lex_ends = Buffers::create();
+    cx.parser.position = 0; seek_syntax(0, cx); cx.ast_lex_ends = Buffers::create();
     tokenize(cx);
     let ends = cx.ast_lex_ends; cx.ast_lex_ends = 0;
     let lines = platform_line_offsets(source);
@@ -525,7 +578,9 @@ fn write_ast_children(out: i32, tokens: TokenStream, lines: i32, ends: i32, size
         let start_byte = if (root) { 0 } else { ast_source_start(tokens, lines, first) };
         let end_byte = if (root) { size } elif (end > first) { Buffers::get(ends, end / 4 - 1) } else { start_byte };
         number(out, row); append(out, "\t"); signed_decimal(out, enclosing); append(out, "\t");
-        append(out, ast_node_name(kind)); append(out, "\t");
+        if (kind == AstKind::TypeSyntax) { append(out, type_node_name(node.type_node[0].kind)); }
+        else { append(out, ast_node_name(kind)); }
+        append(out, "\t");
         number(out, start_byte); append(out, "\t"); number(out, end_byte); append(out, "\t");
         number(out, ast_source_start(tokens, lines, node.anchor)); append(out, "\n");
         let id = row; row += 1;

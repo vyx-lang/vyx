@@ -188,6 +188,8 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | [`compiler/frontend/lexer.vyx`](compiler/frontend/lexer.vyx) | 带行列位置的 token、关键字、字符串和嵌套注释 |
 | [`compiler/frontend/ast.vyx`](compiler/frontend/ast.vyx) | 带类型的 AST 对象树、原始源码区间和定界符索引 |
 | [`compiler/frontend/expressions.vyx`](compiler/frontend/expressions.vyx) | 表达式叶节点、分组索引、延迟片段和按求值顺序遍历子树 |
+| [`compiler/frontend/type_syntax.vyx`](compiler/frontend/type_syntax.vyx) | 类型语法树、类型实参列表和数组长度、维度及包下标的表达式子树 |
+| [`compiler/types/resolve.vyx`](compiler/types/resolve.vyx) | 类型节点到语义类型、外层借用及指向对象寿命的解析 |
 | [`compiler/frontend/lower_expressions.vyx`](compiler/frontend/lower_expressions.vyx) | 运行时 MIR、常量、泛型维度和定形状类型共用的表达式求值入口 |
 | [`compiler/frontend/parser.vyx`](compiler/frontend/parser.vyx) | 声明块、运行时操作数和后缀、语句及两遍函数处理 |
 | [`compiler/frontend/pipeline.vyx`](compiler/frontend/pipeline.vyx)、[`compiler/evaluation/comptime_pipeline.vyx`](compiler/evaluation/comptime_pipeline.vyx) | UFCS 和管道调用向普通实参解析交付第一个实参 |
@@ -548,10 +550,12 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 `--emit=ast` 和 `--stop-after-parse` 解析给定源码的原始语法，支持多个文件。每个 `file` 行给出文件编号及路径，后续节点依次给出节点编号、父节点编号、种类、起止字节和语法锚点字节。节点编号以文件为单位，区间以原始 UTF-8 字节计数。缺少或错配的定界符对应 `error` 节点。原始 AST 保留平台属性和异步声明，正常编译在模块展开后的 token 上构建同一种树。节点类型由 `AstKind` 表示，直接通过 `*AstNode` 关联父节点和子节点，只有序列化时才分配前序编号。
 
-前端沿子节点和兄弟链遍历声明及块内语句。`AstTree.block_at` 校验 token 流身份，按左花括号的位置查找块，允许泛型实例乱序访问函数体。绑定、返回、赋值和尾表达式使用语句节点的种类、运算符锚点或结束位置。
+前端沿子节点和兄弟链遍历声明及块内语句。`AstTree.block_at` 校验语法树根节点身份，按左花括号的位置查找块，允许泛型实例乱序访问函数体。绑定、返回、赋值和尾表达式使用语句节点的种类、运算符锚点或结束位置。
 表达式在建树时确定运算符、结合顺序、匹配对象和分支。叶节点保存源位置、拼写及其在操作数开头和后缀位置的角色。`AstWalk` 沿左子树找到第一个操作数，再按父节点和右子树的关系求值。`ExpressionLowering` 负责运行时、编译期和类型维度共用的算术、转换、逻辑短路和管道分派。运行时短路产生控制流，编译期跳过未选中的计算并检查类型。重载、借用和单态化的结果只属于当前语义会话。
 
-泛型实例、默认实参和控制头可以按源码位置重新进入子树。单独请求的片段及派生代码由同一套 AST 解析器建树。新生成的语法按需建立索引，撤销临时片段前用 `AstTree.forget` 同步撤销对应区间。计数循环更新子句用会话里的结束位置表示虚拟分号，原始右括号保持不变。类型语法、分隔符和源位置仍使用游标，已建树的表达式从 AST 的叶节点读取拼写。
+泛型实例、默认实参和控制头可以按源码位置重新进入子树。单独请求的片段及派生代码由同一套 AST 解析器建树。新生成的语法按需建立索引，撤销临时片段前用 `AstTree.forget` 同步撤销对应区间。计数循环更新子句用会话里的结束位置表示虚拟分号，原始右括号保持不变。预处理读取词法输入。建树后，`SyntaxSite` 引用稳定的 AST 叶节点或类型节点，源区间用于诊断和定位延迟片段。语法层处理分隔符，语义层不推进词法输入。
+
+`AstType` 保留类型名、借用及寿命、指针、数组、元组、函数签名、动态 trait、嵌套类型和类型实参。泛型中的类型与常量可能同名，建树时保留可用的语法解释，实例化时按形参和当前作用域选择。`TypeResolver.resolve` 接收节点并返回 `ResolvedType`，不会将某次实例化的结果写回语法树。数组长度、维度、包下标和常量实参使用表达式子树。用 `driver.pipeline` 检查类型节点的父子关系，用 `bootstrap.sessions` 清空词法表后重复解析同一棵树，用 [`tests/ast_types.vyx`](tests/ast_types.vyx) 验证两代编译器的真实执行结果。
 
 `bootstrap.sessions` 在建树后覆盖词法表，修改树上的运算符，再核对常量、数组维度和 MIR 的结果。`driver.pipeline` 检查嵌套结构和 320 个连续运算符。[表达式回归用例](tests/ast_expressions.vyx) 由两代编译器分别编译执行。
 

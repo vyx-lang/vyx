@@ -41,6 +41,38 @@ set(ast_addition "${CMAKE_MATCH_1}")
 if(NOT ast MATCHES "[0-9]+\t${ast_addition}\tbinary\t[0-9]+\t[0-9]+\t${ast_times}\n")
     message(FATAL_ERROR "Multiplication did not bind more tightly than addition: ${ast}")
 endif()
+# Retain type syntax even when none of these names can be resolved.
+file(WRITE "${dir}/type-tree.vyx" [[
+type Operation = fn_once<'static>(&'static str, *Record<Box<i32>>, [i32; 9 + 2 * 3]) -> (bool, i64);
+struct Holder { cb: cfn(*i32) -> i32, flag: bool }
+fn apply<Ts...>(v: Ts..., values: (Ts...), item: &dyn Read) -> Ts[0] { let x: matrix<f32,2,3> = data_zeros::<matrix<f32,2,3>>(); return v[0] as Ts[0]; }
+fn closure() { let f = [](n: &i64) -> bool { return true; }; }
+]])
+execute_process(COMMAND "${COMPILER}" "${dir}/type-tree.vyx" --emit=ast
+    OUTPUT_VARIABLE types COMMAND_ERROR_IS_FATAL ANY)
+foreach(kind IN ITEMS type_fn_once lifetime type_borrow type_str type_pointer type_arguments
+        type_name type_scalar type_array type_tuple type_cfn type_dyn type_value type_spread)
+    if(NOT types MATCHES "\t${kind}\t")
+        message(FATAL_ERROR "Missing type node ${kind}")
+    endif()
+endforeach()
+foreach(edge IN ITEMS "type_array,binary" "type_fn_once,type_tuple" "type_borrow,type_dyn"
+        "binary,type_name" "expression,type_arguments" "lambda,parameters" "lambda,type_scalar")
+    string(REPLACE "," ";" path "${edge}")
+    list(GET path 0 parent)
+    list(GET path 1 child)
+    string(REGEX MATCHALL "\n[0-9]+\t[0-9]+\t${parent}\t" matches "${types}")
+    set(found FALSE)
+    foreach(row IN LISTS matches)
+        string(REGEX MATCH "[0-9]+" id "${row}")
+        if(types MATCHES "\n[0-9]+\t${id}\t${child}\t")
+            set(found TRUE)
+        endif()
+    endforeach()
+    if(NOT found)
+        message(FATAL_ERROR "Missing type edge ${edge} in ${types}")
+    endif()
+endforeach()
 # Long left spines must not be cut off by the nesting guard for groups.
 string(REPEAT " - 1" 320 chain)
 file(WRITE "${dir}/chain.vyx"

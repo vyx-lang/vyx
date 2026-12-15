@@ -25,6 +25,8 @@ set(vyx_compiler_sources
     declarations/wasm_statics.vyx
     frontend/lexer.vyx
     frontend/ast.vyx
+    frontend/type_syntax.vyx
+    types/resolve.vyx
     frontend/expressions.vyx
     frontend/lower_expressions.vyx
     frontend/async.vyx

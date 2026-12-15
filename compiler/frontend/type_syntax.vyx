@@ -1,0 +1,345 @@
+module vyxc.core;
+use vyxc.buffers;
+use vyxc.types;
+
+// Unresolved syntax is shared between generic instantiations. The edges carry
+// no inferred types, symbol IDs or lifetime bindings. In particular a name in
+// an angle list can denote either a type or a constant in the receiving scope.
+derive(Eq)
+enum TypeKind {
+    Error, Scalar, Text, Name, Dynamic, Pointer, Borrow, Array, Tuple, Group,
+    Function, Once, Callback, Lifetime, Arguments, Value, Derived, DerivedResult,
+}
+
+const EXPECTED_TYPE: i32 = -1;
+const EXPECTED_LENGTH: i32 = -2;
+
+struct TypeItem { syntax: *AstType, value: *AstNode, spread: bool, next: *TypeItem }
+
+struct AstType {
+    kind: TypeKind, first: i32, end: i32, name: i32, lifetime: i32, mutable: bool, expansion: bool,
+    target: *AstType, arguments: *AstType, member: *AstType, length: *AstNode,
+    items: *TypeItem, last: *TypeItem,
+}
+
+impl AstType {
+    fn make(kind: TypeKind, start: i32, end: i32, name: i32 = 0) -> *AstType {
+        return store_record(Self { kind: kind, first: start, end: end, name: name,
+            lifetime: 0, mutable: false, expansion: false, target: null, arguments: null, member: null,
+            length: null, items: null, last: null });
+    }
+    fn error(pos: i32, expected: i32) -> *AstType {
+        return Self::make(TypeKind::Error, pos, pos, expected);
+    }
+    fn append(&mut self, node: *AstType, spread: bool) -> void {
+        let item = store_record(TypeItem { syntax: node, value: null, spread: spread, next: null });
+        if (ptr_is_null(self.last)) { self.items = item; }
+        else { self.last[0].next = item; }
+        self.last = item;
+    }
+    fn plain(&self) -> bool {
+        return self.kind == TypeKind::Name && ptr_is_null(self.arguments) &&
+            ptr_is_null(self.member) && ptr_is_null(self.length);
+    }
+}
+
+impl AstTree {
+    // The serialized tree and the type resolver reference the same syntax.
+    // Repeated occurrences can have different parents, so only the wrappers
+    // and expression edges belong to the enclosing declaration.
+    fn attach_type(&self, parent: *AstNode, syntax: *AstType) -> *AstNode {
+        let ty = syntax[0];
+        let node = AstNode::create(parent, AstKind::TypeSyntax, ty.first, ty.end, ty.first);
+        node[0].type_node = syntax;
+        if (ty.lifetime != 0) {
+            let start = if (ty.kind == TypeKind::Borrow) { ty.first + 4 } else { ty.first + 8 };
+            AstNode::create(node, AstKind::TypeLifetime, start, start + 8, start + 4);
+        }
+        if (!ptr_is_null(ty.arguments)) { self.attach_type(node, ty.arguments); }
+        var item = ty.items;
+        while (!ptr_is_null(item)) {
+            let inner = item[0].syntax;
+            var group = node;
+            if (item[0].spread) { group = AstNode::create(node, AstKind::TypeExpansion, inner[0].first, inner[0].end + 4, inner[0].end); }
+            self.attach_type(group, inner); item = item[0].next;
+        }
+        if (!ptr_is_null(ty.target)) { self.attach_type(node, ty.target); }
+        if (!ptr_is_null(ty.length)) {
+            let expr = ty.length;
+            if (ptr_is_null(expr[0].parent)) { AstNode::attach(node, expr); }
+            else { self.expression(node, expr[0].first, expr[0].end, 0); }
+        }
+        if (!ptr_is_null(ty.member)) { self.attach_type(node, ty.member); }
+        return node;
+    }
+
+    fn type_at(&self, start: i32, depth: i32 = 0) -> *AstType {
+        if (depth >= AST_NESTING_LIMIT || start < 0) { return AstType::error(start, 0); }
+        if (start >= self.end()) { self.extend(); }
+        if (start >= self.end()) { return AstType::error(start - 4, EXPECTED_TYPE); }
+        let leaf = self.leaf(start);
+        if (!ptr_is_null(leaf.type_node)) { return leaf.type_node; }
+        let node = self.type_syntax(start, depth);
+        if (node[0].kind != TypeKind::Error) {
+            let leaf_node = self.leaves.get(start / 4); leaf_node[0].type_node = node;
+        }
+        return node;
+    }
+
+    fn type_syntax(&self, start: i32, depth: i32) -> *AstType {
+        let spelling = self.at(start); let k = spelling.kind;
+        var pos = start + 4;
+        if (k == DERIVE_SERDE_TYPE || k == DERIVE_SERDE_RESULT) {
+            let kind = if (k == DERIVE_SERDE_TYPE) { TypeKind::Derived } else { TypeKind::DerivedResult };
+            let node = AstType::make(kind, start, pos, spelling.value);
+            if (kind == TypeKind::DerivedResult && self.kind(pos) == LT) {
+                let args = self.angle_arguments(pos, depth);
+                if (args[0].kind == TypeKind::Error) { return args; }
+                node[0].arguments = args; node[0].end = args[0].end;
+            }
+            return node;
+        }
+        if (k == STR) { return AstType::make(TypeKind::Text, start, pos); }
+        if (k == I32 || k == BOOL || k == RAWPTR || k == USIZE || type_id(k).is_wide_integer() || (k >= I8 && k <= VOID)) {
+            return AstType::make(TypeKind::Scalar, start, pos, k);
+        }
+        if (k == AMP || k == STAR || k == LBRACKET) {
+            let kind = if (k == AMP) { TypeKind::Borrow } elif (k == STAR) { TypeKind::Pointer } else { TypeKind::Array };
+            let node = AstType::make(kind, start, pos);
+            if (k == AMP) {
+                if (self.kind(pos) == 39) {
+                    if (self.kind(pos + 4) != NAME) { return AstType::error(pos + 4, NAME); }
+                    node[0].lifetime = self.at(pos + 4).value; pos += 8;
+                }
+                if (self.kind(pos) == MUT) { node[0].mutable = true; pos += 4; }
+            }
+            let child = self.type_at(pos, depth + 1);
+            if (child[0].kind == TypeKind::Error) { return child; }
+            pos = child[0].end; node[0].target = child;
+            if (k == LBRACKET) {
+                if (self.kind(pos) != SEMI) { return AstType::error(pos, SEMI); }
+                let close = self.group_end(start);
+                if (close == pos + 8) { return AstType::error(pos + 4, EXPECTED_LENGTH); }
+                if (close < 0) { return AstType::error(pos + 4, RBRACKET); }
+                node[0].length = self.type_expression(pos + 4, close - 4); pos = close;
+            }
+            node[0].end = pos; return node;
+        }
+        if (k == LPAREN) { return self.type_list(start, TypeKind::Tuple, depth); }
+        if (k == FN || self.word(start, "fn_once") || self.word(start, "cfn")) {
+            let kind = if (k == FN) { TypeKind::Function } elif (self.word(start, "cfn")) { TypeKind::Callback } else { TypeKind::Once };
+            return self.function_type_syntax(start, pos, kind, depth);
+        }
+        if (k != NAME) { return AstType::error(start, EXPECTED_TYPE); }
+        if (self.word(start, "dyn")) {
+            if (self.kind(pos) != NAME) { return AstType::error(pos, NAME); }
+            return AstType::make(TypeKind::Dynamic, start, pos + 4, self.at(pos).value);
+        }
+        let node = AstType::make(TypeKind::Name, start, pos, spelling.value);
+        node[0].expansion = self.kind(pos) == ELLIPSIS;
+        if (self.kind(pos) == LT) {
+            let args = self.angle_arguments(pos, depth);
+            if (args[0].kind == TypeKind::Error) { return args; }
+            node[0].arguments = args; pos = args[0].end;
+        } elif (self.kind(pos) == LBRACKET) {
+            let close = self.group_end(pos);
+            if (close == pos + 8) { return AstType::error(pos + 4, EXPECTED_LENGTH); }
+            if (close < 0) { return AstType::error(pos + 4, RBRACKET); }
+            node[0].length = self.type_expression(pos + 4, close - 4); pos = close;
+        }
+        if (self.kind(pos) == COLON && self.kind(pos + 4) == COLON && self.kind(pos + 8) == NAME) {
+            let member = self.type_at(pos + 8, depth + 1);
+            if (member[0].kind == TypeKind::Error) { return member; }
+            node[0].member = member; pos = member[0].end;
+        }
+        node[0].end = pos; return node;
+    }
+
+    fn function_type_syntax(&self, start: i32, params: i32, kind: TypeKind, depth: i32) -> *AstType {
+        var pos = params; var lifetime = 0;
+        if (kind != TypeKind::Callback && self.kind(pos) == LT) {
+            if (self.kind(pos + 4) != 39) { return AstType::error(pos + 4, 39); }
+            if (self.kind(pos + 8) != NAME) { return AstType::error(pos + 8, NAME); }
+            if (self.kind(pos + 12) != GT) { return AstType::error(pos + 12, GT); }
+            lifetime = self.at(pos + 8).value; pos += 16;
+        }
+        if (self.kind(pos) != LPAREN) { return AstType::error(pos, LPAREN); }
+        let node = self.type_list(pos, kind, depth);
+        if (node[0].kind == TypeKind::Error) { return node; }
+        pos = node[0].end;
+        if (self.kind(pos) != ARROW) { return AstType::error(pos, ARROW); }
+        let result = self.type_at(pos + 4, depth + 1);
+        if (result[0].kind == TypeKind::Error) { return result; }
+        node[0].first = start; node[0].end = result[0].end;
+        node[0].lifetime = lifetime; node[0].target = result;
+        return node;
+    }
+
+    fn angle_arguments(&self, start: i32, depth: i32) -> *AstType {
+        let leaf = self.leaves.get(start / 4);
+        if (!ptr_is_null(leaf[0].type_node)) { return leaf[0].type_node; }
+        let args = self.type_list(start, TypeKind::Arguments, depth);
+        if (args[0].kind == TypeKind::Arguments) { leaf[0].type_node = args; }
+        return args;
+    }
+
+    fn type_list(&self, start: i32, kind: TypeKind, depth: i32) -> *AstType {
+        let angle = kind == TypeKind::Arguments;
+        let close = if (angle) { GT } else { RPAREN };
+        let list = AstType::make(kind, start, start);
+        var pos = start + 4; var comma = false;
+        while (self.kind(pos) != close) {
+            let arg = if (angle) { self.type_argument(pos, depth + 1) } else { self.type_at(pos, depth + 1) };
+            if (arg[0].kind == TypeKind::Error) { return arg; }
+            pos = arg[0].end;
+            let spread = self.kind(pos) == ELLIPSIS;
+            if (spread) { pos += 4; }
+            list[0].append(arg, spread);
+            if (angle && !spread) {
+                // A dimension name may instead be a type argument. Preserve
+                // both interpretations until name resolution selects one.
+                if (arg[0].kind == TypeKind::Value) { list[0].last[0].value = arg[0].length; }
+                elif (arg[0].plain() || arg[0].kind == TypeKind::Group) {
+                    list[0].last[0].value = self.type_expression(arg[0].first, arg[0].end);
+                }
+            }
+            if (self.kind(pos) != COMMA) { break; }
+            pos += 4; comma = true;
+            if (self.kind(pos) == close && kind != TypeKind::Tuple) { return AstType::error(pos, EXPECTED_TYPE); }
+        }
+        if (self.kind(pos) != close) { return AstType::error(pos, close); }
+        if (kind == TypeKind::Tuple && !comma && !ptr_is_null(list[0].items) && !list[0].items[0].spread) {
+            list[0].kind = TypeKind::Group;
+        }
+        list[0].end = pos + 4; return list;
+    }
+
+    fn type_argument(&self, start: i32, depth: i32) -> *AstType {
+        let k = self.kind(start);
+        if (k == 39) {
+            if (self.kind(start + 4) != NAME) { return AstType::error(start + 4, NAME); }
+            return AstType::make(TypeKind::Lifetime, start, start + 8, self.at(start + 4).value);
+        }
+        if (k == LBRACE) {
+            let end = self.group_end(start);
+            if (end == start + 8) { return AstType::error(start + 4, EXPECTED_LENGTH); }
+            if (end < 0) { return AstType::error(start + 4, RBRACE); }
+            let node = AstType::make(TypeKind::Value, start, end);
+            node[0].length = self.type_expression(start + 4, end - 4);
+            return node;
+        }
+        if (k != NUMBER && k != MINUS && k != TRUE && k != FALSE && k != CHARACTER && k != FLOATING) {
+            let arg = self.type_at(start, depth);
+            if (arg[0].kind == TypeKind::Error && k != LPAREN) { return arg; }
+            let next = self.kind(arg[0].end);
+            if (arg[0].kind != TypeKind::Error && (next == GT || next == COMMA || next == ELLIPSIS || next == 0)) {
+                return arg;
+            }
+            if (k != NAME && k != LPAREN) { return arg; }
+        }
+        var pos = start;
+        while (pos < self.end()) {
+            let kind = self.kind(pos);
+            if (kind == GT || kind == COMMA || kind == SEMI || kind == 0 || ast_is_close(kind)) { break; }
+            pos = self.step(pos);
+        }
+        if (pos <= start) { return AstType::error(start, EXPECTED_TYPE); }
+        let node = AstType::make(TypeKind::Value, start, pos);
+        node[0].length = self.type_expression(start, pos);
+        return node;
+    }
+
+    fn type_expression(&self, first: i32, end: i32) -> *AstNode {
+        var fragment = *self; fragment.blocks = CompilerTable<*AstNode>::empty();
+        return fragment.infix_tree(first, end, 0, 1);
+    }
+}
+
+fn type_node_name(kind: TypeKind) -> &'static str {
+    return match kind {
+        case TypeKind::Scalar => "type_scalar", case TypeKind::Text => "type_str",
+        case TypeKind::Name => "type_name", case TypeKind::Dynamic => "type_dyn",
+        case TypeKind::Pointer => "type_pointer", case TypeKind::Borrow => "type_borrow",
+        case TypeKind::Array => "type_array", case TypeKind::Tuple => "type_tuple",
+        case TypeKind::Group => "type_group", case TypeKind::Function => "type_fn",
+        case TypeKind::Once => "type_fn_once", case TypeKind::Callback => "type_cfn",
+        case TypeKind::Lifetime => "lifetime", case TypeKind::Arguments => "type_arguments",
+        case TypeKind::Value => "type_value", case TypeKind::Derived => "type_derived",
+        case TypeKind::DerivedResult => "type_result", default => "error",
+    };
+}
+
+// The grammar owns the boundary between a type and the next declaration
+// component. Semantic consumers receive the whole tree, even on reentry.
+struct TypeSite { outer: SyntaxSite, lifetime: i32, pointee: i32 }
+impl TypeSite {
+    fn enter(node: *AstType, cx: &mut CompilerSession) -> Self {
+        let outer = Self { outer: cx.parser.site, lifetime: cx.ownership.parsed_lifetime,
+            pointee: cx.ownership.parsed_pointee };
+        cx.parser.site = SyntaxSite::annotation(node);
+        cx.ownership.parsed_lifetime = 0; cx.ownership.parsed_pointee = 0;
+        return outer;
+    }
+    fn restore(&self, cx: &mut CompilerSession) -> void {
+        cx.parser.site = self.outer;
+        cx.ownership.parsed_lifetime = self.lifetime; cx.ownership.parsed_pointee = self.pointee;
+    }
+}
+
+fn type_syntax_error(node: *AstType, cx: &mut CompilerSession) -> i32 {
+    seek_syntax(node[0].first, cx);
+    if (node[0].name == 0) { return fail("type nesting limit exceeded", cx); }
+    if (node[0].name == EXPECTED_TYPE) {
+        return fail_with_help(DiagnosticCode::ExpectedToken, "expected a type", "supply a type name or a complete type expression", cx);
+    }
+    if (node[0].name == EXPECTED_LENGTH) {
+        return fail_with_help(DiagnosticCode::ExpectedToken, "expected a constant expression", "supply a length, index or constant argument", cx);
+    }
+    return vx_syntax_error(node[0].name, cx);
+}
+
+fn take_type(cx: &mut CompilerSession) -> *AstType {
+    let tree = cx.parser.ast; let syntax = tree.type_at(cx.parser.here());
+    if (syntax[0].kind == TypeKind::Error) { type_syntax_error(syntax, cx); }
+    seek_syntax(syntax[0].end, cx); return syntax;
+}
+fn local_type(cx: &mut CompilerSession) -> i32 {
+    let node = take_type(cx);
+    return TypeResolver::local().child(node, cx);
+}
+fn signature_type(cx: &mut CompilerSession) -> i32 {
+    let node = take_type(cx);
+    return TypeResolver::signature().child(node, cx);
+}
+
+fn optional_type_arguments(cx: &mut CompilerSession) -> *AstType {
+    if (vx_peek(cx) != LT) { return null; }
+    return take_type_arguments(cx);
+}
+fn take_type_arguments(cx: &mut CompilerSession) -> *AstType {
+    let tree = cx.parser.ast;
+    if (tree.kind(cx.parser.here()) != LT) { vx_syntax_error(LT, cx); }
+    let args = tree.angle_arguments(cx.parser.here(), 0);
+    if (args[0].kind == TypeKind::Error) { type_syntax_error(args, cx); }
+    seek_syntax(args[0].end, cx); return args;
+}
+fn migration_function_type(cx: &mut CompilerSession) -> i32 {
+    let tree = cx.parser.ast; tree.extend();
+    let syntax = tree.function_type_syntax(cx.parser.here(), cx.parser.here(), TypeKind::Function, 0);
+    if (syntax[0].kind == TypeKind::Error) { return type_syntax_error(syntax, cx); }
+    seek_syntax(syntax[0].end, cx);
+    return TypeResolver::signature().child(syntax, cx);
+}
+
+// Constant evaluation is entered with a specific expression root and must
+// consume exactly its extent. It cannot advance the surrounding declaration.
+fn type_value(node: *AstNode, mode: ExpressionMode, wanted: i32, cx: &mut CompilerSession, pack: bool = false) -> i32 {
+    let resume = cx.parser.site; seek_syntax(node[0].first, cx);
+    let minimum = if (mode == ExpressionMode::Shape) { 3 } else { 1 };
+    var value = 0;
+    if (pack) { value = read_pack_index_expression(mode == ExpressionMode::Dimension, cx, node); }
+    elif (mode == ExpressionMode::Constant) { value = typed_const_expr(1, wanted, cx, false, node); }
+    else { value = ExpressionLowering { mode: mode, expected: wanted }.lower(node, minimum, cx); }
+    if (cx.parser.here() != node[0].end) { return fail("unexpected syntax in constant type expression", cx); }
+    cx.parser.site = resume; return value;
+}
