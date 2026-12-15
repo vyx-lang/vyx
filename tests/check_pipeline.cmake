@@ -48,7 +48,14 @@ type Operation = fn_once<'static>(&'static str, *Record<Box<i32>>, [i32; 9 + 2 *
 struct Holder { cb: cfn(*i32) -> i32, flag: bool }
 trait Printable: api.View + Copy { type Key = *u8; const Count: i32 = 2 + 1; fn show(&self) -> i32; }
 enum Payload<T> { Empty, Pair(fn(T, i32) -> T, [T; 2]), Record { item: *T } }
-class Derived<T>: api.Base<([T; 2], T)>, Marker {}
+class Derived<T>: api.Base<([T; 2], T)>, Marker where T: Copy {
+    type Item = (T, i32);
+    struct Inner<U> { first: T, second: U }
+    static var count: i32 = 3;
+    virtual fn read(&self) -> i32 { return 1; }
+}
+struct Wire { @[serde(rename="id")] pub key: *i32 }
+extern "dci" { public math.Pair<T> { pub x:T, pub y:T, pub fn get(&self) -> T; } }
 impl<T> api.Read for api.Boxed<[T; 2]> {}
 impl<T> api.Base<([T; 2], T)> {}
 fn apply<Ts...>(v: Ts..., values: (Ts...), item: &dyn Read) -> Ts[0] { let x: matrix<f32,2,3> = data_zeros::<matrix<f32,2,3>>(); return v[0] as Ts[0]; }
@@ -67,6 +74,7 @@ endforeach()
 foreach(edge IN ITEMS "function,generics" "generics,lifetime_parameter" "generics,type_parameter"
         "generics,const_parameter" "const_parameter,type_scalar" "type_parameter,type_spread"
         "trait,supertrait" "supertrait,type_name" "function,where" "where,constraint" "constraint,type_name" "impl,generics"
+        "record,where" "block,record" "block,type" "type,type_tuple" "member,attribute" "member,type_cfn" "member,type_pointer"
         "record,type_name" "impl,type_name" "type_array,binary" "type_fn_once,type_tuple" "type_borrow,type_dyn"
         "binary,type_name" "function,type_array" "expression,type_arguments" "call,type_fn" "binding,type_name" "lambda,captures" "captures,capture"
         "block,variant" "variant,variant_field" "variant_field,type_fn" "variant_field,type_array" "variant_field,type_pointer"

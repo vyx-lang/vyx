@@ -191,6 +191,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | [`compiler/frontend/type_syntax.vyx`](compiler/frontend/type_syntax.vyx) | 类型语法树、类型实参列表和数组长度、维度及包下标的表达式子树 |
 | [`compiler/frontend/signatures.vyx`](compiler/frontend/signatures.vyx) | 函数、方法、闭包捕获、接收者、泛型形参、默认值与 `where` 约束的语法节点 |
 | [`compiler/frontend/protocols.vyx`](compiler/frontend/protocols.vyx) | 协议及其实现共用的父协议、方法和关联项语法节点 |
+| [`compiler/frontend/records.vyx`](compiler/frontend/records.vyx) | 结构体、类、枚举和 DCI 记录的声明语法，包含嵌套声明、基项、字段属性、方法和变体载荷 |
 | [`compiler/declarations/parameters.vyx`](compiler/declarations/parameters.vyx) | 从签名树绑定接收者、形参、参数包、寿命、默认值和返回类型 |
 | [`compiler/frontend/async.vyx`](compiler/frontend/async.vyx) | 在模块合并前根据源文件的参数节点和返回类型树改写异步函数，保留限定类型名和原始诊断位置 |
 | [`compiler/types/resolve.vyx`](compiler/types/resolve.vyx) | 类型节点到语义类型、外层借用及指向对象寿命的解析 |
@@ -250,7 +251,9 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 
 泛型形参和寿命形参分别登记到 `SymbolTable<GenericParameter>` 和 `SymbolTable<LifetimeParameter>`。`GenericBound` 分开保存形参身份和实例实参的位置。合并接收者与方法的实参时只调整位置。每次绑定同一棵声明树时重新建立作用域，避免同名形参串用。
 
-结构体、类和 DCI 记录在收集声明时保存 `SymbolTable<FieldSyntax>`，包含字段名、属性、位置与类型树。计算具体布局时先放入组合基类，再按声明顺序生成 `RecordField`。枚举的每个变体使用 `SymbolTable<VariantField>` 同时保存载荷类型、名称、顺序和 Serde 选项。变体标签和载荷位置由声明决定，字段类型与借用寿命按实例解析。
+前端在 `AstTree.records` 中按源码顺序索引文件级记录和 DCI 导入记录。嵌套记录只挂在所属类的成员节点下。内建记录在独立的语法根下建树，绑定时优先登记。记录声明的泛型、约束、基项、成员、方法签名和枚举载荷均由 `RecordSyntax` 提供。语义登记阶段通过节点定位诊断，不再扫描记录体。
+
+结构体、类和 DCI 记录在收集声明时保存 `SymbolTable<FieldSyntax>`，包含字段名、属性、位置与类型树。计算具体布局时先放入组合基类，再按声明顺序生成 `RecordField`。枚举的每个变体使用 `SymbolTable<VariantField>` 同时保存载荷类型、名称、顺序和 Serde 选项。变体标签和载荷位置由声明决定，字段类型与借用寿命按实例解析。字段和变体通过 `*SerdeOptions` 引用对应属性。每个 `RecordDeclaration` 直接保存 `RecordLayout`，C ABI、DCI 和 MLIR 共用其中的 `repr(C)` 标志、字段对齐上限和最小对齐。
 
 形参表 `SymbolTable<FunctionParameter>` 兼顾声明顺序和按名称查找，借用来源直接保留对应的形参身份。反射成员、DCI 调用图与布局、PTX 内核和包解析结果也在各自的符号表中按名查找。仅在借用来源编码和 ABI 替换表边界使用 `raw()`。`bootstrap.sessions` 检查扩容、同名遮蔽、嵌套回滚和错误种类的符号混用。
 
