@@ -77,3 +77,11 @@ fn wrong_parameter(params: SymbolTable<FunctionParameter>, slot: SymbolId<LocalB
     params.insert(slot);
 }
 ]])
+
+# Metadata read by a backend must keep its own identity across the API.
+expect_mixed_symbols(mixed-layout DciLayout DciCallNode [[module vyxc.core;
+use vyxc.buffers;
+fn wrong_layout(graph: SymbolTable<DciCallNode>, key: i32) -> SymbolId<DciLayout> {
+    return graph.named(key);
+}
+]])

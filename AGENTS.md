@@ -245,7 +245,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 
 运行时局部绑定使用 `SymbolId<LocalBinding>`，编译期绑定使用 `SymbolId<CtBinding>`。调用、字段投影、迭代和作用域回滚保留各自的绑定类型。借用分析的来源集合同时编码形参、投影和局部存储，取出正的存储根后用 `origin_binding` 校验记录种类并恢复局部绑定。
 
-形参表 `SymbolTable<FunctionParameter>` 兼顾声明顺序和按名称查找，借用来源直接保留对应的形参身份。ABI 布局和外部契约等按位置访问的元数据仍使用字缓冲区。按名称查询这些序列时，`SymbolId<T>::in_order` 对命中项核对记录种类。向仍接收记录句柄的接口传值时才使用 `raw()`。`bootstrap.sessions` 检查扩容、同名遮蔽、嵌套回滚和错误种类的符号混用。
+形参表 `SymbolTable<FunctionParameter>` 兼顾声明顺序和按名称查找，借用来源直接保留对应的形参身份。反射成员、DCI 调用图与布局、PTX 内核和包解析结果也在各自的符号表中按名查找。仅在借用来源编码和 ABI 替换表边界使用 `raw()`。`bootstrap.sessions` 检查扩容、同名遮蔽、嵌套回滚和错误种类的符号混用。
 
 ## 编译诊断
 
