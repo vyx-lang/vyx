@@ -146,6 +146,35 @@ fn main()->i32 { return left(Pair {value:40}) + (right(_dci_3_two_4_Pair {value:
     run(args.clang, "qualified.o", "qualified_user.o", "-o", "qualified.exe")
     run(root / "qualified.exe", expected=42)
 
+    # The same source spelling belongs to different contracts in these two
+    # modules. Resolving one record must never select the other block's layout.
+    for side, ty, value in (("first", "i32", 40), ("second", "i64", 2)):
+        source = f"source_{side}.vyx"
+        write(source, f"""module source_{side};
+pub struct Counter {{ pub value: {ty} }}
+export "dci" {{
+    pub fn extract_{side}(item: Counter) -> {ty} {{ return item.value; }}
+}}
+""")
+        run(compiler, source, "--emit=dcib", "-o", f"{side}.dcib")
+        run(compiler, source, "--emit=obj", "-o", f"{side}.o")
+        write(f"{side}.vyx", f"""module imported_{side};
+@[dcib_import("{side}.dcib")]
+extern "dci" {{
+    public Counter {{ pub value: {ty} }}
+    pub fn extract_{side}(item: Counter) -> {ty};
+}}
+pub fn value_{side}() -> i32 {{ return extract_{side}(Counter {{value: {value}}}) as i32; }}
+""")
+    for a, b in (("first", "second"), ("second", "first")):
+        write("both.vyx", f"""module both; use imported_{a}; use imported_{b};
+fn main() -> i32 {{ return value_{a}() + value_{b}(); }}
+""")
+        run(compiler, "both.vyx", "--module-source", f"{a}.vyx", "--module-source", f"{b}.vyx",
+            "--emit=obj", "-o", "both.o")
+        run(args.clang, "both.o", "first.o", "second.o", "-o", "both.exe")
+        run(root / "both.exe", expected=42)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

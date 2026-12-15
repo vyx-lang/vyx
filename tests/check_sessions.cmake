@@ -99,3 +99,10 @@ fn wrong_field(fields: SymbolTable<FieldSyntax>, payload: SymbolId<VariantField>
     fields.insert(payload);
 }
 ]])
+
+expect_mixed_symbols(mixed-import DciRecordBinding RecordDeclaration [[module vyxc.core;
+use vyxc.buffers;
+fn wrong_import(decl: SymbolId<RecordDeclaration>, cx: &mut CompilerSession) -> void {
+    dci_read_record_import(decl, cx);
+}
+]])

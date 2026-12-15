@@ -243,7 +243,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 
 编译器和宿主共用 `Buffers`。它用 `Vec<i32>` 存储连续的字和字节值，保留稳定的 `i32` 句柄、只读标记以及 MLIR SDK 回调所需的连续地址。表或缓冲区扩容后可继续用同一编号访问。原始地址只在对应缓冲区下一次修改前有效。`CompilerTable<T>` 用 `Vec<T>` 保存有名字的记录字段，供数组类型、记录实例、泛型实例和 MIR 函数查询。自举构建将标准库集合和缓冲区模块编译进宿主库，项目模式用 `std:collections` 依赖解析同一份源码。
 
-符号表用 `SymbolTable<T>` 存放 `SymbolId<T>`。例如函数和类型别名分别使用 `SymbolId<FunctionInfo>` 和 `SymbolId<TypeAlias>`。用 `named` 按拼写逆序查找，用 `present` 检查是否命中，用 `same` 判断是否为同一条声明。同名遮蔽不会改变旧声明的身份。嵌套成员和属性形参都有各自的符号表。重载组按声明顺序保留签名，正常调用、编译期求值和历史版本迁移都传递 `SymbolId<OverloadSignature>`。`fork` 复制登记顺序并共享已有记录，试探期间需要修改的局部记录另行复制。`ModuleIndex` 使用独立的 `ModuleId`，临时作用域退出后不复用它的编号。
+符号表用 `SymbolTable<T>` 存放 `SymbolId<T>`。例如函数和类型别名分别使用 `SymbolId<FunctionInfo>` 和 `SymbolId<TypeAlias>`。用 `named` 按拼写逆序查找，用 `present` 检查是否命中，用 `same` 判断是否为同一条声明。同名遮蔽不会改变旧声明的身份。导入的记录通过 `SymbolId<DciRecordBinding>` 关联契约路径和导入块。按源位置查找声明时只在有序的导入表中二分查找，成员、布局与析构检查直接读取记录上的绑定。嵌套成员和属性形参都有各自的符号表。重载组按声明顺序保留签名，正常调用、编译期求值和历史版本迁移都传递 `SymbolId<OverloadSignature>`。`fork` 复制登记顺序并共享已有记录，试探期间需要修改的局部记录另行复制。`ModuleIndex` 使用独立的 `ModuleId`，临时作用域退出后不复用它的编号。
 
 运行时局部绑定使用 `SymbolId<LocalBinding>`，编译期绑定使用 `SymbolId<CtBinding>`。调用、字段投影、迭代和作用域回滚保留各自的绑定类型。MIR 的 `BorrowProgram<LocalBinding>` 用同一类 ID 关联定义、使用、存储和静态借用。通过 `BorrowPlace::local` 建立局部存储访问，通过 `BorrowPlace::from_origin` 解码来源集合里的投影。借用分析的来源集合同时编码形参、投影和局部存储，取出正的存储根后用 `origin_binding` 校验记录种类并恢复局部绑定。
 
