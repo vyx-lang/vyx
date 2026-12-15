@@ -69,3 +69,11 @@ fn wrong_overload(group: OverloadGroup) -> SymbolId<OverloadGroup> {
     return group.entries.get(0);
 }
 ]])
+
+# A parameter has an identity distinct from the local slot bound for its body.
+expect_mixed_symbols(mixed-parameter FunctionParameter LocalBinding [[module vyxc.core;
+use vyxc.buffers;
+fn wrong_parameter(params: SymbolTable<FunctionParameter>, slot: SymbolId<LocalBinding>) -> void {
+    params.insert(slot);
+}
+]])
