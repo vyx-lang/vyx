@@ -6,6 +6,7 @@ use vyxc.types;
 // or a generated declaration shares syntax, never the resulting bindings.
 const INLINE_CONSTRAINT: i32 = -3;
 const NONFINAL_PACK: i32 = -4;
+const OWN_RECEIVER: i32 = -5;
 
 impl AstNode {
     fn invalid_clause(&mut self, error: *AstType) -> void {
@@ -95,4 +96,114 @@ fn read_bounds(cx: &mut CompilerSession) -> i32 {
     if (!tree.word(first, "where")) { return 0; }
     let clause = tree.where_clause(first);
     bind_bounds(clause, cx); seek_syntax(clause[0].end, cx); return 0;
+}
+
+// A signature contains unbound syntax only. Parameter names, receiver modes,
+// expansions and defaults survive re-entry without walking the source again.
+struct ParameterSyntax {
+    prefix: i32, lifetime: i32, spread: bool, initializer: *AstNode, error: *AstType,
+}
+derive(Copy)
+struct SignatureSyntax {
+    first: i32, generics: *AstNode, params: *AstNode, result: *AstType, bounds: *AstNode, end: i32,
+}
+
+impl AstTree {
+    fn signature_at(&self, first: i32) -> SignatureSyntax {
+        var sig = SignatureSyntax { first: first, generics: null, params: null, result: null, bounds: null, end: first };
+        if (self.kind(first) == LT) {
+            sig.generics = self.generic_clause(first);
+            sig.end = sig.generics[0].end;
+            if (sig.generics[0].kind == AstKind::Error) { return sig; }
+        }
+        let open = sig.end;
+        if (self.kind(open) != LPAREN || self.group_end(open) < 0) {
+            let expected = if (self.kind(open) == LPAREN) { RPAREN } else { LPAREN };
+            let error = AstNode::create(null, AstKind::Error, open, open, open);
+            error[0].type_node = AstType::error(open, expected); sig.params = error;
+            return sig;
+        }
+        sig.params = self.parameter_clause(open, 0); sig.end = sig.params[0].end;
+        if (self.kind(sig.end) == ARROW) {
+            sig.result = self.type_at(sig.end + 4); sig.end = sig.result[0].end;
+        }
+        if (self.word(sig.end, "where")) {
+            sig.bounds = self.where_clause(sig.end); sig.end = sig.bounds[0].end;
+        }
+        return sig;
+    }
+
+    fn attach_parameters(&self, parent: *AstNode, open: i32, depth: i32) -> void {
+        let clause = self.parameter_clause(open, depth);
+        // Delayed expression fragments can be rendered into a second tree.
+        // Never reparent an existing node or share its sibling chain.
+        if (ptr_is_null(clause[0].parent)) { AstNode::attach(parent, clause); }
+        else { AstNode::attach(parent, self.parse_parameters(open, depth)); }
+    }
+    fn parameter_clause(&self, open: i32, depth: i32) -> *AstNode {
+        let at = self.leaves.get(open / 4);
+        if (ptr_is_null(at[0].clause)) { at[0].clause = self.parse_parameters(open, depth); }
+        return at[0].clause;
+    }
+    fn parse_parameters(&self, open: i32, depth: i32) -> *AstNode {
+        let after = self.group_end(open); let end = after - 4;
+        let kind = if (self.kind(open) == LBRACKET) { AstKind::Captures } else { AstKind::Parameters };
+        let parent = AstNode::create(null, kind, open, after, open);
+        var start = open + 4; var p = start; var initializer = -1;
+        while (p < end) {
+            let k = self.kind(p);
+            if (k == LT) {
+                let next = if (initializer < 0) { self.type_arguments(p, end) }
+                    else { self.expression_type_arguments(initializer + 4, p, end) };
+                if (next > p) { p = next; continue; }
+            }
+            if (k == ASSIGN && initializer < 0) { initializer = p; }
+            if (k == COMMA) {
+                self.parameter(parent, start, p, initializer, depth); start = p + 4; initializer = -1;
+            }
+            p = self.step(p);
+        }
+        if (start < end) { self.parameter(parent, start, end, initializer, depth); }
+        return parent;
+    }
+    fn parameter(&self, parent: *AstNode, first: i32, end: i32, initializer: i32, depth: i32) -> void {
+        let info = store_record(ParameterSyntax { prefix: 0, lifetime: 0, spread: false, initializer: null, error: null });
+        let kind = if (parent[0].kind == AstKind::Captures) { AstKind::Capture } else { AstKind::Parameter };
+        let node = AstNode::create(parent, kind, first, end, first);
+        node[0].parameter = info;
+        if (self.kind(first) == ELLIPSIS && end == first + 4) {
+            info[0].prefix = ELLIPSIS; self.fragment(node, first, end, depth + 1); return;
+        }
+        var name = first;
+        if (self.kind(first) == AMP) {
+            info[0].prefix = AMP; name += 4;
+            if (self.kind(name) == 39) {
+                name += 4;
+                if (self.kind(name) != NAME) { info[0].error = AstType::error(name, NAME); return; }
+                info[0].lifetime = self.at(name).value; name += 4;
+            }
+            if (self.kind(name) == MUT) { info[0].prefix = MUT; name += 4; }
+        }
+        if (self.kind(name) != NAME) { info[0].error = AstType::error(name, NAME); return; }
+        node[0].anchor = name; node[0].spelling = self.at(name).value;
+        let limit = if (initializer >= 0) { initializer } else { end };
+        var pos = name + 4;
+        if (self.word(name, "own") && self.kind(pos) == NAME) { info[0].error = AstType::error(name, OWN_RECEIVER); return; }
+        if (self.kind(pos) == COLON && pos < limit) {
+            let target = self.type_at(pos + 4);
+            if (target[0].kind == TypeKind::Error) { info[0].error = target; return; }
+            self.fragment(node, first, pos + 4, depth + 1);
+            node[0].type_node = target; self.attach_type(node, target); pos = target[0].end;
+            if (self.kind(pos) == ELLIPSIS) {
+                info[0].spread = true;
+                AstNode::create(node, AstKind::TypeExpansion, pos, pos + 4, pos); pos += 4;
+            }
+        } else { self.fragment(node, first, pos, depth + 1); }
+        if (pos != limit) { info[0].error = AstType::error(pos, RPAREN); return; }
+        if (initializer >= 0) {
+            if (initializer + 4 == end) { info[0].error = AstType::error(end, EXPECTED_LENGTH); return; }
+            self.expression(node, initializer + 4, end, depth + 1);
+            info[0].initializer = node[0].last_child;
+        }
+    }
 }

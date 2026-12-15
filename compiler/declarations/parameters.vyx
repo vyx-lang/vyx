@@ -1,0 +1,118 @@
+module vyxc.core;
+use vyxc.buffers;
+use vyxc.types;
+
+// Parsing is complete before binding. Only a diagnostic site or the return
+// to the enclosing declaration needs a source location.
+impl SignatureSyntax {
+    fn check(&self, cx: &mut CompilerSession) -> void {
+        if (!ptr_is_null(self.generics) && self.generics[0].kind == AstKind::Error) {
+            type_syntax_error(self.generics[0].type_node, cx); return;
+        }
+        if (self.params[0].kind == AstKind::Error) { type_syntax_error(self.params[0].type_node, cx); return; }
+        var next = self.params[0].first_child;
+        while (!ptr_is_null(next)) {
+            let error = next[0].parameter[0].error;
+            if (!ptr_is_null(error)) { type_syntax_error(error, cx); }
+            next = next[0].next_sibling;
+        }
+        if (!ptr_is_null(self.result) && self.result[0].kind == TypeKind::Error) { type_syntax_error(self.result, cx); }
+        if (!ptr_is_null(self.bounds) && self.bounds[0].kind == AstKind::Error) { type_syntax_error(self.bounds[0].type_node, cx); }
+    }
+    fn require_result(&self, cx: &mut CompilerSession) -> *AstType {
+        if (ptr_is_null(self.result)) { seek_syntax(self.params[0].end, cx); vx_syntax_error(ARROW, cx); }
+        return self.result;
+    }
+    fn begin(&self, cx: &mut CompilerSession) -> void {
+        self.check(cx);
+        if (!ptr_is_null(self.generics)) { bind_generics(self.generics, cx); }
+    }
+    fn bind_params(&self, owner: i32, owner_life: i32, c_import: bool, cx: &mut CompilerSession) -> bool {
+        let outer = cx.parser.site; var next = self.params[0].first_child;
+        var variadic = false;
+        while (!ptr_is_null(next)) {
+            let param = next[0]; next = param.next_sibling;
+            seek_syntax(param.anchor + 4, cx);
+            if (param.parameter[0].prefix == ELLIPSIS) {
+                if (!c_import) { fail("C varargs are only allowed in extern C declarations", cx); }
+                if (!ptr_is_null(next) || param.end + 4 != self.params[0].end) { vx_syntax_error(RPAREN, cx); }
+                variadic = true; break;
+            }
+            let ty = param.parameter_type(owner, owner_life, cx);
+            param.bind_parameter(ty, cx);
+        }
+        let last = self.params[0].last_child;
+        if (owner == 0 && !ptr_is_null(last) && last[0].end + 4 != self.params[0].end) {
+            seek_syntax(self.params[0].end - 4, cx); vx_syntax_error(NAME, cx);
+        }
+        cx.parser.site = outer; return variadic;
+    }
+    fn bind_result(&self, optional: bool, cx: &mut CompilerSession) -> i32 {
+        var ty = VOID;
+        if (!optional || !ptr_is_null(self.result)) {
+            let output = self.require_result(cx);
+            ty = TypeResolver::signature().child(output, cx);
+        }
+        if (!ptr_is_null(self.bounds)) { bind_bounds(self.bounds, cx); }
+        return ty;
+    }
+    fn bind_method(&self, owner: i32, owner_life: i32, cx: &mut CompilerSession) -> i32 {
+        self.begin(cx); self.bind_params(owner, owner_life, false, cx);
+        return self.bind_result(false, cx);
+    }
+}
+
+impl AstNode {
+    fn require_type(&self, cx: &mut CompilerSession) -> *AstType {
+        if (ptr_is_null(self.type_node)) { seek_syntax(self.anchor + 4, cx); vx_syntax_error(COLON, cx); }
+        return self.type_node;
+    }
+    fn parameter_type(&self, owner: i32, owner_life: i32, cx: &mut CompilerSession) -> i32 {
+        let info = self.parameter[0];
+        cx.ownership.parsed_lifetime = 0; cx.ownership.parsed_pointee = 0;
+        if (owner == 0 || !equals(self.spelling, "self")) {
+            if (info.prefix != 0) { return fail("expected self receiver", cx); }
+            let annotation = self.require_type(cx);
+            return TypeResolver::signature().child(annotation, cx);
+        }
+        if (cx.declarations.params.len() != 0) { return fail("self must be the first parameter", cx); }
+        if (info.prefix != 0) {
+            if (!ptr_is_null(self.type_node)) { return fail("invalid self parameter", cx); }
+            if (info.lifetime != 0) {
+                let life = resolve_lifetime(info.lifetime, cx); cx.ownership.parsed_lifetime = life;
+            }
+            cx.ownership.parsed_pointee = owner_life;
+            return scalar_ref(owner, if (info.prefix == MUT) { 1 } else { 0 }, cx);
+        }
+        if (ptr_is_null(self.type_node)) { cx.ownership.parsed_lifetime = owner_life; return owner; }
+        let ty = TypeResolver::signature().child(self.type_node, cx);
+        if (ty != owner && (!type_id(ty).is_view() || referent_type(ty, cx) != owner)) { return fail("invalid self parameter", cx); }
+        return ty;
+    }
+    fn parameter_default(&self, ty: i32, cx: &mut CompilerSession) -> i32 {
+        let expr = self.parameter[0].initializer;
+        if (ptr_is_null(expr)) { return 0; }
+        if (equals(self.spelling, "self")) { return fail("receiver cannot have a default", cx); }
+        let outer = cx.parser.site; seek_syntax(expr[0].first, cx);
+        let value = typed_const_expr(1, ty, cx, false, expr);
+        if (cx.parser.here() != self.end) { return vx_syntax_error(RPAREN, cx); }
+        cx.parser.site = outer; return value;
+    }
+    fn bind_parameter(&self, ty: i32, cx: &mut CompilerSession) -> i32 {
+        if (ty == VOID) { return fail("void parameter", cx); }
+        let params = cx.declarations.params; let previous = params.named(self.spelling);
+        if (previous.present()) { return duplicate_binding("duplicate parameter", self.spelling, previous.value().name, cx); }
+        let life = cx.ownership.parsed_lifetime;
+        var pointee = 0; if (borrowed_aggregate(ty, cx)) { pointee = cx.ownership.parsed_pointee; }
+        var pack = -1;
+        if (self.parameter[0].spread) {
+            pack = pack_index(cx.generics.type_names);
+            if (pack < 0) { return fail("expansion requires a type parameter pack", cx); }
+            if (ty >= 0 || (-1 - ty) / 3 != pack) { return fail("expected pack element type", cx); }
+            if (!ptr_is_null(self.next_sibling) || !ptr_is_null(self.parameter[0].initializer)) { return fail("value parameter pack must be last", cx); }
+        }
+        let value = self.parameter_default(ty, cx);
+        if (value != 0) { check_type(constant_value(value).ty, ty, cx); }
+        return params.insert(new_parameter(self.spelling, ty, life, pointee, pack, value));
+    }
+}

@@ -929,6 +929,8 @@ reject([=[trait A { fn read(&mut self) -> i32; } fn f(x: &dyn A) -> i32 { return
 reject([=[trait A { fn read(&self) -> i32; } fn f(x: &mut dyn A) -> i32 { let y = x; return x.read(); }]=] "moved")
 reject([=[trait A { fn read<T>(&self, x: T) -> i32; } fn f(x: &dyn A) -> void {}]=] "type parameters")
 reject([=[trait A { fn consume(self) -> i32; } fn f(x: &dyn A) -> void {}]=] "borrowed self")
+reject([=[trait A { fn construct(&self, v: [i32; 2]) -> Self; } fn f(x: &dyn A) -> void {}]=] "dyn trait method signature depends on Self")
+reject([=[trait A { fn accept(&self, v: [i32; 2], f: fn((u8, &Self)) -> i32) -> i32; } fn f(x: &dyn A) -> void {}]=] "dyn trait method signature depends on Self")
 reject([=[trait A { fn construct(&self) -> Self; } fn f(x: &dyn A) -> void {}]=] "depends on Self")
 reject([=[trait A { fn point(&self) -> &i32; } struct R { n: i32 } impl A for R { fn point(&self) -> &i32 { return &self.n; } } fn p(x: &dyn A) -> &i32 { return x.point(); } fn f() -> &i32 { let r = R { n: 42 }; return p(&r); }]=] "outlives")
 reject([=[trait A { fn write(&mut self, x: &mut dyn A) -> void; } fn f(x: &mut dyn A) -> void { x.write(x); }]=] "borrow")

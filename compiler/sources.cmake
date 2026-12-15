@@ -65,6 +65,7 @@ set(vyx_compiler_sources
     declarations/classes/classes.vyx
     declarations/classes/class_bases.vyx
     declarations/classes/class_traits.vyx
+    declarations/parameters.vyx
     declarations/methods.vyx
     declarations/overloads.vyx
     traits/traits.vyx

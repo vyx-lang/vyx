@@ -189,7 +189,8 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | [`compiler/frontend/ast.vyx`](compiler/frontend/ast.vyx) | 带类型的 AST 对象树、原始源码区间和定界符索引 |
 | [`compiler/frontend/expressions.vyx`](compiler/frontend/expressions.vyx) | 表达式叶节点、分组索引、延迟片段和按求值顺序遍历子树 |
 | [`compiler/frontend/type_syntax.vyx`](compiler/frontend/type_syntax.vyx) | 类型语法树、类型实参列表和数组长度、维度及包下标的表达式子树 |
-| [`compiler/frontend/signatures.vyx`](compiler/frontend/signatures.vyx) | 泛型形参、寿命、参数包与 `where` 约束的语法节点和片段入口 |
+| [`compiler/frontend/signatures.vyx`](compiler/frontend/signatures.vyx) | 函数、方法、闭包捕获、接收者、泛型形参、默认值与 `where` 约束的语法节点 |
+| [`compiler/declarations/parameters.vyx`](compiler/declarations/parameters.vyx) | 从签名树绑定接收者、形参、参数包、寿命、默认值和返回类型 |
 | [`compiler/frontend/async.vyx`](compiler/frontend/async.vyx) | 在模块合并前根据源文件的参数节点和返回类型树改写异步函数，保留限定类型名和原始诊断位置 |
 | [`compiler/types/resolve.vyx`](compiler/types/resolve.vyx) | 类型节点到语义类型、外层借用及指向对象寿命的解析 |
 | [`compiler/frontend/lower_expressions.vyx`](compiler/frontend/lower_expressions.vyx) | 运行时 MIR、常量、泛型维度和定形状类型共用的表达式求值入口 |
@@ -564,6 +565,8 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 表达式在建树时确定运算符、结合顺序、匹配对象和分支。叶节点保存源位置、拼写及其在操作数开头和后缀位置的角色。`AstWalk` 沿左子树找到第一个操作数，再按父节点和右子树的关系求值。`ExpressionLowering` 负责运行时、编译期和类型维度共用的算术、转换、逻辑短路和管道分派。运行时短路产生控制流，编译期跳过未选中的计算并检查类型。重载、借用和单态化的结果只属于当前语义会话。
 
 泛型实例、默认实参和控制头可以按源码位置重新进入子树。单独请求的片段及派生代码由同一套 AST 解析器建树。新生成的语法按需建立索引，撤销临时片段前用 `AstTree.forget` 同步撤销对应区间。计数循环更新子句用会话里的结束位置表示虚拟分号，原始右括号保持不变。预处理读取词法输入。建树后，`SyntaxSite` 引用稳定的 AST 叶节点或类型节点，源区间用于诊断和定位延迟片段。语法层处理分隔符，语义层不推进词法输入。
+
+`SignatureSyntax` 引用泛型列表、形参列表、返回类型与约束。普通调用和编译期调用使用同一套绑定规则，默认值保留表达式树。闭包的捕获列表与参数列表各自成组，回调推导可以读取显式类型。`dyn` 的对象安全检查递归检查接收者以外的类型，包括数组、元组与嵌套回调。用 [`tests/dynamic.vyx`](tests/dynamic.vyx) 验证带显式寿命和数组参数的动态派发，用 `tests/check.cmake` 验证数组内部的分号不会截断签名检查。
 
 `AstType` 保留类型名、借用及寿命、指针、数组、元组、函数签名、动态 trait、嵌套类型和类型实参。泛型中的类型与常量可能同名，建树时保留可用的语法解释，实例化时按形参和当前作用域选择。`TypeResolver.resolve` 接收节点并返回 `ResolvedType`，不会将某次实例化的结果写回语法树。数组长度、维度、包下标和常量实参使用表达式子树。类的基项和嵌套别名直接保留类型树。`ImplSyntax` 记录协议和目标类型，供协议收集、方法注册和编译期分派使用。顶层常量与嵌套常量持有初始化表达式，求值时按当前实例解析类型。用 `driver.pipeline` 检查类型节点的父子关系，用 `bootstrap.sessions` 清空词法表后重复解析同一棵树，用 [`tests/ast_types.vyx`](tests/ast_types.vyx) 验证两代编译器的真实执行结果。
 

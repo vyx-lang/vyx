@@ -50,7 +50,7 @@ class Derived<T>: api.Base<([T; 2], T)>, Marker {}
 impl<T> api.Read for api.Boxed<[T; 2]> {}
 impl<T> api.Base<([T; 2], T)> {}
 fn apply<Ts...>(v: Ts..., values: (Ts...), item: &dyn Read) -> Ts[0] { let x: matrix<f32,2,3> = data_zeros::<matrix<f32,2,3>>(); return v[0] as Ts[0]; }
-fn closure() { let f = [](n: &i64) -> bool { return true; }; }
+fn closure() { let f = [&mut base, offset](n: &i64) -> bool { return true; }; }
 parallel async fn shape(x: api.model.Pair<i32, i64>) -> [i32; 2] { return [0, 0]; }
 ]])
 execute_process(COMMAND "${COMPILER}" "${dir}/type-tree.vyx" --emit=ast
@@ -65,7 +65,8 @@ foreach(edge IN ITEMS "function,generics" "generics,lifetime_parameter" "generic
         "generics,const_parameter" "const_parameter,type_scalar" "type_parameter,type_spread"
         "function,where" "where,constraint" "constraint,type_name" "impl,generics"
         "record,type_name" "impl,type_name" "type_array,binary" "type_fn_once,type_tuple" "type_borrow,type_dyn"
-        "binary,type_name" "function,type_array" "expression,type_arguments" "lambda,parameters" "lambda,type_scalar")
+        "binary,type_name" "function,type_array" "expression,type_arguments" "lambda,captures" "captures,capture"
+        "lambda,parameters" "parameters,parameter" "parameter,type_spread" "lambda,type_scalar")
     string(REPLACE "," ";" path "${edge}")
     list(GET path 0 parent)
     list(GET path 1 child)
