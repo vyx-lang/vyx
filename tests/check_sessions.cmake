@@ -106,3 +106,10 @@ fn wrong_import(decl: SymbolId<RecordDeclaration>, cx: &mut CompilerSession) -> 
     dci_read_record_import(decl, cx);
 }
 ]])
+
+expect_mixed_symbols(mixed-method-plan CtMethodPlan MethodInfo [[module vyxc.core;
+use vyxc.buffers;
+fn wrong_plan(row: SymbolId<CtBinding>, method: SymbolId<MethodInfo>, cx: &mut CompilerSession) -> i32 {
+    return ct_run_receiver(row, method, cx);
+}
+]])

@@ -89,7 +89,9 @@ fn ct_record_literal(decl: SymbolId<RecordDeclaration>, wanted: i32, cx: &mut Co
 // Source positions are needed even while collecting global constant initializers,
 // before the ordinary declaration pass has registered inherent method bodies.
 derive(Copy)
-struct CtInherentMethod { name: i32, signature: ImplSyntax, start: i32, visibility: i32 }
+struct CtInherentMethod {
+    header: *ImplSyntax, member: ImplMemberSyntax,
+}
 
 fn ct_inherent_index(cx: &mut CompilerSession) -> SymbolTable<CtInherentMethod> {
     if (cx.ct_impl_tree == cx.parser.ast.root) { return cx.ct_impl_index; }
@@ -98,16 +100,15 @@ fn ct_inherent_index(cx: &mut CompilerSession) -> SymbolTable<CtInherentMethod> 
     while (!ptr_is_null(next)) {
         let node = next[0]; next = node.next_sibling;
         if (node.kind != AstKind::Impl) { continue; }
-        let header = tree.impl_syntax(node.anchor + 4); let body = node.last_child;
-        if (header.has_protocol() || ptr_is_null(body) || body[0].kind != AstKind::Block) { continue; }
-        var child = body[0].first_child;
-        while (!ptr_is_null(child)) {
-            let member = child[0]; child = member.next_sibling;
-            if (member.kind != AstKind::Function || member.spelling == 0) { continue; }
-            let first = tree.at(member.first);
-            let rule = if (is_visibility(first)) { visibility_of(first) } else { 0 };
-            let method = CtInherentMethod { name: member.spelling, signature: header, start: member.anchor - 4, visibility: rule };
-            table.insert(SymbolId<CtInherentMethod>::create(method, CompilerRecordKind::CtInherentMethod, member.spelling));
+        let header = node.implementation;
+        if (header[0].has_protocol() || !ptr_is_null(header[0].error)) { continue; }
+        let members = header[0].members;
+        var i = 0;
+        while (i < members.len()) {
+            let part = members.get(i); i += 1;
+            if (part.keyword != FN || !ptr_is_null(part.error)) { continue; }
+            let method = CtInherentMethod { header: header, member: part };
+            table.insert(SymbolId<CtInherentMethod>::create(method, CompilerRecordKind::CtInherentMethod, part.node[0].spelling));
         }
     }
     cx.ct_impl_tree = tree.root;
@@ -127,25 +128,22 @@ struct CtMethodPlan {
     lifetime_names: SymbolTable<LifetimeParameter>,
 }
 
-fn ct_method(id: i32) -> CtMethodPlan {
-    return ptr_read(Buffers::record::<CtMethodPlan>(id, CompilerRecordKind::CtMethodPlan));
-}
-
-fn ct_method_plan(ty: i32, start: i32, impl_row: SymbolId<TraitImplementation>, names: SymbolTable<GenericParameter>, args: i32, entries: SymbolTable<OverloadSignature>, cx: &mut CompilerSession) -> i32 {
+fn ct_method_plan(ty: i32, syntax: SignatureSyntax, body: i32, impl_row: SymbolId<TraitImplementation>,
+    names: SymbolTable<GenericParameter>, args: i32, entries: SymbolTable<OverloadSignature>,
+    cx: &mut CompilerSession) -> SymbolId<CtMethodPlan> {
     cx.declarations.method_owner = ty; cx.protocols.active_trait_impl = impl_row;
     cx.generics.type_names = names; cx.generics.type_args = args;
-    seek_syntax(start + 8, cx);
+    seek_syntax(syntax.first, cx);
     // Defaults and types belong to the declaration's lexical scope.
     cx.evaluation.locals = SymbolTable<CtBinding>::new(); cx.evaluation.skip = 0;
     cx.parser.block_depth = 0;
     cx.evaluation.impl_names = names; cx.evaluation.impl_args = args;
-    let syntax = cx.parser.ast.signature_at(start + 8);
     vx_function_start(0, cx); syntax.begin(cx);
-    if (!entries.ready() && cx.generics.type_names.len() != 0) { return 0; }
+    if (!entries.ready() && cx.generics.type_names.len() != 0) { return SymbolId<CtMethodPlan>::missing(); }
     syntax.bind_params(ty, 0, false, cx);
     let all_params = cx.declarations.params; let self_ty = method_receiver(all_params);
-    if (self_ty == 0) { return 0; }
-    if (!entries.ready() && all_params.len() != 1) { return 0; }
+    if (self_ty == 0) { return SymbolId<CtMethodPlan>::missing(); }
+    if (!entries.ready() && all_params.len() != 1) { return SymbolId<CtMethodPlan>::missing(); }
     var mode = AMP;
     if (self_ty == ty) { mode = CONSUMING_RECEIVER; }
     elif (type_id(self_ty).is_exclusive()) { mode = MUT; }
@@ -155,32 +153,44 @@ fn ct_method_plan(ty: i32, start: i32, impl_row: SymbolId<TraitImplementation>, 
     }
     let result = syntax.bind_result(false, cx); let life = cx.ownership.parsed_lifetime;
     seek_syntax(syntax.end, cx);
-    if (vx_peek(cx) == SEMI) { return fail("comptime requires an available Vyx method body", cx); }
-    if (vx_peek(cx) != LBRACE) { return 0; }
-    let plan = Buffers::new_record(CtMethodPlan { body: cx.parser.here(), result: result, receiver_mode: mode,
+    if (body == 0) {
+        fail("comptime requires an available Vyx method body", cx);
+        return SymbolId<CtMethodPlan>::missing();
+    }
+    let plan = SymbolId<CtMethodPlan>::create(CtMethodPlan { body: body, result: result, receiver_mode: mode,
         owner: ty, implementation: impl_row, type_names: names, types: args, lifetime_names: cx.ownership.lifetime_names },
         CompilerRecordKind::CtMethodPlan);
     if (entries.ready()) {
         // Impl parameters are concrete once the receiver type has been matched.
-        let entry = save_overload_signature(Buffers::create(), params, result, cx, lifetime: life, method_plan: plan);
+        let entry = save_overload_signature(Buffers::create(), params, result, cx, plan, lifetime: life);
         entries.insert(entry);
     }
     return plan;
 }
-fn ct_inherent(ty: i32, name: i32, drop_check: bool, cx: &mut CompilerSession, entries: SymbolTable<OverloadSignature>, cleanup: bool = false) -> i32 {
+// A destructor probe must work even when its body cannot execute at comptime.
+derive(Eq)
+enum CtMethodUse { Lookup, ProbeDrop, Cleanup }
+struct CtMethodMatch { matched: bool, plan: SymbolId<CtMethodPlan> }
+
+fn ct_inherent(ty: i32, name: i32, purpose: CtMethodUse, cx: &mut CompilerSession,
+    entries: SymbolTable<OverloadSignature>) -> CtMethodMatch {
     let table = ct_inherent_index(cx); let saved = CompilerSnapshot::capture(cx);
-    let use = cx.modules.units.at(cx.parser.here()); var found = 0; var i = 0;
+    let use = cx.modules.units.at(cx.parser.here()); var i = 0;
+    let probe = purpose == CtMethodUse::ProbeDrop;
+    let internal = purpose != CtMethodUse::Lookup;
+    var found = SymbolId<CtMethodPlan>::missing();
     let decl = record_definition(ty, cx);
     if (decl.value().kind == CLASS_DECL) {
         let methods = decl.value().methods; let owner = cx.modules.units.at(decl.value().body);
         var j = 0; while (j < methods.len()) {
-            let m = methods.get(j).value(); let start = m.start; j = j + 1;
+            let m = methods.get(j).value(); j += 1;
             if (Buffers::equal(m.name, name) != 0) {
-                if (drop_check) { saved.restore(cx); return 1; }
-                if (cleanup || !use.present() || !owner.present() || visibility_allows(m.visibility, owner, use, cx)) {
-                    let plan = ct_method_plan(ty, start, SymbolId<TraitImplementation>::missing(), decl.value().parameters, record_args(ty, cx), entries, cx);
-                    if (plan != 0) {
-                        if (found != 0 && !entries.ready()) { return fail("ambiguous comptime iterator method", cx); }
+                if (probe) { saved.restore(cx); return CtMethodMatch { matched: true, plan: found }; }
+                if (internal || !use.present() || !owner.present() || visibility_allows(m.visibility, owner, use, cx)) {
+                    let plan = ct_method_plan(ty, m.signature[0], m.body, SymbolId<TraitImplementation>::missing(),
+                        decl.value().parameters, record_args(ty, cx), entries, cx);
+                    if (plan.present()) {
+                        if (found.present() && !entries.ready()) { fail("ambiguous comptime iterator method", cx); }
                         found = plan;
                     }
                 }
@@ -189,21 +199,24 @@ fn ct_inherent(ty: i32, name: i32, drop_check: bool, cx: &mut CompilerSession, e
     }
     while (i < table.len()) {
         let row = table.get(i).value(); i += 1;
-        if (Buffers::equal(row.name, name) != 0) {
+        let member = row.member; let header = row.header[0];
+        if (Buffers::equal(member.node[0].spelling, name) != 0) {
             cx.evaluation.impl_names = SymbolTable<GenericParameter>::empty();
-            seek_syntax(row.signature.first, cx); row.signature.begin(cx);
-            let syntax = row.signature.owner;
+            seek_syntax(header.first, cx); header.begin(cx);
+            let syntax = header.owner;
             if (syntax[0].kind == TypeKind::Name && record_decl(syntax[0].name, cx).same(decl)) {
-                let pattern = row.signature.resolve_owner(cx).ty.code; let names = cx.generics.type_names;
+                let pattern = header.resolve_owner(cx).ty.code; let names = cx.generics.type_names;
                 let args = ct_slots(names.len());
                 if (match_impl_type(pattern, ty, args, cx)) {
-                    row.signature.bind_constraints(cx); let start = row.start; let unit = cx.modules.units.at(start);
-                    let visible = !use.present() || !unit.present() || visibility_allows(row.visibility, unit, use, cx);
-                    if ((drop_check || cleanup || visible) && bounds_satisfied(cx.generics.fn_bounds, args, cx)) {
-                        if (drop_check) { saved.restore(cx); return 1; }
-                        let plan = ct_method_plan(ty, start, SymbolId<TraitImplementation>::missing(), names, args, entries, cx);
-                        if (plan != 0) {
-                            if (found != 0 && !entries.ready()) { return fail("ambiguous comptime iterator method", cx); }
+                    header.bind_constraints(cx); let unit = cx.modules.units.at(member.head);
+                    let visible = !use.present() || !unit.present() || visibility_allows(member.visibility, unit, use, cx);
+                    if ((internal || visible) && bounds_satisfied(cx.generics.fn_bounds, args, cx)) {
+                        if (probe) { saved.restore(cx); return CtMethodMatch { matched: true, plan: found }; }
+                        let body = if (ptr_is_null(member.body)) { 0 } else { member.body[0].first };
+                        let plan = ct_method_plan(ty, member.signature[0], body, SymbolId<TraitImplementation>::missing(),
+                            names, args, entries, cx);
+                        if (plan.present()) {
+                            if (found.present() && !entries.ready()) { fail("ambiguous comptime iterator method", cx); }
                             found = plan;
                         }
                     }
@@ -211,31 +224,32 @@ fn ct_inherent(ty: i32, name: i32, drop_check: bool, cx: &mut CompilerSession, e
             }
         }
     }
-    saved.restore(cx); return found;
+    saved.restore(cx); return CtMethodMatch { matched: found.present(), plan: found };
 }
 fn ct_has_drop_impl(ty: i32, cx: &mut CompilerSession) -> bool {
     ct_inherent_index(cx); let slot = ty - RECORD_BASE; let checks = cx.ct_drop_checks;
     while (Buffers::len(checks) <= slot) { Buffers::push(checks, 0); }
     var state = Buffers::get(checks, slot);
     if (state == 0) {
-        state = 1; if (ct_inherent(ty, text_bytes("drop"), true, cx, SymbolTable<OverloadSignature>::empty()) != 0) { state = 2; }
+        let result = ct_inherent(ty, text_bytes("drop"), CtMethodUse::ProbeDrop, cx, SymbolTable<OverloadSignature>::empty());
+        state = if (result.matched) { 2 } else { 1 };
         Buffers::set(checks, slot, state);
     }
     return state == 2;
 }
-fn ct_protocol_plan(ty: i32, impl_row: SymbolId<TraitImplementation>, name: i32, cx: &mut CompilerSession, entries: SymbolTable<OverloadSignature>) -> i32 {
+fn ct_protocol_plan(ty: i32, impl_row: SymbolId<TraitImplementation>, name: i32, cx: &mut CompilerSession, entries: SymbolTable<OverloadSignature>) -> SymbolId<CtMethodPlan> {
     let protocol = impl_row.value().protocol;
     let provider = protocol_member_provider(protocol, name, FN, cx);
-    if (!provider.present()) { return 0; }
+    if (!provider.present()) { return SymbolId<CtMethodPlan>::missing(); }
     var implementation = impl_row;
     if (!provider.same(protocol)) {
-        implementation = specialize_protocol(ty, provider, cx); if (!implementation.present()) { return 0; }
+        implementation = specialize_protocol(ty, provider, cx); if (!implementation.present()) { return SymbolId<CtMethodPlan>::missing(); }
     }
     let member = protocol_item(implementation, selected_trait_member(provider, name, cx), cx);
     let saved = CompilerSnapshot::capture(cx);
     var names = SymbolTable<GenericParameter>::new(); var args = 0;
     if (implementation.value().types != 0) { names = implementation.value().parameters; args = implementation.value().types; }
-    let plan = ct_method_plan(ty, member.value().start, implementation, names, args, entries, cx);
+    let plan = ct_method_plan(ty, member.value().method_syntax(cx), member.value().body, implementation, names, args, entries, cx);
     saved.restore(cx); return plan;
 }
 // Erasure changes the interface of the borrow. Keep its original storage
@@ -282,7 +296,7 @@ fn ct_dynamic_call(view: i32, name: i32, wanted: i32, cx: &mut CompilerSession, 
         // its arguments with the erased signature, without inspecting storage.
         let entry = SymbolId<OverloadSignature>::create(OverloadSignature { key: Buffers::create(), token: cx.parser.here(),
             params: public_params, type_names: SymbolTable<GenericParameter>::new(), bounds: CompilerTable<GenericBound>::empty(), native: 0,
-            result: signature.result, lifetime: 0, lifetime_names: SymbolTable<LifetimeParameter>::empty(), method_plan: 0, body_params: SymbolTable<FunctionParameter>::empty() },
+            result: signature.result, lifetime: 0, lifetime_names: SymbolTable<LifetimeParameter>::empty(), method_plan: SymbolId<CtMethodPlan>::missing(), body_params: SymbolTable<FunctionParameter>::empty() },
             CompilerRecordKind::OverloadSignature);
         entries.insert(entry); return ct_invoke(entries, wanted, 0, cx, unary, infix);
     }
@@ -290,7 +304,7 @@ fn ct_dynamic_call(view: i32, name: i32, wanted: i32, cx: &mut CompilerSession, 
     let impl_row = specialize_protocol(owner, protocol, cx);
     if (!impl_row.present()) { return fail("type does not implement dynamic trait", cx); }
     let plan = ct_protocol_plan(owner, impl_row, member.value().name, cx, entries);
-    if (plan == 0) { return fail("comptime requires an available dynamic method body", cx); }
+    if (!plan.present()) { return fail("comptime requires an available dynamic method body", cx); }
     var address = entries.last().address();
     let entry = ptr_borrow_mut(address, &mut address);
     if (entry.params.len() != public_params.len()) { return fail("dynamic method signature mismatch", cx); }
@@ -301,17 +315,18 @@ fn ct_dynamic_call(view: i32, name: i32, wanted: i32, cx: &mut CompilerSession, 
     if (negate) { check_type(constant_value(result).ty, BOOL, cx); return const_bool(constant_value(result).payload == 0); }
     return result;
 }
-fn ct_iteration_method(ty: i32, name: i32, cx: &mut CompilerSession, entries: SymbolTable<OverloadSignature>) -> i32 {
-    let method = ct_inherent(ty, name, false, cx, entries); if (method != 0) { return method; }
+fn ct_iteration_method(ty: i32, name: i32, cx: &mut CompilerSession, entries: SymbolTable<OverloadSignature>) -> SymbolId<CtMethodPlan> {
+    let method = ct_inherent(ty, name, CtMethodUse::Lookup, cx, entries);
+    if (method.matched) { return method.plan; }
     specialize_protocol_member(ty, name, FN, cx);
-    let impls = cx.protocols.trait_impls; var i = 0; var found = 0;
+    let impls = cx.protocols.trait_impls; var i = 0; var found = SymbolId<CtMethodPlan>::missing();
     while (i < impls.len()) {
         let impl_row = impls.get(i);
         if (impl_row.value().owner == ty) {
-            var plan = 0;
+            var plan = SymbolId<CtMethodPlan>::missing();
             if (selected_trait_member(impl_row.value().protocol, name, cx).present()) { plan = ct_protocol_plan(ty, impl_row, name, cx, entries); }
-            if (plan != 0) {
-                if (found != 0 && !entries.ready()) { return fail("ambiguous comptime iterator method", cx); }
+            if (plan.present()) {
+                if (found.present() && !entries.ready()) { fail("ambiguous comptime iterator method", cx); }
                 found = plan;
             }
         }
@@ -319,36 +334,37 @@ fn ct_iteration_method(ty: i32, name: i32, cx: &mut CompilerSession, entries: Sy
     }
     return found;
 }
-fn ct_method_lookup(owner: i32, name: i32, active: SymbolId<TraitImplementation>, entries: SymbolTable<OverloadSignature>, cx: &mut CompilerSession) -> i32 {
+fn ct_method_lookup(owner: i32, name: i32, active: SymbolId<TraitImplementation>, entries: SymbolTable<OverloadSignature>, cx: &mut CompilerSession) -> SymbolId<CtMethodPlan> {
     if (active.present()) {
         let plan = ct_protocol_plan(owner, active, name, cx, entries);
-        if (plan != 0) { return plan; }
+        if (plan.present()) { return plan; }
     }
     return ct_iteration_method(owner, name, cx, entries);
 }
-fn ct_run_receiver(row: SymbolId<CtBinding>, plan: i32, cx: &mut CompilerSession, place: i32 = 0) -> i32 {
+fn ct_run_receiver(row: SymbolId<CtBinding>, method: SymbolId<CtMethodPlan>, cx: &mut CompilerSession, place: i32 = 0) -> i32 {
+    let plan = method.value();
     let saved = CompilerSnapshot::capture(cx); ct_enter(cx); cx.evaluation.impl_names = SymbolTable<GenericParameter>::empty();
     let env = SymbolTable<CtBinding>::new(); var value = row.value().value;
-    var mode = LET; if (ct_method(plan).receiver_mode == MUT) { mode = VAR; }
+    var mode = LET; if (plan.receiver_mode == MUT) { mode = VAR; }
     if (place != 0) {
         var mutable = 0; if (mode == VAR) { mutable = 1; }
         ct_loan_borrow(ct_place(place).binding, ct_place(place).path, mutable != 0, place, cx);
-        value = new_constant(scalar_ref(ct_method(plan).owner, mutable, cx), place);
+        value = new_constant(scalar_ref(plan.owner, mutable, cx), place);
     }
     let receiver = new_ct_binding(text_bytes("self"), value, mode);
     env.insert(receiver);
     ct_push_loan_caller(cx);
     cx.evaluation.loan_scope = 0;
-    cx.evaluation.locals = env; seek_syntax(ct_method(plan).body, cx);
-    cx.declarations.method_owner = ct_method(plan).owner; cx.protocols.active_trait_impl = ct_method(plan).implementation;
-    cx.generics.type_names = ct_method(plan).type_names; cx.generics.type_args = ct_method(plan).types;
-    cx.ownership.lifetime_names = ct_method(plan).lifetime_names;
-    let ty = ct_method(plan).result; var result = ct_block(ty, 0, cx, true);
+    cx.evaluation.locals = env; seek_syntax(plan.body, cx);
+    cx.declarations.method_owner = plan.owner; cx.protocols.active_trait_impl = plan.implementation;
+    cx.generics.type_names = plan.type_names; cx.generics.type_args = plan.types;
+    cx.ownership.lifetime_names = plan.lifetime_names;
+    let ty = plan.result; var result = ct_block(ty, 0, cx, true);
     if (result == 0 && ty == VOID) { result = ct_zero(VOID, cx); }
     if (result == 0) { return fail("comptime method did not return a value", cx); }
     check_type(constant_value(result).ty, ty, cx);
     ct_loan_leave(env, 0, result, cx);
-    if (ct_method(plan).receiver_mode == CONSUMING_RECEIVER) {
+    if (plan.receiver_mode == CONSUMING_RECEIVER) {
         ct_drop_value(receiver.value().value, cx);
         ct_store_binding(row, new_constant(constant_value(value).ty, -1), cx);
     } elif (place == 0 && mode == VAR) { ct_store_binding(row, receiver.value().value, cx); }
@@ -360,24 +376,24 @@ fn ct_cursor_place(row: SymbolId<CtBinding>) -> i32 {
     if (ct_ref_type(constant_value(value).ty)) { return constant_value(value).payload; }
     return ct_local_place(row);
 }
-fn ct_cursor_method(row: SymbolId<CtBinding>, factory: bool, cx: &mut CompilerSession) -> i32 {
+fn ct_cursor_method(row: SymbolId<CtBinding>, factory: bool, cx: &mut CompilerSession) -> SymbolId<CtMethodPlan> {
     let ty = constant_value(row.value().value).ty; let place = ct_cursor_place(row);
     let owner = constant_value(ct_place_read(place, cx)).ty; var name = text_bytes("next");
     if (factory) { name = text_bytes("iter"); }
-    var plan = 0;
+    var plan = SymbolId<CtMethodPlan>::missing();
     if (type_id(ty).is_dynamic()) {
         let protocol = dyn_protocol(ty, cx); let member = selected_trait_member(protocol, name, cx);
-        if (!member.present()) { return 0; }
-        if (!dyn_members(protocol, cx).named(member.value().name).present()) { return 0; }
+        if (!member.present()) { return SymbolId<CtMethodPlan>::missing(); }
+        if (!dyn_members(protocol, cx).named(member.value().name).present()) { return SymbolId<CtMethodPlan>::missing(); }
         plan = ct_protocol_plan(owner, specialize_protocol(owner, protocol, cx), member.value().name, cx, SymbolTable<OverloadSignature>::empty());
     } else {
         let protocol = specialize_protocol(owner, cx.protocols.iterator_trait, cx);
         if (!protocol.present()) { plan = ct_iteration_method(owner, name, cx, SymbolTable<OverloadSignature>::empty()); }
         elif (!factory) { plan = ct_protocol_plan(owner, protocol, name, cx, SymbolTable<OverloadSignature>::empty()); }
     }
-    if (plan != 0 && ct_ref_type(ty)) {
-        if (ct_method(plan).receiver_mode == CONSUMING_RECEIVER) { return fail("cannot consume a borrowed iterator", cx); }
-        if (ct_method(plan).receiver_mode == MUT && !(type_id(ty).is_exclusive())) { return fail("mutable iterator requires exclusive borrow", cx); }
+    if (plan.present() && ct_ref_type(ty)) {
+        if (plan.value().receiver_mode == CONSUMING_RECEIVER) { fail("cannot consume a borrowed iterator", cx); }
+        if (plan.value().receiver_mode == MUT && !(type_id(ty).is_exclusive())) { fail("mutable iterator requires exclusive borrow", cx); }
     }
     return plan;
 }
@@ -386,18 +402,18 @@ fn ct_iterate_record(pattern: i32, source: i32, wanted: i32, frame: i32, cx: &mu
     let owner = new_ct_binding(text_bytes("@sequence"), source, VAR); env.insert(owner);
     var cursor = owner;
     let factory = ct_cursor_method(owner, true, cx);
-    if (factory != 0) {
+    if (factory.present()) {
         var place = ct_cursor_place(owner);
-        if (ct_method(factory).receiver_mode == CONSUMING_RECEIVER) { place = 0; }
+        if (factory.value().receiver_mode == CONSUMING_RECEIVER) { place = 0; }
         let it = ct_run_receiver(owner, factory, cx, place); cursor = new_ct_binding(text_bytes("@cursor"), it, VAR); env.insert(cursor);
         let ty = constant_value(it).ty; var base = ty;
         if (ct_ref_type(ty) && !(type_id(ty).is_dynamic())) { base = referent_type(ty, cx); }
         if (!(type_id(base).is_record()) && !(type_id(base).is_dynamic())) { return fail("comptime iter must return a record with a next method", cx); }
     }
     let next = ct_cursor_method(cursor, false, cx);
-    if (next == 0) { return fail("comptime iteration requires a next method", cx); }
-    if (ct_method(next).receiver_mode == CONSUMING_RECEIVER) { return fail("iterator next cannot consume the cursor", cx); }
-    let step = ct_method(next).result;
+    if (!next.present()) { return fail("comptime iteration requires a next method", cx); }
+    if (next.value().receiver_mode == CONSUMING_RECEIVER) { return fail("iterator next cannot consume the cursor", cx); }
+    let step = next.value().result;
     let some = iteration_payload(step, cx);
     let payload = some.value().payload; let mark = env.len();
     ct_bind_typed_pattern(pattern, member_kind(step, payload, cx), 0, LET, mark, cx); env.truncate(mark);
