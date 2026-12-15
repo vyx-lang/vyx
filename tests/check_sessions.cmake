@@ -27,29 +27,35 @@ endif()
 
 # Keep the type error in the first input so failure cannot be confused
 # with an unrelated diagnostic later in the compiler sources.
-file(WRITE "${work}/mixed-id.vyx" [[module vyxc.core;
+function(expect_mixed_symbols name expected actual source)
+    file(WRITE "${work}/${name}.vyx" "${source}")
+    execute_process(COMMAND "${COMPILER}" "${work}/${name}.vyx" ${INPUTS} --stop-after-sema
+                    RESULT_VARIABLE status ERROR_VARIABLE message OUTPUT_QUIET)
+    if(NOT status STREQUAL "1" OR NOT message MATCHES "${name}[.]vyx:4:.*E0301" OR
+            NOT message MATCHES "${expected}" OR NOT message MATCHES "${actual}")
+        message(FATAL_ERROR "Expected incompatible ${expected} and ${actual} IDs, got ${status} ${message}")
+    endif()
+endfunction()
+
+expect_mixed_symbols(mixed-id TypeAlias FunctionInfo [[module vyxc.core;
 use vyxc.buffers;
 fn wrong_scope(ids: SymbolTable<TypeAlias>, function: SymbolId<FunctionInfo>) -> void {
     ids.insert(function);
 }
 ]])
-execute_process(COMMAND "${COMPILER}" "${work}/mixed-id.vyx" ${INPUTS} --stop-after-sema
-                RESULT_VARIABLE status ERROR_VARIABLE message OUTPUT_QUIET)
-if(NOT status STREQUAL "1" OR NOT message MATCHES "mixed-id.vyx:4:.*E0301" OR
-        NOT message MATCHES "TypeAlias" OR NOT message MATCHES "FunctionInfo")
-    message(FATAL_ERROR "Expected incompatible symbol ID diagnostic, got ${status} ${message}")
-endif()
 
 # IDs must also remain distinct after a successful lookup, outside insert().
-file(WRITE "${work}/mixed-lookup.vyx" [[module vyxc.core;
+expect_mixed_symbols(mixed-lookup TraitInfo TraitMember [[module vyxc.core;
 use vyxc.buffers;
 fn wrong_member(info: TraitInfo, name: i32) -> SymbolId<TraitInfo> {
     return info.members.named(name);
 }
 ]])
-execute_process(COMMAND "${COMPILER}" "${work}/mixed-lookup.vyx" ${INPUTS} --stop-after-sema
-                RESULT_VARIABLE status ERROR_VARIABLE message OUTPUT_QUIET)
-if(NOT status STREQUAL "1" OR NOT message MATCHES "mixed-lookup.vyx:4:.*E0301" OR
-        NOT message MATCHES "TraitMember" OR NOT message MATCHES "TraitInfo")
-    message(FATAL_ERROR "Expected incompatible trait member diagnostic, got ${status} ${message}")
-endif()
+
+# A compile-time place cannot be loaded as a runtime local, even in a probe.
+expect_mixed_symbols(mixed-binding LocalBinding CtBinding [[module vyxc.core;
+use vyxc.buffers;
+fn wrong_local(source: SymbolId<CtBinding>, cx: &mut CompilerSession) -> i32 {
+    return load_local(source, cx);
+}
+]])
