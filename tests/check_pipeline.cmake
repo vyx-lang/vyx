@@ -46,6 +46,7 @@ file(WRITE "${dir}/type-tree.vyx" [[
 fn choose<'a,T,const N:usize,Ts...>(a:&'a T, args:Ts...) -> [T; N] where T: api.Read + Copy, Ts: Copy;
 type Operation = fn_once<'static>(&'static str, *Record<Box<i32>>, [i32; 9 + 2 * 3]) -> (bool, i64);
 struct Holder { cb: cfn(*i32) -> i32, flag: bool }
+trait Printable: api.View + Copy { type Key = *u8; const Count: i32 = 2 + 1; fn show(&self) -> i32; }
 enum Payload<T> { Empty, Pair(fn(T, i32) -> T, [T; 2]), Record { item: *T } }
 class Derived<T>: api.Base<([T; 2], T)>, Marker {}
 impl<T> api.Read for api.Boxed<[T; 2]> {}
@@ -65,7 +66,7 @@ foreach(kind IN ITEMS type_fn_once lifetime type_borrow type_str type_pointer ty
 endforeach()
 foreach(edge IN ITEMS "function,generics" "generics,lifetime_parameter" "generics,type_parameter"
         "generics,const_parameter" "const_parameter,type_scalar" "type_parameter,type_spread"
-        "function,where" "where,constraint" "constraint,type_name" "impl,generics"
+        "trait,supertrait" "supertrait,type_name" "function,where" "where,constraint" "constraint,type_name" "impl,generics"
         "record,type_name" "impl,type_name" "type_array,binary" "type_fn_once,type_tuple" "type_borrow,type_dyn"
         "binary,type_name" "function,type_array" "expression,type_arguments" "call,type_fn" "binding,type_name" "lambda,captures" "captures,capture"
         "block,variant" "variant,variant_field" "variant_field,type_fn" "variant_field,type_array" "variant_field,type_pointer"

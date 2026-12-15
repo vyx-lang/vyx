@@ -27,6 +27,7 @@ set(vyx_compiler_sources
     frontend/ast.vyx
     frontend/type_syntax.vyx
     frontend/signatures.vyx
+    frontend/protocols.vyx
     types/resolve.vyx
     frontend/expressions.vyx
     frontend/lower_expressions.vyx

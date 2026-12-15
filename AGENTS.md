@@ -190,6 +190,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | [`compiler/frontend/expressions.vyx`](compiler/frontend/expressions.vyx) | 表达式叶节点、分组索引、延迟片段和按求值顺序遍历子树 |
 | [`compiler/frontend/type_syntax.vyx`](compiler/frontend/type_syntax.vyx) | 类型语法树、类型实参列表和数组长度、维度及包下标的表达式子树 |
 | [`compiler/frontend/signatures.vyx`](compiler/frontend/signatures.vyx) | 函数、方法、闭包捕获、接收者、泛型形参、默认值与 `where` 约束的语法节点 |
+| [`compiler/frontend/protocols.vyx`](compiler/frontend/protocols.vyx) | 协议及其实现共用的父协议、方法和关联项语法节点 |
 | [`compiler/declarations/parameters.vyx`](compiler/declarations/parameters.vyx) | 从签名树绑定接收者、形参、参数包、寿命、默认值和返回类型 |
 | [`compiler/frontend/async.vyx`](compiler/frontend/async.vyx) | 在模块合并前根据源文件的参数节点和返回类型树改写异步函数，保留限定类型名和原始诊断位置 |
 | [`compiler/types/resolve.vyx`](compiler/types/resolve.vyx) | 类型节点到语义类型、外层借用及指向对象寿命的解析 |
@@ -570,7 +571,7 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 `SignatureSyntax` 引用泛型列表、形参列表、返回类型与约束。普通调用和编译期调用使用同一套绑定规则，默认值保留表达式树。闭包的捕获列表与参数列表各自成组，回调推导可以读取显式类型。`dyn` 的对象安全检查递归检查接收者以外的类型，包括数组、元组与嵌套回调。用 [`tests/dynamic.vyx`](tests/dynamic.vyx) 验证带显式寿命和数组参数的动态派发，用 `tests/check.cmake` 验证数组内部的分号不会截断签名检查。
 
-`AstType` 保留类型名、借用及寿命、指针、数组、元组、函数签名、动态 trait、嵌套类型和类型实参。泛型中的类型与常量可能同名，建树时保留可用的语法解释，实例化时按形参和当前作用域选择。`TypeResolver.resolve` 接收节点并返回 `ResolvedType`，不会将某次实例化的结果写回语法树。数组长度、维度、包下标和常量实参使用表达式子树。显式泛型调用、布局查询、反射和外部数据访问共用类型实参树。普通调用允许常量或包展开，单类型内建调用在语法阶段检查实参个数和种类。`Type.of(T)` 在调用下保留类型子树。类的基项和嵌套别名直接保留类型树。`ImplSyntax` 记录泛型形参、协议、目标类型和 `where` 约束，供协议收集、方法注册和编译期分派使用。编译期函数、方法与协议实现的索引遍历文件和成员声明节点。文件级类型别名、常量和静态变量在建树时进入同一份 `FileBindingSyntax` 索引，分别在原来的登记阶段绑定名称。泛型常量形参和嵌套静态变量不会进入文件作用域。关联类型、关联常量和静态字段保存类型或初始化表达式树，解析结果按当前实例缓存。用 `driver.pipeline` 检查类型节点的父子关系，用 `bootstrap.sessions` 清空词法表后重复解析同一棵树，用 [`tests/ast_types.vyx`](tests/ast_types.vyx) 验证两代编译器的真实执行结果。
+`AstType` 保留类型名、借用及寿命、指针、数组、元组、函数签名、动态 trait、嵌套类型和类型实参。泛型中的类型与常量可能同名，建树时保留可用的语法解释，实例化时按形参和当前作用域选择。`TypeResolver.resolve` 接收节点并返回 `ResolvedType`，不会将某次实例化的结果写回语法树。数组长度、维度、包下标和常量实参使用表达式子树。显式泛型调用、布局查询、反射和外部数据访问共用类型实参树。普通调用允许常量或包展开，单类型内建调用在语法阶段检查实参个数和种类。`Type.of(T)` 在调用下保留类型子树。类的基项和嵌套别名直接保留类型树。`ImplSyntax` 记录泛型形参、协议、目标类型和 `where` 约束，供协议收集、方法注册和编译期分派使用。编译期函数、方法与协议实现的索引遍历文件和成员声明节点。协议声明和实现共用 `ProtocolSyntax`。父协议保留独立的类型子树，方法、关联类型和常量分别保存签名、类型节点和初始化表达式。内建 `Iterator` 在文件结束符后使用相同的前端语法，用户自己的同名声明优先。文件级类型别名、常量和静态变量在建树时进入同一份 `FileBindingSyntax` 索引，分别在原来的登记阶段绑定名称。泛型常量形参和嵌套静态变量不会进入文件作用域。关联类型、关联常量和静态字段保存类型或初始化表达式树，解析结果按当前实例缓存。用 `driver.pipeline` 检查类型节点的父子关系，用 `bootstrap.sessions` 清空词法表后重复解析同一棵树，用 [`tests/ast_types.vyx`](tests/ast_types.vyx) 验证两代编译器的真实执行结果。
 
 `bootstrap.sessions` 在建树后覆盖词法表，修改树上的运算符，再核对常量、数组维度和 MIR 的结果。`driver.pipeline` 检查嵌套结构和 320 个连续运算符。[表达式回归用例](tests/ast_expressions.vyx) 由两代编译器分别编译执行。
 
