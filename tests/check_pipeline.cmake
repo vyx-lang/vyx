@@ -45,6 +45,9 @@ endif()
 file(WRITE "${dir}/type-tree.vyx" [[
 type Operation = fn_once<'static>(&'static str, *Record<Box<i32>>, [i32; 9 + 2 * 3]) -> (bool, i64);
 struct Holder { cb: cfn(*i32) -> i32, flag: bool }
+class Derived<T>: api.Base<([T; 2], T)>, Marker {}
+impl<T> api.Read for api.Boxed<[T; 2]> {}
+impl<T> api.Base<([T; 2], T)> {}
 fn apply<Ts...>(v: Ts..., values: (Ts...), item: &dyn Read) -> Ts[0] { let x: matrix<f32,2,3> = data_zeros::<matrix<f32,2,3>>(); return v[0] as Ts[0]; }
 fn closure() { let f = [](n: &i64) -> bool { return true; }; }
 parallel async fn shape(x: api.model.Pair<i32, i64>) -> [i32; 2] { return [0, 0]; }
@@ -57,7 +60,7 @@ foreach(kind IN ITEMS type_fn_once lifetime type_borrow type_str type_pointer ty
         message(FATAL_ERROR "Missing type node ${kind}")
     endif()
 endforeach()
-foreach(edge IN ITEMS "type_array,binary" "type_fn_once,type_tuple" "type_borrow,type_dyn"
+foreach(edge IN ITEMS "record,type_name" "impl,type_name" "type_array,binary" "type_fn_once,type_tuple" "type_borrow,type_dyn"
         "binary,type_name" "function,type_array" "expression,type_arguments" "lambda,parameters" "lambda,type_scalar")
     string(REPLACE "," ";" path "${edge}")
     list(GET path 0 parent)

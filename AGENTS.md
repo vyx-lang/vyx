@@ -562,7 +562,7 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 泛型实例、默认实参和控制头可以按源码位置重新进入子树。单独请求的片段及派生代码由同一套 AST 解析器建树。新生成的语法按需建立索引，撤销临时片段前用 `AstTree.forget` 同步撤销对应区间。计数循环更新子句用会话里的结束位置表示虚拟分号，原始右括号保持不变。预处理读取词法输入。建树后，`SyntaxSite` 引用稳定的 AST 叶节点或类型节点，源区间用于诊断和定位延迟片段。语法层处理分隔符，语义层不推进词法输入。
 
-`AstType` 保留类型名、借用及寿命、指针、数组、元组、函数签名、动态 trait、嵌套类型和类型实参。泛型中的类型与常量可能同名，建树时保留可用的语法解释，实例化时按形参和当前作用域选择。`TypeResolver.resolve` 接收节点并返回 `ResolvedType`，不会将某次实例化的结果写回语法树。数组长度、维度、包下标和常量实参使用表达式子树。用 `driver.pipeline` 检查类型节点的父子关系，用 `bootstrap.sessions` 清空词法表后重复解析同一棵树，用 [`tests/ast_types.vyx`](tests/ast_types.vyx) 验证两代编译器的真实执行结果。
+`AstType` 保留类型名、借用及寿命、指针、数组、元组、函数签名、动态 trait、嵌套类型和类型实参。泛型中的类型与常量可能同名，建树时保留可用的语法解释，实例化时按形参和当前作用域选择。`TypeResolver.resolve` 接收节点并返回 `ResolvedType`，不会将某次实例化的结果写回语法树。数组长度、维度、包下标和常量实参使用表达式子树。类的基项和嵌套别名直接保留类型树。`ImplSyntax` 记录协议和目标类型，供协议收集、方法注册和编译期分派使用。顶层常量与嵌套常量持有初始化表达式，求值时按当前实例解析类型。用 `driver.pipeline` 检查类型节点的父子关系，用 `bootstrap.sessions` 清空词法表后重复解析同一棵树，用 [`tests/ast_types.vyx`](tests/ast_types.vyx) 验证两代编译器的真实执行结果。
 
 `bootstrap.sessions` 在建树后覆盖词法表，修改树上的运算符，再核对常量、数组维度和 MIR 的结果。`driver.pipeline` 检查嵌套结构和 320 个连续运算符。[表达式回归用例](tests/ast_expressions.vyx) 由两代编译器分别编译执行。
 

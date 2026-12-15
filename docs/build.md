@@ -78,7 +78,7 @@ ctest --test-dir build -N
 ```
 
 - `bootstrap.fixed_point` 逐字节比较两代编译器生成的 MLIR 与原生对象。构建树中的第二代入口是 `build/vyxc_stage2`，Windows 加 `.exe`。
-- `bootstrap.sessions` 交错运行两个编译会话，核对语法树、目标配置、语法位置恢复和 MIR。测试清空词法表后再次解析类型和求值，检查符号表扩容、同名遮蔽和两层探测回滚，并检查同名重载的形参身份。反例覆盖函数和类型别名、协议和成员、编译期和运行时绑定、重载组和签名、形参和局部变量的 ID 混用。用 `bootstrap.vec` 验证嵌套调用与四线程的存储隔离。
+- `bootstrap.sessions` 交错运行两个编译会话，核对语法树、目标配置、语法位置恢复和 MIR。测试清空词法表后再次解析类型和求值，检查符号表扩容、同名遮蔽和两层探测回滚，并检查同名重载的形参身份。反例覆盖函数和类型别名、协议和成员、编译期和运行时绑定、重载组和签名、形参和局部变量、DCI 布局和调用图节点的 ID 混用。用 `bootstrap.vec` 验证嵌套调用与四线程的存储隔离。
 - `bootstrap.borrow` 单独编译[借用检查器](../compiler/ownership/checker.vyx)，直接输入控制流图，验证重复检查、交错查询与重新赋值后的借用范围。
 - `bootstrap.project_fixed_point` 用 [Vyx.toml](../Vyx.toml) 检查项目模式自举。`language.native` 与 `language.stage2` 检查各代的原生程序输出和退出码。
 - 用 `ctest --test-dir build --output-on-failure -R "^docs[.]"` 检查文档。[docs.links](../tests/docs_links.py) 按 Git 跟踪的文件名核对链接、标题和标准库索引。新文档请先加入 Git 暂存区。[docs.examples](../tests/docs_examples.py) 用第二代编译器构建并运行文档示例，核对 CLI 命令和 `--emit` 产物清单。两项检查需要 Python，示例还需要 Ninja。
