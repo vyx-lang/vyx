@@ -189,6 +189,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | [`compiler/frontend/ast.vyx`](compiler/frontend/ast.vyx) | 带类型的 AST 对象树、原始源码区间和定界符索引 |
 | [`compiler/frontend/expressions.vyx`](compiler/frontend/expressions.vyx) | 表达式叶节点、分组索引、延迟片段和按求值顺序遍历子树 |
 | [`compiler/frontend/type_syntax.vyx`](compiler/frontend/type_syntax.vyx) | 类型语法树、类型实参列表和数组长度、维度及包下标的表达式子树 |
+| [`compiler/frontend/async.vyx`](compiler/frontend/async.vyx) | 在模块合并前根据源文件的参数节点和返回类型树改写异步函数，保留限定类型名和原始诊断位置 |
 | [`compiler/types/resolve.vyx`](compiler/types/resolve.vyx) | 类型节点到语义类型、外层借用及指向对象寿命的解析 |
 | [`compiler/frontend/lower_expressions.vyx`](compiler/frontend/lower_expressions.vyx) | 运行时 MIR、常量、泛型维度和定形状类型共用的表达式求值入口 |
 | [`compiler/frontend/parser.vyx`](compiler/frontend/parser.vyx) | 声明块、运行时操作数和后缀、语句及两遍函数处理 |

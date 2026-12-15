@@ -47,6 +47,7 @@ type Operation = fn_once<'static>(&'static str, *Record<Box<i32>>, [i32; 9 + 2 *
 struct Holder { cb: cfn(*i32) -> i32, flag: bool }
 fn apply<Ts...>(v: Ts..., values: (Ts...), item: &dyn Read) -> Ts[0] { let x: matrix<f32,2,3> = data_zeros::<matrix<f32,2,3>>(); return v[0] as Ts[0]; }
 fn closure() { let f = [](n: &i64) -> bool { return true; }; }
+parallel async fn shape(x: api.model.Pair<i32, i64>) -> [i32; 2] { return [0, 0]; }
 ]])
 execute_process(COMMAND "${COMPILER}" "${dir}/type-tree.vyx" --emit=ast
     OUTPUT_VARIABLE types COMMAND_ERROR_IS_FATAL ANY)
@@ -57,7 +58,7 @@ foreach(kind IN ITEMS type_fn_once lifetime type_borrow type_str type_pointer ty
     endif()
 endforeach()
 foreach(edge IN ITEMS "type_array,binary" "type_fn_once,type_tuple" "type_borrow,type_dyn"
-        "binary,type_name" "expression,type_arguments" "lambda,parameters" "lambda,type_scalar")
+        "binary,type_name" "function,type_array" "expression,type_arguments" "lambda,parameters" "lambda,type_scalar")
     string(REPLACE "," ";" path "${edge}")
     list(GET path 0 parent)
     list(GET path 1 child)
@@ -73,6 +74,16 @@ foreach(edge IN ITEMS "type_array,binary" "type_fn_once,type_tuple" "type_borrow
         message(FATAL_ERROR "Missing type edge ${edge} in ${types}")
     endif()
 endforeach()
+# The async rewrite must diagnose an invalid return type in the original file.
+file(WRITE "${dir}/bad-async-result.vyx" [[module malformed;
+async fn wrong(x: i32) -> [i32; ] { return [x, x]; }
+]])
+execute_process(COMMAND "${COMPILER}" "${dir}/bad-async-result.vyx" --stop-after-sema
+    RESULT_VARIABLE status ERROR_VARIABLE diagnostic OUTPUT_QUIET)
+if(NOT status STREQUAL "1" OR NOT diagnostic MATCHES "bad-async-result[.]vyx:2:33:.*E0101" OR
+        NOT diagnostic MATCHES "expected a constant expression")
+    message(FATAL_ERROR "Unexpected diagnostic for async result type ${diagnostic}")
+endif()
 # Long left spines must not be cut off by the nesting guard for groups.
 string(REPEAT " - 1" 320 chain)
 file(WRITE "${dir}/chain.vyx"
