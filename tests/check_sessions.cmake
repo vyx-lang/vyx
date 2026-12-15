@@ -92,3 +92,10 @@ fn wrong_bound(life: SymbolId<LifetimeParameter>) -> GenericBound {
     return GenericBound { parameter: life, protocol: 0, slot: 0 };
 }
 ]])
+
+expect_mixed_symbols(mixed-field FieldSyntax VariantField [[module vyxc.core;
+use vyxc.buffers;
+fn wrong_field(fields: SymbolTable<FieldSyntax>, payload: SymbolId<VariantField>) -> void {
+    fields.insert(payload);
+}
+]])

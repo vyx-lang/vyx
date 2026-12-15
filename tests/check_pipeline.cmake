@@ -46,6 +46,7 @@ file(WRITE "${dir}/type-tree.vyx" [[
 fn choose<'a,T,const N:usize,Ts...>(a:&'a T, args:Ts...) -> [T; N] where T: api.Read + Copy, Ts: Copy;
 type Operation = fn_once<'static>(&'static str, *Record<Box<i32>>, [i32; 9 + 2 * 3]) -> (bool, i64);
 struct Holder { cb: cfn(*i32) -> i32, flag: bool }
+enum Payload<T> { Empty, Pair(fn(T, i32) -> T, [T; 2]), Record { item: *T } }
 class Derived<T>: api.Base<([T; 2], T)>, Marker {}
 impl<T> api.Read for api.Boxed<[T; 2]> {}
 impl<T> api.Base<([T; 2], T)> {}
@@ -66,6 +67,7 @@ foreach(edge IN ITEMS "function,generics" "generics,lifetime_parameter" "generic
         "function,where" "where,constraint" "constraint,type_name" "impl,generics"
         "record,type_name" "impl,type_name" "type_array,binary" "type_fn_once,type_tuple" "type_borrow,type_dyn"
         "binary,type_name" "function,type_array" "expression,type_arguments" "lambda,captures" "captures,capture"
+        "block,variant" "variant,variant_field" "variant_field,type_fn" "variant_field,type_array" "variant_field,type_pointer"
         "lambda,parameters" "parameters,parameter" "parameter,type_spread" "lambda,type_scalar")
     string(REPLACE "," ";" path "${edge}")
     list(GET path 0 parent)

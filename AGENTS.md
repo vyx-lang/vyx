@@ -249,6 +249,8 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 
 泛型形参和寿命形参分别登记到 `SymbolTable<GenericParameter>` 和 `SymbolTable<LifetimeParameter>`。`GenericBound` 分开保存形参身份和实例实参的位置。合并接收者与方法的实参时只调整位置。每次绑定同一棵声明树时重新建立作用域，避免同名形参串用。
 
+结构体、类和 DCI 记录在收集声明时保存 `SymbolTable<FieldSyntax>`，包含字段名、属性、位置与类型树。计算具体布局时先放入组合基类，再按声明顺序生成 `RecordField`。枚举的每个变体使用 `SymbolTable<VariantField>` 同时保存载荷类型、名称、顺序和 Serde 选项。变体标签和载荷位置由声明决定，字段类型与借用寿命按实例解析。
+
 形参表 `SymbolTable<FunctionParameter>` 兼顾声明顺序和按名称查找，借用来源直接保留对应的形参身份。反射成员、DCI 调用图与布局、PTX 内核和包解析结果也在各自的符号表中按名查找。仅在借用来源编码和 ABI 替换表边界使用 `raw()`。`bootstrap.sessions` 检查扩容、同名遮蔽、嵌套回滚和错误种类的符号混用。
 
 ## 编译诊断
