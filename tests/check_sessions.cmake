@@ -20,3 +20,18 @@ file(READ "${work}/left.vyx.link/keep" marker)
 if(NOT marker STREQUAL "existing")
     message(FATAL_ERROR "Link staging changed an existing directory")
 endif()
+
+# Keep the type error in the first input so failure cannot be confused
+# with an unrelated diagnostic later in the compiler sources.
+file(WRITE "${work}/mixed-id.vyx" [[module vyxc.core;
+use vyxc.buffers;
+fn wrong_scope(ids: SymbolTable<TypeAlias>, function: SymbolId<FunctionInfo>) -> void {
+    ids.insert(function);
+}
+]])
+execute_process(COMMAND "${COMPILER}" "${work}/mixed-id.vyx" ${INPUTS} --stop-after-sema
+                RESULT_VARIABLE status ERROR_VARIABLE message OUTPUT_QUIET)
+if(NOT status STREQUAL "1" OR NOT message MATCHES "mixed-id.vyx:4:" OR
+        NOT message MATCHES "TypeAlias" OR NOT message MATCHES "FunctionInfo")
+    message(FATAL_ERROR "Expected incompatible symbol ID diagnostic, got ${status} ${message}")
+endif()

@@ -97,6 +97,8 @@ vyxc help build
 
 ## 编译器与发布
 
-每次编译都有独立的 [CompilerSession](compiler/support/session.vyx)。前端沿 [AST 对象树](compiler/frontend/ast.vyx) 遍历声明、语句、表达式和[类型语法](compiler/frontend/type_syntax.vyx)。[类型解析器](compiler/types/resolve.vyx)在当前作用域中解析类型节点，各次泛型实例化共用语法树。运行时、编译期和泛型维度共用[表达式求值入口](compiler/frontend/lower_expressions.vyx)，运行时路径构建带类型的 [MIR 指令](compiler/ir/instructions.vyx)和[控制流图](compiler/ir/mir.vyx)。每个函数用 [MirValue](compiler/ir/values.vyx) 记录 SSA 值的类型、借用来源和析构信息。[借用检查器](compiler/ownership/checker.vyx) 在优化前沿控制流检查所有权。检查通过后，[代码生成](compiler/codegen/lower.vyx) 把 [MIR 操作码](compiler/ir/operations.vyx) 降到 MLIR。`--emit=hir` 保留为未优化 MIR 的兼容入口。用 `vyxc help --json` 查看当前二进制实际接受的命令、参数和示例。
+每次编译都有独立的 [CompilerSession](compiler/support/session.vyx)。前端沿 [AST 对象树](compiler/frontend/ast.vyx) 遍历声明、语句、表达式和[类型语法](compiler/frontend/type_syntax.vyx)。[类型解析器](compiler/types/resolve.vyx)在当前作用域中解析类型节点，各次泛型实例化共用语法树。[符号表](compiler/support/buffers.vyx)用 `SymbolId<T>` 区分函数、类型别名、局部绑定等声明，[模块索引](compiler/driver/index.vyx)用独立的 `ModuleId` 标识模块。
+
+运行时、编译期和泛型维度共用[表达式求值入口](compiler/frontend/lower_expressions.vyx)，运行时路径构建带类型的 [MIR 指令](compiler/ir/instructions.vyx)和[控制流图](compiler/ir/mir.vyx)。每个函数用 [MirValue](compiler/ir/values.vyx) 记录 SSA 值的类型、借用来源和析构信息。[借用检查器](compiler/ownership/checker.vyx) 在优化前沿控制流检查所有权。检查通过后，[代码生成](compiler/codegen/lower.vyx) 把 [MIR 操作码](compiler/ir/operations.vyx) 降到 MLIR。`--emit=hir` 保留为未优化 MIR 的兼容入口。用 `vyxc help --json` 查看当前二进制实际接受的命令、参数和示例。
 
 [母本工作流](.github/workflows/bootstrap.yml) 从冻结的 C++ 种子逐代构建并验证[过渡提交](bootstrap/lineage.txt)。[日常工作流](.github/workflows/build.yml) 下载清单中最后一个母本，验证固定点并用安装包重新构建编译器。四个平台通过后，分支构建发布到同一提交对应的 Release。拉取请求只验证。

@@ -201,7 +201,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | [`compiler/frontend/tokens.vyx`](compiler/frontend/tokens.vyx) | `vyxc.tokens` 按源字节识别词法入口，解析上下文位于 [`compiler/frontend/parser.vyx`](compiler/frontend/parser.vyx) |
 | [`compiler/types/identity.vyx`](compiler/types/identity.vyx) | `vyxc.types` 定义类型标识的取值范围、标量分类和引用判定 |
 | [`compiler/driver/index.vyx`](compiler/driver/index.vyx) | `vyxc.modules` 按模块名和 token 区间查找编译单元，并将位置映射到源文件字节偏移 |
-| [`compiler/generics/jobs.vyx`](compiler/generics/jobs.vyx) | `vyxc.jobs` 管理单态实例缓存和延迟发射队列，新增任务按版本、协议、泛型、闭包、静态对象的顺序调度 |
+| [`compiler/generics/jobs.vyx`](compiler/generics/jobs.vyx)、[`compiler/generics/generics.vyx`](compiler/generics/generics.vyx) | `vyxc.jobs` 提供单态实例缓存和类型化的任务游标。`EmissionQueue` 按版本、协议、泛型、闭包、静态对象的顺序调度 |
 | [`compiler/ownership/obligations.vyx`](compiler/ownership/obligations.vyx) | 在 MIR 构造时记录所有权约束，关联源位置，运行检查器并报告诊断 |
 | [`compiler/ownership/checker.vyx`](compiler/ownership/checker.vyx) | 独立模块 `vyxc.borrow`，检查借用冲突、移动、生命周期、临时值和清理顺序 |
 | [`compiler/ownership/flow.vyx`](compiler/ownership/flow.vyx) | `vyxc.flow` 保存分支、循环和异常清理边的局部所有权事实 |
@@ -231,7 +231,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | [`compiler/frontend/interpolation.vyx`](compiler/frontend/interpolation.vyx)、[`runtime/text.vyx`](runtime/text.vyx) | 插值词法、格式化、文本拼接与缓冲区增长 |
 | [`compiler/types/text.vyx`](compiler/types/text.vyx) | UTF-8 校验、字面量、胖指针视图、零拷贝切片及标准库方法调用 |
 | [`compiler/ownership/ownership.vyx`](compiler/ownership/ownership.vyx) | 所有者初始化状态、借用来源、控制流检查、自动析构 |
-| [`compiler/support/session.vyx`](compiler/support/session.vyx) | `CompilerSession` 保存一次编译的状态，`CompilerSnapshot` 保存嵌套检查需要恢复的部分 |
+| [`compiler/support/session.vyx`](compiler/support/session.vyx) | `CompilerSession` 保存一次编译的状态。`CompilerSnapshot` 持有堆上的 `SuspendedSession` 并在离开作用域时释放，避免嵌套检查逐层在栈上保留整份状态 |
 | [`compiler/support/runtime.vyx`](compiler/support/runtime.vyx)、[`runtime/host/`](runtime/host)、[`runtime/panic.vyx`](runtime/panic.vyx)、[`runtime/streams.vyx`](runtime/streams.vyx) | 文件、进程、SDK 加载及标准流 |
 | [`compiler/support/diagnostics.vyx`](compiler/support/diagnostics.vyx)、[`compiler/types/diagnostics.vyx`](compiler/types/diagnostics.vyx) | 诊断位置、严重度、相关声明、类型拼写与修复建议 |
 | [`compiler/project/toml.vyx`](compiler/project/toml.vyx)、[`runtime/vendor/tomlc99/`](runtime/vendor/tomlc99) | 项目配置、锁文件和目标参数的 TOML 解码 |
@@ -239,6 +239,10 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | [`tests/native.vyx`](tests/native.vyx)、[`tests/check.cmake`](tests/check.cmake) | 原生执行、C ABI 实参顺序及错误诊断回归 |
 
 编译器和宿主共用 `Buffers`。它用 `Vec<i32>` 存储连续的字和字节值，保留稳定的 `i32` 句柄、只读标记以及 MLIR SDK 回调所需的连续地址。表或缓冲区扩容后可继续用同一编号访问。原始地址只在对应缓冲区下一次修改前有效。`CompilerTable<T>` 用 `Vec<T>` 保存有名字的记录字段，供数组类型、记录实例、泛型实例和 MIR 函数查询。自举构建将标准库集合和缓冲区模块编译进宿主库，项目模式用 `std:collections` 依赖解析同一份源码。
+
+符号表用 `SymbolTable<T>` 存放 `SymbolId<T>`。例如函数和类型别名分别使用 `SymbolId<FunctionInfo>` 和 `SymbolId<TypeAlias>`。用 `named` 按拼写逆序查找，用 `present` 检查是否命中，用 `same` 判断是否为同一条声明。同名遮蔽不会改变旧声明的身份。`fork` 复制登记顺序并共享已有记录，试探期间需要修改的局部记录另行复制。`ModuleIndex` 使用独立的 `ModuleId`，临时作用域退出后不复用它的编号。
+
+形参序列、ABI 布局等按位置访问的旧元数据仍使用字缓冲区。按名称查询这些序列时，`SymbolId<T>::in_order` 对命中项核对记录种类。向仍接收记录句柄的接口传值时才使用 `raw()`。`bootstrap.sessions` 检查扩容、同名遮蔽、嵌套回滚和错误种类的符号混用。
 
 ## 编译诊断
 
@@ -540,7 +544,7 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 [`driver/main.vyx`](compiler/driver/main.vyx) 创建 `CompilerSession`，并把它传给驱动。需要读取上下文的函数接收 `cx: &CompilerSession`，更新会话字段时使用 `cx: &mut CompilerSession`。会话参数放在必填参数末尾、可选参数之前。独立算法只接收其所需的输入。解析器、声明、类型、控制流、诊断、目标和 SDK 缓存均属于会话。
 
-同一个会话的嵌套检查用 `CompilerSnapshot::capture(cx)` 和 `saved.restore(cx)` 保存和恢复当前状态。普通快照共享底层表。重载候选和无入边的计数循环更新子句用 `CompilerSnapshot::probe(cx)` 隔离局部绑定、SSA 值和函数入口，再用 `saved.restore(cx)` 回滚。这样即使循环体必定退出，更新子句仍会报告类型错误，也不会改变后续活跃代码的 SSA 编号。跨编译请求要创建新会话。[`bootstrap.sessions`](tests/compiler_sessions.vyx) 在同一线程和同一存储作用域交错编译两份源码，检查符号、游标、语法树、MIR 和目标选择。
+同一个会话的嵌套检查用 `CompilerSnapshot::capture(cx)` 和 `saved.restore(cx)` 保存和恢复当前状态。普通快照共享底层表。重载候选和无入边的计数循环更新子句用 `CompilerSnapshot::probe(cx)` 隔离局部绑定、SSA 值和函数入口，再用 `saved.restore(cx)` 回滚。这样即使循环体必定退出，更新子句仍会报告类型错误，也不会改变后续活跃代码的 SSA 编号。跨编译请求要创建新会话。[`bootstrap.sessions`](tests/compiler_sessions.vyx) 在同一线程和同一存储作用域交错编译两份源码，检查符号、语法位置、语法树、MIR 和目标选择。
 
 每次驱动调用先用 `StorageScope::enter()` 建立存储作用域。AST 节点和其他可复制记录按页分配，地址在该次调用结束前稳定。具名表与宿主缓冲区随作用域释放。宿主 ABI 与旧列表的数字句柄只在当前作用域有效，不能传给其他线程或带到下次编译。嵌套调用返回后恢复外层存储。用 `bootstrap.vec` 验收跨页分配、嵌套调用、四个并发线程的隔离和非法访问诊断。
 
