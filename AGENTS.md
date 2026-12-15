@@ -245,7 +245,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 
 符号表用 `SymbolTable<T>` 存放 `SymbolId<T>`。例如函数和类型别名分别使用 `SymbolId<FunctionInfo>` 和 `SymbolId<TypeAlias>`。用 `named` 按拼写逆序查找，用 `present` 检查是否命中，用 `same` 判断是否为同一条声明。同名遮蔽不会改变旧声明的身份。嵌套成员和属性形参都有各自的符号表。重载组按声明顺序保留签名，正常调用、编译期求值和历史版本迁移都传递 `SymbolId<OverloadSignature>`。`fork` 复制登记顺序并共享已有记录，试探期间需要修改的局部记录另行复制。`ModuleIndex` 使用独立的 `ModuleId`，临时作用域退出后不复用它的编号。
 
-运行时局部绑定使用 `SymbolId<LocalBinding>`，编译期绑定使用 `SymbolId<CtBinding>`。调用、字段投影、迭代和作用域回滚保留各自的绑定类型。借用分析的来源集合同时编码形参、投影和局部存储，取出正的存储根后用 `origin_binding` 校验记录种类并恢复局部绑定。
+运行时局部绑定使用 `SymbolId<LocalBinding>`，编译期绑定使用 `SymbolId<CtBinding>`。调用、字段投影、迭代和作用域回滚保留各自的绑定类型。MIR 的 `BorrowProgram<LocalBinding>` 用同一类 ID 关联定义、使用、存储和静态借用。通过 `BorrowPlace::local` 建立局部存储访问，通过 `BorrowPlace::from_origin` 解码来源集合里的投影。借用分析的来源集合同时编码形参、投影和局部存储，取出正的存储根后用 `origin_binding` 校验记录种类并恢复局部绑定。
 
 泛型形参和寿命形参分别登记到 `SymbolTable<GenericParameter>` 和 `SymbolTable<LifetimeParameter>`。`GenericBound` 分开保存形参身份和实例实参的位置。合并接收者与方法的实参时只调整位置。每次绑定同一棵声明树时重新建立作用域，避免同名形参串用。
 
@@ -584,7 +584,7 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 验证器检查入口记录、指令区间、调用参数和 SSA 编号。借用检查通过后，常量传播从 MIR 字面量建立初始常量表，为可提升的局部存储分配仅在本次分析中有效的编号，再沿控制流传播。代码生成阶段把上述指令降到 MLIR，保留非对齐访问、原子顺序和易失属性。用 `bootstrap.sessions` 检查两层重载探测的回滚和后端接收的指令，用 `driver.pipeline` 验收优化前后的行为。
 
-每个函数在 `mir_verify` 验证基本块后运行独立的所有权检查。检查器以绑定身份和块内事件顺序查找可达的后续使用，重新定义会终止旧值的活跃区间，循环回边可以回到同一块的前半段。`BorrowWalk` 独立保存遍历状态。同一份图可以重复检查，也可以交错查询。用 [`bootstrap.borrow`](tests/borrow_checker.vyx) 单独编译和测试检查器。
+每个函数在 `mir_verify` 验证基本块后运行独立的所有权检查。检查器以绑定身份和块内事件顺序查找可达的后续使用，重新定义会终止旧值的活跃区间，循环回边可以回到同一块的前半段。`BorrowWalk<T>` 独立保存遍历状态。同一份图可以重复检查，也可以交错查询。用 [`bootstrap.borrow`](tests/borrow_checker.vyx) 单独编译和测试检查器。
 
 检查器核对回边与循环入口的移动、初始化和成员借用状态，并检查向聚合自身、静态存储或裸指针写入的借用。析构或 `defer` 读取的借用保留到清理点。数组和迭代器持有的借用保留到对应的循环退出，包含以 `break` 或 `return` 结束的路径。静态存储的调用效果在跨函数汇总时复核。所有权检查先于常量传播，输出格式及优化等级不影响检查。只解析语法或导出 AST 时不运行语义检查。用 `tests/ownership.vyx` 和 `tests/check.cmake` 覆盖分支、循环回边、覆盖写入、诊断位置和出错时保留已有文件。
 
