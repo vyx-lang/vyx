@@ -952,6 +952,7 @@ reject("trait T { type Item; } struct R {} impl T for R {}" "missing required tr
 reject("trait T { fn m(&self) -> i32; } struct R {} impl T for R { fn m(&self) -> bool { return false; } }" "trait method signature mismatch")
 reject("trait M {} struct R {} impl M for R {} impl M for R {}" "duplicate trait implementation")
 reject("trait Broken { fn value( -> i32; }" "expected")
+reject("trait M { const K: i32 = ; }" "expected a constant expression")
 reject("trait M { type A; type A; }" "duplicate trait member")
 reject("trait M { type A; } struct R {} impl M for R { type A = Self::A; }" "cyclic associated item")
 reject("trait Required {} trait M { fn f<T>(x: T) -> T; } struct R {} impl M for R { fn f<T>(x: T) -> T where T: Required { return x; } }" "trait method signature mismatch")
