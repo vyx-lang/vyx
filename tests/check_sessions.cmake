@@ -85,3 +85,10 @@ fn wrong_layout(graph: SymbolTable<DciCallNode>, key: i32) -> SymbolId<DciLayout
     return graph.named(key);
 }
 ]])
+
+expect_mixed_symbols(mixed-generic GenericParameter LifetimeParameter [[module vyxc.core;
+use vyxc.buffers;
+fn wrong_bound(life: SymbolId<LifetimeParameter>) -> GenericBound {
+    return GenericBound { parameter: life, protocol: 0, slot: 0 };
+}
+]])

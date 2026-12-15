@@ -189,6 +189,7 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 | [`compiler/frontend/ast.vyx`](compiler/frontend/ast.vyx) | 带类型的 AST 对象树、原始源码区间和定界符索引 |
 | [`compiler/frontend/expressions.vyx`](compiler/frontend/expressions.vyx) | 表达式叶节点、分组索引、延迟片段和按求值顺序遍历子树 |
 | [`compiler/frontend/type_syntax.vyx`](compiler/frontend/type_syntax.vyx) | 类型语法树、类型实参列表和数组长度、维度及包下标的表达式子树 |
+| [`compiler/frontend/signatures.vyx`](compiler/frontend/signatures.vyx) | 泛型形参、寿命、参数包与 `where` 约束的语法节点和片段入口 |
 | [`compiler/frontend/async.vyx`](compiler/frontend/async.vyx) | 在模块合并前根据源文件的参数节点和返回类型树改写异步函数，保留限定类型名和原始诊断位置 |
 | [`compiler/types/resolve.vyx`](compiler/types/resolve.vyx) | 类型节点到语义类型、外层借用及指向对象寿命的解析 |
 | [`compiler/frontend/lower_expressions.vyx`](compiler/frontend/lower_expressions.vyx) | 运行时 MIR、常量、泛型维度和定形状类型共用的表达式求值入口 |
@@ -244,6 +245,8 @@ ARM32 的记录、元组及小数组入参逐字段写入局部存储，避免 L
 符号表用 `SymbolTable<T>` 存放 `SymbolId<T>`。例如函数和类型别名分别使用 `SymbolId<FunctionInfo>` 和 `SymbolId<TypeAlias>`。用 `named` 按拼写逆序查找，用 `present` 检查是否命中，用 `same` 判断是否为同一条声明。同名遮蔽不会改变旧声明的身份。嵌套成员和属性形参都有各自的符号表。重载组按声明顺序保留签名，正常调用、编译期求值和历史版本迁移都传递 `SymbolId<OverloadSignature>`。`fork` 复制登记顺序并共享已有记录，试探期间需要修改的局部记录另行复制。`ModuleIndex` 使用独立的 `ModuleId`，临时作用域退出后不复用它的编号。
 
 运行时局部绑定使用 `SymbolId<LocalBinding>`，编译期绑定使用 `SymbolId<CtBinding>`。调用、字段投影、迭代和作用域回滚保留各自的绑定类型。借用分析的来源集合同时编码形参、投影和局部存储，取出正的存储根后用 `origin_binding` 校验记录种类并恢复局部绑定。
+
+泛型形参和寿命形参分别登记到 `SymbolTable<GenericParameter>` 和 `SymbolTable<LifetimeParameter>`。`GenericBound` 分开保存形参身份和实例实参的位置。合并接收者与方法的实参时只调整位置。每次绑定同一棵声明树时重新建立作用域，避免同名形参串用。
 
 形参表 `SymbolTable<FunctionParameter>` 兼顾声明顺序和按名称查找，借用来源直接保留对应的形参身份。反射成员、DCI 调用图与布局、PTX 内核和包解析结果也在各自的符号表中按名查找。仅在借用来源编码和 ABI 替换表边界使用 `raw()`。`bootstrap.sessions` 检查扩容、同名遮蔽、嵌套回滚和错误种类的符号混用。
 

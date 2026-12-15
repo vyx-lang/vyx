@@ -43,6 +43,7 @@ if(NOT ast MATCHES "[0-9]+\t${ast_addition}\tbinary\t[0-9]+\t[0-9]+\t${ast_times
 endif()
 # Retain type syntax even when none of these names can be resolved.
 file(WRITE "${dir}/type-tree.vyx" [[
+fn choose<'a,T,const N:usize,Ts...>(a:&'a T, args:Ts...) -> [T; N] where T: api.Read + Copy, Ts: Copy;
 type Operation = fn_once<'static>(&'static str, *Record<Box<i32>>, [i32; 9 + 2 * 3]) -> (bool, i64);
 struct Holder { cb: cfn(*i32) -> i32, flag: bool }
 class Derived<T>: api.Base<([T; 2], T)>, Marker {}
@@ -60,7 +61,10 @@ foreach(kind IN ITEMS type_fn_once lifetime type_borrow type_str type_pointer ty
         message(FATAL_ERROR "Missing type node ${kind}")
     endif()
 endforeach()
-foreach(edge IN ITEMS "record,type_name" "impl,type_name" "type_array,binary" "type_fn_once,type_tuple" "type_borrow,type_dyn"
+foreach(edge IN ITEMS "function,generics" "generics,lifetime_parameter" "generics,type_parameter"
+        "generics,const_parameter" "const_parameter,type_scalar" "type_parameter,type_spread"
+        "function,where" "where,constraint" "constraint,type_name" "impl,generics"
+        "record,type_name" "impl,type_name" "type_array,binary" "type_fn_once,type_tuple" "type_borrow,type_dyn"
         "binary,type_name" "function,type_array" "expression,type_arguments" "lambda,parameters" "lambda,type_scalar")
     string(REPLACE "," ";" path "${edge}")
     list(GET path 0 parent)
