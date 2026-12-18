@@ -57,6 +57,13 @@ foreach(client IN LISTS clients)
     string(STRIP "${program}" program)
     get_filename_component(bin "${program}" DIRECTORY)
     get_filename_component(work "${bin}" DIRECTORY)
+    foreach(file IN ITEMS cacao.dcib dci-cacao.bc)
+        file(TIMESTAMP "${work}/std.cacao/${file}" stamp "%s.%f" UTC)
+        if(NOT stamp OR (DEFINED built_${file} AND NOT stamp STREQUAL built_${file}))
+            message(FATAL_ERROR "Expected all Cacao clients to reuse ${file}")
+        endif()
+        set(built_${file} "${stamp}")
+    endforeach()
     foreach(api IN LISTS backends)
         if(client STREQUAL "advanced" AND NOT api STREQUAL "12")
             continue()
@@ -141,6 +148,7 @@ reject("fn bad(d: &Device) -> Result<(),CacaoError> { var b = d.buffer(16)?; var
        "owner is exclusively borrowed")
 
 set(package "${work}/std.cacao")
+include("${tests}/cacao/check_release.cmake")
 execute_process(COMMAND "${CMAKE_COMMAND}" "-Dpackage=${package}"
                 "-Dinterface=${work}/vyx/modules/interfaces/std/cacao.vyi"
                 -P "${tests}/cacao/check_api.cmake" COMMAND_ERROR_IS_FATAL ANY)

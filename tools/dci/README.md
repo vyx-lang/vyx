@@ -275,7 +275,7 @@ path below.
 
 ## Direct native members
 
-On x86-64 Windows MSVC and Linux, pass the original headers and one or more
+For x86-64 Windows MSVC, x86-64 Linux or Android arm64, pass the original headers and one or more
 `--member-api selection.toml` options to the Clang C++ Adapter. See the
 [independent C++ test](../../tests/dci_members.py) and the
 [Cacao selection](../../stdlib/cacao/build/device.toml). The adapter compiles

@@ -314,7 +314,9 @@ def extract(request):
     compiler = request.extractor or request.compiler or "clang++"
     triple = request.target
     windows = "windows-msvc" in triple
-    if not triple.startswith("x86_64-") or not (windows or "linux" in triple):
+    arch = triple.split("-", 1)[0]
+    if not ((arch == "x86_64" and (windows or "linux" in triple))
+            or (arch == "aarch64" and "linux-android" in triple)):
         raise ValueError(f"unsupported native member target: {triple}")
     types, methods = read_api(request.many("member_api"))
     features = {}
@@ -364,7 +366,7 @@ def extract(request):
     stem = output.stem if re.fullmatch(ID, output.stem) else namespace
     artifact = output.with_name(f"dci-{stem}.bc")
     doc = dict(dci="1.0", kind="abi", source=dict(language="cpp", headers=files),
-               target=dict(triple=triple, architecture="x86_64", pointer_width=64, endianness="little",
+               target=dict(triple=triple, architecture=arch, pointer_width=64, endianness="little",
                            abi_family="msvc" if windows else "itanium", object_format="coff" if windows else "elf"),
                profile=dict(id="native-members-v1", version="1.0", level="L3", conformance="feature_subset",
                             consumer_modes=["direct"]),

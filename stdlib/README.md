@@ -65,7 +65,7 @@
 | [`std:fft`](fft/README.md) | `std.fft` | FFTW 双精度频域变换 | [配置](fft/Vyx.toml) | [代码](../tests/stdlib_fft.vyx) |
 | [`std:ode`](ode/README.md) | `std.ode` | SUNDIALS 6 常微分方程求解 | [配置](ode/Vyx.toml) | [代码](../tests/stdlib_ode.vyx) |
 | [`std:stb_image`](stb_image/README.md) | `std.image` | 随包构建 stb，图像解码、缩放和编码 | [配置](stb_image/Vyx.toml) | [代码](../tests/stdlib_stb_image.vyx) |
-| [`std:cacao`](cacao/README.md) | `std.cacao`、`std.cacao.offscreen` | Windows / Linux 上的原生图形 API，后端可用性取决于 Cacao SDK 与设备 | [配置](cacao/Vyx.toml) | [代码](../tests/stdlib_cacao_api.vyx) |
+| [`std:cacao`](cacao/README.md) | `std.cacao`、`std.cacao.offscreen` | 从 Releases 获取 Windows x64、Linux x64、Android arm64 预编译包，经 DCI 直接调用原生图形 API | [配置](cacao/Vyx.toml) | [代码](../tests/stdlib_cacao_api.vyx) |
 
 ## 按场景组合
 

@@ -257,7 +257,7 @@ python tools/dci/dci.py convert owners.dcib --module test.owners -o owners.vyx
 
 ## 原生类和成员
 
-Clang Adapter 的 `--member-api` 从原始头文件选取成员，支持 x86-64 Windows MSVC 和 Linux。在 `demo.hpp` 中，假定 `demo::Source::Create(int)` 返回 `std::shared_ptr<Source>`，虚方法 `Read(int) const` 按值返回 `std::vector<int>`。
+Clang Adapter 的 `--member-api` 从原始头文件选取成员，支持 x86-64 Windows MSVC、x86-64 Linux 和 Android ARM64。在 `demo.hpp` 中，假定 `demo::Source::Create(int)` 返回 `std::shared_ptr<Source>`，虚方法 `Read(int) const` 按值返回 `std::vector<int>`。
 
 ```toml
 [shared]

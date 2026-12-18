@@ -2,14 +2,16 @@
 # Clang parses declarations only. No test code is linked into the SDK.
 cmake_minimum_required(VERSION 3.20)
 file(STRINGS "${package}/dci/CMakeCache.txt" cache
-     REGEX "^(CACAO_HEADERS|SLANG_HEADERS|CMAKE_CXX_COMPILER|WINDOW_SYSTEM|HAS_STAGING):")
+     REGEX "^(CACAO_HEADERS|SLANG_HEADERS|CMAKE_CXX_COMPILER|WINDOW_SYSTEM|HAS_STAGING|TRIPLE):")
 foreach(line IN LISTS cache)
     if(line MATCHES "^([A-Z_]+):[^=]+=(.*)$")
         set("${CMAKE_MATCH_1}" "${CMAKE_MATCH_2}")
     endif()
 endforeach()
 set(flags -std=c++20 -fsyntax-only -fno-color-diagnostics "-I${CACAO_HEADERS}" "-I${SLANG_HEADERS}")
-if(NOT WIN32)
+if(WINDOW_SYSTEM STREQUAL "android")
+    list(APPEND flags "--target=${TRIPLE}" -DCACAO_GLES=1)
+elseif(NOT WIN32)
     if(WINDOW_SYSTEM STREQUAL "wayland")
         list(APPEND flags -DUSE_WAYLAND -include wayland-client.h)
     elseif(WINDOW_SYSTEM STREQUAL "xlib")

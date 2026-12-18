@@ -81,6 +81,8 @@ vyxc build --target app -O2 -j4 --artifact-file product.txt
 
 `[build-dependencies]` 提供宿主构建依赖。`[scripts.名称]` 声明脚本的 `sources`、`deps` 和 `args`，`[hooks]` 把脚本分配到各阶段。同一阶段按数组顺序执行，出错时停止。脚本拥有普通宿主程序的权限，构建陌生项目时请先检查脚本和依赖。
 
+交叉编译时，`VYX_CLANG` 指向目标工具链。若它无法生成宿主可执行文件，可用 `VYX_HOST_CLANG` 指定宿主 Clang。项目用后者确定宿主三元组并编译脚本，运行脚本时 `VYX_BUILD_CLANG` 仍指向目标工具链。参见 [Cacao 的 Android 配置](../stdlib/cacao/README.md#android-交叉编译)。
+
 ```text
 pre-build → pre-configure → post-configure → pre-compile
           → post-compile → pre-link → post-link → post-build

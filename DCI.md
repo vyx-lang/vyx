@@ -220,7 +220,7 @@ Vyxc 只做 Vyx 侧类型推导、单态实例选择和请求收集。`.dcib` �
 
 `native-members-v1` 在 `exports.classes` 记录原生类型、尺寸、对齐、成员签名和生命周期。每个类有唯一的无异常析构操作。共享指针、STL 值和描述符都保存在地址稳定的原生存储中。Vyx 的私有存储槽随所有者移动，不能由用户读写。类参数可以借用、移交所有权、增加强引用或作为输出。返回的类值独立拥有。类名在同一导入块内解析。原生异常返回 `Err(-3)`，空共享指针返回 `Err(-4)`。
 
-生产端使用 Clang 在原始头文件上下文中编译选中的表达式。契约的 `member_code` 指定相邻 LLVM 位码文件和校验值。Vyxc 读取契约并检查目标、签名和所有权，MLIR 翻译后由目标 Clang 将表达式展开至调用点。即使在 `-O0` 下，仍有未展开入口也会停止编译。最终程序链接上游库及其依赖，运行时无需契约、位码或 Python。此模式目前支持 x86-64 Windows MSVC 和 Linux。生产端和消费端需要兼容的 LLVM 位码、C++ ABI 和运行库。用 `language.dci_members` 检查独立编译的 C++ 实现，用 `build.cacao` 检查归档符号和实际 GPU 操作。
+生产端使用 Clang 在原始头文件上下文中编译选中的表达式。契约的 `member_code` 指定相邻 LLVM 位码文件和校验值。Vyxc 读取契约并检查目标、签名和所有权，MLIR 翻译后由目标 Clang 将表达式展开至调用点。即使在 `-O0` 下，仍有未展开入口也会停止编译。最终程序链接上游库及其依赖，运行时无需契约、位码或 Python。C++ 原生成员支持 x86-64 Windows MSVC、x86-64 Linux 和 Android ARM64。交叉编译时，以目标三元组确定对象格式和 ABI，Android 使用 NDK Clang 产生的 ELF 目标位码。生产端和消费端需要兼容的 LLVM 位码、C++ ABI 和运行库。用 `language.dci_members` 检查独立编译的 C++ 实现，用 `build.cacao` 检查归档符号和实际 GPU 操作。
 
 这里的依赖获取、CMake 调用和工具定位属于包自己的构建钩子。`VYX_PYTHON` 和 `VYX_DCI_TOOL` 可为该钩子选择外部工具。普通 `extern "dci"` 导入不会自动下载源码或重新运行 Adapter。
 

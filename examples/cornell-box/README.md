@@ -11,11 +11,10 @@
 使用 Windows x64、支持 Vulkan 计算与呈现的 GPU、[Vyx SDK](../../README.md#安装-sdk) 和 Vulkan SDK。首次构建还需要 Clang、MSVC、Windows SDK、CMake、Ninja，以及带 `jsonschema` 的 Python 3.10+ 供 DCI 构建工具使用。在 x64 开发者 PowerShell 中进入本目录后运行以下命令。
 
 ```powershell
-$env:VYX_CACAO_VULKAN = 'ON'
 vyxc run --locked -O2
 ```
 
-[std:cacao](../../stdlib/cacao/README.md) 的构建钩子会获取固定版本的 Cacao 和 Slang，编译原生库并准备契约。也可以使用[预先构建的 SDK](../../stdlib/cacao/README.md#构建与依赖)。[项目的构建钩子](build/deploy.vyx)把着色器放到 EXE 旁边。移动程序时请一同保留输出目录中的 DLL 和两个 `.slang` 文件。
+[std:cacao](../../stdlib/cacao/README.md) 的构建钩子会从 Cacao Releases 获取 Windows x64 预编译包，部署 DLL 并从配套头文件提取 DCI 契约。也可[指定本地 SDK](../../stdlib/cacao/README.md#构建与依赖)。[项目的构建钩子](build/deploy.vyx)把着色器放到 EXE 旁边。移动程序时请一同保留输出目录中的 DLL 和两个 `.slang` 文件。
 
 窗口标题显示采样进度。**空格**暂停或继续，**R** 清空累积并用同一种子重新采样，**S** 保存当前画面，**Esc** 退出。达到采样目标后窗口保留最后一帧。画面按屏幕可用空间缩放，文件始终使用指定分辨率。
 

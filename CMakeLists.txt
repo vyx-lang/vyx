@@ -307,6 +307,11 @@ if(BUILD_TESTING)
         set_tests_properties(build.cacao PROPERTIES FIXTURES_REQUIRED bootstrapped
             SKIP_REGULAR_EXPRESSION "Skipping Cacao GPU tests"
             ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
+        add_test(NAME build.cacao_android COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}" "-DCLANG=${VYX_CLANG}"
+            "-DOUT=${bin}/cacao-android" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cacao/android.cmake")
+        set_tests_properties(build.cacao_android PROPERTIES FIXTURES_REQUIRED bootstrapped
+            SKIP_REGULAR_EXPRESSION "Skipping Cacao Android"
+            ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA}")
     endif()
     find_program(VYX_TEST_WASM_LD NAMES wasm-ld wasm-ld-18 HINTS "${VYX_LLVM_BIN}")
     set(VYX_TEST_BROWSER "" CACHE FILEPATH "Chromium executable for testing WebGPU rendering")
