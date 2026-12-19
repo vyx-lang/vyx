@@ -1,4 +1,5 @@
 #include "sync.h"
+#include "completion.h"
 
 #include <oneapi/tbb/info.h>
 #include <oneapi/tbb/mutex.h>
@@ -39,6 +40,7 @@ struct work_state {
     void* context;
     std::atomic<bool> started{false};
     std::promise<int32_t> completion;
+    completion_signal signal;
     std::shared_future<int32_t> result{completion.get_future()};
 
     work_state(vyx_sync_entry callback, void* data) : entry(callback), context(data) {}
@@ -48,7 +50,7 @@ struct work_state {
         int32_t status = 0;
         try { entry(context); }
         catch (...) { status = VYX_PARALLEL_RUNTIME_ERROR; }
-        completion.set_value(status);
+        signal.finish([&] { completion.set_value(status); });
     }
 
     void cancel_start() {
@@ -99,7 +101,8 @@ void* vyx_sync_spawn(vyx_sync_entry entry, void* context) try {
             oneapi::tbb::task_arena arena(1, 1);
             arena.execute([&] { work->run(); });
         } catch (...) {
-            if (!work->started.exchange(true)) work->completion.set_value(VYX_PARALLEL_RUNTIME_ERROR);
+            if (!work->started.exchange(true))
+                work->signal.finish([&] { work->completion.set_value(VYX_PARALLEL_RUNTIME_ERROR); });
         }
     });
     return handle.release();
@@ -137,6 +140,10 @@ void* vyx_sync_submit(void* pool, vyx_sync_entry entry, void* context) try {
 int32_t vyx_sync_join(void* handle) try {
     return static_cast<join_handle*>(handle)->join();
 } catch (...) { std::abort(); }
+
+void vyx_sync_on_finish(void* handle, vyx_parallel_notify notify, void* context) {
+    static_cast<join_handle*>(handle)->work->signal.subscribe(notify, context);
+}
 
 void vyx_sync_join_release(void* handle) {
     std::unique_ptr<join_handle> owner(static_cast<join_handle*>(handle));

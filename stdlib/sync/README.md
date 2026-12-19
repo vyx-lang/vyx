@@ -4,6 +4,8 @@
 
 在目标中添加 `std:sync` 依赖，源码导入 `use std.sync;`。详见[清单写法](../../docs/projects.md#第一个带依赖的项目)。
 
+默认目标提供 oneTBB 线程池和作业图。只使用 Arc、原子、锁和通道时，可写 `sync = { sdk = "std:sync", target = "portable" }`，只依赖宿主的 Vyx 调度运行库。它没有线程、线程池和作业图接口。
+
 ```vyx
 module app;
 use std.sync;
@@ -20,4 +22,10 @@ fn main() -> i32 {
 
 [线程](threads.vyx) 可用 `spawn` 启动，`join` 等待并取得结果。跨线程共享所有权用 [Arc](arc.vyx)，`downgrade` 生成 `WeakArc`，最后一个强引用释放后 `upgrade` 返回 `None`。对共享状态的修改使用[锁](locks.vyx)或[原子操作](atomic.vyx)。
 
+`Mutex.lock()`、`RwLock.read()`、`RwLock.write()` 返回持有锁的守卫。用 `*guard`、`guard.get()` 或写守卫的 `get_mut()` 访问载荷。离开作用域时自动解锁。对应的 `try_lock()`、`try_read()`、`try_write()` 返回 `Option`。回调接口仍然可用。避免持锁等待另一个需要该锁的任务。
+
+在本地协程或任务池中，锁竞争、条件变量、通道、屏障、信号量和汇合等待会挂起当前协程。普通线程在条件变量上休眠。使用 `JoinHandle.ready()` 查询完成状态，`wait_timeout(ms)` 返回是否完成并保留句柄。`abort()` 只在入口还未取得闭包时成功，此时 `join()` 返回 `Err(SyncError::Cancelled)`。丢弃句柄仍等待清理完成。
+
 [JobGraph](jobs.vyx) 用 `add` 或 `add_fallible` 登记工作。`depends_on(b, a)` 表示 a 成功后才可启动 b。`run(workers)` 等待整张图，`submit(workers)` 返回运行句柄，可稍后调用 `wait()`。详见[独立作业与依赖测试](../../tests/stdlib_jobs.vyx)。异步挂起与恢复见 [std:tasks](../tasks/README.md)。
+
+`let a = graph.add_value([]() { 40 });` 发布单次写入的结果。`let b = graph.then(&a, [](n: &i32) { *n + 2 });` 添加依赖并借用该结果。多个后继可共享同一份数据。`b.get()` 在发布前返回 `None`，之后可借用结果，输出句柄可比运行句柄活得更久。`JobRun` 也提供 `ready()`、`wait_timeout(ms)` 和 `abort()`。取消后跳过尚未开始的回调，已开始的回调正常结束，最终返回 `Err(JobError::Cancelled)`。参见[跨线程和协程测试](../../tests/stdlib_cooperative.vyx)。

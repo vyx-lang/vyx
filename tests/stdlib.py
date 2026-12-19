@@ -66,6 +66,7 @@ testing_sdk = "std:testing"
         return result.stdout
 
     targets = {"tasks": ["scheduler"], "parallel_tasks": ["scheduler"],
+               "cooperative": ["scheduler", "parallel"],
                "vec": ["collections"], "dict": ["collections"], "reflect": ["std_sdk"],
                "binary_heap": ["collections"], "bitset": ["collections"],
                "btree": ["collections"], "slices": ["collections", "algorithms"],
@@ -158,7 +159,7 @@ testing_sdk = "std:testing"
             process = subprocess.run([executable, "测试参数"], cwd=root, env=env,
                                      text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             assert (process.returncode, process.stdout) == (42, "std.io\n"), process
-        elif target in ("jobs", "sync", "parallel_tasks"):
+        elif target in ("jobs", "sync", "parallel_tasks", "cooperative"):
             receipt = root / f"{target}-artifact.txt"
             run("build", "--target", target, "--locked", "--artifact-file", receipt)
             executable = Path(receipt.read_text(encoding="utf-8").strip())
@@ -280,7 +281,8 @@ testing_sdk = "std:testing"
         invalid.write_text("module invalid; use std.delegate; " + body, encoding="utf-8")
         error = run(invalid, *callback_sources, "--emit=mlir", status=1)
         assert diagnostic in error, error
-    job_sources = [*callback_sources, "--module-source", relocated / "sync" / "jobs.vyx"]
+    sync_sources = [*callback_sources, *(arg for path in sorted((relocated / "sync").glob("*.vyx"))
+                                         for arg in ("--module-source", str(path)))]
     for body, diagnostic in (
         ("fn bad() -> void { var g = JobGraph::new(); var n = 0; "
          "g.add([&mut n](){ *n = 1; }); }", "static borrow"),
@@ -290,10 +292,8 @@ testing_sdk = "std:testing"
         ("fn bad(h: JobRun) -> void { h.wait(); h.wait(); }", "moved"),
     ):
         invalid.write_text("module invalid; use std.sync; " + body, encoding="utf-8")
-        error = run(invalid, *job_sources, "--emit=mlir", status=1)
+        error = run(invalid, *sync_sources, "--emit=mlir", status=1)
         assert diagnostic in error, error
-    sync_sources = [*callback_sources, *(arg for path in sorted((relocated / "sync").glob("*.vyx"))
-                                         for arg in ("--module-source", str(path)))]
     for body, diagnostic in (
         ("fn bad() -> void { let n = 1; spawn([&n](){ *n; }); }", "static borrow"),
         ("fn bad() -> Result<JoinHandle<&'static str>, SyncError> { let text = String::from(\"owned\"); "
@@ -306,6 +306,8 @@ testing_sdk = "std:testing"
          "borrow"),
         ("fn bad(m: &RwLock<i32>) -> &i32 { return m.with_read::<&i32>([](p: &i32) -> &i32 { return p; }); }",
          "borrow"),
+        ("fn bad(m: &Mutex<i32>) -> &i32 { let g = m.lock(); return g.get(); }", "borrow"),
+        ("fn bad(m: &RwLock<i32>) -> &mut i32 { var g = m.write(); return g.get_mut(); }", "borrow"),
     ):
         invalid.write_text("module invalid; use std.sync; " + body, encoding="utf-8")
         error = run(invalid, *sync_sources, "--emit=mlir", status=1)

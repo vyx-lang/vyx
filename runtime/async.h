@@ -18,6 +18,17 @@ int32_t vyx_async_ready(void *handle);
 void vyx_async_yield(void);
 void vyx_async_sleep(uint64_t milliseconds);
 void vyx_async_wait_flag(int32_t *flag);
+/* Deadlines use a monotonic clock. Zero means an unbounded wait. Sample the
+ * epoch before testing multiple predicates, and recheck them after wakeup. */
+uint64_t vyx_async_deadline(uint64_t milliseconds);
+int32_t vyx_async_expired(uint64_t deadline);
+uintptr_t vyx_async_epoch(void);
+int32_t vyx_async_active(void);
+void vyx_async_bind_cancel(int32_t *control);
+int32_t *vyx_async_cancel_word(void);
+void vyx_async_wait_epoch(uintptr_t epoch, uint64_t deadline);
+int32_t vyx_async_wait_word(int32_t *flag, int32_t expected, uint64_t deadline);
+void vyx_async_prioritize(void *handle);
 void vyx_async_notify(void);
 void *vyx_async_current(void);
 /* Feed unscheduled entries to this worker without migrating live stacks. */

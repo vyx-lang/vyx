@@ -20,6 +20,10 @@ struct Executor {
     last: *ScheduledTask,
     timers: *ScheduledTask,
     blocked: *ScheduledTask,
+    blocked_deadline: u64,
+    urgent: *ScheduledTask,
+    urgent_last: *ScheduledTask,
+    urgent_turns: usize,
     handles: usize,
     watches: *Descriptor,
     watch_tasks: **ScheduledTask,
@@ -37,6 +41,10 @@ struct ScheduledTask {
     next: *ScheduledTask,
     waiting_for: *ScheduledTask,
     flag: *i32,
+    expected: i32,
+    cancellation: *i32,
+    epoch: usize,
+    urgent: bool,
     first_waiter: *ScheduledTask,
     last_waiter: *ScheduledTask,
     deadline: u64,
@@ -144,14 +152,33 @@ fn enqueue(executor: *Executor, task: *ScheduledTask) -> void {
     set_next(task, null);
     var handle = executor;
     let state = native_view(&mut handle);
+    if ((*task).urgent) {
+        if (ptr_is_null(state.urgent_last)) { state.urgent = task; }
+        else { set_next(state.urgent_last, task); }
+        state.urgent_last = task;
+        return;
+    }
     if (ptr_is_null(state.last)) { state.first = task; }
     else { set_next(state.last, task); }
     state.last = task;
 }
 
+fn has_ready(executor: *Executor) -> bool {
+    return !ptr_is_null((*executor).first) || !ptr_is_null((*executor).urgent);
+}
+
 fn pop_ready(executor: *Executor) -> *ScheduledTask {
     var handle = executor;
     let state = native_view(&mut handle);
+    if (!ptr_is_null(state.urgent) && (state.urgent_turns < 8 || ptr_is_null(state.first))) {
+        let chosen = state.urgent;
+        state.urgent = (*chosen).next;
+        if (ptr_is_null(state.urgent)) { state.urgent_last = null; }
+        set_next(chosen, null);
+        state.urgent_turns += 1;
+        return chosen;
+    }
+    state.urgent_turns = 0;
     let task = state.first;
     state.first = (*task).next;
     if (ptr_is_null(state.first)) { state.last = null; }
@@ -170,6 +197,8 @@ fn finish(task: *ScheduledTask) -> void {
         enqueue(event.executor, waiter);
     }
     event.last_waiter = null;
+    // A select or timed wait can observe this handle without joining it.
+    notify_progress();
 }
 
 fn task_frame(task: *ScheduledTask) -> *NativeFrame {
@@ -235,12 +264,23 @@ fn wait_in_task(current: *ScheduledTask, target: *ScheduledTask) -> void {
     view.last_waiter = current;
 }
 
-fn wait_on_flag(executor: *Executor, task: *ScheduledTask, flag: *i32) -> void {
+fn earlier(first: u64, second: u64) -> u64 {
+    if (first == 0 || (second != 0 && second < first)) { return second; }
+    return first;
+}
+
+fn expired(deadline: u64) -> bool { return deadline != 0 && monotonic_us() >= deadline; }
+
+fn wait_on_flag(executor: *Executor, task: *ScheduledTask, flag: *i32, expected: i32, epoch: usize, deadline: u64) -> void {
     var handle = executor;
     let state = native_view(&mut handle);
     var item = task;
     let view = native_view(&mut item);
     view.flag = flag;
+    view.expected = expected;
+    view.epoch = epoch;
+    view.deadline = deadline;
+    state.blocked_deadline = earlier(state.blocked_deadline, deadline);
     view.next = state.blocked;
     state.blocked = task;
     suspend_task(task);
@@ -251,15 +291,24 @@ fn wake_flags(executor: *Executor) -> void {
     let state = native_view(&mut handle);
     var previous: *ScheduledTask = null;
     var task = state.blocked;
+    let now = if (state.blocked_deadline == 0) { 0u64 } else { monotonic_us() };
+    state.blocked_deadline = 0;
     while (!ptr_is_null(task)) {
         let next = (*task).next;
-        if (ptr_atomic_load((*task).flag) != 0) {
+        let flag = (*task).flag;
+        let changed = if (ptr_is_null(flag)) { progress() != (*task).epoch }
+                      else { ptr_atomic_load(flag) != (*task).expected };
+        let deadline = (*task).deadline;
+        if (changed || (deadline != 0 && deadline <= now)) {
             if (ptr_is_null(previous)) { state.blocked = next; }
             else { set_next(previous, next); }
             let view = native_view(&mut task);
             view.flag = null;
             enqueue(executor, task);
-        } else { previous = task; }
+        } else {
+            state.blocked_deadline = earlier(state.blocked_deadline, deadline);
+            previous = task;
+        }
         task = next;
     }
 }
@@ -332,7 +381,7 @@ fn idle_io(executor: *Executor, limit: u64, worker: bool) -> void {
 }
 
 fn wake_ready(executor: *Executor) -> void {
-    if ((*executor).watch_count != 0 && !ptr_is_null((*executor).first)) {
+    if ((*executor).watch_count != 0 && has_ready(executor)) {
         var current = executor;
         let owner = native_view(&mut current);
         owner.io_turns = owner.io_turns + 1;
@@ -352,8 +401,9 @@ fn wake_ready(executor: *Executor) -> void {
 
 fn next_deadline(executor: *Executor, limit: u64) -> u64 {
     let timer = (*executor).timers;
-    if (!ptr_is_null(timer) && (limit == 0 || (*timer).deadline < limit)) { return (*timer).deadline; }
-    return limit;
+    let next = earlier(limit, (*executor).blocked_deadline);
+    if (!ptr_is_null(timer)) { return earlier(next, (*timer).deadline); }
+    return next;
 }
 
 fn sleep_until(deadline: u64) -> void {
@@ -395,7 +445,7 @@ fn wait_task(task: *ScheduledTask) -> void {
     while (!((*task).done)) {
         let epoch = progress();
         wake_ready(executor);
-        if (!ptr_is_null((*executor).first)) { run_one(executor); }
+        if (has_ready(executor)) { run_one(executor); }
         elif ((*executor).watch_count != 0) { idle_io(executor, 0, false); }
         elif (!ptr_is_null((*executor).blocked)) { wait_progress(epoch, next_deadline(executor, 0)); }
         elif (!ptr_is_null((*executor).timers)) { sleep_until((*(*executor).timers).deadline); }
@@ -426,7 +476,7 @@ fn yield_ready_task() -> void {
     if (!ptr_is_null(current)) {
         enqueue(executor, current);
         suspend_task(current);
-    } elif (!ptr_is_null((*executor).first)) {
+    } elif (has_ready(executor)) {
         let root = root_frame(executor);
         enter_root(root);
         run_one(executor);
@@ -434,11 +484,17 @@ fn yield_ready_task() -> void {
     }
 }
 
-fn wait_delay(milliseconds: u64) -> void {
-    if (milliseconds == 0) { yield_ready_task(); return; }
+fn deadline_after(milliseconds: u64) -> u64 {
     let now = monotonic_us();
     let limit = 0u64 - 1u64;
-    let until = if (milliseconds > (limit - now) / 1000) { limit } else { now + milliseconds * 1000 };
+    if (milliseconds > (limit - now) / 1000) { return limit; }
+    let until = now + milliseconds * 1000;
+    return if (until == 0) { 1u64 } else { until };
+}
+
+fn wait_delay(milliseconds: u64) -> void {
+    if (milliseconds == 0) { yield_ready_task(); return; }
+    let until = deadline_after(milliseconds);
     let executor = local_executor();
     if (ptr_is_null(executor)) {
         while (monotonic_us() < until) { sleep_until(until); }
@@ -446,6 +502,13 @@ fn wait_delay(milliseconds: u64) -> void {
     }
     let current = (*executor).current;
     if (!ptr_is_null(current)) {
+        let control = (*current).cancellation;
+        if (!ptr_is_null(control)) {
+            while (ptr_atomic_load(control) == 1 && !expired(until)) {
+                wait_change(control, 1, 0, until);
+            }
+            return;
+        }
         queue_timer(executor, current, until);
         suspend_task(current);
         return;
@@ -455,12 +518,35 @@ fn wait_delay(milliseconds: u64) -> void {
     while (monotonic_us() < until) {
         let epoch = progress();
         wake_ready(executor);
-        if (!ptr_is_null((*executor).first)) { run_one(executor); }
+        if (has_ready(executor)) { run_one(executor); }
         elif ((*executor).watch_count != 0) { idle_io(executor, until, false); }
         elif (!ptr_is_null((*executor).blocked)) { wait_progress(epoch, next_deadline(executor, until)); }
         else { sleep_until(next_deadline(executor, until)); }
     }
     leave_root(root);
+}
+
+// Sample before testing the predicate. If a producer publishes between
+// checking it and parking, the changed epoch prevents a lost wakeup.
+fn wait_change(flag: *i32, expected: i32, snapshot: usize, deadline: u64) -> void {
+    let executor = local_executor();
+    if (!ptr_is_null(executor) && !ptr_is_null((*executor).current)) {
+        wait_on_flag(executor, (*executor).current, flag, expected, snapshot, deadline);
+        return;
+    }
+    if (!ptr_is_null(executor)) { enter_root(root_frame(executor)); }
+    while (true) {
+        let epoch = progress();
+        if (ptr_is_null(flag)) { if (epoch != snapshot) { break; } }
+        elif (ptr_atomic_load(flag) != expected) { break; }
+        if (expired(deadline)) { break; }
+        if (ptr_is_null(executor)) { wait_progress(epoch, deadline); continue; }
+        wake_ready(executor);
+        if (has_ready(executor)) { run_one(executor); }
+        elif ((*executor).watch_count != 0) { idle_io(executor, deadline, true); }
+        else { wait_progress(epoch, next_deadline(executor, deadline)); }
+    }
+    if (!ptr_is_null(executor)) { leave_root(root_frame(executor)); }
 }
 
 fn start_worker_entry(entry: rawptr, userdata: rawptr) -> void {
@@ -488,32 +574,32 @@ export "C" {
         return (*task).io_result;
     }
 
-    fn vyx_async_wait_flag(flag: *i32) -> void {
-        if (ptr_atomic_load(flag) != 0) { return; }
-        let executor = local_executor();
-        if (ptr_is_null(executor)) {
-            while (true) {
-                let epoch = progress();
-                if (ptr_atomic_load(flag) != 0) { return; }
-                wait_progress(epoch, 0);
-            }
-        }
-        let current = (*executor).current;
+    fn vyx_async_deadline(ms: u64) -> u64 { return deadline_after(ms); }
+    // This pointer belongs to the entry and is cleared before it returns.
+    fn vyx_async_bind_cancel(control: *i32) -> void {
+        var current = vyx_async_current() as *ScheduledTask;
         if (!ptr_is_null(current)) {
-            wait_on_flag(executor, current, flag);
-            return;
+            let view = native_view(&mut current);
+            view.cancellation = control;
         }
-        let root = root_frame(executor);
-        enter_root(root);
-        while (true) {
-            let epoch = progress();
-            if (ptr_atomic_load(flag) != 0) { break; }
-            wake_ready(executor);
-            if (!ptr_is_null((*executor).first)) { run_one(executor); }
-            elif ((*executor).watch_count != 0) { idle_io(executor, 0, true); }
-            else { wait_progress(epoch, next_deadline(executor, 0)); }
-        }
-        leave_root(root);
+    }
+    fn vyx_async_cancel_word() -> *i32 {
+        let current = vyx_async_current() as *ScheduledTask;
+        if (ptr_is_null(current)) { return null; }
+        return (*current).cancellation;
+    }
+    fn vyx_async_expired(deadline: u64) -> i32 { return expired(deadline) as i32; }
+    fn vyx_async_epoch() -> usize { return progress(); }
+    fn vyx_async_active() -> i32 { return (!ptr_is_null(local_executor())) as i32; }
+    fn vyx_async_wait_epoch(epoch: usize, deadline: u64) -> void {
+        if (progress() == epoch && !expired(deadline)) { wait_change(null, 0, epoch, deadline); }
+    }
+    fn vyx_async_wait_word(flag: *i32, expected: i32, deadline: u64) -> i32 {
+        if (ptr_atomic_load(flag) == expected && !expired(deadline)) { wait_change(flag, expected, 0, deadline); }
+        return (ptr_atomic_load(flag) != expected) as i32;
+    }
+    fn vyx_async_wait_flag(flag: *i32) -> void {
+        while (ptr_atomic_load(flag) == 0) { wait_change(flag, 0, 0, 0); }
     }
 
     // Keep native stacks on their original worker. A suspended reader must
@@ -528,7 +614,7 @@ export "C" {
         while (active != 0) {
             let epoch = progress();
             wake_ready(executor);
-            if (!ptr_is_null((*executor).first)) {
+            if (has_ready(executor)) {
                 let task = run_one(executor);
                 if ((*task).worker_entry && (*task).done) {
                     release_task(task);
@@ -540,7 +626,7 @@ export "C" {
             if (!ptr_is_null(pending)) {
                 start_worker_entry(entry, pending);
                 active = active + 1;
-            } elif (ptr_is_null((*executor).first)) {
+            } elif (!has_ready(executor)) {
                 if ((*executor).watch_count != 0) { idle_io(executor, 0, true); continue; }
                 if (ptr_is_null((*executor).timers) && ptr_is_null((*executor).blocked)) {
                     task_error("no worker task can make progress");
@@ -578,6 +664,28 @@ export "C" {
         return task as rawptr;
     }
 
+    fn vyx_async_prioritize(handle: rawptr) -> void {
+        var task = checked_task(handle);
+        if ((*task).done || (*task).urgent) { return; }
+        let view = native_view(&mut task);
+        view.urgent = true;
+        let executor = view.executor;
+        var owner = executor;
+        let state = native_view(&mut owner);
+        var item = state.first;
+        var prev: *ScheduledTask = null;
+        while (!ptr_is_null(item)) {
+            if (item == task) {
+                if (ptr_is_null(prev)) { state.first = (*item).next; }
+                else { set_next(prev, (*item).next); }
+                if (state.last == task) { state.last = prev; }
+                enqueue(executor, task);
+                return;
+            }
+            prev = item;
+            item = (*item).next;
+        }
+    }
     fn vyx_async_ready(handle: rawptr) -> i32 { return (*checked_task(handle)).done as i32; }
     fn vyx_async_wait(handle: rawptr) -> void { wait_task(checked_task(handle)); }
     fn vyx_async_release(handle: rawptr) -> void { release_task(checked_task(handle)); }

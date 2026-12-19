@@ -1,4 +1,5 @@
 #include "parallel.h"
+#include "completion.h"
 
 #include <oneapi/tbb/flow_graph.h>
 #include <oneapi/tbb/task_arena.h>
@@ -41,6 +42,7 @@ struct run_state {
     std::atomic<int> status{0};
     std::atomic<bool> started{false};
     std::promise<int> completion;
+    completion_signal signal;
     std::shared_future<int> result{completion.get_future()};
 
     void fail(int result) {
@@ -60,7 +62,9 @@ struct run_state {
     }
 
     void drive() {
-        if (!started.exchange(true)) completion.set_value(dispatch());
+        if (started.exchange(true)) return;
+        dispatch();
+        signal.finish([&] { completion.set_value(status.load()); });
     }
 
     int wait() {
@@ -147,6 +151,22 @@ int vyx_parallel_submit(int workers, int count, int edges,
 
 int vyx_parallel_wait(void* handle) {
     return handle ? (*static_cast<run_handle*>(handle))->wait() : 0;
+}
+
+void vyx_parallel_on_finish(void* handle, vyx_parallel_notify notify, void* context) {
+    if (handle) (*static_cast<run_handle*>(handle))->signal.subscribe(notify, context);
+    else notify(context);
+}
+
+int32_t vyx_parallel_cancel(void* handle) {
+    if (!handle) return 0;
+    auto& run = *static_cast<run_handle*>(handle);
+    return run->signal.cancel([&] {
+        // Each node checks status before entering user code. Let already
+        // running callbacks unwind normally and drain the remaining edges.
+        int success = 0;
+        return run->status.compare_exchange_strong(success, VYX_PARALLEL_CANCELLED);
+    });
 }
 
 void vyx_parallel_release(void* handle) {

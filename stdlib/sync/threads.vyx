@@ -3,13 +3,14 @@ module std.sync;
 pub fn available_parallelism() -> i32 { return vyx_sync_parallelism(); }
 pub fn yield_thread() -> void { vyx_sync_yield(); }
 
-struct ThreadInvocation<T> { work: Option<fn_once<'static>() -> T>, result: Option<T> }
+struct ThreadInvocation<T> { work: Option<fn_once<'static>() -> T>, result: Option<T>, started: *i32 }
 
 fn run_thread_work<T>(work: fn_once<'static>() -> T) -> Option<T> { return Some(work()); }
 
 fn execute_thread<T>(context: rawptr) -> void {
     var pointer = context as *ThreadInvocation<T>;
     let invocation = ptr_borrow_mut(pointer, &mut pointer);
+    if (!ptr_atomic_compare_exchange(invocation.started, 0, 1)) { return; }
     let slot = ptr_from_ref(&mut invocation.work);
     let pending = ptr_read(slot);
     ptr_write(slot, None);
@@ -17,11 +18,22 @@ fn execute_thread<T>(context: rawptr) -> void {
     invocation.result = result;
 }
 
-pub struct JoinHandle<T> { handle: rawptr, invocation: *ThreadInvocation<T> }
+pub struct JoinHandle<T> { handle: rawptr, invocation: *ThreadInvocation<T>, done: *i32, started: *i32 }
 
 impl<T> JoinHandle<T> {
+    pub fn ready(&self) -> bool { return ptr_atomic_load(self.done) != 0; }
+    pub fn wait_timeout(&self, ms: u64) -> bool { return park_word(self.done, 0, sync_deadline(ms)); }
+    // Only an entry which has not claimed its closure can be stopped safely.
+    pub fn abort(&self) -> bool { return ptr_atomic_compare_exchange(self.started, 0, 2); }
+    fn park(&self) -> void {
+        // Outside a scheduler the native join can execute a queued child
+        // inline, which is necessary for nested single-worker pools.
+        if (scheduler_active()) { park_word(self.done, 0); }
+    }
     pub fn join(self) -> Result<T, SyncError> {
+        self.park();
         if (join_sync_work(self.handle) != 0) { return Err(SyncError::Runtime); }
+        if (ptr_atomic_load(self.started) == 2) { return Err(SyncError::Cancelled); }
         var pointer = self.invocation;
         let invocation = ptr_borrow_mut(pointer, &mut pointer);
         let slot = ptr_from_ref(&mut invocation.result);
@@ -31,17 +43,23 @@ impl<T> JoinHandle<T> {
     }
 
     fn drop(&mut self) -> void {
+        self.park();
         release_sync_work(self.handle);
         delete(self.invocation);
+        delete(self.done);
+        delete(self.started);
     }
 }
 
 fn start_work<T>(pool: rawptr, work: fn_once<'static>() -> T) -> Result<JoinHandle<T>, SyncError> {
-    let frame = new(ThreadInvocation<T> { work: Some(work), result: None });
+    let started = new(0);
+    let frame = new(ThreadInvocation<T> { work: Some(work), result: None, started: started });
     let entry: cfn(rawptr) -> void = execute_thread::<T>;
     let handle = start_sync_work(pool, entry, frame as rawptr);
-    if (ptr_is_null(handle)) { delete(frame); return Err(SyncError::Runtime); }
-    return Ok(JoinHandle<T> { handle: handle, invocation: frame });
+    if (ptr_is_null(handle)) { delete(frame); delete(started); return Err(SyncError::Runtime); }
+    let done = new(0);
+    watch_sync_work(handle, done);
+    return Ok(JoinHandle<T> { handle: handle, invocation: frame, done: done, started: started });
 }
 
 pub fn spawn<T>(work: fn_once<'static>() -> T) -> Result<JoinHandle<T>, SyncError> {

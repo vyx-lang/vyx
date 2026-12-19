@@ -18,6 +18,7 @@ VYX_PARALLEL_API void vyx_sync_pool_release(void *pool);
 VYX_PARALLEL_API int32_t vyx_sync_enqueue(void *pool, vyx_sync_entry entry, void *context);
 VYX_PARALLEL_API void *vyx_sync_submit(void *pool, vyx_sync_entry entry, void *context);
 VYX_PARALLEL_API int32_t vyx_sync_join(void *handle);
+VYX_PARALLEL_API void vyx_sync_on_finish(void *handle, vyx_parallel_notify notify, void *context);
 VYX_PARALLEL_API void vyx_sync_join_release(void *handle);
 
 VYX_PARALLEL_API void *vyx_sync_ref_new(void);

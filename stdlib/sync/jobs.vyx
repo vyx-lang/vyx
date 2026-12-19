@@ -7,13 +7,43 @@ extern "C" {
     fn vyx_parallel_submit(workers: i32, count: i32, edges: i32, predecessors: *i32,
         successors: *i32, callback: cfn(i32, rawptr) -> i32, data: rawptr, handle: *rawptr) -> i32;
     fn vyx_parallel_wait(handle: rawptr) -> i32;
+    fn vyx_parallel_on_finish(handle: rawptr, notify: cfn(rawptr) -> void, context: rawptr) -> void;
+    fn vyx_parallel_cancel(handle: rawptr) -> i32;
     fn vyx_parallel_release(handle: rawptr) -> void;
 }
 
 derive(Eq, Copy)
 pub struct JobId { graph: u64, index: usize }
 pub struct JobFailure { pub job: JobId, pub code: i32 }
-pub enum JobError { InvalidWorkers, InvalidGraph, Runtime, Failed(JobFailure) }
+pub enum JobError { InvalidWorkers, InvalidGraph, Runtime, Cancelled, Failed(JobFailure) }
+
+// One writer, immutable after publication. Both dependent nodes and the
+// caller keep the cell alive independently of the graph and run handle.
+struct JobCell<T> { slot: *Option<T>, published: *i32 }
+impl<T> JobCell<T> {
+    fn drop(&mut self) -> void { delete(self.slot); delete(self.published); }
+}
+pub struct JobOutput<T> { id: JobId, cell: Arc<JobCell<T>> }
+impl<T> JobOutput<T> {
+    pub fn id(&self) -> JobId { return self.id; }
+    pub fn clone(&self) -> Self { return Self { id: self.id, cell: self.cell.clone() }; }
+    pub fn get(&self) -> Option<&T> {
+        let data = self.cell.get();
+        if (ptr_atomic_load(data.published) == 0) { return None; }
+        let slot = ptr_borrow(data.slot, self);
+        return match slot { case Some(value) => Some(value), case None => None };
+    }
+}
+
+fn store_job_value<T>(cell: &JobCell<T>, value: T) -> Result<(),i32> {
+    let slot = cell.slot;
+    *slot = Some(value);
+    ptr_atomic_store(cell.published, 1);
+    return Ok(());
+}
+fn new_job_cell<T>() -> Arc<JobCell<T>> {
+    return Arc<JobCell<T>>::new(JobCell<T> { slot: new::<Option<T>>(None), published: new(0) });
+}
 
 struct JobEntry { target: *Delegate<Result<(), i32>>, error: i32 }
 impl JobEntry {
@@ -38,17 +68,29 @@ fn executeJob(index: i32, context: rawptr) -> i32 {
     return match outcome { case Ok(_) => 0, case Err(code) => failed(entry, index, code) };
 }
 
-pub struct JobRun { graph: u64, handle: rawptr, entries: Vec<JobEntry> }
+pub struct JobRun { graph: u64, handle: rawptr, entries: Vec<JobEntry>, done: *i32 }
 impl JobRun {
+    pub fn ready(&self) -> bool { return ptr_atomic_load(self.done) != 0; }
+    pub fn wait_timeout(&self, ms: u64) -> bool { return park_word(self.done, 0, sync_deadline(ms)); }
+    pub fn abort(&self) -> bool { return vyx_parallel_cancel(self.handle) != 0; }
+    fn park(&self) -> void {
+        if (scheduler_active()) { park_word(self.done, 0); }
+    }
     pub fn wait(self) -> Result<(), JobError> {
+        self.park();
         let status = vyx_parallel_wait(self.handle);
         if (status == 0) { return Ok(()); }
+        if (status == -3) { return Err(JobError::Cancelled); }
         if (status < 0) { return Err(JobError::Runtime); }
         let index = (status - 1) as usize;
         let job = JobId { graph: self.graph, index: index };
         return Err(JobError::Failed(JobFailure { job: job, code: self.entries.at(index).error }));
     }
-    fn drop(&mut self) -> void { vyx_parallel_release(self.handle); }
+    fn drop(&mut self) -> void {
+        self.park();
+        vyx_parallel_release(self.handle);
+        delete(self.done);
+    }
 }
 
 pub struct JobGraph {
@@ -68,6 +110,25 @@ impl JobGraph {
     }
     pub fn add(&mut self, work: fn<'static>() -> void) -> JobId {
         return self.add_fallible([work]() { work(); return Ok(()); });
+    }
+    pub fn add_value<T>(&mut self, work: fn<'static>() -> T) -> JobOutput<T> {
+        let cell = new_job_cell::<T>();
+        let writer = cell.clone();
+        let id = self.add_fallible([work, writer]() { return store_job_value(writer.get(), work()); });
+        return JobOutput<T> { id: id, cell: cell };
+    }
+    pub fn then<T,R>(&mut self, input: &JobOutput<T>, work: fn<'static>(&T) -> R) -> JobOutput<R> {
+        let source = input.clone();
+        let cell = new_job_cell::<R>();
+        let writer = cell.clone();
+        let id = self.add_fallible([source, writer, work]() -> Result<(),i32> {
+            return match source.get() {
+                case Some(value) => store_job_value(writer.get(), work(value)),
+                case None => Err(-1),
+            };
+        });
+        self.depends_on(id, input.id);
+        return JobOutput<R> { id: id, cell: cell };
     }
     pub fn depends_on(&mut self, job: JobId, prerequisite: JobId) -> void {
         if (job.graph != self.id || prerequisite.graph != self.id) { self.invalid = true; return; }
@@ -95,7 +156,9 @@ impl JobGraph {
             executeJob, data, ptr_from_ref(&mut handle));
         if (status == -1) { return Err(JobError::InvalidGraph); }
         if (status != 0) { return Err(JobError::Runtime); }
-        return Ok(JobRun { graph: self.id, handle: handle, entries: entries });
+        let done = new(0);
+        vyx_parallel_on_finish(handle, notify_sync_work, done as rawptr);
+        return Ok(JobRun { graph: self.id, handle: handle, entries: entries, done: done });
     }
     pub fn run(self, workers: i32) -> Result<(), JobError> {
         let running = self.submit(workers)?;

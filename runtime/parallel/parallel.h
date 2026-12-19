@@ -18,10 +18,12 @@ extern "C" {
 
 enum {
     VYX_PARALLEL_INVALID_GRAPH = -1,
-    VYX_PARALLEL_RUNTIME_ERROR = -2
+    VYX_PARALLEL_RUNTIME_ERROR = -2,
+    VYX_PARALLEL_CANCELLED = -3
 };
 
 typedef int (*vyx_parallel_callback)(int task, void *context);
+typedef void (*vyx_parallel_notify)(void *context);
 
 /* Run one invocation per vertex after its predecessors succeed. Vertices are
    numbered [0, count); each edge is predecessors[i] -> successors[i].
@@ -44,6 +46,9 @@ VYX_PARALLEL_API int vyx_parallel_submit(int workers, int count, int edges,
                                          const int *predecessors, const int *successors,
                                          vyx_parallel_callback callback, void *context, void **handle);
 VYX_PARALLEL_API int vyx_parallel_wait(void *handle);
+/* The sole owner registers once. The callback just signals a Vyx word. */
+VYX_PARALLEL_API void vyx_parallel_on_finish(void *handle, vyx_parallel_notify notify, void *context);
+VYX_PARALLEL_API int32_t vyx_parallel_cancel(void *handle);
 VYX_PARALLEL_API void vyx_parallel_release(void *handle);
 VYX_PARALLEL_API uint64_t vyx_parallel_graph_id(void);
 
