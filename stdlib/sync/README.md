@@ -22,6 +22,18 @@ fn main() -> i32 {
 
 [线程](threads.vyx) 可用 `spawn` 启动，`join` 等待并取得结果。跨线程共享所有权用 [Arc](arc.vyx)，`downgrade` 生成 `WeakArc`，最后一个强引用释放后 `upgrade` 返回 `None`。对共享状态的修改使用[锁](locks.vyx)或[原子操作](atomic.vyx)。
 
+原子整数包括 `AtomicI32`、`AtomicU32`、`AtomicI64`、`AtomicU64`、`AtomicIsize` 和 `AtomicUsize`。`AtomicBool` 与 `AtomicPtr<T>` 支持相同的读、写、交换和比较交换操作。只有整数支持回绕的 `fetch_add`、`fetch_sub`。克隆的句柄共享同一个原子单元。`AtomicPtr<T>` 只管理指针值，载荷的存活和回收由调用方负责。
+
+| 操作 | 允许的 `MemoryOrder` |
+| --- | --- |
+| `load(order)` | `Relaxed`、`Acquire`、`SeqCst` |
+| `store(value, order)` | `Relaxed`、`Release`、`SeqCst` |
+| `exchange`、`fetch_add`、`fetch_sub`、`compare_exchange` 成功路径 | 上述各项与 `AcqRel` |
+| `compare_exchange` 失败路径 | 只读，顺序不得强于成功路径的读取部分 |
+| `fence(order)` | `Acquire`、`Release`、`AcqRel`、`SeqCst` |
+
+省略内存序时使用 `SeqCst`。`compare_exchange(old, next, success, failure)` 在成功时交还 `Ok(old)`，失败时交还 `Err(actual)`。只给成功序时，`Release` 对应失败序 `Relaxed`，`AcqRel` 对应 `Acquire`，其他情况沿用成功序。无效的动态内存序会触发 panic。跨线程发布及争用示例见[原子测试](../../tests/stdlib_orders.vyx)。
+
 `Mutex.lock()`、`RwLock.read()`、`RwLock.write()` 返回持有锁的守卫。用 `*guard`、`guard.get()` 或写守卫的 `get_mut()` 访问载荷。离开作用域时自动解锁。对应的 `try_lock()`、`try_read()`、`try_write()` 返回 `Option`。回调接口仍然可用。避免持锁等待另一个需要该锁的任务。
 
 在本地协程或任务池中，锁竞争、条件变量、通道、屏障、信号量和汇合等待会挂起当前协程。普通线程在条件变量上休眠。使用 `JoinHandle.ready()` 查询完成状态，`wait_timeout(ms)` 返回是否完成并保留句柄。`abort()` 只在入口还未取得闭包时成功，此时 `join()` 返回 `Err(SyncError::Cancelled)`。丢弃句柄仍等待清理完成。

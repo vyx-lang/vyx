@@ -68,6 +68,7 @@ testing_sdk = "std:testing"
     targets = {"tasks": ["scheduler"], "parallel_tasks": ["scheduler"],
                "cooperative": ["scheduler", "parallel"],
                "task_control": ["scheduler", "parallel", "collections"],
+               "orders": ["parallel"],
                "vec": ["collections"], "dict": ["collections"], "reflect": ["std_sdk"],
                "binary_heap": ["collections"], "bitset": ["collections"],
                "btree": ["collections"], "slices": ["collections", "algorithms"],
@@ -180,7 +181,7 @@ deps = ["scheduler", "sync"]
             process = subprocess.run([executable, "测试参数"], cwd=root, env=env,
                                      text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             assert (process.returncode, process.stdout) == (42, "std.io\n"), process
-        elif target in ("jobs", "sync", "parallel_tasks", "cooperative", "task_control"):
+        elif target in ("jobs", "sync", "parallel_tasks", "cooperative", "task_control", "orders"):
             receipt = root / f"{target}-artifact.txt"
             run("build", "--target", target, "--locked", "--artifact-file", receipt)
             executable = Path(receipt.read_text(encoding="utf-8").strip())

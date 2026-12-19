@@ -2,6 +2,11 @@ module vyxc.core;
 use vyxc.types;
 use vyxc.buffers;
 
+// LLVM's monotonic ordering is the relaxed atomic operation in Vyx.
+const SDK_RELAXED: i32 = 2;
+const SDK_ACQUIRE: i32 = 4;
+const SDK_RELEASE: i32 = 5;
+const SDK_ACQ_REL: i32 = 6;
 const SDK_SEQ_CST: i32 = 7;
 const SDK_ATOMIC_XCHG: i32 = 0;
 const SDK_ATOMIC_ADD: i32 = 1;
@@ -9,41 +14,98 @@ const SDK_ATOMIC_ADD: i32 = 1;
 fn atomic_storage_builtin(name: i32) -> bool {
     return equals(name, "ptr_atomic_load") || equals(name, "ptr_atomic_store")
         || equals(name, "ptr_atomic_compare_exchange") || equals(name, "ptr_atomic_exchange")
+        || equals(name, "ptr_atomic_compare_exchange_value") || equals(name, "ptr_atomic_fence")
         || equals(name, "ptr_atomic_fetch_add");
 }
 
-fn atomic_storage_call(name: i32, pointer: i32, element: i32, cx: &mut CompilerSession) -> i32 {
-    let width = scalar_width(element);
-    if (!(type_id(element).is_integer()) || (width != 32 && width != 64)) {
-        return fail("atomic storage requires a pointer to a 32-bit or 64-bit integer", cx);
+fn atomic_order(cx: &mut CompilerSession) -> i32 {
+    if (vx_peek(cx) != STRING) { return fail("atomic memory order must be a string literal", cx); }
+    let name = read_token(STRING, cx);
+    if (equals(name, "relaxed")) { return SDK_RELAXED; }
+    if (equals(name, "acquire")) { return SDK_ACQUIRE; }
+    if (equals(name, "release")) { return SDK_RELEASE; }
+    if (equals(name, "acq_rel")) { return SDK_ACQ_REL; }
+    if (equals(name, "seq_cst")) { return SDK_SEQ_CST; }
+    return fail("unknown atomic memory order, expected relaxed, acquire, release, acq_rel or seq_cst", cx);
+}
+
+fn optional_order(cx: &mut CompilerSession) -> i32 {
+    if (vx_peek(cx) != COMMA) { return SDK_SEQ_CST; }
+    vx_take(cx);
+    return atomic_order(cx);
+}
+
+fn atomic_attributes(width: i32, order: i32) -> i32 {
+    return pair(sdk_int_attribute("ordering", order), sdk_int_attribute("alignment", width / 8));
+}
+
+fn atomic_fence(cx: &mut CompilerSession) -> i32 {
+    let order = if (vx_peek(cx) == RPAREN) { SDK_SEQ_CST } else { atomic_order(cx) };
+    if (order == SDK_RELAXED) { return fail("atomic fence cannot use relaxed ordering", cx); }
+    vx_need(RPAREN, cx);
+    mir_emit(MirOpcode::Fence, -1, 0, cx, sdk_one(sdk_int_attribute("ordering", order)));
+    return new_value(VOID, cx);
+}
+
+// A failed exchange only reads. Strip the release half for a single order.
+fn failure_order(success: i32, cx: &mut CompilerSession) -> i32 {
+    var strongest = success;
+    if (success == SDK_RELEASE) { strongest = SDK_RELAXED; }
+    if (success == SDK_ACQ_REL) { strongest = SDK_ACQUIRE; }
+    if (vx_peek(cx) != COMMA) { return strongest; }
+    let failure = optional_order(cx);
+    if (failure == SDK_RELEASE || failure == SDK_ACQ_REL || failure > strongest) {
+        return fail("invalid compare-exchange failure order for the specified success order", cx);
     }
-    let ordering = pair(sdk_int_attribute("ordering", SDK_SEQ_CST), sdk_int_attribute("alignment", width / 8));
+    return failure;
+}
+
+fn atomic_storage_call(name: i32, pointer: i32, element: i32, cx: &mut CompilerSession) -> i32 {
+    let address = type_id(element).is_address();
+    let width = if (address) { rt_pointer_bits() } else { scalar_width(element) };
+    if ((!address && !type_id(element).is_integer()) || (width != 32 && width != 64)) {
+        return fail("atomic storage requires a pointer to a 32-bit or 64-bit integer or native pointer", cx);
+    }
+    if (address && equals(name, "ptr_atomic_fetch_add")) {
+        return fail("atomic fetch_add requires integer storage", cx);
+    }
     if (equals(name, "ptr_atomic_load")) {
+        let order = optional_order(cx);
+        if (order == SDK_RELEASE || order == SDK_ACQ_REL) { return fail("atomic load cannot use release or acq_rel", cx); }
         vx_need(RPAREN, cx);
-        return mir_load(pointer, element, cx, ordering);
+        return mir_load(pointer, element, cx, atomic_attributes(width, order));
     }
     vx_need(COMMA, cx); let value = expression_with_type(1, element, cx);
     check_type(value_type(value, cx), element, cx);
     if (equals(name, "ptr_atomic_store")) {
+        let order = optional_order(cx);
+        if (order == SDK_ACQUIRE || order == SDK_ACQ_REL) { return fail("atomic store cannot use acquire or acq_rel", cx); }
         vx_need(RPAREN, cx);
-        mir_store(pointer, value, cx, ordering);
+        mir_store(pointer, value, cx, atomic_attributes(width, order));
         return new_value(VOID, cx);
     }
     if (equals(name, "ptr_atomic_exchange") || equals(name, "ptr_atomic_fetch_add")) {
+        let attrs = atomic_attributes(width, optional_order(cx));
         vx_need(RPAREN, cx);
         let op = if (equals(name, "ptr_atomic_exchange")) { SDK_ATOMIC_XCHG } else { SDK_ATOMIC_ADD };
-        Buffers::push(ordering, sdk_int_attribute("bin_op", op));
-        return mir_instruction(MirOpcode::AtomicUpdate, element, pair(pointer, value), cx, ordering);
+        Buffers::push(attrs, sdk_int_attribute("bin_op", op));
+        return mir_instruction(MirOpcode::AtomicUpdate, element, pair(pointer, value), cx, attrs);
     }
     let expected = hold_operand(value, cx);
-    vx_need(COMMA, cx); let desired = expression_with_type(1, element, cx); vx_need(RPAREN, cx);
+    vx_need(COMMA, cx); let desired = expression_with_type(1, element, cx);
     check_type(value_type(desired, cx), element, cx);
+    let success = optional_order(cx);
+    let failure = failure_order(success, cx);
+    vx_need(RPAREN, cx);
     observe_operand(expected, cx);
     let physical = pair(SDK_STRUCT, pair(sdk_type(element, cx), sdk_type(BOOL, cx)));
-    let attrs = sdk_three(sdk_int_attribute("success_ordering", SDK_SEQ_CST),
-                          sdk_int_attribute("failure_ordering", SDK_SEQ_CST),
+    let attrs = sdk_three(sdk_int_attribute("success_ordering", success),
+                          sdk_int_attribute("failure_ordering", failure),
                           sdk_int_attribute("alignment", width / 8));
     let exchange = mir_emit_as(MirOpcode::CompareExchange, new_value(RAWPTR, cx), physical,
                                sdk_three(pointer, expected, desired), cx, attrs);
+    if (equals(name, "ptr_atomic_compare_exchange_value")) {
+        return mir_instruction(MirOpcode::Extract, element, sdk_one(exchange), cx, sdk_positions(sdk_one(0)));
+    }
     return mir_instruction(MirOpcode::Extract, BOOL, sdk_one(exchange), cx, sdk_positions(sdk_one(1)));
 }

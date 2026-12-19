@@ -1,73 +1,165 @@
 module std.sync;
 
-@[align(8)] struct AtomicStorage { bits: u64 }
+// All existing calls default to sequential consistency. The intrinsic order
+// is a literal on each branch so every lowering has a fixed LLVM ordering.
+derive(Copy, Eq)
+pub enum MemoryOrder { Relaxed, Acquire, Release, AcqRel, SeqCst }
 
-pub struct AtomicU64 { value: Arc<AtomicStorage> }
-impl AtomicU64 {
-    pub fn new(value: u64) -> Self {
-        return Self { value: Arc<AtomicStorage>::new(AtomicStorage { bits: value }) };
+fn invalid_order() -> void { rt_panic("invalid memory order for atomic operation"); }
+
+pub fn fence(order: MemoryOrder = MemoryOrder::SeqCst) -> void {
+    if (order == MemoryOrder::Acquire) { ptr_atomic_fence("acquire"); }
+    elif (order == MemoryOrder::Release) { ptr_atomic_fence("release"); }
+    elif (order == MemoryOrder::AcqRel) { ptr_atomic_fence("acq_rel"); }
+    elif (order == MemoryOrder::SeqCst) { ptr_atomic_fence(); }
+    else { invalid_order(); }
+}
+
+fn failure_default(order: MemoryOrder) -> MemoryOrder {
+    if (order == MemoryOrder::Release) { return MemoryOrder::Relaxed; }
+    if (order == MemoryOrder::AcqRel) { return MemoryOrder::Acquire; }
+    return order;
+}
+
+// Store this in an explicitly aligned allocation, including on 32-bit ABIs
+// where an ordinary i64 field may have just four-byte alignment.
+@[align(8)] struct AtomicStorage<T> { bits: T }
+struct AtomicCell<T> { value: Arc<AtomicStorage<T>> }
+impl<T> AtomicCell<T> {
+    fn new(value: T) -> Self {
+        return Self { value: Arc<AtomicStorage<T>>::new(AtomicStorage<T> { bits: value }) };
     }
-    pub fn clone(&self) -> Self { return Self { value: self.value.clone() }; }
-    fn slot(&self) -> *u64 {
+    fn clone(&self) -> Self { return Self { value: self.value.clone() }; }
+    fn slot(&self) -> *T {
         let storage = self.value.get();
         return ptr_from_ref(&storage.bits);
     }
-    pub fn load(&self) -> u64 { return ptr_atomic_load(self.slot()); }
-    pub fn store(&self, value: u64) -> void { ptr_atomic_store(self.slot(), value); }
-    pub fn exchange(&self, value: u64) -> u64 {
-        return ptr_atomic_exchange(self.slot(), value);
-    }
-    pub fn compare_exchange(&self, expected: u64, value: u64) -> Result<u64, u64> {
+    fn load(&self, order: MemoryOrder) -> T {
         let slot = self.slot();
-        while (true) {
-            let observed = ptr_atomic_load(slot);
-            if (observed != expected) { return Err(observed); }
-            if (ptr_atomic_compare_exchange(slot, expected, value)) { return Ok(expected); }
-        }
-        return Err(expected);
+        if (order == MemoryOrder::Relaxed) { return ptr_atomic_load(slot, "relaxed"); }
+        if (order == MemoryOrder::Acquire) { return ptr_atomic_load(slot, "acquire"); }
+        if (order != MemoryOrder::SeqCst) { invalid_order(); }
+        return ptr_atomic_load(slot);
     }
-    pub fn fetch_add(&self, delta: u64) -> u64 {
-        return ptr_atomic_fetch_add(self.slot(), delta);
+    fn store(&self, value: T, order: MemoryOrder) -> void {
+        let slot = self.slot();
+        if (order == MemoryOrder::Relaxed) { ptr_atomic_store(slot, value, "relaxed"); }
+        elif (order == MemoryOrder::Release) { ptr_atomic_store(slot, value, "release"); }
+        elif (order == MemoryOrder::SeqCst) { ptr_atomic_store(slot, value); }
+        else { invalid_order(); }
     }
-    pub fn fetch_sub(&self, delta: u64) -> u64 { return self.fetch_add(0u64 - delta); }
+    fn exchange(&self, value: T, order: MemoryOrder) -> T {
+        let p = self.slot();
+        return match order {
+            case Relaxed => ptr_atomic_exchange(p, value, "relaxed"),
+            case Acquire => ptr_atomic_exchange(p, value, "acquire"),
+            case Release => ptr_atomic_exchange(p, value, "release"),
+            case AcqRel => ptr_atomic_exchange(p, value, "acq_rel"),
+            case SeqCst => ptr_atomic_exchange(p, value),
+        };
+    }
+    fn compare(&self, expected: T, value: T, success: MemoryOrder, failure: MemoryOrder) -> Result<T,T> {
+        let p = self.slot();
+        let prior = compare_value(p, expected, value, success, failure);
+        if (prior == expected) { return Ok(prior); }
+        return Err(prior);
+    }
 }
 
-fn atomic_i32_bits(value: i32) -> u64 { return (value as u32) as u64; }
-
-pub struct AtomicI32 { bits: AtomicU64 }
-impl AtomicI32 {
-    pub fn new(value: i32) -> Self { return Self { bits: AtomicU64::new(atomic_i32_bits(value)) }; }
-    pub fn clone(&self) -> Self { return Self { bits: self.bits.clone() }; }
-    pub fn load(&self) -> i32 { return self.bits.load() as i32; }
-    pub fn store(&self, value: i32) -> void { self.bits.store(atomic_i32_bits(value)); }
-    pub fn exchange(&self, value: i32) -> i32 { return self.bits.exchange(atomic_i32_bits(value)) as i32; }
-    pub fn compare_exchange(&self, expected: i32, value: i32) -> Result<i32, i32> {
-        let status = self.bits.compare_exchange(atomic_i32_bits(expected), atomic_i32_bits(value));
-        return match status { case Ok(prior) => Ok(prior as i32), case Err(actual) => Err(actual as i32) };
+// A single strong cmpxchg returns the observed value on either path. No
+// independent load or retry is needed to construct the result.
+fn compare_value<T>(p: *T, a: T, b: T, success: MemoryOrder, failure: MemoryOrder) -> T {
+    if (failure == MemoryOrder::Relaxed) {
+        return match success {
+            case Relaxed => ptr_atomic_compare_exchange_value(p, a, b, "relaxed"),
+            case Acquire => ptr_atomic_compare_exchange_value(p, a, b, "acquire", "relaxed"),
+            case Release => ptr_atomic_compare_exchange_value(p, a, b, "release"),
+            case AcqRel => ptr_atomic_compare_exchange_value(p, a, b, "acq_rel", "relaxed"),
+            case SeqCst => ptr_atomic_compare_exchange_value(p, a, b, "seq_cst", "relaxed"),
+        };
     }
-    pub fn fetch_add(&self, delta: i32) -> i32 {
-        let slot = self.bits.slot();
-        while (true) {
-            let previous = ptr_atomic_load(slot);
-            let next = ((previous as u32) + (delta as u32)) as u64;
-            if (ptr_atomic_compare_exchange(slot, previous, next)) { return previous as i32; }
-        }
-        return 0;
+    if (failure == MemoryOrder::Acquire) {
+        if (success == MemoryOrder::Acquire) { return ptr_atomic_compare_exchange_value(p, a, b, "acquire"); }
+        if (success == MemoryOrder::AcqRel) { return ptr_atomic_compare_exchange_value(p, a, b, "acq_rel"); }
+        if (success == MemoryOrder::SeqCst) { return ptr_atomic_compare_exchange_value(p, a, b, "seq_cst", "acquire"); }
     }
-    pub fn fetch_sub(&self, delta: i32) -> i32 { return self.fetch_add((0u32 - (delta as u32)) as i32); }
+    if (success != MemoryOrder::SeqCst || failure != MemoryOrder::SeqCst) { invalid_order(); }
+    return ptr_atomic_compare_exchange_value(p, a, b);
 }
 
-fn atomic_bool_bits(value: bool) -> u64 { if (value) { return 1u64; } return 0u64; }
+pub type AtomicI32 = AtomicInteger<i32>;
+pub type AtomicU32 = AtomicInteger<u32>;
+pub type AtomicI64 = AtomicInteger<i64>;
+pub type AtomicU64 = AtomicInteger<u64>;
+pub type AtomicIsize = AtomicInteger<isize>;
+pub type AtomicUsize = AtomicInteger<usize>;
+pub struct AtomicInteger<T> { cell: AtomicCell<T> }
+impl<T> AtomicInteger<T> {
+    pub fn new(value: T) -> Self { return Self { cell: AtomicCell<T>::new(value) }; }
+    pub fn clone(&self) -> Self { return Self { cell: self.cell.clone() }; }
+    pub fn load(&self, order: MemoryOrder = MemoryOrder::SeqCst) -> T { return self.cell.load(order); }
+    pub fn store(&self, value: T, order: MemoryOrder = MemoryOrder::SeqCst) -> void {
+        self.cell.store(value, order);
+    }
+    pub fn exchange(&self, value: T, order: MemoryOrder = MemoryOrder::SeqCst) -> T {
+        return self.cell.exchange(value, order);
+    }
+    pub fn compare_exchange(&self, expected: T, value: T, order: MemoryOrder = MemoryOrder::SeqCst) -> Result<T,T> {
+        return self.cell.compare(expected, value, order, failure_default(order));
+    }
+    pub fn compare_exchange(&self, expected: T, value: T, success: MemoryOrder, failure: MemoryOrder) -> Result<T,T> {
+        return self.cell.compare(expected, value, success, failure);
+    }
+    pub fn fetch_add(&self, delta: T, order: MemoryOrder = MemoryOrder::SeqCst) -> T {
+        let p = self.cell.slot();
+        return match order {
+            case Relaxed => ptr_atomic_fetch_add(p, delta, "relaxed"),
+            case Acquire => ptr_atomic_fetch_add(p, delta, "acquire"),
+            case Release => ptr_atomic_fetch_add(p, delta, "release"),
+            case AcqRel => ptr_atomic_fetch_add(p, delta, "acq_rel"),
+            case SeqCst => ptr_atomic_fetch_add(p, delta),
+        };
+    }
+    pub fn fetch_sub(&self, delta: T, order: MemoryOrder = MemoryOrder::SeqCst) -> T {
+        return self.fetch_add((0 as T) - delta, order);
+    }
+}
 
-pub struct AtomicBool { bits: AtomicU64 }
+pub struct AtomicPtr<T> { cell: AtomicCell<*T> }
+impl<T> AtomicPtr<T> {
+    pub fn new(value: *T) -> Self { return Self { cell: AtomicCell<*T>::new(value) }; }
+    pub fn clone(&self) -> Self { return Self { cell: self.cell.clone() }; }
+    pub fn load(&self, order: MemoryOrder = MemoryOrder::SeqCst) -> *T { return self.cell.load(order); }
+    pub fn store(&self, value: *T, order: MemoryOrder = MemoryOrder::SeqCst) -> void {
+        self.cell.store(value, order);
+    }
+    pub fn exchange(&self, value: *T, order: MemoryOrder = MemoryOrder::SeqCst) -> *T {
+        return self.cell.exchange(value, order);
+    }
+    pub fn compare_exchange(&self, expected: *T, value: *T, order: MemoryOrder = MemoryOrder::SeqCst) -> Result<*T,*T> {
+        return self.cell.compare(expected, value, order, failure_default(order));
+    }
+    pub fn compare_exchange(&self, expected: *T, value: *T, success: MemoryOrder, failure: MemoryOrder) -> Result<*T,*T> {
+        return self.cell.compare(expected, value, success, failure);
+    }
+}
+
+pub struct AtomicBool { cell: AtomicCell<u32> }
 impl AtomicBool {
-    pub fn new(value: bool) -> Self { return Self { bits: AtomicU64::new(atomic_bool_bits(value)) }; }
-    pub fn clone(&self) -> Self { return Self { bits: self.bits.clone() }; }
-    pub fn load(&self) -> bool { return self.bits.load() != 0u64; }
-    pub fn store(&self, value: bool) -> void { self.bits.store(atomic_bool_bits(value)); }
-    pub fn exchange(&self, value: bool) -> bool { return self.bits.exchange(atomic_bool_bits(value)) != 0u64; }
-    pub fn compare_exchange(&self, expected: bool, value: bool) -> Result<bool, bool> {
-        let status = self.bits.compare_exchange(atomic_bool_bits(expected), atomic_bool_bits(value));
-        return match status { case Ok(prior) => Ok(prior != 0u64), case Err(actual) => Err(actual != 0u64) };
+    pub fn new(value: bool) -> Self { return Self { cell: AtomicCell<u32>::new(value as u32) }; }
+    pub fn clone(&self) -> Self { return Self { cell: self.cell.clone() }; }
+    pub fn load(&self, order: MemoryOrder = MemoryOrder::SeqCst) -> bool { return self.cell.load(order) != 0; }
+    pub fn store(&self, value: bool, order: MemoryOrder = MemoryOrder::SeqCst) -> void {
+        self.cell.store(value as u32, order);
+    }
+    pub fn exchange(&self, value: bool, order: MemoryOrder = MemoryOrder::SeqCst) -> bool {
+        return self.cell.exchange(value as u32, order) != 0;
+    }
+    pub fn compare_exchange(&self, expected: bool, value: bool, order: MemoryOrder = MemoryOrder::SeqCst) -> Result<bool,bool> {
+        return self.compare_exchange(expected, value, order, failure_default(order));
+    }
+    pub fn compare_exchange(&self, expected: bool, value: bool, success: MemoryOrder, failure: MemoryOrder) -> Result<bool,bool> {
+        let result = self.cell.compare(expected as u32, value as u32, success, failure);
+        return match result { case Ok(n) => Ok(n != 0), case Err(n) => Err(n != 0) };
     }
 }

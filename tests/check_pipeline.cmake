@@ -1,5 +1,31 @@
 set(dir "${CMAKE_CURRENT_BINARY_DIR}/test-output/pipeline")
 file(MAKE_DIRECTORY "${dir}")
+file(WRITE "${dir}/orders.vyx" [[
+export fn memory_orders(p: *i64, ptr: **i32, v: *i32) -> i64 {
+    ptr_atomic_store(p, 1, "release");
+    let n = ptr_atomic_load(p, "acquire");
+    ptr_atomic_fetch_add(p, 1, "relaxed");
+    ptr_atomic_exchange(ptr, v, "acq_rel");
+    ptr_atomic_compare_exchange(p, 2, 3, "release");
+    ptr_atomic_compare_exchange(ptr, v, null, "acq_rel", "acquire");
+    ptr_atomic_fence("acquire");
+    ptr_atomic_fence("release");
+    ptr_atomic_fence("acq_rel");
+    ptr_atomic_fence();
+    return n + ptr_atomic_load(p);
+}
+]])
+execute_process(COMMAND "${COMPILER}" "${dir}/orders.vyx" --emit=llvm -O0 -o "${dir}/orders.ll"
+    COMMAND_ERROR_IS_FATAL ANY)
+file(READ "${dir}/orders.ll" atomic_ir)
+foreach(pattern IN ITEMS "store atomic i64[^\n]* release" "load atomic i64[^\n]* acquire"
+        "atomicrmw add[^\n]* monotonic" "atomicrmw xchg[^\n]*ptr [^\n]* acq_rel"
+        "cmpxchg [^\n]* release monotonic" "cmpxchg [^\n]* acq_rel acquire"
+        "fence acquire" "fence release" "fence acq_rel" "fence seq_cst" "load atomic i64[^\n]* seq_cst")
+    if(NOT atomic_ir MATCHES "${pattern}")
+        message(FATAL_ERROR "Missing atomic ordering '${pattern}' in ${atomic_ir}")
+    endif()
+endforeach()
 file(CONFIGURE OUTPUT "${dir}/syntax.vyx" CONTENT "/// 文\nfn f(){/** doc */ /* /* nested */ */}" NEWLINE_STYLE LF)
 execute_process(COMMAND "${COMPILER}" "${dir}/syntax.vyx" --emit=syntax
     OUTPUT_VARIABLE tree COMMAND_ERROR_IS_FATAL ANY)
