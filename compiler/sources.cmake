@@ -71,6 +71,7 @@ set(vyx_compiler_sources
     declarations/methods.vyx
     declarations/overloads.vyx
     traits/traits.vyx
+    traits/threading.vyx
     traits/dynamic.vyx
     generics/bounds.vyx
     generics/packs.vyx

@@ -69,6 +69,7 @@ testing_sdk = "std:testing"
                "cooperative": ["scheduler", "parallel"],
                "task_control": ["scheduler", "parallel", "collections"],
                "orders": ["parallel"],
+               "thread_types": ["scheduler", "parallel", "collections", "core"],
                "async_files": ["scheduler", "collections", "io_sdk"],
                "vec": ["collections"], "dict": ["collections"], "reflect": ["std_sdk"],
                "binary_heap": ["collections"], "bitset": ["collections"],
@@ -187,7 +188,7 @@ deps = ["scheduler", "sync"]
             process = subprocess.run([executable, "测试参数"], cwd=root, env=env,
                                      text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             assert (process.returncode, process.stdout) == (42, "std.io\n"), process
-        elif target in ("jobs", "sync", "parallel_tasks", "cooperative", "task_control", "orders"):
+        elif target in ("jobs", "sync", "parallel_tasks", "cooperative", "task_control", "orders", "thread_types"):
             receipt = root / f"{target}-artifact.txt"
             run("build", "--target", target, "--locked", "--artifact-file", receipt)
             executable = Path(receipt.read_text(encoding="utf-8").strip())
@@ -291,8 +292,8 @@ deps = ["scheduler", "sync"]
                             f"    let job = spawn_void([handle]() {{ {misuse} }})?;\n"
                             "    return job.join();\n}\n"
                             "fn main() -> i32 { cross_thread(); return 99; }\n", encoding="utf-8")
-        output = run("run", "--target", "pointer_affinity", "--locked", status=1)
-        assert "Rc and Weak must stay on their creating thread" in output, output
+        output = run("build", "--target", "pointer_affinity", "--locked", status=1)
+        assert "does not implement Send" in output and "handle" in output, output
     assert lock == (root / "Vyx.lock").read_bytes()
     callback_sources = [arg for pkg in ("delegate", "collections")
                         for path in sorted((relocated / pkg).glob("*.vyx"))
@@ -314,6 +315,33 @@ deps = ["scheduler", "sync"]
     sync_interfaces = next(path for path in root.glob(".vyx/build/*/*/work/vyx/modules/interfaces")
                            if (path / "std" / "sync.vyi").is_file())
     sync_sources = ["--interface-root", sync_interfaces]
+    for body, diagnostic in (
+        ("fn bad(p: *i32) -> void { spawn([p]() { *p }); }", "does not implement Send"),
+        ("fn bad(p: *i32) -> void { let f = [p]() { *p }; spawn([f]() { f() }); }", "does not implement Send"),
+        ("fn bad() -> void { spawn([]() { new(42) }); }", "does not implement Send"),
+        ("fn bad(f: fn_once<'static>() -> i32) -> void { spawn(f); }", "Send environment"),
+        ("fn bad(p: *i32) -> void { var g = JobGraph::new(); g.add([p]() { *p = 42; }); }",
+         "does not implement Send"),
+        ("fn bad(m: Mutex<Rc<i32>>) -> void { spawn_void([m]() { m.lock(); }); }", "does not implement Send"),
+        ("fn bad(w: WeakArc<Rc<i32>>) -> void { spawn_void([w]() { w.upgrade(); }); }", "does not implement Send"),
+        ("fn bad(tx: Sender<Vec<Rc<i32>>>) -> void { spawn_void([tx]() { tx.close(); }); }",
+         "does not implement Send"),
+        ("struct Bad { x: Option<([Weak<i32>; 2],i32)> } fn bad(b: Bad) -> void { spawn_void([b]() {}); }",
+         "does not implement Send"),
+        ("fn bad(local: Task<i32>) -> void { spawn([local]() { await local }); }", "does not implement Send"),
+        ("parallel async fn bad(x: Rc<i32>) -> void { x.get(); }", "does not implement Send"),
+        ("parallel async fn bad() -> Rc<i32> { return Rc<i32>::new(1); }", "does not implement Send"),
+        ("impl Send for Rc<i32> {}", "module defining the record"),
+        ("struct Handle { p: rawptr } impl Send for Handle {} "
+         "fn share<T>(v: T) -> void where T: Sync {} fn bad(v: Handle) -> void { share(v); }",
+         "does not implement Sync"),
+        ("struct Handle { p: rawptr } impl Send for Handle {} "
+         "fn bad(v: Arc<Handle>) -> void { spawn_void([v]() { v.get(); }); }", "does not implement Send"),
+    ):
+        invalid.write_text("module invalid; use std.sync; use std.tasks; use std.core; use std.collections; "
+                           + body, encoding="utf-8")
+        error = run(invalid, *sync_sources, "--emit=mir", status=1)
+        assert diagnostic in error, (body, error)
     for body, diagnostic in (
         ("fn bad() -> void { var g = JobGraph::new(); var n = 0; "
          "g.add([&mut n](){ *n = 1; }); }", "static borrow"),

@@ -30,6 +30,12 @@ fn main() -> i32 {
 
 `await` 消费任务句柄并取回结果。借用实参必须具有静态寿命。普通任务在所属线程上恢复，`prioritize()` 将本地任务提高到优先队列。两个队列都有工作时，最多连续调度八次优先任务。`delay` 只保存截止时间，等待时挂起调用者，每个定时器无需独立任务栈。
 
+## 跨线程传递
+
+并行入口接收 `fn_once<'static, Send>() -> T`，返回值 `T` 也要满足 `Send`。`parallel async fn` 检查参数和结果。普通 `async fn` 可以在创建线程内持有 `Rc`。
+
+需要把并行任务交给其他线程等待时，调用 `task.try_transfer()`。成功时移动 `Ok(remote)` 中的 `RemoteTask<T>`，在接收端用 `remote.into_task()` 取回等待句柄。本地任务返回 `Err(task)`，调用方仍拥有原句柄。句柄转移不会改变任务栈所在的线程。见[跨线程等待示例](../../tests/stdlib_parallel_tasks.vyx)。
+
 ## 等待、取消和作用域
 
 | 接口 | 结果 |

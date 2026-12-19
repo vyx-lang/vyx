@@ -320,7 +320,7 @@ C 回调类型写作 `cfn(i32) -> i32`，存储大小和对齐与目标平台指
 
 Vyx 调度器维护就绪队列、等待者和定时器。Windows 直接调用 Fiber API，Linux 直接调用 `ucontext` 和 `mmap`，目标头文件提供 ABI 大小和偏移。挂起时任务保留局部对象与其借用。传入新任务的拥有型参数按值移动，借用参数须有静态寿命。普通 `async fn` 及其句柄留在创建线程。外部阻塞调用会占用该线程。`yieldNow()` 和 `await delay(0)` 主动让出执行。`delay(ms)` 在句柄中保存单调时钟截止时间，等待时挂起调用者。`prioritize()` 可提升本地任务优先级，普通队列就绪时最多连续调度八个优先任务。
 
-Windows、Linux、macOS 和 FreeBSD 的 `std:tasks` 项目接入 oneTBB。`parallel async fn`、`spawn_parallel(work)`、`spawn_parallel_void(work)` 使用默认线程池，返回可跨线程等待的 `Task<T>`。也可用 `TaskPool::new(n)` 限制工作线程数，调用 `pool.spawn(work)` 或 `pool.spawn_void(work)`。任务开始后始终在同一工作线程恢复。等待期间可调度尚未开始的工作，即使单线程池里的生产者后提交也能唤醒先等待的消费者。销毁池后已有任务继续运行，丢弃任务句柄时仍会等待并清理结果。
+Windows、Linux、macOS 和 FreeBSD 的 `std:tasks` 项目接入 oneTBB。`parallel async fn`、`spawn_parallel(work)`、`spawn_parallel_void(work)` 使用默认线程池，返回 `Task<T>`。通过 `try_transfer()` 取出可跨线程等待的 `RemoteTask<T>`，到达接收线程后用 `into_task()` 取回句柄。也可用 `TaskPool::new(n)` 限制工作线程数，调用 `pool.spawn(work)` 或 `pool.spawn_void(work)`。任务开始后始终在同一工作线程恢复。等待期间可调度尚未开始的工作，即使单线程池里的生产者后提交也能唤醒先等待的消费者。销毁池后已有任务继续运行，丢弃任务句柄时仍会等待并清理结果。
 
 ```vyx
 parallel async fn size(text: String) -> usize {
@@ -335,7 +335,7 @@ fn main() -> i32 {
 }
 ```
 
-任务入口和 `std.sync` 的线程及线程池入口接受 `fn_once<'static>`，可以消费拥有型捕获。静态寿命检查不保证任意对象可跨线程访问。不要把普通本地任务、`Rc`、`Weak` 等绑定创建线程的对象交给工作线程。裸指针的有效性和共享数据同步由调用者保证。用 `tests/stdlib_parallel_tasks.vyx` 验收并行执行、嵌套等待、释放及跨线程完成。
+并行任务、线程和线程池入口接受 `fn_once<'static, Send>`，作业图使用 `fn<'static, Send>`。编译器检查捕获、并行参数及跨线程结果的 `Send` 约束。`Sync` 表示共享借用可跨线程使用。`Arc<T>`、`WeakArc<T>`、`RwLock<T>` 的载荷需要 `Send + Sync`，`Mutex<T>` 和通道的载荷需要 `Send`。`Rc`、`Weak`、本地 `Task` 与裸指针不会自动满足 `Send`。不透明类型只有定义模块可以显式实现这些标记，维护者须保证载荷、同步和析构安全。见 `compiler/traits/threading.vyx`、`tests/stdlib_thread_types.vyx`、`tests/stdlib_parallel_tasks.vyx` 和 `tests/stdlib.py`。
 
 `promise::<T>()` 返回 `(Promise<T>, Future<T>)`。`Promise.clone()` 复制生产端，首个 `try_resolve(value)` 发布结果，其余交还原值。消费端只有一个，`await future` 在所有生产端放弃或等待任务取消时可返回 `None`。两端通过原子引用计数共享结果槽。
 
