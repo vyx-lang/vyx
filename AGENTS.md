@@ -909,7 +909,7 @@ fn main() -> i32 {
 
 `read_file` 和 `write_file` 使用 `Vec<u8>`。`read_text` 验证 UTF-8，`write_text` 保留内嵌零字节。`File` 支持分块读取、逐行读取、写入、追加、刷新和定位。逐行读取保留行尾的换行符，到达末尾时返回 `Ok(None)`。`Path` 提供按目标平台解析的路径拼接、父路径、文件名、扩展名和绝对路径判定。目录操作支持枚举、创建、删除和重命名。`metadata` 返回文件类别和大小。`args` 包含程序名，环境变量缺失时 `get_env` 返回 `Ok(None)`。Windows 的路径、环境变量和参数使用宽字符系统接口。
 
-`Process::spawn(program, &arguments)` 将参数逐个传给子进程，调用方可用 `try_wait`、`wait` 或 `await wait_async(process)` 取得退出状态。进程对象析构时回收子进程，仍在运行时会等待。`read_file_async`、`write_file_async`、`read_text_async` 和 `write_text_async` 使用 `std.tasks` 等待系统 I/O 完成，任务拥有路径与缓冲区直到完成。Windows 使用重叠 I/O，Android 使用内核 AIO，其他原生 POSIX 目标使用 POSIX AIO。用 `tests/stdlib_io.vyx` 和 `build.stdlib` 验收分离编译、Unicode 路径、二进制与异步文件、环境变量和子进程参数。
+`Process::spawn(program, &arguments)` 将参数逐个传给子进程，调用方可用 `try_wait`、`wait` 或 `await wait_async(process)` 取得退出状态。进程对象析构时回收子进程，仍在运行时会等待。`read_file_async`、`write_file_async`、`read_text_async` 和 `write_text_async` 使用 `std.tasks` 等待系统 I/O 完成，任务拥有路径与缓冲区直到完成。Windows 注册重叠 I/O 的完成事件，Android 使用内核 AIO 和 `eventfd`，其他原生 POSIX 目标用最多四个辅助线程在 `aio_suspend` 上等待。取消在文件分块之间生效。用 `tests/stdlib_io.vyx`、`tests/stdlib_async_files.vyx` 和 `build.stdlib` 验收分离编译、Unicode 路径、二进制与异步文件、环境变量和子进程参数。
 
 `stdlib/io/platform/` 使用项目清单的系统配置选择直接 FFI。`stdlib/io/layout.c` 提供目标头文件中的布局、常量和链接符号。异步文件在释放缓冲区前取消并回收未完成请求。`build.android_async` 同时交叉链接 `std.io` 回归程序，指定 adb 设备时可运行该程序。
 

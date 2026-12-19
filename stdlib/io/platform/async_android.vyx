@@ -1,6 +1,11 @@
 module std.io;
 
-extern "C" { fn syscall(number: isize, ...) -> isize; }
+extern "C" {
+    fn syscall(number: isize, ...) -> isize;
+    fn eventfd(initial: u32, flags: i32) -> i32;
+    fn poll(watches: rawptr, count: u32, timeout: i32) -> i32;
+    fn vyx_async_wait_socket(fd: usize, events: i32, timeout: i32, batch: cfn(rawptr,usize,i32) -> i32) -> i32;
+}
 
 // Linux's AIO UAPI is shared by Android's little-endian NDK targets.
 @[repr(C)] struct AndroidAioRequest {
@@ -8,13 +13,37 @@ extern "C" { fn syscall(number: isize, ...) -> isize; }
     buffer: u64, count: u64, offset: i64, reserved: u64, flags: u32, event_file: u32,
 }
 @[repr(C)] struct AndroidAioEvent { data: u64, object: u64, result: i64, result2: i64 }
-@[repr(C)] struct AndroidAioAbi { setup: isize, destroy: isize, submit: isize, events: isize, read: isize, write: isize }
+@[repr(C)] struct AndroidAioAbi {
+    setup: isize, destroy: isize, submit: isize, events: isize, read: isize, write: isize,
+    resfd: isize, flags: isize, again: isize, readable: isize,
+}
 
 fn android_aio() -> AndroidAioAbi {
     return ptr_read(extern_data::<u8>("vxio_android_aio") as rawptr as *AndroidAioAbi);
 }
 
-struct NativeAsyncFile { file: i32, context: usize, storage: IoBuffer, pending: bool }
+fn aio_poll(watches: rawptr, count: usize, timeout: i32) -> i32 {
+    let result = poll(watches, count as u32, timeout);
+    if (result >= 0) { return result; }
+    let code = ptr_read(errno_address());
+    if (code == errno_codes().interrupted) { return 0; }
+    return 0 - code;
+}
+
+fn wait_event(fd: i32, aio: AndroidAioAbi) -> Result<(),IoError> {
+    var signal = 0u64;
+    while (read(fd, ptr_from_ref(&mut signal) as rawptr, 8) < 0) {
+        let code = ptr_read(errno_address());
+        if (code != errno_codes().interrupted) {
+            if (code != aio.again as i32) { return Err(native_errno(code)); }
+            let ready = vyx_async_wait_socket(fd as usize, aio.readable as i32, 2147483647, aio_poll);
+            if (ready < 0) { return Err(native_errno(0 - ready)); }
+        }
+    }
+    return Ok(());
+}
+
+struct NativeAsyncFile { file: i32, notification: i32, context: usize, storage: IoBuffer, pending: bool }
 impl NativeAsyncFile {
     fn open(path: &str, writing: bool) -> Result<Self, IoError> {
         let name = native_text(path)?;
@@ -22,14 +51,21 @@ impl NativeAsyncFile {
         var context = 0usize;
         let aio = android_aio();
         if (syscall(aio.setup, 1u32, ptr_from_ref(&mut context)) != 0) { return Err(last_errno()); }
-        let mode = if (writing) { 1usize } else { 0usize };
-        let file = open_descriptor(name.data, mode);
-        if (file < 0) {
+        let notification = eventfd(0, aio.flags as i32);
+        if (notification < 0) {
             let failure = last_errno();
             syscall(aio.destroy, context);
             return Err(failure);
         }
-        return Ok(Self { file: file, context: context, storage: storage, pending: false });
+        let mode = if (writing) { 1usize } else { 0usize };
+        let file = open_descriptor(name.data, mode);
+        if (file < 0) {
+            let failure = last_errno();
+            close(notification);
+            syscall(aio.destroy, context);
+            return Err(failure);
+        }
+        return Ok(Self { file: file, notification: notification, context: context, storage: storage, pending: false });
     }
 
     fn start(&mut self, data: *u8, count: usize, offset: u64, writing: bool) -> Result<(), IoError> {
@@ -39,30 +75,28 @@ impl NativeAsyncFile {
         let request = self.storage.data as rawptr as *AndroidAioRequest;
         ptr_write(request, AndroidAioRequest {
             data: 0, key: 0, rw_flags: 0, opcode: opcode as u16, priority: 0, file: self.file as u32,
-            buffer: address as u64, count: count as u64, offset: offset as i64, reserved: 0, flags: 0, event_file: 0,
+            buffer: address as u64, count: count as u64, offset: offset as i64, reserved: 0,
+            flags: aio.resfd as u32, event_file: self.notification as u32,
         });
         if (syscall(aio.submit, self.context, 1isize, ptr_from_ref(&request)) != 1) { return Err(last_errno()); }
         self.pending = true;
         return Ok(());
     }
 
-    fn poll(&mut self) -> Result<(bool, usize), IoError> {
-        if (!self.pending) { return Ok((true, 0)); }
-        let zero_timeout = [0isize, 0isize]; // __kernel_old_timespec for io_getevents
+    fn finish(&mut self) -> Result<usize, IoError> {
+        if (!self.pending) { return Ok(0); }
         var event = AndroidAioEvent { data: 0, object: 0, result: 0, result2: 0 };
         let aio = android_aio();
-        let count = syscall(aio.events, self.context, 0isize, 1isize,
-            ptr_from_ref(&mut event), ptr_from_ref(&zero_timeout[0]));
-        if (count == 0) { return Ok((false, 0)); }
-        if (count < 0) {
+        // Exactly one outstanding request owns this eventfd. Consume its
+        // notification before reaping, so the next request starts disarmed.
+        wait_event(self.notification, aio)?;
+        while (syscall(aio.events, self.context, 1isize, 1isize, ptr_from_ref(&mut event), null as rawptr) < 0) {
             let failure = last_errno();
-            if (failure.kind == ErrorKind::Interrupted) { return Ok((false, 0)); }
-            self.destroy_context();
-            return Err(failure);
+            if (failure.kind != ErrorKind::Interrupted) { return Err(failure); }
         }
         self.pending = false;
         if (event.result < 0) { return Err(native_errno((0i64 - event.result) as i32)); }
-        return Ok((true, event.result as usize));
+        return Ok(event.result as usize);
     }
 
     fn destroy_context(&mut self) -> void {
@@ -76,6 +110,7 @@ impl NativeAsyncFile {
     fn close(&mut self) -> Result<(), IoError> {
         if (self.file < 0) { return Ok(()); }
         self.destroy_context();
+        close(self.notification);
         let file = self.file;
         self.file = -1;
         if (close(file) != 0) { return Err(last_errno()); }

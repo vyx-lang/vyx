@@ -1,6 +1,13 @@
 module std.io;
 
-extern "C" { fn memset(dest: rawptr, value: i32, count: usize) -> rawptr; }
+extern "C" {
+    fn memset(dest: rawptr, value: i32, count: usize) -> rawptr;
+    fn pthread_create(thread: *usize, attributes: rawptr, entry: cfn(rawptr) -> rawptr, arg: rawptr) -> i32;
+    fn pthread_detach(thread: usize) -> i32;
+    fn vyx_async_notify() -> void;
+    fn vyx_async_wait_flag(flag: *i32) -> void;
+    fn vyx_async_wait_word(flag: *i32, expected: i32, deadline: u64) -> i32;
+}
 
 @[repr(C)] struct AioLayout {
     bytes: usize, descriptor: usize, buffer: usize, count: usize, offset: usize,
@@ -11,6 +18,82 @@ fn aio_layout() -> AioLayout {
     return ptr_read(extern_data::<u8>("vxio_aio_layout") as rawptr as *AioLayout);
 }
 
+// aio_suspend is blocking. Keep it off the coroutine and oneTBB executors,
+// and bound the number of native waiters regardless of the file count.
+struct AioWait { request: *u8, done: *i32, next: *AioWait }
+static var aio_gate: i32 = 0;
+static var aio_epoch: i32 = 0;
+static var aio_files: usize = 0;
+static var aio_workers: usize = 0;
+static var aio_first: *AioWait = null;
+static var aio_last: *AioWait = null;
+
+fn enter_aio() -> void {
+    let gate = ptr_from_ref(&mut aio_gate);
+    if (ptr_atomic_compare_exchange(gate, 0, 1)) { return; }
+    while (ptr_atomic_exchange(gate, 2) != 0) { vyx_async_wait_word(gate, 2, 0); }
+}
+fn leave_aio(wake: bool) -> void {
+    if (wake) { ptr_atomic_fetch_add(ptr_from_ref(&mut aio_epoch), 1); }
+    if (ptr_atomic_exchange(ptr_from_ref(&mut aio_gate), 0) == 2 || wake) { vyx_async_notify(); }
+}
+fn aio_worker(unused: rawptr) -> rawptr {
+    let epoch = ptr_from_ref(&mut aio_epoch);
+    let suspend = ptr_read(extern_data::<cfn(**u8, i32, rawptr) -> i32>("vxio_aio_suspend_entry"));
+    let state = ptr_read(extern_data::<cfn(*u8) -> i32>("vxio_aio_error_entry"));
+    let pending = aio_layout().in_progress as i32;
+    while (true) {
+        enter_aio();
+        let item = aio_first;
+        if (!ptr_is_null(item)) {
+            let request = (*item).request;
+            let done = (*item).done;
+            aio_first = (*item).next;
+            if (ptr_is_null(aio_first)) { aio_last = null; }
+            leave_aio(false);
+            while (state(request) == pending) { suspend(ptr_from_ref(&request), 1, null); }
+            // The coroutine owns the request, signal and queue node. Do not
+            // touch any of them after the release store.
+            ptr_atomic_store(done, 1);
+            vyx_async_notify();
+        } elif (aio_files == 0) {
+            aio_workers -= 1;
+            leave_aio(false);
+            return null;
+        } else {
+            let seen = ptr_atomic_load(epoch);
+            leave_aio(false);
+            vyx_async_wait_word(epoch, seen, 0);
+        }
+    }
+    return null;
+}
+
+fn wait_aio(request: *u8) -> Result<(),IoError> {
+    var completed = 0;
+    let done = ptr_from_ref(&mut completed);
+    var entry = AioWait { request: request, done: done, next: null };
+    let item = ptr_from_ref(&mut entry);
+    enter_aio();
+    if (aio_workers < 4 && aio_workers < aio_files) {
+        var thread = 0usize;
+        let error = pthread_create(ptr_from_ref(&mut thread), null, aio_worker, null);
+        if (error == 0) {
+            pthread_detach(thread);
+            aio_workers += 1;
+        } elif (aio_workers == 0) {
+            leave_aio(false);
+            return Err(native_errno(error));
+        }
+    }
+    if (ptr_is_null(aio_last)) { aio_first = item; }
+    else { let tail = aio_last; tail[0].next = item; }
+    aio_last = item;
+    leave_aio(true);
+    vyx_async_wait_flag(done);
+    return Ok(());
+}
+
 struct NativeAsyncFile { file: i32, request: IoBuffer, pending: bool }
 impl NativeAsyncFile {
     fn open(path: &str, writing: bool) -> Result<Self, IoError> {
@@ -19,6 +102,9 @@ impl NativeAsyncFile {
         let mode = if (writing) { 1usize } else { 0usize };
         let file = open_descriptor(name.data, mode);
         if (file < 0) { return Err(last_errno()); }
+        enter_aio();
+        aio_files += 1;
+        leave_aio(false);
         return Ok(Self { file: file, request: request, pending: false });
     }
 
@@ -39,19 +125,22 @@ impl NativeAsyncFile {
         return Ok(());
     }
 
-    fn poll(&mut self) -> Result<(bool, usize), IoError> {
-        if (!self.pending) { return Ok((true, 0)); }
+    fn finish(&mut self) -> Result<usize, IoError> {
+        if (!self.pending) { return Ok(0); }
         let state = ptr_read(extern_data::<cfn(*u8) -> i32>("vxio_aio_error_entry"));
         let finish = ptr_read(extern_data::<cfn(*u8) -> isize>("vxio_aio_return_entry"));
         let request = self.request.data;
-        let code = state(request);
-        if (code == aio_layout().in_progress as i32) { return Ok((false, 0)); }
+        var code = state(request);
+        if (code == aio_layout().in_progress as i32) {
+            wait_aio(request)?;
+            code = state(request);
+        }
         if (code < 0) { return Err(last_errno()); }
         let count = finish(request);
         self.pending = false;
         if (code != 0) { return Err(native_errno(code)); }
         if (count < 0) { return Err(last_errno()); }
-        return Ok((true, count as usize));
+        return Ok(count as usize);
     }
 
     fn close(&mut self) -> Result<(), IoError> {
@@ -70,6 +159,9 @@ impl NativeAsyncFile {
         }
         let file = self.file;
         self.file = -1;
+        enter_aio();
+        aio_files -= 1;
+        leave_aio(aio_files == 0);
         if (close(file) != 0) { return Err(last_errno()); }
         return Ok(());
     }

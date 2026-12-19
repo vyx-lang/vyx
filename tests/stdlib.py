@@ -69,6 +69,7 @@ testing_sdk = "std:testing"
                "cooperative": ["scheduler", "parallel"],
                "task_control": ["scheduler", "parallel", "collections"],
                "orders": ["parallel"],
+               "async_files": ["scheduler", "collections", "io_sdk"],
                "vec": ["collections"], "dict": ["collections"], "reflect": ["std_sdk"],
                "binary_heap": ["collections"], "bitset": ["collections"],
                "btree": ["collections"], "slices": ["collections", "algorithms"],
@@ -170,6 +171,11 @@ deps = ["scheduler", "sync"]
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             assert result.returncode == 42, result
             check_reports(result.stdout.decode("utf-8"))
+        elif target == "async_files":
+            receipt = root / "async-files-artifact.txt"
+            run("build", "--target", target, "--locked", "--artifact-file", receipt)
+            executable = Path(receipt.read_text(encoding="utf-8").strip())
+            assert subprocess.run([executable], cwd=root, env=env, timeout=30).returncode == 42
         elif target == "io":
             receipt = root / "io-artifact.txt"
             run("build", "--target", target, "--locked", "--artifact-file", receipt)

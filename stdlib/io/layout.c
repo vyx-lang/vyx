@@ -59,17 +59,23 @@ _Static_assert(sizeof(off_t) == 8, "64-bit file offsets");
 
 #ifdef __ANDROID__
 #include <linux/aio_abi.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/syscall.h>
 const intptr_t vxio_android_aio[] = {
     SYS_io_setup, SYS_io_destroy, SYS_io_submit, SYS_io_getevents, IOCB_CMD_PREAD, IOCB_CMD_PWRITE,
+    IOCB_FLAG_RESFD, EFD_CLOEXEC | EFD_NONBLOCK, EAGAIN, POLLIN,
 };
+_Static_assert(sizeof(nfds_t) == sizeof(uint32_t), "poll count width");
 _Static_assert(sizeof(aio_context_t) == sizeof(uintptr_t), "AIO context width");
 _Static_assert(sizeof(struct iocb) == 64 && offsetof(struct iocb, aio_buf) == 24 &&
     offsetof(struct iocb, aio_offset) == 40, "AIO request layout");
 _Static_assert(sizeof(struct io_event) == 32 && offsetof(struct io_event, res) == 16, "AIO event layout");
 #else
 #include <aio.h>
+#include <pthread.h>
 #include <signal.h>
+_Static_assert(sizeof(pthread_t) == sizeof(uintptr_t), "pthread handle width");
 const size_t vxio_aio_layout[] = {
     sizeof(struct aiocb), offsetof(struct aiocb, aio_fildes), offsetof(struct aiocb, aio_buf),
     offsetof(struct aiocb, aio_nbytes), offsetof(struct aiocb, aio_offset),

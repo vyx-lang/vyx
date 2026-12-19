@@ -29,4 +29,8 @@ fn main() -> i32 {
 | [异步文件](async.vyx) | `read_text_async`、`write_text_async`、`read_file_async`、`write_file_async` 接收拥有型路径和数据。用 `await` 取得 `Result` |
 | [环境与进程](process.vyx) | `get_env` 区分变量未定义与系统错误。`Process::spawn` 创建子进程，`try_wait` 轮询，`wait` 等待退出，`ExitStatus.success()` 判断结果 |
 
+异步文件传输按完成事件唤醒协程。Windows 使用重叠 I/O 的事件通知。Linux、macOS 和 FreeBSD 在最多四个辅助线程上等待 `aio_suspend`，最后一个异步文件关闭后这些线程退出。Android 将内核 AIO 的 `eventfd` 注册到调度器的描述符等待队列。
+
+取消请求会在分块之间停止后续传输。已发出的请求会先完成或由关闭路径取消并回收，然后才能释放缓冲区。取消写入不会回滚已写入的内容。打开和关闭文件仍是同步操作。参见[并发读写和取消测试](../../tests/stdlib_async_files.vyx)。
+
 需要显式构造字节向量时再加入 [std:collections](../collections/README.md)。解析程序参数可直接用 [std:args](../args/README.md)。
