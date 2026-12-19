@@ -67,6 +67,7 @@ testing_sdk = "std:testing"
 
     targets = {"tasks": ["scheduler"], "parallel_tasks": ["scheduler"],
                "cooperative": ["scheduler", "parallel"],
+               "task_control": ["scheduler", "parallel", "collections"],
                "vec": ["collections"], "dict": ["collections"], "reflect": ["std_sdk"],
                "binary_heap": ["collections"], "bitset": ["collections"],
                "btree": ["collections"], "slices": ["collections", "algorithms"],
@@ -109,6 +110,26 @@ testing_sdk = "std:testing"
     relocated = root / "SDK sources"
     shutil.copytree(tests.parent / "stdlib", relocated, ignore=shutil.ignore_patterns(".vyx"))
     env["VYX_STDLIB"] = str(relocated)
+    # A local executor and cooperative sync primitives must work without
+    # installing a parallel runtime in the target package.
+    local = root / "no parallel runtime"
+    local.mkdir()
+    shutil.copyfile(tests / "stdlib_local_sync.vyx", local / "app.vyx")
+    (local / "Vyx.toml").write_text("""[project]
+name = "portable_test"
+default = "app"
+[dependencies]
+scheduler = { sdk = "std:tasks", target = "local" }
+sync = { sdk = "std:sync", target = "portable" }
+[targets.app]
+sources = ["app.vyx"]
+deps = ["scheduler", "sync"]
+""", encoding="utf-8")
+    receipt = local / "app.txt"
+    subprocess.run([compiler, "build", "--artifact-file", receipt], cwd=local, env=env, check=True)
+    binary = Path(receipt.read_text(encoding="utf-8").strip())
+    assert not any("vyx_parallel" in p.name or "tbb" in p.name for p in binary.parent.iterdir())
+    assert subprocess.run([binary], cwd=local, env=env, timeout=20).returncode == 42
     # Single-file compilation also consults the installed SDK. Changing only
     # the relocated prelude must not require rebuilding the compiler.
     prelude = relocated / "prelude" / "String.vyx"
@@ -159,7 +180,7 @@ testing_sdk = "std:testing"
             process = subprocess.run([executable, "测试参数"], cwd=root, env=env,
                                      text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             assert (process.returncode, process.stdout) == (42, "std.io\n"), process
-        elif target in ("jobs", "sync", "parallel_tasks", "cooperative"):
+        elif target in ("jobs", "sync", "parallel_tasks", "cooperative", "task_control"):
             receipt = root / f"{target}-artifact.txt"
             run("build", "--target", target, "--locked", "--artifact-file", receipt)
             executable = Path(receipt.read_text(encoding="utf-8").strip())
@@ -281,8 +302,11 @@ testing_sdk = "std:testing"
         invalid.write_text("module invalid; use std.delegate; " + body, encoding="utf-8")
         error = run(invalid, *callback_sources, "--emit=mlir", status=1)
         assert diagnostic in error, error
-    sync_sources = [*callback_sources, *(arg for path in sorted((relocated / "sync").glob("*.vyx"))
-                                         for arg in ("--module-source", str(path)))]
+    # Use the same separate modules as clients. Combining all private FFI
+    # declarations into one compilation would redeclare rt_panic.
+    sync_interfaces = next(path for path in root.glob(".vyx/build/*/*/work/vyx/modules/interfaces")
+                           if (path / "std" / "sync.vyi").is_file())
+    sync_sources = ["--interface-root", sync_interfaces]
     for body, diagnostic in (
         ("fn bad() -> void { var g = JobGraph::new(); var n = 0; "
          "g.add([&mut n](){ *n = 1; }); }", "static borrow"),

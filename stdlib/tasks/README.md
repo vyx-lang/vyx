@@ -23,11 +23,39 @@ fn main() -> i32 {
 
 | 场景 | 接口和调度 |
 | --- | --- |
-| 在当前线程交替执行 | `async fn` 创建的任务留在创建线程。`yieldNow()` 主动让出，`await delay(ms)` 等待定时器。同步阻塞会阻塞此线程 |
+| 在当前线程交替执行 | `async fn` 留在创建线程。`yieldNow()` 或 `await delay(0)` 主动让出，`await delay(ms)` 等待定时器 |
 | 将任务交给工作线程 | `parallel async fn` 或 `spawn_parallel` 提交至 oneTBB。任务开始后在同一个工作线程恢复 |
 | 控制并行度 | `TaskPool::new(n)` 创建任务池，用 `pool.spawn(work)` 提交 |
 | 由另一方交付结果 | `promise::<T>()` 返回 `Promise<T>` 和 `Future<T>`，等待端接收 `Option<T>` |
 
-`await` 消费任务句柄并取回结果。丢弃任务句柄也会等待完成。借用实参必须具有静态寿命，跨线程传递须符合并行任务的类型约束。相关测试见[本地任务](../../tests/stdlib_tasks.vyx)和[并行任务](../../tests/stdlib_parallel_tasks.vyx)。
+`await` 消费任务句柄并取回结果。借用实参必须具有静态寿命。普通任务在所属线程上恢复，`prioritize()` 将本地任务提高到优先队列。两个队列都有工作时，最多连续调度八次优先任务。`delay` 只保存截止时间，等待时挂起调用者，每个定时器无需独立任务栈。
+
+## 等待、取消和作用域
+
+| 接口 | 结果 |
+| --- | --- |
+| `task.wait_timeout(ms)` | 在时限内完成返回 `true`。保留句柄，零毫秒只检查状态 |
+| `timeout(task, ms)` | 完成时返回 `Ok(task.wait_result())`，超时返回 `Err(task)`，可继续等待或取消 |
+| `select(&a, &b)` | 等待任一任务完成，返回 `TaskChoice::First` 或 `Second`。同时就绪时先选第一个。两份句柄都保留 |
+| `select_timeout(&a, &b, ms)` | 到期仍未完成时返回 `TaskChoice::Timeout` |
+| `task.abort()` | 首次成功请求取消返回 `true`。排队中的任务跳过入口并释放参数。运行中的任务可用 `cancelled()` 检查 |
+| `task.wait_result()` | 等到清理完成，返回 `Ok(value)`、`Err(TaskError::Cancelled)` 或 `Err(TaskError::MissingResult)` |
+| `join_all(tasks)` | 消费 `Vec<Task<T>>`，按提交顺序交还 `Vec<Result<T,TaskError>>` |
+
+取消是协作式的。等待 `delay`、`sleepMillis` 和未就绪的 `Future` 可被取消请求唤醒。长计算需主动检查 `cancelled()` 并返回。本地任务应周期性让出执行机会。等待锁或通道仍需满足相应条件，外部阻塞调用会占用执行线程。可能取消的任务请用 `wait_result()`。`await task` 和 `task.wait()` 要求有结果，取不到值会触发 panic。
+
+`TaskGroup<T>::new()` 创建任务组，`add(task)` 加入已调度的任务。`wait()` 等待全部结果，`abort()` 通知所有子任务。组离开作用域时先通知全部子任务再逐个回收。单独丢弃任务句柄仍会等待完成，丢弃定时器可直接回收。示例见[任务控制测试](../../tests/stdlib_task_control.vyx)。
+
+`Promise.clone()` 增加一个生产端。多个生产端竞争时首个 `try_resolve(value)` 返回 `Ok(())`，其余得到 `Err(value)`。所有生产端都放弃后，或消费任务取消了等待时，`await future` 返回 `None`。`future.wait_timeout(ms)` 保留消费端。
+
+## 部署
+
+只需要本地任务和[协作同步](../sync/README.md)时，以下依赖组合无需为目标安装 oneTBB。仍需提供目标平台的 Vyx 异步运行库。相关测试见[本地同步](../../tests/stdlib_local_sync.vyx)、[本地任务](../../tests/stdlib_tasks.vyx)和[并行任务](../../tests/stdlib_parallel_tasks.vyx)。
+
+```toml
+[dependencies]
+scheduler = { sdk = "std:tasks", target = "local" }
+sync = { sdk = "std:sync", target = "portable" }
+```
 
 Windows、Linux、macOS、FreeBSD 的项目配置链接 `sdk:parallel`。Android 通过 [动态加载入口](platform/tbb_dynamic.vyx) 取得并行后端，交叉编译示例见 [Android 验收](../../tests/android_async.py)。

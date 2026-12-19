@@ -9,11 +9,23 @@ extern "C" {
     fn vyx_async_sleep(milliseconds: u64) -> void;
     fn vyx_async_wait_flag(flag: *i32) -> void;
     fn vyx_async_notify() -> void;
-    fn abort() -> void;
+    fn vyx_async_wait_word(flag: *i32, expected: i32, deadline: u64) -> i32;
+    fn vyx_async_epoch() -> usize;
+    fn vyx_async_wait_epoch(epoch: usize, deadline: u64) -> void;
+    fn vyx_async_deadline(ms: u64) -> u64;
+    fn vyx_async_expired(deadline: u64) -> i32;
+    fn vyx_async_bind_cancel(control: *i32) -> void;
+    fn vyx_async_cancel_word() -> *i32;
+    fn vyx_async_prioritize(handle: rawptr) -> void;
+    fn rt_panic(message: &str) -> i32;
 }
 
 pub fn yieldNow() -> void { vyx_async_yield(); }
 pub fn sleepMillis(milliseconds: u64) -> void { vyx_async_sleep(milliseconds); }
+pub fn cancelled() -> bool {
+    let word = vyx_async_cancel_word();
+    return !ptr_is_null(word) && ptr_atomic_load(word) == 2;
+}
 
 fn taskReady(handle: rawptr) -> i32 { return vyx_async_ready(handle); }
 fn startHandle(entry: cfn(rawptr) -> void, context: rawptr) -> rawptr {
@@ -21,41 +33,127 @@ fn startHandle(entry: cfn(rawptr) -> void, context: rawptr) -> rawptr {
 }
 fn waitHandle(handle: rawptr) -> void { vyx_async_wait(handle); }
 fn releaseHandle(handle: rawptr) -> void { vyx_async_release(handle); }
-fn abortTask() -> void { abort(); }
+fn taskError() -> void { rt_panic("task produced no value, use wait_result() for cancellable tasks"); }
 fn waitFlag(flag: *i32) -> void { vyx_async_wait_flag(flag); }
 fn publishFlag(flag: *i32) -> void {
     ptr_atomic_store(flag, 1);
     vyx_async_notify();
 }
+fn wakeTasks() -> void { vyx_async_notify(); }
+fn taskDeadline(ms: u64) -> u64 { return vyx_async_deadline(ms); }
+fn taskExpired(until: u64) -> bool { return vyx_async_expired(until) != 0; }
+fn taskEpoch() -> usize { return vyx_async_epoch(); }
+fn waitEpoch(epoch: usize, until: u64) -> void { vyx_async_wait_epoch(epoch, until); }
+// Future owns a reference to its state, so it can stop waiting while another
+// producer is alive. Worker joins, in contrast, must wait until publication.
+fn waitProducer(word: *i32, until: u64) -> bool {
+    if (ptr_is_null(vyx_async_cancel_word())) { return vyx_async_wait_word(word, 0, until) != 0; }
+    while (true) {
+        let epoch = taskEpoch();
+        if (ptr_atomic_load(word) != 0) { return true; }
+        if (cancelled() || taskExpired(until)) { return false; }
+        waitEpoch(epoch, until);
+    }
+    return false;
+}
+fn promoteTask(handle: rawptr) -> void { vyx_async_prioritize(handle); }
+fn earlierDeadline(a: u64, b: u64) -> u64 {
+    if (a == 0 || (b != 0 && b < a)) { return b; }
+    return a;
+}
 
+// Queued (0) and running (1) can be cancelled (2). A completed entry (3)
+// cannot subsequently lose its result. The driver signals only after cleanup.
+fn enterWork(control: *i32) -> bool {
+    if (!ptr_atomic_compare_exchange(control, 0, 1)) { return false; }
+    vyx_async_bind_cancel(control);
+    return true;
+}
+fn leaveWork(control: *i32) -> void {
+    vyx_async_bind_cancel(null);
+    ptr_atomic_compare_exchange(control, 1, 3);
+}
+fn requestCancel(control: *i32) -> bool {
+    if (ptr_atomic_compare_exchange(control, 0, 2) || ptr_atomic_compare_exchange(control, 1, 2)) {
+        wakeTasks(); return true;
+    }
+    return false;
+}
+
+derive(Copy, Eq)
+pub enum TaskError { Cancelled, MissingResult }
+derive(Copy, Eq)
+pub enum TaskChoice { First, Second, Timeout }
 struct TaskDriver {
     ready: cfn(rawptr) -> i32,
     wait: cfn(rawptr) -> void,
     release: cfn(rawptr) -> void,
+    local: bool,
 }
-pub struct Task<T> { handle: rawptr, result: *Option<T>, driver: TaskDriver }
+pub struct Task<T> { handle: rawptr, result: *Option<T>, driver: TaskDriver, control: *i32, deadline: u64 }
 
 impl<T> Task<T> {
     pub fn ready(&self) -> bool { return self.driver.ready(self.handle) != 0; }
-    pub fn wait(self) -> T {
+    pub fn prioritize(&self) -> bool {
+        if (!self.driver.local || self.ready()) { return false; }
+        promoteTask(self.handle);
+        return true;
+    }
+    pub fn abort(&self) -> bool {
+        if (self.ready()) { return false; }
+        return requestCancel(self.control);
+    }
+    pub fn wait_timeout(&self, ms: u64) -> bool {
+        let until = taskDeadline(ms);
+        while (true) {
+            let epoch = taskEpoch();
+            if (self.ready()) { return true; }
+            if (taskExpired(until)) { return false; }
+            waitEpoch(epoch, earlierDeadline(self.deadline, until));
+        }
+        return false;
+    }
+    pub fn wait_result(self) -> Result<T,TaskError> {
         self.driver.wait(self.handle);
+        if (ptr_atomic_load(self.control) == 2) { return Err(TaskError::Cancelled); }
         let result = ptr_read(self.result);
         ptr_write(self.result, None);
-        return match result {
-            case Some(value) => value,
-            case None => taskFailed::<T>(),
-        };
+        return match result { case Some(value) => Ok(value), case None => Err(TaskError::MissingResult) };
+    }
+    pub fn wait(self) -> T {
+        return match self.wait_result() { case Ok(value) => value, case Err(err) => taskFailed::<T>() };
     }
     fn drop(&mut self) -> void {
         self.driver.release(self.handle);
         delete(self.result);
+        delete(self.control);
     }
 }
-
-fn taskFailed<T>() -> T { abortTask(); return taskFailed::<T>(); }
-
-
+fn taskFailed<T>() -> T { taskError(); return taskFailed::<T>(); }
 pub fn join<T>(task: Task<T>) -> T { return task.wait(); }
+
+// Borrow both handles. The caller can still join or cancel either branch.
+fn selectUntil<A,B>(first: &Task<A>, second: &Task<B>, until: u64) -> TaskChoice {
+    let deadline = earlierDeadline(until, earlierDeadline(first.deadline, second.deadline));
+    while (true) {
+        let epoch = taskEpoch();
+        if (first.ready()) { return TaskChoice::First; }
+        if (second.ready()) { return TaskChoice::Second; }
+        if (taskExpired(until)) { return TaskChoice::Timeout; }
+        waitEpoch(epoch, deadline);
+    }
+    return TaskChoice::Timeout;
+}
+pub fn select<A,B>(first: &Task<A>, second: &Task<B>) -> TaskChoice {
+    return selectUntil(first, second, 0);
+}
+pub fn select_timeout<A,B>(first: &Task<A>, second: &Task<B>, ms: u64) -> TaskChoice {
+    return selectUntil(first, second, taskDeadline(ms));
+}
+pub fn timeout<T>(task: Task<T>, ms: u64) -> Result<Result<T,TaskError>,Task<T>> {
+    if (!task.wait_timeout(ms)) { return Err(task); }
+    return Ok(task.wait_result());
+}
 
 // A task invokes its entry exactly once. Keeping the argument in an Option
 // lets the entry move it out before the allocation is destroyed.
@@ -65,29 +163,45 @@ fn takeInput<A>(slot: *Option<A>) -> A {
     delete(slot);
     return match item { case Some(arg) => arg, case None => taskFailed::<A>() };
 }
-struct Invocation<A,T> { input: *Option<A>, entry: rawptr, result: *Option<T> }
+struct Invocation<A,T> { input: *Option<A>, entry: rawptr, result: *Option<T>, control: *i32 }
 
 fn complete<A,T,F>(context: rawptr) -> void {
     let frame = context as *Invocation<A,T>;
     let callback = (*frame).entry as *F;
+    let control = (*frame).control;
+    if (!enterWork(control)) {
+        delete((*frame).input);
+        delete(callback);
+        delete(frame);
+        return;
+    }
     let f = ptr_read(callback);
     let result = f(takeInput::<A>((*frame).input));
     ptr_write(callback, f);
     delete(callback);
     let slot = (*frame).result;
     *slot = Some(result);
+    leaveWork(control);
     delete(frame);
 }
 
 fn completeVoid<A,F>(context: rawptr) -> void {
     let frame = context as *Invocation<A,()>;
     let callback = (*frame).entry as *F;
+    let control = (*frame).control;
+    if (!enterWork(control)) {
+        delete((*frame).input);
+        delete(callback);
+        delete(frame);
+        return;
+    }
     let f = ptr_read(callback);
     f(takeInput::<A>((*frame).input));
     ptr_write(callback, f);
     delete(callback);
     let slot = (*frame).result;
     *slot = Some(());
+    leaveWork(control);
     delete(frame);
 }
 
@@ -95,17 +209,18 @@ fn completeVoid<A,F>(context: rawptr) -> void {
 // which incoming references have a static lifetime.
 pub fn taskInput<A>(value: A) -> Option<A> { return Some(value); }
 
-fn invocation<A,T>(input: *Option<A>, entry: rawptr, slot: *Option<T>) -> rawptr {
+fn invocation<A,T>(input: *Option<A>, entry: rawptr, slot: *Option<T>, control: *i32) -> rawptr {
     return new::<Invocation<A,T>>(Invocation<A,T> {
-        input: input, entry: entry, result: slot
+        input: input, entry: entry, result: slot, control: control
     }) as rawptr;
 }
 
 fn schedule<A,T>(input: *Option<A>, entry: rawptr, run: cfn(rawptr) -> void) -> Task<T> {
     let slot = new::<Option<T>>(None);
-    let handle = startHandle(run, invocation::<A,T>(input, entry, slot));
-    let driver = TaskDriver { ready: taskReady, wait: waitHandle, release: releaseHandle };
-    return Task<T> { handle: handle, result: slot, driver: driver };
+    let control = new(0);
+    let handle = startHandle(run, invocation::<A,T>(input, entry, slot, control));
+    let driver = TaskDriver { ready: taskReady, wait: waitHandle, release: releaseHandle, local: true };
+    return Task<T> { handle: handle, result: slot, driver: driver, control: control, deadline: 0 };
 }
 
 pub fn spawn_with<A,T,F>(arg: *Option<A>, entry: *F) -> Task<T> {
@@ -118,14 +233,15 @@ pub fn spawn_void_with<A,F>(arg: *Option<A>, entry: *F) -> Task<()> {
     return schedule::<A,()>(arg, entry as rawptr, run);
 }
 
-// A single producer publishes the slot before setting done. Both endpoints
-// own a reference, so either end may disappear first on another thread.
-struct Shared<T> { done: *i32, slot: *Option<T>, endpoints: *i32 }
+// Each endpoint owns one allocation reference. A separate producer count
+// closes the future only after the last unresolved producer disappears.
+struct Shared<T> { done: *i32, slot: *Option<T>, endpoints: *i32, producers: *i32, claimed: *i32 }
 pub struct Promise<T> { shared: Shared<T> }
 pub struct Future<T> { shared: Shared<T> }
 
 pub fn promise<T>() -> (Promise<T>, Future<T>) {
-    let shared = Shared<T> { done: new(0), slot: new::<Option<T>>(None), endpoints: new(2) };
+    let shared = Shared<T> { done: new(0), slot: new::<Option<T>>(None), endpoints: new(2),
+        producers: new(1), claimed: new(0) };
     return (Promise<T> { shared: shared }, Future<T> { shared: shared });
 }
 fn releaseEndpoint<T>(shared: Shared<T>) -> void {
@@ -133,22 +249,36 @@ fn releaseEndpoint<T>(shared: Shared<T>) -> void {
         delete(shared.done);
         delete(shared.slot);
         delete(shared.endpoints);
+        delete(shared.producers);
+        delete(shared.claimed);
     }
 }
 impl<T> Promise<T> {
-    pub fn resolve(self, value: T) -> void {
+    pub fn clone(&self) -> Self {
+        ptr_atomic_fetch_add(self.shared.endpoints, 1);
+        ptr_atomic_fetch_add(self.shared.producers, 1);
+        return Self { shared: self.shared };
+    }
+    pub fn try_resolve(self, value: T) -> Result<(),T> {
+        if (!ptr_atomic_compare_exchange(self.shared.claimed, 0, 1)) { return Err(value); }
         let slot = self.shared.slot;
         *slot = Some(value);
-    }
-    fn drop(&mut self) -> void {
         publishFlag(self.shared.done);
+        return Ok(());
+    }
+    pub fn resolve(self, value: T) -> void { self.try_resolve(value); }
+    fn drop(&mut self) -> void {
+        if (ptr_atomic_fetch_add(self.shared.producers, -1) == 1 && ptr_atomic_load(self.shared.claimed) == 0) {
+            publishFlag(self.shared.done);
+        }
         releaseEndpoint::<T>(self.shared);
     }
 }
 impl<T> Future<T> {
     pub fn ready(&self) -> bool { return ptr_atomic_load(self.shared.done) != 0; }
+    pub fn wait_timeout(&self, ms: u64) -> bool { return waitProducer(self.shared.done, taskDeadline(ms)); }
     pub fn wait(self) -> Option<T> {
-        waitFlag(self.shared.done);
+        if (!waitProducer(self.shared.done, 0)) { return None; }
         let slot = self.shared.slot;
         let value = ptr_read(slot);
         ptr_write(slot, None);
@@ -159,6 +289,29 @@ impl<T> Future<T> {
 
 pub fn awaitFuture<T>(future: Future<T>) -> Option<T> { return future.wait(); }
 
+// Timer handles need no stack, including while they participate in select.
+// The waiting coroutine itself parks on the deadline and its cancel word.
+struct Timer { deadline: u64, control: *i32, yield_once: bool }
+fn timerReady(handle: rawptr) -> i32 {
+    let timer = ptr_read(handle as *Timer);
+    return (ptr_atomic_load(timer.control) == 2 || taskExpired(timer.deadline)) as i32;
+}
+fn timerWait(handle: rawptr) -> void {
+    let timer = ptr_read(handle as *Timer);
+    if (timer.yield_once && ptr_atomic_load(timer.control) != 2) { yieldNow(); return; }
+    let parent = vyx_async_cancel_word();
+    while (timerReady(handle) == 0 && !cancelled()) {
+        if (ptr_is_null(parent)) { vyx_async_wait_word(timer.control, 0, timer.deadline); }
+        else { vyx_async_wait_word(parent, 1, timer.deadline); }
+    }
+}
+fn timerRelease(handle: rawptr) -> void { delete(handle as *Timer); }
+
 pub fn delay(milliseconds: u64) -> Task<()> {
-    return spawn_void_with(new::<Option<u64>>(Some(milliseconds)), new([](duration: u64) -> void { sleepMillis(duration); }));
+    let control = new(0);
+    let ends = taskDeadline(milliseconds);
+    let timer = new(Timer { deadline: ends, control: control, yield_once: milliseconds == 0 });
+    let driver = TaskDriver { ready: timerReady, wait: timerWait, release: timerRelease, local: false };
+    return Task<()> { handle: timer as rawptr, result: new::<Option<()>>(Some(())), driver: driver,
+        control: control, deadline: ends };
 }

@@ -318,7 +318,7 @@ C 回调类型写作 `cfn(i32) -> i32`，存储大小和对齐与目标平台指
 
 项目在 `[dependencies]` 中声明 `scheduler = "std:tasks"`，在目标的 `deps` 中加入 `"scheduler"`，源码导入 `use std.tasks;`。`async fn f(...) -> T` 在调用时排入当前线程的就绪队列，并交付拥有型 `Task<T>`。普通入口和异步任务都可用 `await f(...)` 取得结果。无返回值的任务交付空元组。丢弃任务句柄会等待任务结束并清理结果，因此其析构也可能运行其他已就绪任务。
 
-Vyx 调度器维护就绪队列、等待者和定时器。Windows 直接调用 Fiber API，Linux 直接调用 `ucontext` 和 `mmap`，目标头文件提供 ABI 大小和偏移。挂起时任务保留局部对象与其借用。传入新任务的拥有型参数按值移动，借用参数须有静态寿命。普通 `async fn` 及其句柄留在创建线程。同步阻塞调用会阻塞该线程。`yieldNow()` 主动让出执行，`await delay(ms)` 等待单调时钟定时器。
+Vyx 调度器维护就绪队列、等待者和定时器。Windows 直接调用 Fiber API，Linux 直接调用 `ucontext` 和 `mmap`，目标头文件提供 ABI 大小和偏移。挂起时任务保留局部对象与其借用。传入新任务的拥有型参数按值移动，借用参数须有静态寿命。普通 `async fn` 及其句柄留在创建线程。外部阻塞调用会占用该线程。`yieldNow()` 和 `await delay(0)` 主动让出执行。`delay(ms)` 在句柄中保存单调时钟截止时间，等待时挂起调用者。`prioritize()` 可提升本地任务优先级，普通队列就绪时最多连续调度八个优先任务。
 
 Windows、Linux、macOS 和 FreeBSD 的 `std:tasks` 项目接入 oneTBB。`parallel async fn`、`spawn_parallel(work)`、`spawn_parallel_void(work)` 使用默认线程池，返回可跨线程等待的 `Task<T>`。也可用 `TaskPool::new(n)` 限制工作线程数，调用 `pool.spawn(work)` 或 `pool.spawn_void(work)`。任务开始后始终在同一工作线程恢复。等待期间可调度尚未开始的工作，即使单线程池里的生产者后提交也能唤醒先等待的消费者。销毁池后已有任务继续运行，丢弃任务句柄时仍会等待并清理结果。
 
@@ -337,7 +337,9 @@ fn main() -> i32 {
 
 任务入口和 `std.sync` 的线程及线程池入口接受 `fn_once<'static>`，可以消费拥有型捕获。静态寿命检查不保证任意对象可跨线程访问。不要把普通本地任务、`Rc`、`Weak` 等绑定创建线程的对象交给工作线程。裸指针的有效性和共享数据同步由调用者保证。用 `tests/stdlib_parallel_tasks.vyx` 验收并行执行、嵌套等待、释放及跨线程完成。
 
-`promise::<T>()` 返回一对各自只能消费一次的 `(Promise<T>, Future<T>)`。端点可以分属不同线程。`resolve(value)` 发布结果，`await future` 返回 `Some(value)`。生产端提前析构时返回 `None`。两端通过原子引用计数共享结果槽，先丢弃消费端也只析构载荷一次。
+`promise::<T>()` 返回 `(Promise<T>, Future<T>)`。`Promise.clone()` 复制生产端，首个 `try_resolve(value)` 发布结果，其余交还原值。消费端只有一个，`await future` 在所有生产端放弃或等待任务取消时可返回 `None`。两端通过原子引用计数共享结果槽。
+
+`Task.abort()` 可跳过未启动入口，运行中的任务通过 `cancelled()` 检查取消，定时器和 Future 等待可提前唤醒。可取消任务用 `wait_result()` 获取 `Result<T,TaskError>`。`wait_timeout(ms)`、`select` 和 `select_timeout` 保留句柄。`timeout(task, ms)` 到期时交还任务。`join_all` 和 `TaskGroup.wait()` 按提交顺序返回结果。任务组析构先请求取消所有子任务，再等待清理。用 `tests/stdlib_task_control.vyx` 验收。
 
 工作入队或结果发布时，调度器递增通知序号。执行线程阻塞前会在锁内复核序号，防止错过已经到达的通知。Windows 使用 SRW 锁与条件变量，POSIX 使用 pthread 条件变量。挂起任务的栈和等待队列都由所属线程操作。用 `tests/async_runtime.c` 验收多等待者与定时器，用 `tests/stdlib_tasks.vyx`、`tests/stdlib_parallel_tasks.vyx` 和 `tests/stdlib.py` 验收跨线程唤醒、任务句柄转移、借用及析构。
 
@@ -366,7 +368,7 @@ fn run_pair(first: fn<'static>() -> void, second: fn<'static>() -> void) -> Resu
 
 `submit(workers)` 消费作业图并提交给 oneTBB，`workers` 限制单图同时执行的作业数。`run(workers)` 提交并等待结果。后继在所有前置作业成功后才能启动。环、重复依赖、跨图令牌和无效并发数在执行前报告。用 `add_fallible` 添加返回 `Result<(), i32>` 的作业。首个报告失败的作业及其原始错误码经 `JobError::Failed` 返回，尚未开始的工作可被取消。
 
-`JobRun.wait()` 消费句柄。句柄提前析构时也会等待作业图完成，然后在释放句柄的线程清理所有捕获，包括跳过的作业。作业接受拥有型捕获和静态借用。共享可变状态须通过依赖关系或同步原语隔离访问，线程绑定的 `std.tasks` 句柄须在创建线程使用。
+`JobGraph.add_value()` 和 `then()` 通过 `JobOutput<T>` 发布和借用前驱结果。`JobRun.wait()` 消费句柄。`JobRun` 和 `JoinHandle` 可用 `ready()` 和 `wait_timeout(ms)` 检查完成状态，`abort()` 可取消尚未开始的工作。句柄提前析构时也会等待作业图完成，然后在释放句柄的线程清理所有捕获，包括跳过的作业。作业接受拥有型捕获和静态借用。共享可变状态须通过依赖关系或同步原语隔离访问，线程绑定的 `std.tasks` 句柄须在创建线程使用。
 
 项目构建将目标 ABI 的并行运行库与配套依赖放到应用产物目录。交叉构建可从 SDK 的 `lib/<triplet>` 查找目标库，或用 `platforms.<triplet>.parallel_runtime` 指定目标安装前缀。用目标工具链和目标 oneTBB 配置 `runtime/parallel` 的独立 CMake 项目即可生成该前缀。用 `parallel.dag` 和 `build.stdlib` 验证并发上限、执行顺序、取消、析构和 SDK 链接。
 
@@ -375,6 +377,8 @@ fn run_pair(first: fn<'static>() -> void, second: fn<'static>() -> void) -> Resu
 `spawn([capture]() { ... })` 启动独立的原生线程，入口在对应的 oneTBB arena 中执行。`ThreadPool::new(n)` 创建并发上限为 `n` 的 oneTBB arena，`submit()` 可在其中排队多项工作。两者交付同一种 `JoinHandle<T>`。`join()` 消费句柄并返回结果，提前析构句柄同样会等待。工作返回后在线程内析构闭包捕获，尚存的作业句柄持有其线程池资源，提交端可先析构。`spawn_void()` 和 `submit_void()` 接受 `void` 工作，汇合结果为空元组。跨线程闭包使用拥有型捕获或静态借用。线程绑定的资源仍须留在所属线程。
 
 `Arc<T>` 通过原子引用计数共享所有权。`clone()` 创建另一个强引用，`get()` 交付共享借用。`*arc` 可读取 `i32` 等可复制的载荷。`downgrade()` 交付可克隆的 `WeakArc<T>`。`upgrade()` 在强引用存续时原子地取得 `Some(Arc<T>)`，强引用计数归零后返回 `None`，包括载荷析构尚未结束的期间。使强引用归零的线程负责析构载荷，控制块在强弱引用均释放后回收。用 `tests/stdlib_sync.vyx` 验收多线程升级与释放的竞争。
+
+`Mutex.lock()`、`RwLock.read()` 和 `RwLock.write()` 交还持有锁的守卫，离开作用域时自动解锁。`std:sync` 的锁、条件变量、通道、屏障、信号量及汇合在协程内等待时挂起当前任务。目标只使用 `std:sync` 的 `portable` 和 `std:tasks` 的 `local` 时无需为目标部署 oneTBB。用 `tests/stdlib_cooperative.vyx` 和 `tests/stdlib_local_sync.vyx` 验收。
 
 `Mutex<T>::with_lock()` 在回调内独占访问载荷。`RwLock<T>::with_read()` 与 `with_write()` 分别提供共享和独占访问。对应的 `try_` 方法在无法获取锁时返回 `None`。编译器检查受锁保护的借用在回调结束前归还。`Condvar::wait_until(mutex, predicate, work)` 持锁检查条件，在等待期间释放锁，在条件成立后持锁执行 `work`。更新共享条件后可调用 `notify_one()` 或 `notify_all()`。`Barrier::wait()` 可重复使用，每轮恰有一个调用者获得 `true`。`Semaphore::acquire()` 和 `try_acquire()` 获得拥有型许可，许可析构归还名额。`AtomicBool`、`AtomicI32`、`AtomicU64` 提供顺序一致的原子读写、交换和比较交换，整数也支持回绕加减。
 
