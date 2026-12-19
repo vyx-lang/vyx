@@ -304,11 +304,13 @@ C 回调类型写作 `cfn(i32) -> i32`，存储大小和对齐与目标平台指
 
 ## 类型化序列化
 
-项目依赖 `std:serde` 后可用 `use std.serde;` 导入 `Serialize` 和 `Deserialize`。用 `#[derive(Serialize, Deserialize)]` 或 `derive(Serialize, Deserialize)` 为结构体和枚举生成实现。字段类型需实现对应 trait。SDK 已提供布尔、整数、浮点数、Unicode 字符、`String`、`Vec<T>` 和 `Option<T>` 的实现。自定义类型也可以手写 trait 实现。
+项目依赖 `std:serde` 后可用 `use std.serde;` 导入 `Serialize` 和 `Deserialize`。用 `#[derive(Serialize, Deserialize)]` 或 `derive(Serialize, Deserialize)` 为结构体和枚举生成实现。字段类型需实现对应 trait。SDK 已提供布尔、整数（含 `i128`/`u128`）、浮点数、Unicode 字符、`String`、`Vec<T>`、`Option<T>`、定长数组、一元到八元组、`Value`、`TemporalValue` 以及配合 `std:collections` 使用的 `Dict`、`BTreeMap`、`Set`、`BTreeSet` 的实现。自定义类型也可以手写 trait 实现。
 
 `json_to_string(&value)` 和 `toml_to_string(&value)` 返回 `Result<String, SerdeError>`。用 `json_from_str::<T>(text)` 或 `toml_from_str::<T>(text)` 直接得到拥有型的 `T`。结构体按字段名读写，读取时允许额外字段，缺少必填字段报 `MissingField`。缺少 `Option` 字段或显式传入 JSON `null` 得到 `None`。
 
 枚举用只有一个键的对象保存变体名。单元变体的值是空对象，位置载荷是数组，具名载荷是对象。例如 `{"Idle":{}}`、`{"Pair":[1,2]}` 和 `{"Move":{"x":1}}`。两种格式都用 `{"None":{}}` 和 `{"Some":值}` 区分选项，因此嵌套选项可完整往返。TOML 顶层须为表。用 `tests/stdlib_serde_derive.vyx` 和 `build.stdlib` 验证手写输入、跨格式往返、跨模块派生及错误分类。
+
+定长数组和元组按数组保存，元组样式同样用于枚举位置载荷，长度不符报 `TypeMismatch`。映射保存为对象，键通过 `SerdeKey` 转为文本，内置支持 `String`、`char`、`bool` 和各整数类型，自定义键可实现 `SerdeKey`；解码校验键的范围和规范化后的重复键。集合保存为数组。超出 `i64` 或 `u64` 的 128 位整数编码为规范十进制文本，范围内编码为数值，解码两者都接受。`Value` 递归复制自身；`TemporalValue` 在 TOML 中往返，JSON 编码保持 `UnsupportedValue`。`&str` 和 `&mut str` 字段支持派生 `Serialize`，派生 `Deserialize` 会提示改用 `String` 或手写实现。裸指针、`cfn` 和 `fn` 闭包没有可移植表示，不实现序列化 trait 并在派生时报告诊断。
 
 `@[serde(rename = "wire_name")]` 更改具名字段或枚举变体在两种格式中的名称。`@[serde(default)]` 在缺少字段时调用 `std.serde.Default::default()`，`@[serde(default = expression)]` 使用声明作用域内的 Vyx 表达式。`skip` 省略输出并忽略输入中的字段，反序列化时用显式默认表达式或字段类型的 `Default` 初始化。位置载荷的跳过字段不占数组位置，末尾带默认值的字段允许省略。多项配置用逗号分隔，也接受 `#[serde(...)]`。
 

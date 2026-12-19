@@ -1,0 +1,438 @@
+module std.serde;
+use std.collections;
+
+// Fixed arrays are decoded into a raw buffer and moved out as one aggregate.
+// malloc/free are declared by the YAML binding in this module.
+extern "C" {
+    fn _aligned_malloc(bytes: usize, alignment: usize) -> rawptr;
+    fn _aligned_free(data: rawptr) -> void;
+    fn posix_memalign(result: *rawptr, alignment: usize, bytes: usize) -> i32;
+}
+
+@[platform(windows)]
+fn serde_memory_allocate(bytes: usize, alignment: usize) -> rawptr {
+    let amount = if (bytes == 0) { 1usize } else { bytes };
+    return _aligned_malloc(amount, alignment);
+}
+
+@[platform(windows)]
+fn serde_memory_release(data: rawptr, bytes: usize, alignment: usize) -> void {
+    if (!ptr_is_null(data)) { _aligned_free(data); }
+}
+
+@[platform(linux, darwin, wasm32, freebsd, android)]
+fn serde_memory_allocate(bytes: usize, alignment: usize) -> rawptr {
+    let amount = if (bytes == 0) { 1usize } else { bytes };
+    if (alignment <= alignof::<rawptr>()) { return malloc(amount); }
+    var data: rawptr = null;
+    if (posix_memalign(ptr_from_ref(&mut data), alignment, amount) != 0) { return null; }
+    return data;
+}
+
+@[platform(linux, darwin, wasm32, freebsd, android)]
+fn serde_memory_release(data: rawptr, bytes: usize, alignment: usize) -> void {
+    if (!ptr_is_null(data)) { free(data); }
+}
+
+// Releases initialized elements and the backing allocation when decoding
+// returns early. On success the caller moves the array out and disarms it.
+struct SerdeArrayBuffer<T> {
+    raw: rawptr, data: *T, count: usize, bytes: usize, alignment: usize, live: bool,
+}
+
+impl<T> SerdeArrayBuffer<T> {
+    fn drop(&mut self) -> void {
+        if (!self.live) { return; }
+        var i: usize = 0;
+        while (i < self.count) {
+            ptr_read(ptr_offset(self.data, i));
+            i += 1;
+        }
+        serde_memory_release(self.raw, self.bytes, self.alignment);
+        self.live = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 128-bit integers
+//
+// Values inside i64/u64 use numeric Value variants. Wider values use canonical
+// decimal text, which every supported format can carry losslessly.
+// ---------------------------------------------------------------------------
+
+fn serde_decimal_magnitude(input: TextInput, start: usize, maximum: u128) -> Result<u128, SerdeError> {
+    if (start == input.len) { return Err(serde_type_error()); }
+    var value: u128 = 0;
+    var i = start;
+    while (i < input.len) {
+        let c = input.byte(i);
+        if (c < 48u8 || c > 57u8) { return Err(serde_type_error()); }
+        let digit = (c - 48u8) as u128;
+        if (value > (maximum - digit) / 10u128) { return Err(serde_range_error()); }
+        value = value * 10u128 + digit;
+        i += 1;
+    }
+    return Ok(value);
+}
+
+fn serde_parse_i128(text: &str) -> Result<i128, SerdeError> {
+    let input = TextInput::new(text);
+    if (input.len == 0) { return Err(serde_type_error()); }
+    var negative = false;
+    var start: usize = 0;
+    if (input.byte(0) == 45u8) { negative = true; start = 1; }
+    let positive_max: u128 = (0u128 - 1u128) >> 1;
+    if (negative) {
+        let magnitude = serde_decimal_magnitude(input, start, positive_max + 1u128)?;
+        return Ok((0u128 - magnitude) as i128);
+    }
+    return Ok(serde_decimal_magnitude(input, start, positive_max)? as i128);
+}
+
+fn serde_parse_u128(text: &str) -> Result<u128, SerdeError> {
+    let input = TextInput::new(text);
+    if (input.len == 0) { return Err(serde_type_error()); }
+    if (input.byte(0) == 45u8) { return Err(serde_range_error()); }
+    return serde_decimal_magnitude(input, 0, 0u128 - 1u128);
+}
+
+impl Serialize for i128 {
+    fn serialize(&self) -> Result<Value, SerdeError> {
+        let minimum = (0i64 - 9223372036854775807i64 - 1i64) as i128;
+        let maximum = 9223372036854775807i64 as i128;
+        if (*self >= minimum && *self <= maximum) { return Ok(Value::Integer(*self as i64)); }
+        let text = "${*self}";
+        return Ok(Value::Text(text));
+    }
+}
+
+impl Deserialize for i128 {
+    fn deserialize(value: &Value) -> Result<Self, SerdeError> {
+        return match value {
+            case Value::Integer(number) => Ok(*number as i128),
+            case Value::Unsigned(number) => Ok(*number as i128),
+            case Value::Text(text) => serde_parse_i128(text.as_str()),
+            default => Err(serde_type_error()),
+        };
+    }
+}
+
+impl Serialize for u128 {
+    fn serialize(&self) -> Result<Value, SerdeError> {
+        let maximum = (0u64 - 1u64) as u128;
+        if (*self <= maximum) { return Ok(Value::Unsigned(*self as u64)); }
+        let text = "${*self}";
+        return Ok(Value::Text(text));
+    }
+}
+
+impl Deserialize for u128 {
+    fn deserialize(value: &Value) -> Result<Self, SerdeError> {
+        return match value {
+            case Value::Integer(number) => if (*number >= 0) { Ok(*number as u128) } else { Err(serde_range_error()) },
+            case Value::Unsigned(number) => Ok(*number as u128),
+            case Value::Text(text) => serde_parse_u128(text.as_str()),
+            default => Err(serde_type_error()),
+        };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic tree and temporal values
+// ---------------------------------------------------------------------------
+
+fn serde_clone_value(value: &Value) -> Result<Value, SerdeError> {
+    return match value {
+        case Value::Null => Ok(Value::Null),
+        case Value::Boolean(flag) => Ok(Value::Boolean(*flag)),
+        case Value::Integer(number) => Ok(Value::Integer(*number)),
+        case Value::Unsigned(number) => Ok(Value::Unsigned(*number)),
+        case Value::Float(number) => Ok(Value::Float(*number)),
+        case Value::Text(text) => Ok(Value::Text(String::from(text.as_str()))),
+        case Value::Temporal(time) => Ok(Value::Temporal(*time)),
+        case Value::Array(array) => serde_clone_array(array.items()),
+        case Value::Object(object) => serde_clone_object(object.fields()),
+    };
+}
+
+fn serde_clone_array(items: &Vec<Value>) -> Result<Value, SerdeError> {
+    var out = Vec<Value>::new();
+    if (!out.try_reserve(items.len())) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+    var i: usize = 0;
+    while (i < items.len()) {
+        out.push(serde_clone_value(items.at(i))?);
+        i += 1;
+    }
+    return Ok(Value::array(out));
+}
+
+fn serde_clone_object(fields: &Vec<Field>) -> Result<Value, SerdeError> {
+    var out = Vec<Field>::new();
+    if (!out.try_reserve(fields.len())) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+    var i: usize = 0;
+    while (i < fields.len()) {
+        let field = fields.at(i);
+        out.push(Field { name: String::from(field.name.as_str()), value: serde_clone_value(&field.value)? });
+        i += 1;
+    }
+    return Ok(Value::object(out));
+}
+
+impl Serialize for Value {
+    fn serialize(&self) -> Result<Value, SerdeError> { return serde_clone_value(self); }
+}
+
+impl Deserialize for Value {
+    fn deserialize(value: &Value) -> Result<Self, SerdeError> { return serde_clone_value(value); }
+}
+
+impl Serialize for TemporalValue {
+    fn serialize(&self) -> Result<Value, SerdeError> { return Ok(Value::Temporal(*self)); }
+}
+
+impl Deserialize for TemporalValue {
+    fn deserialize(value: &Value) -> Result<Self, SerdeError> {
+        return match value {
+            case Value::Temporal(time) => Ok(*time),
+            default => Err(serde_type_error()),
+        };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixed arrays
+// ---------------------------------------------------------------------------
+
+impl<T, const N: usize> Serialize for [T; N] where T: Serialize {
+    fn serialize(&self) -> Result<Value, SerdeError> {
+        var items = Vec<Value>::new();
+        if (!items.try_reserve(N)) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+        var i: usize = 0;
+        while (i < N) {
+            items.push(serde_to_value(&self[i])?);
+            i += 1;
+        }
+        return Ok(Value::array(items));
+    }
+}
+
+impl<T, const N: usize> Deserialize for [T; N] where T: Deserialize {
+    fn deserialize(value: &Value) -> Result<Self, SerdeError> {
+        let items = serde_array_items(value)?;
+        if (items.len() != N) { return Err(serde_type_error()); }
+        let bytes = sizeof::<[T; N]>();
+        let alignment = alignof::<T>();
+        let raw = serde_memory_allocate(bytes, alignment);
+        if (ptr_is_null(raw)) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+        var buffer = SerdeArrayBuffer<T> {
+            raw: raw, data: raw as *T, count: 0, bytes: bytes, alignment: alignment, live: true,
+        };
+        var i: usize = 0;
+        while (i < N) {
+            let item = T::deserialize(items.at(i))?;
+            ptr_write(ptr_offset(buffer.data, buffer.count), item);
+            buffer.count += 1;
+            i += 1;
+        }
+        let result = ptr_read(raw as *[T; N]);
+        buffer.live = false;
+        serde_memory_release(raw, bytes, alignment);
+        return Ok(result);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tuples (arity 1..8). Values are arrays in declaration order.
+// ---------------------------------------------------------------------------
+
+impl<A> Serialize for (A,) where A: Serialize {
+    fn serialize(&self) -> Result<Value, SerdeError> {
+        var items = Vec<Value>::new();
+        if (!items.try_reserve(1)) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+        items.push(serde_to_value(&self.0)?);
+        return Ok(Value::array(items));
+    }
+}
+
+impl<A> Deserialize for (A,) where A: Deserialize {
+    fn deserialize(value: &Value) -> Result<Self, SerdeError> {
+        serde_check_tuple(value, 1)?;
+        let a = serde_read_item::<A>(value, 0)?;
+        return Ok((a,));
+    }
+}
+
+impl<A, B> Serialize for (A, B) where A: Serialize, B: Serialize {
+    fn serialize(&self) -> Result<Value, SerdeError> {
+        var items = Vec<Value>::new();
+        if (!items.try_reserve(2)) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+        items.push(serde_to_value(&self.0)?);
+        items.push(serde_to_value(&self.1)?);
+        return Ok(Value::array(items));
+    }
+}
+
+impl<A, B> Deserialize for (A, B) where A: Deserialize, B: Deserialize {
+    fn deserialize(value: &Value) -> Result<Self, SerdeError> {
+        serde_check_tuple(value, 2)?;
+        let a = serde_read_item::<A>(value, 0)?;
+        let b = serde_read_item::<B>(value, 1)?;
+        return Ok((a, b));
+    }
+}
+
+impl<A, B, C> Serialize for (A, B, C) where A: Serialize, B: Serialize, C: Serialize {
+    fn serialize(&self) -> Result<Value, SerdeError> {
+        var items = Vec<Value>::new();
+        if (!items.try_reserve(3)) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+        items.push(serde_to_value(&self.0)?);
+        items.push(serde_to_value(&self.1)?);
+        items.push(serde_to_value(&self.2)?);
+        return Ok(Value::array(items));
+    }
+}
+
+impl<A, B, C> Deserialize for (A, B, C) where A: Deserialize, B: Deserialize, C: Deserialize {
+    fn deserialize(value: &Value) -> Result<Self, SerdeError> {
+        serde_check_tuple(value, 3)?;
+        let a = serde_read_item::<A>(value, 0)?;
+        let b = serde_read_item::<B>(value, 1)?;
+        let c = serde_read_item::<C>(value, 2)?;
+        return Ok((a, b, c));
+    }
+}
+
+impl<A, B, C, D> Serialize for (A, B, C, D) where A: Serialize, B: Serialize, C: Serialize, D: Serialize {
+    fn serialize(&self) -> Result<Value, SerdeError> {
+        var items = Vec<Value>::new();
+        if (!items.try_reserve(4)) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+        items.push(serde_to_value(&self.0)?);
+        items.push(serde_to_value(&self.1)?);
+        items.push(serde_to_value(&self.2)?);
+        items.push(serde_to_value(&self.3)?);
+        return Ok(Value::array(items));
+    }
+}
+
+impl<A, B, C, D> Deserialize for (A, B, C, D) where A: Deserialize, B: Deserialize, C: Deserialize, D: Deserialize {
+    fn deserialize(value: &Value) -> Result<Self, SerdeError> {
+        serde_check_tuple(value, 4)?;
+        let a = serde_read_item::<A>(value, 0)?;
+        let b = serde_read_item::<B>(value, 1)?;
+        let c = serde_read_item::<C>(value, 2)?;
+        let d = serde_read_item::<D>(value, 3)?;
+        return Ok((a, b, c, d));
+    }
+}
+
+impl<A, B, C, D, E> Serialize for (A, B, C, D, E) where A: Serialize, B: Serialize, C: Serialize, D: Serialize, E: Serialize {
+    fn serialize(&self) -> Result<Value, SerdeError> {
+        var items = Vec<Value>::new();
+        if (!items.try_reserve(5)) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+        items.push(serde_to_value(&self.0)?);
+        items.push(serde_to_value(&self.1)?);
+        items.push(serde_to_value(&self.2)?);
+        items.push(serde_to_value(&self.3)?);
+        items.push(serde_to_value(&self.4)?);
+        return Ok(Value::array(items));
+    }
+}
+
+impl<A, B, C, D, E> Deserialize for (A, B, C, D, E) where A: Deserialize, B: Deserialize, C: Deserialize, D: Deserialize, E: Deserialize {
+    fn deserialize(value: &Value) -> Result<Self, SerdeError> {
+        serde_check_tuple(value, 5)?;
+        let a = serde_read_item::<A>(value, 0)?;
+        let b = serde_read_item::<B>(value, 1)?;
+        let c = serde_read_item::<C>(value, 2)?;
+        let d = serde_read_item::<D>(value, 3)?;
+        let e = serde_read_item::<E>(value, 4)?;
+        return Ok((a, b, c, d, e));
+    }
+}
+
+impl<A, B, C, D, E, F> Serialize for (A, B, C, D, E, F) where A: Serialize, B: Serialize, C: Serialize, D: Serialize, E: Serialize, F: Serialize {
+    fn serialize(&self) -> Result<Value, SerdeError> {
+        var items = Vec<Value>::new();
+        if (!items.try_reserve(6)) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+        items.push(serde_to_value(&self.0)?);
+        items.push(serde_to_value(&self.1)?);
+        items.push(serde_to_value(&self.2)?);
+        items.push(serde_to_value(&self.3)?);
+        items.push(serde_to_value(&self.4)?);
+        items.push(serde_to_value(&self.5)?);
+        return Ok(Value::array(items));
+    }
+}
+
+impl<A, B, C, D, E, F> Deserialize for (A, B, C, D, E, F) where A: Deserialize, B: Deserialize, C: Deserialize, D: Deserialize, E: Deserialize, F: Deserialize {
+    fn deserialize(value: &Value) -> Result<Self, SerdeError> {
+        serde_check_tuple(value, 6)?;
+        let a = serde_read_item::<A>(value, 0)?;
+        let b = serde_read_item::<B>(value, 1)?;
+        let c = serde_read_item::<C>(value, 2)?;
+        let d = serde_read_item::<D>(value, 3)?;
+        let e = serde_read_item::<E>(value, 4)?;
+        let f = serde_read_item::<F>(value, 5)?;
+        return Ok((a, b, c, d, e, f));
+    }
+}
+
+impl<A, B, C, D, E, F, G> Serialize for (A, B, C, D, E, F, G) where A: Serialize, B: Serialize, C: Serialize, D: Serialize, E: Serialize, F: Serialize, G: Serialize {
+    fn serialize(&self) -> Result<Value, SerdeError> {
+        var items = Vec<Value>::new();
+        if (!items.try_reserve(7)) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+        items.push(serde_to_value(&self.0)?);
+        items.push(serde_to_value(&self.1)?);
+        items.push(serde_to_value(&self.2)?);
+        items.push(serde_to_value(&self.3)?);
+        items.push(serde_to_value(&self.4)?);
+        items.push(serde_to_value(&self.5)?);
+        items.push(serde_to_value(&self.6)?);
+        return Ok(Value::array(items));
+    }
+}
+
+impl<A, B, C, D, E, F, G> Deserialize for (A, B, C, D, E, F, G) where A: Deserialize, B: Deserialize, C: Deserialize, D: Deserialize, E: Deserialize, F: Deserialize, G: Deserialize {
+    fn deserialize(value: &Value) -> Result<Self, SerdeError> {
+        serde_check_tuple(value, 7)?;
+        let a = serde_read_item::<A>(value, 0)?;
+        let b = serde_read_item::<B>(value, 1)?;
+        let c = serde_read_item::<C>(value, 2)?;
+        let d = serde_read_item::<D>(value, 3)?;
+        let e = serde_read_item::<E>(value, 4)?;
+        let f = serde_read_item::<F>(value, 5)?;
+        let g = serde_read_item::<G>(value, 6)?;
+        return Ok((a, b, c, d, e, f, g));
+    }
+}
+
+impl<A, B, C, D, E, F, G, H> Serialize for (A, B, C, D, E, F, G, H) where A: Serialize, B: Serialize, C: Serialize, D: Serialize, E: Serialize, F: Serialize, G: Serialize, H: Serialize {
+    fn serialize(&self) -> Result<Value, SerdeError> {
+        var items = Vec<Value>::new();
+        if (!items.try_reserve(8)) { return Err(SerdeError::new(SerdeErrorKind::OutOfMemory)); }
+        items.push(serde_to_value(&self.0)?);
+        items.push(serde_to_value(&self.1)?);
+        items.push(serde_to_value(&self.2)?);
+        items.push(serde_to_value(&self.3)?);
+        items.push(serde_to_value(&self.4)?);
+        items.push(serde_to_value(&self.5)?);
+        items.push(serde_to_value(&self.6)?);
+        items.push(serde_to_value(&self.7)?);
+        return Ok(Value::array(items));
+    }
+}
+
+impl<A, B, C, D, E, F, G, H> Deserialize for (A, B, C, D, E, F, G, H) where A: Deserialize, B: Deserialize, C: Deserialize, D: Deserialize, E: Deserialize, F: Deserialize, G: Deserialize, H: Deserialize {
+    fn deserialize(value: &Value) -> Result<Self, SerdeError> {
+        serde_check_tuple(value, 8)?;
+        let a = serde_read_item::<A>(value, 0)?;
+        let b = serde_read_item::<B>(value, 1)?;
+        let c = serde_read_item::<C>(value, 2)?;
+        let d = serde_read_item::<D>(value, 3)?;
+        let e = serde_read_item::<E>(value, 4)?;
+        let f = serde_read_item::<F>(value, 5)?;
+        let g = serde_read_item::<G>(value, 6)?;
+        let h = serde_read_item::<H>(value, 7)?;
+        return Ok((a, b, c, d, e, f, g, h));
+    }
+}

@@ -239,6 +239,7 @@ testing_sdk = "std:testing"
         ('enum Bad { @[serde(default)] A }', "serde variants only accept rename"),
         ('struct Bad { @[serde(skip)] a: Opaque }', "serde field must implement Default"),
         ('struct Bad { @[serde(rename="a", rename="b")] a: i32 }', "duplicate serde rename"),
+        ('struct Bad { name: &str }', "borrowed string fields cannot be deserialized"),
     ):
         serde_case.write_text("module invalid; use std.serde;\nstruct Opaque { n: i32 }\n"
                               f"#[derive(Serialize, Deserialize)] {definition}\n", encoding="utf-8")

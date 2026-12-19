@@ -35,4 +35,8 @@ fn main() -> i32 {
 | [Value](value.vyx) | `json_decode`、`toml_decode`、`yaml_decode`、`ini_decode` | `json_encode`、`toml_encode`、`yaml_encode`、`ini_encode` |
 | [Csv](csv.vyx) | `csv_decode` | `csv_encode` |
 
+类型化实现覆盖标量、`String`、`Vec<T>`、`Option<T>`、`i128`/`u128`、定长数组 `[T; N]`、一元到八元组、`Value`、`TemporalValue`，以及配合 [std:collections](../collections/README.md) 使用的 `Dict<K, V>`、`BTreeMap<K, V>`、`Set<T>` 和 `BTreeSet<T>`。定长数组和元组按数组保存，长度不符报 `TypeMismatch`；映射保存为对象，键经 `SerdeKey` 转为文本，内置支持 `String`、`char`、`bool` 和各整数类型，自定义键可实现 `SerdeKey`，解码时校验键的数值范围与规范化后的重复键；集合保存为数组。
+
+超出 `i64` 或 `u64` 范围的 128 位整数编码为规范十进制文本，范围内仍编码为数值，解码两者都接受并校验范围。`Value` 递归复制，适合作为派生结构中的动态子树。`TemporalValue` 在 TOML 中往返，JSON 遇到它仍按既有语义返回 `UnsupportedValue`。`&str` 和 `&mut str` 字段可由 `#[derive(Serialize)]` 序列化为文本；反序列化不会借用 `Value` 内部存储，派生 `Deserialize` 会提示改用 `String` 或手写实现。裸指针、`cfn` 和 `fn` 闭包没有可移植的序列化表示，不实现这些 trait。
+
 `Value.get(key)`、`Value.at(index)` 借用原文档。`SerdeError.kind` 区分缺少字段、类型不匹配和数值越界等错误，`offset` 在可定位时给出零基字节偏移。JSON、TOML 和 YAML 依赖随包构建的 [cJSON](vendor/cjson/UPSTREAM.txt)、[tomlc17](vendor/tomlc17/UPSTREAM.txt) 和 [libyaml](vendor/libyaml/UPSTREAM.txt)。
