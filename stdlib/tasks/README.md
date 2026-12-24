@@ -24,7 +24,8 @@ fn main() -> i32 {
 | 场景 | 接口和调度 |
 | --- | --- |
 | 在当前线程交替执行 | `async fn` 留在创建线程。`yieldNow()` 或 `await delay(0)` 主动让出，`await delay(ms)` 等待定时器 |
-| 将任务交给工作线程 | `parallel async fn` 或 `spawn_parallel` 提交至所选并行后端。任务开始后在同一个工作线程恢复 |
+| 将任务交给工作线程 | `parallel async fn` 或 `spawn_parallel` 提交至所选并行后端。普通任务开始后在同一个工作线程恢复 |
+| 隔离不透明的 OS/FFI 阻塞 | `parallel blocking async fn` 或 `spawn_blocking` 使用独立的有界原生工作池，不占普通异步 arena 的执行槽；仍不能强制杀死已经阻塞的调用 |
 | 控制并行度 | `TaskPool::new(n)` 创建任务池，用 `pool.spawn(work)` 提交 |
 | 由另一方交付结果 | `promise::<T>()` 返回 `Promise<T>` 和 `Future<T>`，等待端接收 `Option<T>` |
 
