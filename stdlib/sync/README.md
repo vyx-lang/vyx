@@ -61,11 +61,11 @@ fn main() -> i32 {
 
 `JoinHandle.detach()` 和 `JobRun.detach()` 不等待尚未完成的工作；`abort_and_detach()` 同时请求取消。工作端一直持有捕获、结果或图节点，直至原生完成通知后安全回收。默认析构仍保持汇合语义。已启动的线程闭包可通过 `thread_cancelled()`，作业回调可通过 `job_cancelled()` 查询取消并主动返回。任意外部阻塞调用可能无法立即退出；强制杀死共享进程中的原生执行线程会跳过析构并可能永久锁死，运行库不提供这个不安全保证。
 
-## 裸 WebAssembly 的串行作业图
+## 裸 WebAssembly 的串行线程池与作业图
 
 ```toml
 [dependencies]
 sync = { sdk = "std:sync", target = "serial_jobs" }
 ```
 
-在无 OS、无宿主导入的 wasm32 上，`serial_jobs` 提供相同的 `JobGraph`、依赖检查、类型化输出和失败传播；`submit` 按拓扑顺序同步执行，返回时 `JobRun` 已完成。没有后台线程、并行执行或阻塞式协程。该目标自带单线程线性内存分配器，不能与共享内存线程配置混用。使用 `build.web.serial_jobs` 验收无宿主导入、依赖图及反复分配释放。
+在无 OS、无宿主导入的 wasm32 上，`serial_jobs` 提供相同的 `JobGraph`、依赖检查、类型化输出和失败传播，也复用 `ThreadPool`、`spawn`、`JoinHandle` 的接口和结果所有权。所有作业同步执行、返回时已完成，`available_parallelism()` 为 1，`ThreadPool::new(n)` 的 n>0 仅验证参数，不能产生额外线程。因没有待运行的线程，完成句柄不能取消，仍可 join 或 detach。没有后台线程、真正并行执行或阻塞式协程。该目标自带单线程线性内存分配器，不能与共享内存线程配置混用。使用 `build.web.serial_jobs` 验收无宿主导入、依赖图及反复分配释放。

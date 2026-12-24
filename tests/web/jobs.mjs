@@ -12,4 +12,4 @@ for (let i = 0; i < 100; ++i) {
     assert.equal(api.allocator_probe(), 42);
 }
 assert.equal(api.memory.buffer.byteLength, warmed, "freed Wasm blocks must be reused");
-console.log("Bare Wasm: 100 graph and allocator cycles; no host imports");
+console.log("Bare Wasm: 100 graph, serial ThreadPool and allocator cycles; no host imports");
