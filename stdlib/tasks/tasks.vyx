@@ -17,6 +17,8 @@ extern "C" {
     fn vyx_async_bind_cancel(control: *i32) -> void;
     fn vyx_async_cancel_word() -> *i32;
     fn vyx_async_prioritize(handle: rawptr) -> void;
+    fn vyx_async_can_detach_local(handle: rawptr) -> i32;
+    fn vyx_async_detach_local(handle: rawptr, cleanup: cfn(rawptr) -> void, data: rawptr) -> void;
     fn rt_panic(message: &str) -> i32;
 }
 
@@ -33,6 +35,8 @@ fn startHandle(entry: cfn(rawptr) -> void, context: rawptr) -> rawptr {
 }
 fn waitHandle(handle: rawptr) -> void { vyx_async_wait(handle); }
 fn releaseHandle(handle: rawptr) -> void { vyx_async_release(handle); }
+fn canDetachLocal(handle: rawptr) -> bool { return vyx_async_can_detach_local(handle) != 0; }
+fn detachLocal(handle: rawptr, cleanup: cfn(rawptr) -> void, data: rawptr) -> void { vyx_async_detach_local(handle, cleanup, data); }
 fn taskError() -> void { rt_panic("task produced no value, use wait_result() for cancellable tasks"); }
 fn waitFlag(flag: *i32) -> void { vyx_async_wait_flag(flag); }
 fn publishFlag(flag: *i32) -> void {
@@ -94,6 +98,16 @@ struct TaskDriver {
 }
 pub struct Task<T> { handle: rawptr, result: *Option<T>, driver: TaskDriver, control: *i32, deadline: u64 }
 
+// An opt-in Rust-style join handle: losing it detaches the task rather
+// than waiting. Task itself keeps its original structured-drop semantics.
+pub struct BackgroundTask<T> { pending: *Option<Task<T>> }
+
+struct DetachedLocal<T> { result: *Option<T>, control: *i32 }
+fn dropDetachedLocal<T>(data: rawptr) -> void {
+    let storage = data as *DetachedLocal<T>;
+    delete((*storage).result); delete((*storage).control); delete(storage);
+}
+
 // A local fiber must never be released by a foreign executor. Transfer is
 // checked before moving its handle, while it is still on the owner thread.
 pub struct RemoteTask<T> { task: Task<T> }
@@ -138,9 +152,22 @@ impl<T> Task<T> {
     pub fn wait(self) -> T {
         return match self.wait_result() { case Ok(value) => value, case Err(err) => taskFailed::<T>() };
     }
-    // The parallel producer owns a separate reference through completion.
-    // A local task remains tied to its executor and cannot be abandoned here.
+    // A parallel producer owns a reference through completion. A detached
+    // local task transfers its result and cancellation storage to its owner
+    // executor, which releases them after entry and cleanup have completed.
+    pub fn into_background(self) -> Result<BackgroundTask<T>,Task<T>> {
+        if (!self.driver.detachable && (!self.driver.local || !canDetachLocal(self.handle))) { return Err(self); }
+        return Ok(BackgroundTask<T> { pending: new::<Option<Task<T>>>(Some(self)) });
+    }
     pub fn detach(self) -> Result<(), Task<T>> {
+        if (self.driver.local && canDetachLocal(self.handle)) {
+            var owned = self;
+            let data = new(DetachedLocal<T> { result: owned.result, control: owned.control });
+            let cleanup: cfn(rawptr) -> void = dropDetachedLocal::<T>;
+            detachLocal(owned.handle, cleanup, data as rawptr);
+            owned.handle = null;
+            return Ok(());
+        }
         if (!self.driver.detachable) { return Err(self); }
         var owned = self;
         owned.driver.detach(owned.handle);
@@ -148,7 +175,7 @@ impl<T> Task<T> {
         return Ok(());
     }
     pub fn abort_and_detach(self) -> Result<(), Task<T>> {
-        if (!self.driver.detachable) { return Err(self); }
+        if (!self.driver.detachable && (!self.driver.local || !canDetachLocal(self.handle))) { return Err(self); }
         self.abort();
         return self.detach();
     }
@@ -158,6 +185,41 @@ impl<T> Task<T> {
         if (!self.driver.detachable) { delete(self.result); delete(self.control); }
     }
 }
+fn takeBackground<T>(slot: *Option<Task<T>>) -> Option<Task<T>> {
+    let pending = ptr_read(slot); ptr_write(slot, None); return pending;
+}
+fn discardBackground<T>(task: Task<T>) -> void { task.detach(); }
+fn emptyBackground() -> void {}
+
+impl<T> BackgroundTask<T> {
+    pub fn ready(&self) -> bool {
+        let pending = ptr_borrow(self.pending, self);
+        return match pending { case Some(task) => task.ready(), case None => true };
+    }
+    pub fn wait_timeout(&self, ms: u64) -> bool {
+        let pending = ptr_borrow(self.pending, self);
+        return match pending { case Some(task) => task.wait_timeout(ms), case None => true };
+    }
+    pub fn abort(&self) -> bool {
+        let pending = ptr_borrow(self.pending, self);
+        return match pending { case Some(task) => task.abort(), case None => false };
+    }
+    pub fn wait_result(self) -> Result<T,TaskError> {
+        return match takeBackground::<T>(self.pending) {
+            case Some(task) => task.wait_result(), case None => Err(TaskError::MissingResult),
+        };
+    }
+    pub fn wait(self) -> T {
+        return match self.wait_result() { case Ok(value) => value, case Err(_) => taskFailed::<T>() };
+    }
+    pub fn detach(self) -> void {}
+    pub fn abort_and_detach(self) -> void { self.abort(); }
+    fn drop(&mut self) -> void {
+        match takeBackground::<T>(self.pending) { case Some(task) => discardBackground::<T>(task), case None => emptyBackground() };
+        delete(self.pending);
+    }
+}
+
 fn taskFailed<T>() -> T { taskError(); return taskFailed::<T>(); }
 pub fn join<T>(task: Task<T>) -> T { return task.wait(); }
 

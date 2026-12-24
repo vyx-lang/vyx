@@ -25,6 +25,7 @@ struct Executor {
     urgent_last: *ScheduledTask,
     urgent_turns: usize,
     handles: usize,
+    dispatch_depth: usize,
     watches: *Descriptor,
     watch_tasks: **ScheduledTask,
     watch_count: usize,
@@ -52,6 +53,9 @@ struct ScheduledTask {
     started: bool,
     done: bool,
     worker_entry: bool,
+    detached: bool,
+    detach_cleanup: cfn(rawptr) -> void,
+    detach_data: rawptr,
     stackless: bool,
     frame_wait: bool,
     frame_budget: i32,
@@ -224,11 +228,27 @@ fn suspend_task(task: *ScheduledTask) -> void {
     suspend_frame(task_frame(task), root_frame((*task).executor));
 }
 
+fn cleanup_detached(task: *ScheduledTask) -> void {
+    if (!(*task).detached) { return; }
+    let data = (*task).detach_data;
+    if (ptr_is_null(data)) { return; }
+    let cleanup = (*task).detach_cleanup;
+    {
+        var pointer = task;
+        let view = native_view(&mut pointer);
+        view.detach_data = null;
+    }
+    // The task is still current. A result destructor containing a
+    // synchronous SDK wait can park on the normal executor safely.
+    cleanup(data);
+}
+
 fn enter_task() -> void {
     let task = (*local_executor()).current;
     let address = (*task).entry;
     let entry = ptr_read((ptr_from_ref(&address) as rawptr) as *cfn(rawptr) -> void);
     entry((*task).userdata);
+    cleanup_detached(task);
     finish(task);
     suspend_task(task);
     task_error("completed task resumed");
@@ -263,7 +283,7 @@ fn run_one(executor: *Executor) -> void {
         let address = view.entry;
         let poll = ptr_read((ptr_from_ref(&address) as rawptr) as *cfn(rawptr) -> i32);
         let userdata = view.userdata;
-        if (poll(userdata) != 0) { finish(task); }
+        if (poll(userdata) != 0) { cleanup_detached(task); finish(task); }
         elif (!(*task).frame_wait) {
             if ((*task).movable && (*task).offer_move) {
                 // Only the worker's ephemeral queue item is retired, not
@@ -284,6 +304,8 @@ fn run_one(executor: *Executor) -> void {
         var owner = executor;
         let state = native_view(&mut owner);
         state.worker_finished += 1;
+        release_task(task);
+    } elif ((*task).detached && (*task).done) {
         release_task(task);
     }
 }
@@ -484,11 +506,10 @@ fn wait_task(task: *ScheduledTask) -> void {
         suspend_task(current);
         return;
     }
-    let root = root_frame(executor);
     if (nested) {
         check_task_dependency(current, task);
         set_waiting_for(current, task);
-    } else { enter_root(root); }
+    } else { enter_executor(executor); }
     while (!((*task).done)) {
         let epoch = progress();
         wake_ready(executor);
@@ -499,21 +520,47 @@ fn wait_task(task: *ScheduledTask) -> void {
         else { task_error("no task can make progress"); }
     }
     if (nested) { set_waiting_for(current, null); }
-    else { leave_root(root); }
+    else { leave_executor(executor); }
+}
+
+fn maybe_free_executor(executor: *Executor) -> void {
+    if ((*executor).handles != 0 || (*executor).dispatch_depth != 0 || !ptr_is_null((*executor).current)) { return; }
+    write_tls(get_tls_key(ptr_from_ref(&mut executor_slot)), null);
+    free((*executor).watches as rawptr);
+    free((*executor).watch_tasks as rawptr);
+    free(executor as rawptr);
+}
+
+// A detached last handle can complete inside a root dispatch. Keep the
+// platform root frame and executor storage alive until that dispatch ends.
+fn enter_executor(executor: *Executor) -> void {
+    {
+        var pointer = executor;
+        let state = native_view(&mut pointer);
+        state.dispatch_depth += 1;
+    }
+    enter_root(root_frame(executor));
+}
+fn leave_executor(executor: *Executor) -> void {
+    leave_root(root_frame(executor));
+    {
+        var pointer = executor;
+        let state = native_view(&mut pointer);
+        state.dispatch_depth -= 1;
+    }
+    maybe_free_executor(executor);
 }
 
 fn release_task(task: *ScheduledTask) -> void {
     wait_task(task);
-    var executor = (*task).executor;
+    let executor = (*task).executor;
     free(task as rawptr);
-    let state = native_view(&mut executor);
-    state.handles = state.handles - 1;
-    if (state.handles == 0) {
-        write_tls(get_tls_key(ptr_from_ref(&mut executor_slot)), null);
-        free(state.watches as rawptr);
-        free(state.watch_tasks as rawptr);
-        free(executor as rawptr);
+    {
+        var pointer = executor;
+        let state = native_view(&mut pointer);
+        state.handles -= 1;
     }
+    maybe_free_executor(executor);
 }
 
 fn yield_ready_task() -> void {
@@ -527,10 +574,9 @@ fn yield_ready_task() -> void {
         enqueue(executor, current);
         suspend_task(current);
     } elif (has_ready(executor)) {
-        let root = root_frame(executor);
-        enter_root(root);
+        enter_executor(executor);
         run_one(executor);
-        leave_root(root);
+        leave_executor(executor);
     }
 }
 
@@ -567,8 +613,7 @@ fn wait_delay(milliseconds: u64) -> void {
         }
         return;
     }
-    let root = root_frame(executor);
-    enter_root(root);
+    enter_executor(executor);
     while (monotonic_us() < until) {
         let epoch = progress();
         wake_ready(executor);
@@ -577,7 +622,7 @@ fn wait_delay(milliseconds: u64) -> void {
         elif (!ptr_is_null((*executor).blocked)) { wait_progress(epoch, next_deadline(executor, until)); }
         else { sleep_until(next_deadline(executor, until)); }
     }
-    leave_root(root);
+    leave_executor(executor);
 }
 
 // Sample before testing the predicate. If a producer publishes between
@@ -590,7 +635,7 @@ fn wait_change(flag: *i32, expected: i32, snapshot: usize, deadline: u64) -> voi
         wait_on_flag(executor, current, flag, expected, snapshot, deadline);
         return;
     }
-    if (!ptr_is_null(executor) && !nested) { enter_root(root_frame(executor)); }
+    if (!ptr_is_null(executor) && !nested) { enter_executor(executor); }
     while (true) {
         let epoch = progress();
         if (ptr_is_null(flag)) { if (epoch != snapshot) { break; } }
@@ -602,7 +647,7 @@ fn wait_change(flag: *i32, expected: i32, snapshot: usize, deadline: u64) -> voi
         elif ((*executor).watch_count != 0) { idle_io(executor, deadline, true); }
         else { wait_progress(epoch, next_deadline(executor, deadline)); }
     }
-    if (!ptr_is_null(executor) && !nested) { leave_root(root_frame(executor)); }
+    if (!ptr_is_null(executor) && !nested) { leave_executor(executor); }
 }
 
 fn frame_wait_socket(executor: *Executor, fd: usize, events: i32, timeout: i32, poll: PollBatch) -> i32 {
@@ -711,8 +756,7 @@ export "C" {
         movable: cfn(rawptr) -> i32, requeue: cfn(rawptr) -> void, first: rawptr, take: cfn(rawptr) -> rawptr) -> void {
         let anchor = new_event();
         let executor = (*anchor).executor;
-        let root = root_frame(executor);
-        enter_root(root);
+        enter_executor(executor);
         start_worker_entry(entry, poll, select, movable, requeue, first);
         var active = 1usize;
         while (active != 0) {
@@ -736,7 +780,7 @@ export "C" {
                 wait_progress(epoch, next_deadline(executor, 0));
             }
         }
-        leave_root(root);
+        leave_executor(executor);
         finish(anchor);
         release_task(anchor);
     }
@@ -857,6 +901,23 @@ export "C" {
             item = (*item).next;
         }
     }
+    fn vyx_async_can_detach_local(handle: rawptr) -> i32 {
+        let task = checked_task(handle);
+        return (!(*task).worker_entry && !(*task).detached && !ptr_is_null((*task).entry)) as i32;
+    }
+
+    fn vyx_async_detach_local(handle: rawptr, cleanup: cfn(rawptr) -> void, data: rawptr) -> void {
+        var task = checked_task(handle);
+        if (vyx_async_can_detach_local(handle) == 0 || ptr_is_null(data)) {
+            task_error("invalid local task detach"); return;
+        }
+        if ((*task).done) {
+            cleanup(data); release_task(task); return;
+        }
+        let view = native_view(&mut task);
+        view.detached = true; view.detach_cleanup = cleanup; view.detach_data = data;
+    }
+
     fn vyx_async_ready(handle: rawptr) -> i32 { return (*checked_task(handle)).done as i32; }
     fn vyx_async_wait(handle: rawptr) -> void { wait_task(checked_task(handle)); }
     fn vyx_async_release(handle: rawptr) -> void { release_task(checked_task(handle)); }

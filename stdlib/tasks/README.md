@@ -98,7 +98,7 @@ let answer = task.wait();
 
 取消是安全点式的。自动无栈帧在 `await`、`yieldNow()`、`sleepMillis` 及循环检查点收到请求时，通过正常所有权清理路径退出，局部对象和延迟析构仍执行，不发布未初始化的结果。等待本地子任务时取消会先请求子任务清理。兼容栈式任务仍需协作检查 `cancelled()`，等待锁或通道仍需满足相应条件，外部阻塞调用会占用执行线程，任意原生调用不能强杀。可能取消的任务请用 `wait_result()`。`await task` 和 `task.wait()` 要求有结果，取不到值会触发 panic。
 
-`TaskGroup<T>::new()` 创建任务组，`add(task)` 加入已调度的任务。`wait()` 等待全部结果，`abort()` 通知所有子任务。组离开作用域时先通知全部子任务再逐个回收。默认丢弃任务句柄仍会等待完成，丢弃定时器可直接回收。对不需要结果的并行任务，`task.detach()` 消费句柄并立即返回 `Ok(())`，之后由生产者完成并清理结果；`task.abort_and_detach()` 还会请求协作式取消。普通本地任务和定时器返回 `Err(task)`，原句柄仍在。示例见[任务控制测试](../../tests/stdlib_task_control.vyx)。
+`TaskGroup<T>::new()` 创建任务组，`add(task)` 加入已调度的任务。`wait()` 等待全部结果，`abort()` 通知所有子任务。组离开作用域时先通知全部子任务再逐个回收。默认丢弃任务句柄仍保持等待完成的结构化语义，丢弃定时器可直接回收。对不需要结果的本地或并行已调度任务，`task.detach()` 消费句柄并立即返回 `Ok(())`，之后由本地 executor 或并行生产者完成并清理结果；`task.abort_and_detach()` 还会请求取消。脱离本地句柄不会新建后台线程，只有本地 executor 继续被驱动时任务才会进展；需要独立后台进度时使用并行任务。定时器仍返回 `Err(task)`，原句柄仍在。若需要类似 Rust JoinHandle 的丢弃即分离语义，先用 `task.into_background()` 取得 `BackgroundTask<T>`，保留 `ready/wait_timeout/abort/wait_result/wait`，其默认析构不等待。示例见[任务控制测试](../../tests/stdlib_task_control.vyx)。
 
 `Promise.clone()` 增加一个生产端。多个生产端竞争时首个 `try_resolve(value)` 返回 `Ok(())`，其余得到 `Err(value)`。所有生产端都放弃后，`await future` 返回 `None`；自动无栈消费任务被取消时则在等待安全点退出，兼容路径仍可从取消等待返回 `None`。`future.wait_timeout(ms)` 保留消费端。
 

@@ -14,6 +14,9 @@ void vyx_async_signal(void *handle);
 void *vyx_async_spawn(void (*entry)(void *), void *context);
 void vyx_async_wait(void *handle);
 void vyx_async_release(void *handle);
+/* Transfer a local task's observer-owned storage to its executor. */
+int32_t vyx_async_can_detach_local(void *handle);
+void vyx_async_detach_local(void *handle, void (*cleanup)(void *), void *storage);
 int32_t vyx_async_ready(void *handle);
 void vyx_async_yield(void);
 void vyx_async_sleep(uint64_t milliseconds);
