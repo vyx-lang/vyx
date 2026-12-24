@@ -320,7 +320,7 @@ C 回调类型写作 `cfn(i32) -> i32`，存储大小和对齐与目标平台指
 
 Vyx 调度器维护就绪队列、等待者和定时器。Windows 直接调用 Fiber API，Linux 直接调用 `ucontext` 和 `mmap`，目标头文件提供 ABI 大小和偏移。挂起时任务保留局部对象与其借用。传入新任务的拥有型参数按值移动，借用参数须有静态寿命。普通 `async fn` 及其句柄留在创建线程。外部阻塞调用会占用该线程。`yieldNow()` 和 `await delay(0)` 主动让出执行。`delay(ms)` 在句柄中保存单调时钟截止时间，等待时挂起调用者。`prioritize()` 可提升本地任务优先级，普通队列就绪时最多连续调度八个优先任务。
 
-Windows、Linux、macOS 和 FreeBSD 的 `std:tasks` 项目接入 oneTBB。`parallel async fn`、`spawn_parallel(work)`、`spawn_parallel_void(work)` 使用默认线程池，返回 `Task<T>`。通过 `try_transfer()` 取出可跨线程等待的 `RemoteTask<T>`，到达接收线程后用 `into_task()` 取回句柄。也可用 `TaskPool::new(n)` 限制工作线程数，调用 `pool.spawn(work)` 或 `pool.spawn_void(work)`。任务开始后始终在同一工作线程恢复。等待期间可调度尚未开始的工作，即使单线程池里的生产者后提交也能唤醒先等待的消费者。销毁池后已有任务继续运行，丢弃任务句柄时仍会等待并清理结果。
+Windows、Linux、macOS 和 FreeBSD 默认的 `std:tasks` 项目接入 oneTBB。选择 `target = "portable"` 可以在这些平台及 Android 上使用相同的并行任务 API，无需部署 oneTBB；只在需要增加调度线程时通过平台启动线程，队列、并发上限和协程唤醒仍由 Vyx 管理。用 `tests/portable_tasks.py` 验收。`parallel async fn`、`spawn_parallel(work)`、`spawn_parallel_void(work)` 使用默认线程池，返回 `Task<T>`。通过 `try_transfer()` 取出可跨线程等待的 `RemoteTask<T>`，到达接收线程后用 `into_task()` 取回句柄。也可用 `TaskPool::new(n)` 限制工作线程数，调用 `pool.spawn(work)` 或 `pool.spawn_void(work)`。任务开始后始终在同一工作线程恢复。等待期间可调度尚未开始的工作，即使单线程池里的生产者后提交也能唤醒先等待的消费者。销毁池后已有任务继续运行，丢弃任务句柄时仍会等待并清理结果。
 
 ```vyx
 parallel async fn size(text: String) -> usize {

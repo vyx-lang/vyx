@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import uuid
 
+import portable_tasks
+
 TESTS = Path(__file__).resolve().parent
 TARGETS = {
     "arm64-v8a": ("aarch64-linux-android24", 183),
@@ -97,6 +99,8 @@ libs = ["m"]
         if not device_abis.intersection(TARGETS):
             raise ValueError(f"No compatible ABI on {serial}: {device_abis}")
 
+    portable = root / "portable"
+    portable_tasks.prepare(portable)
     receipt = root / "artifact.txt"
     for abi, (target, machine) in TARGETS.items():
         products = {}
@@ -104,6 +108,7 @@ libs = ["m"]
             subprocess.run([compiler, "build", "--target", name, "--triplet", target, "--artifact-file", receipt],
                            check=True, env=env, cwd=root)
             products[name] = Path(receipt.read_text().strip())
+        products["portable_workers"] = portable_tasks.build(compiler, portable, env, target)
         provider = products["client"].with_name("libprovider.so")
         for file in (*products.values(), provider):
             with file.open("rb") as binary:
@@ -116,6 +121,7 @@ libs = ["m"]
             run_on_device(adb, products["suite"], 42)
             # The bare NDK fixture deliberately has no oneTBB runtime.
             run_on_device(adb, products["workers"], 43)
+            run_on_device(adb, products["portable_workers"], 42)
             run_on_device(adb, products["client"], 42, [provider])
             run_on_device(adb, products["io"], 42, args=("测试参数",))
 

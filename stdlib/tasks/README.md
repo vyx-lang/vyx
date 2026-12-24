@@ -24,7 +24,7 @@ fn main() -> i32 {
 | 场景 | 接口和调度 |
 | --- | --- |
 | 在当前线程交替执行 | `async fn` 留在创建线程。`yieldNow()` 或 `await delay(0)` 主动让出，`await delay(ms)` 等待定时器 |
-| 将任务交给工作线程 | `parallel async fn` 或 `spawn_parallel` 提交至 oneTBB。任务开始后在同一个工作线程恢复 |
+| 将任务交给工作线程 | `parallel async fn` 或 `spawn_parallel` 提交至所选并行后端。任务开始后在同一个工作线程恢复 |
 | 控制并行度 | `TaskPool::new(n)` 创建任务池，用 `pool.spawn(work)` 提交 |
 | 由另一方交付结果 | `promise::<T>()` 返回 `Promise<T>` 和 `Future<T>`，等待端接收 `Option<T>` |
 
@@ -64,4 +64,11 @@ scheduler = { sdk = "std:tasks", target = "local" }
 sync = { sdk = "std:sync", target = "portable" }
 ```
 
-Windows、Linux、macOS、FreeBSD 的项目配置链接 `sdk:parallel`。Android 通过 [动态加载入口](platform/tbb_dynamic.vyx) 取得并行后端，交叉编译示例见 [Android 验收](../../tests/android_async.py)。
+需要并行但不希望随应用部署 oneTBB 时，在 Windows、Linux、macOS、FreeBSD 或 Android 上把任务依赖改为：
+```toml
+[dependencies]
+scheduler = { sdk = "std:tasks", target = "portable" }
+```
+同样可以使用 `TaskPool`、`spawn_parallel` 和 `parallel async fn`。此配置按需启动操作系统线程，每个池同时最多有 `n` 个调度线程。一个线程可连续执行多份工作，队列排空且已接手的协程结束后退出；已启动的协程不会跨线程迁移。它不会使依赖 `sdk:parallel` 的其他包（例如默认的作业图）脱离 oneTBB。可用[并行客户端测试](../../tests/portable_tasks.py)单独验证应用的构建和运行。
+
+默认的 Windows、Linux、macOS、FreeBSD 项目配置仍链接 `sdk:parallel`。Android 通过 [动态加载入口](platform/tbb_dynamic.vyx) 取得并行后端，交叉编译示例见 [Android 验收](../../tests/android_async.py)。

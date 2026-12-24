@@ -9,6 +9,8 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
+import portable_tasks
+
 
 def check_reports(output):
     # Both reports describe the same run, including an intentional failure.
@@ -133,6 +135,7 @@ deps = ["scheduler", "sync"]
     binary = Path(receipt.read_text(encoding="utf-8").strip())
     assert not any("vyx_parallel" in p.name or "tbb" in p.name for p in binary.parent.iterdir())
     assert subprocess.run([binary], cwd=local, env=env, timeout=20).returncode == 42
+    portable_tasks.verify(compiler, root / "no-tbb workers", env)
     # Single-file compilation also consults the installed SDK. Changing only
     # the relocated prelude must not require rebuilding the compiler.
     prelude = relocated / "prelude" / "String.vyx"
