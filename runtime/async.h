@@ -33,6 +33,9 @@ void vyx_async_notify(void);
 void *vyx_async_current(void);
 /* Feed unscheduled entries to this worker without migrating live stacks. */
 void vyx_async_worker_run(void *queue, void (*entry)(void *), void *first, void *(*take)(void *));
+/* Poll entries share the worker's ready queue without owning a fiber stack. */
+void vyx_async_worker_run_mixed(void *queue, void (*entry)(void *), int32_t (*poll)(void *),
+                               int32_t (*select)(void *), void *first, void *(*take)(void *));
 #ifdef __cplusplus
 }
 #endif
