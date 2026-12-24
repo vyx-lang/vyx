@@ -320,7 +320,7 @@ C 回调类型写作 `cfn(i32) -> i32`，存储大小和对齐与目标平台指
 
 Vyx 调度器维护就绪队列、等待者和定时器。Windows 直接调用 Fiber API，Linux 直接调用 `ucontext` 和 `mmap`，目标头文件提供 ABI 大小和偏移。挂起时任务保留局部对象与其借用。传入新任务的拥有型参数按值移动，借用参数须有静态寿命。普通 `async fn` 及其句柄留在创建线程。外部阻塞调用会占用该线程。`yieldNow()` 和 `await delay(0)` 主动让出执行。`delay(ms)` 在句柄中保存单调时钟截止时间，等待时挂起调用者。`prioritize()` 可提升本地任务优先级，普通队列就绪时最多连续调度八个优先任务。
 
-Windows、Linux、macOS 和 FreeBSD 默认的 `std:tasks` 项目接入 oneTBB。选择 `target = "portable"` 可以在这些平台及 Android 上使用相同的并行任务 API，无需部署 oneTBB；只在需要增加调度线程时通过平台启动线程，队列、并发上限和协程唤醒仍由 Vyx 管理。用 `tests/portable_tasks.py` 验收。`parallel async fn`、`spawn_parallel(work)`、`spawn_parallel_void(work)` 使用默认线程池，返回 `Task<T>`。通过 `try_transfer()` 取出可跨线程等待的 `RemoteTask<T>`，到达接收线程后用 `into_task()` 取回句柄。也可用 `TaskPool::new(n)` 限制工作线程数，调用 `pool.spawn(work)` 或 `pool.spawn_void(work)`。任务开始后始终在同一工作线程恢复。等待期间可调度尚未开始的工作，即使单线程池里的生产者后提交也能唤醒先等待的消费者。销毁池后已有任务继续运行，丢弃任务句柄时仍会等待并清理结果。
+Windows、Linux、macOS 和 FreeBSD 默认的 `std:tasks` 项目接入 Vyx 原生有界工作窃取线程池。选择 `target = "portable"` 可以在这些平台及 Android 上使用相同的并行任务 API，无需部署并行共享库；只在需要增加调度线程时通过平台启动线程，队列、并发上限和协程唤醒仍由 Vyx 管理。用 `tests/portable_tasks.py` 验收。`parallel async fn`、`spawn_parallel(work)`、`spawn_parallel_void(work)` 使用默认线程池，返回 `Task<T>`。通过 `try_transfer()` 取出可跨线程等待的 `RemoteTask<T>`，到达接收线程后用 `into_task()` 取回句柄。也可用 `TaskPool::new(n)` 限制工作线程数，调用 `pool.spawn(work)` 或 `pool.spawn_void(work)`。任务开始后始终在同一工作线程恢复。等待期间可调度尚未开始的工作，即使单线程池里的生产者后提交也能唤醒先等待的消费者。销毁池后已有任务继续运行，默认丢弃任务句柄时仍会汇合并清理结果；无须等待结果的并行任务可显式调用 `detach()`，或用 `abort_and_detach()` 先请求取消再释放等待端。结果、取消字及捕获由工作端与等待端共享的生命周期管理，本地纤程和定时器不支持 detach。
 
 ```vyx
 parallel async fn size(text: String) -> usize {
@@ -335,7 +335,9 @@ fn main() -> i32 {
 }
 ```
 
-并行任务、线程和线程池入口接受 `fn_once<'static, Send>`，作业图使用 `fn<'static, Send>`。编译器检查捕获、并行参数及跨线程结果的 `Send` 约束。`Sync` 表示共享借用可跨线程使用。`Arc<T>`、`WeakArc<T>`、`RwLock<T>` 的载荷需要 `Send + Sync`，`Mutex<T>` 和通道的载荷需要 `Send`。`Rc`、`Weak`、本地 `Task` 与裸指针不会自动满足 `Send`。不透明类型只有定义模块可以显式实现这些标记，维护者须保证载荷、同步和析构安全。见 `compiler/traits/threading.vyx`、`tests/stdlib_thread_types.vyx`、`tests/stdlib_parallel_tasks.vyx` 和 `tests/stdlib.py`。
+并行任务、线程和线程池入口接受 `fn_once<'static, Send>`，作业图使用 `fn<'static, Send>`。编译器检查捕获、并行参数及跨线程结果的 `Send` 约束。`Sync` 表示共享借用可跨线程使用。`Arc<T>`、`WeakArc<T>`、`RwLock<T>` 的载荷需要 `Send + Sync`，`Mutex<T>` 和通道的载荷需要 `Send`。`Rc`、`Weak`、本地 `Task` 与裸指针不会自动满足 `Send`。显式无栈 `spawn_stackless(initial, step)` 采用 `PollStep::Again(state)` 重新提交可迁移的状态，`Ready(value)` 完成；每步不得阻塞，普通 `async fn` 仍使用栈式协程。用 `tests/stdlib_stackless.vyx` 验收。
+
+不透明类型只有定义模块可以显式实现这些标记；手工实现必须写明 `@[thread_contract("安全不变量")]`，契约随接口保存。编译器检查结构类型、边界和所有者，但不能证明外部 FFI 的内部同步、析构或线程亲和性。见 `compiler/traits/threading.vyx`、`tests/stdlib_thread_types.vyx`、`tests/stdlib_parallel_tasks.vyx` 和 `tests/stdlib.py`。
 
 `promise::<T>()` 返回 `(Promise<T>, Future<T>)`。`Promise.clone()` 复制生产端，首个 `try_resolve(value)` 发布结果，其余交还原值。消费端只有一个，`await future` 在所有生产端放弃或等待任务取消时可返回 `None`。两端通过原子引用计数共享结果槽。
 
@@ -343,9 +345,9 @@ fn main() -> i32 {
 
 工作入队或结果发布时，调度器递增通知序号。执行线程阻塞前会在锁内复核序号，防止错过已经到达的通知。Windows 使用 SRW 锁与条件变量，POSIX 使用 pthread 条件变量。挂起任务的栈和等待队列都由所属线程操作。用 `tests/async_runtime.c` 验收多等待者与定时器，用 `tests/stdlib_tasks.vyx`、`tests/stdlib_parallel_tasks.vyx` 和 `tests/stdlib.py` 验收跨线程唤醒、任务句柄转移、借用及析构。
 
-Android 项目使用同一套 `std:tasks` 接口。本地 `async fn` 只依赖系统运行库。并行任务需要随应用打包相应 ABI 的 `libvyx_parallel.so`、oneTBB 及其动态依赖。使用 SDK 发布这些库时，在项目目标添加 `libs = ["sdk:parallel"]`，并为相应架构配置 `parallel_runtime`。Android 按需加载并行后端，调用 `parallel_available()` 可先检查是否可用。缺少后端时可选择本地任务，直接提交并行任务会给出运行时诊断。
+Android 项目使用同一套 `std:tasks` 接口。本地 `async fn` 只依赖系统运行库。并行任务需要随应用打包相应 ABI 的 `libvyx_parallel.so`及其系统动态依赖。使用 SDK 发布这些库时，在项目目标添加 `libs = ["sdk:parallel"]`，并为相应架构配置 `parallel_runtime`。Android 按需加载并行后端，调用 `parallel_available()` 可先检查是否可用。缺少后端时可选择本地任务，直接提交并行任务会给出运行时诊断。
 
-`runtime/android/context.S` 分别保存 arm64-v8a、armeabi-v7a、x86_64 和 x86 的 ABI 寄存器及浮点控制状态。栈使用设备实际页大小布置保护页，arm64 任务另有独立的影子调用栈。在 Android 主线程从同步代码等待任务期间，系统 Looper 需要等该调用返回才能继续分发消息。`build.android_async` 交叉构建本地和并行任务程序，Linux 的 `build.stdlib` 另外用实际的 oneTBB 动态库执行相同的动态绑定。
+`runtime/android/context.S` 分别保存 arm64-v8a、armeabi-v7a、x86_64 和 x86 的 ABI 寄存器及浮点控制状态。栈使用设备实际页大小布置保护页，arm64 任务另有独立的影子调用栈。在 Android 主线程从同步代码等待任务期间，系统 Looper 需要等该调用返回才能继续分发消息。`build.android_async` 交叉构建本地和并行任务程序，Linux 的 `build.stdlib` 另外用实际的 Vyx 原生并行动态库执行相同的动态绑定。
 
 将 `VYX_CLANG` 设为 NDK 自带的 `toolchains/llvm/prebuilt/<host>/bin/clang`（Windows 为 `clang.exe`），再运行 `vyxc build --triplet aarch64-linux-android24` 即可构建 ARM64、最低 API 24 的目标。项目构建会为可执行文件和共享库编译并链接同 ABI 的应用运行库，显式配置的 `platforms.<triplet>.runtime` 优先生效。运行 `python tests/android_async.py --compiler <vyxc> --ndk <NDK目录> --serial <adb设备号>` 可验证四个 ABI 的链接，并在指定设备上执行它支持的 ABI。
 
@@ -366,19 +368,19 @@ fn run_pair(first: fn<'static>() -> void, second: fn<'static>() -> void) -> Resu
 }
 ```
 
-`submit(workers)` 消费作业图并提交给 oneTBB，`workers` 限制单图同时执行的作业数。`run(workers)` 提交并等待结果。后继在所有前置作业成功后才能启动。环、重复依赖、跨图令牌和无效并发数在执行前报告。用 `add_fallible` 添加返回 `Result<(), i32>` 的作业。首个报告失败的作业及其原始错误码经 `JobError::Failed` 返回，尚未开始的工作可被取消。
+`submit(workers)` 消费作业图并提交给 Vyx 原生工作窃取池，`workers` 限制单图同时执行的作业数。`run(workers)` 提交并等待结果。后继在所有前置作业成功后才能启动。环、重复依赖、跨图令牌和无效并发数在执行前报告。用 `add_fallible` 添加返回 `Result<(), i32>` 的作业。首个报告失败的作业及其原始错误码经 `JobError::Failed` 返回，尚未开始的工作可被取消。
 
 `JobGraph.add_value()` 和 `then()` 通过 `JobOutput<T>` 发布和借用前驱结果。`JobRun.wait()` 消费句柄。`JobRun` 和 `JoinHandle` 可用 `ready()` 和 `wait_timeout(ms)` 检查完成状态，`abort()` 可取消尚未开始的工作。句柄提前析构时也会等待作业图完成，然后在释放句柄的线程清理所有捕获，包括跳过的作业。作业接受拥有型捕获和静态借用。共享可变状态须通过依赖关系或同步原语隔离访问，线程绑定的 `std.tasks` 句柄须在创建线程使用。
 
-项目构建将目标 ABI 的并行运行库与配套依赖放到应用产物目录。交叉构建可从 SDK 的 `lib/<triplet>` 查找目标库，或用 `platforms.<triplet>.parallel_runtime` 指定目标安装前缀。用目标工具链和目标 oneTBB 配置 `runtime/parallel` 的独立 CMake 项目即可生成该前缀。用 `parallel.dag` 和 `build.stdlib` 验证并发上限、执行顺序、取消、析构和 SDK 链接。
+项目构建将目标 ABI 的并行运行库与配套依赖放到应用产物目录。交叉构建可从 SDK 的 `lib/<triplet>` 查找目标库，或用 `platforms.<triplet>.parallel_runtime` 指定目标安装前缀。用目标工具链配置 `runtime/parallel` 的独立 CMake 项目即可生成该前缀。用 `parallel.dag` 和 `build.stdlib` 验证并发上限、执行顺序、取消、析构和 SDK 链接。裸 wasm32 显式使用 `std:sync` 的 `serial_jobs`，同步按拓扑顺序执行，无宿主导入和操作系统线程；运行 `build.web.serial_jobs` 验收。
 
 ### 线程、线程池与同步
 
-`spawn([capture]() { ... })` 启动独立的原生线程，入口在对应的 oneTBB arena 中执行。`ThreadPool::new(n)` 创建并发上限为 `n` 的 oneTBB arena，`submit()` 可在其中排队多项工作。两者交付同一种 `JoinHandle<T>`。`join()` 消费句柄并返回结果，提前析构句柄同样会等待。工作返回后在线程内析构闭包捕获，尚存的作业句柄持有其线程池资源，提交端可先析构。`spawn_void()` 和 `submit_void()` 接受 `void` 工作，汇合结果为空元组。跨线程闭包使用拥有型捕获或静态借用。线程绑定的资源仍须留在所属线程。
+`spawn([capture]() { ... })` 启动独立的原生线程，入口在独立操作系统线程中执行。`ThreadPool::new(n)` 创建并发上限为 `n` 的 原生工作窃取池，`submit()` 可在其中排队多项工作。两者交付同一种 `JoinHandle<T>`。`join()` 消费句柄并返回结果，提前析构句柄同样会等待。工作返回后在线程内析构闭包捕获，尚存的作业句柄持有其线程池资源，提交端可先析构。`spawn_void()` 和 `submit_void()` 接受 `void` 工作，汇合结果为空元组。跨线程闭包使用拥有型捕获或静态借用。线程绑定的资源仍须留在所属线程。
 
 `Arc<T>` 通过原子引用计数共享所有权。`clone()` 创建另一个强引用，`get()` 交付共享借用。`*arc` 可读取 `i32` 等可复制的载荷。`downgrade()` 交付可克隆的 `WeakArc<T>`。`upgrade()` 在强引用存续时原子地取得 `Some(Arc<T>)`，强引用计数归零后返回 `None`，包括载荷析构尚未结束的期间。使强引用归零的线程负责析构载荷，控制块在强弱引用均释放后回收。用 `tests/stdlib_sync.vyx` 验收多线程升级与释放的竞争。
 
-`Mutex.lock()`、`RwLock.read()` 和 `RwLock.write()` 交还持有锁的守卫，离开作用域时自动解锁。`std:sync` 的锁、条件变量、通道、屏障、信号量及汇合在协程内等待时挂起当前任务。目标只使用 `std:sync` 的 `portable` 和 `std:tasks` 的 `local` 时无需为目标部署 oneTBB。用 `tests/stdlib_cooperative.vyx` 和 `tests/stdlib_local_sync.vyx` 验收。
+`Mutex.lock()`、`RwLock.read()` 和 `RwLock.write()` 交还持有锁的守卫，离开作用域时自动解锁。`std:sync` 的锁、条件变量、通道、屏障、信号量及汇合在协程内等待时挂起当前任务。目标只使用 `std:sync` 的 `portable` 和 `std:tasks` 的 `local` 时无需为目标部署并行共享库。用 `tests/stdlib_cooperative.vyx` 和 `tests/stdlib_local_sync.vyx` 验收。
 
 `Mutex<T>::with_lock()` 在回调内独占访问载荷。`RwLock<T>::with_read()` 与 `with_write()` 分别提供共享和独占访问。对应的 `try_` 方法在无法获取锁时返回 `None`。编译器检查受锁保护的借用在回调结束前归还。`Condvar::wait_until(mutex, predicate, work)` 持锁检查条件，在等待期间释放锁，在条件成立后持锁执行 `work`。更新共享条件后可调用 `notify_one()` 或 `notify_all()`。`Barrier::wait()` 可重复使用，每轮恰有一个调用者获得 `true`。`Semaphore::acquire()` 和 `try_acquire()` 获得拥有型许可，许可析构归还名额。原子布尔、32 位和 64 位有符号及无符号整数、指针宽整数和 `AtomicPtr<T>` 支持指定 `MemoryOrder`，默认 `SeqCst`。整数支持回绕加减。`fence()` 提供线程间栅栏。底层 `ptr_atomic_*` 接受字面量 `"relaxed"`、`"acquire"`、`"release"`、`"acq_rel"`、`"seq_cst"`，在发射 MIR 前拒绝不合法的组合。用 `tests/stdlib_orders.vyx`、`driver.pipeline` 和 `tests/check.cmake` 验收。
 
@@ -613,7 +615,7 @@ vyxc client.vyx --interface-root api --emit=obj -o client.o
 
 手工构建时可用 `--build-dir PATH` 选择各代的构建根目录，用 `--artifact-file FILE` 取得下一步要执行的编译器路径。两个参数的相对路径均相对于调用命令时的工作目录。
 
-在空目录的父目录执行 `vyxc new hello`，进入 `hello` 后执行 `vyxc build -j4`。项目清单名为 `Vyx.toml`。项目工具使用 CMake、Ninja、Clang，以及宿主 SDK 的 oneTBB 调度库。
+在空目录的父目录执行 `vyxc new hello`，进入 `hello` 后执行 `vyxc build -j4`。项目清单名为 `Vyx.toml`。项目工具使用 CMake、Ninja、Clang，以及宿主 SDK 的原生调度库。
 
 ```toml
 [project]
@@ -736,7 +738,7 @@ sysroot = "sdk/android/sysroot"
 
 使用 `--triplet aarch64-unknown-linux-gnu` 选择目标 ABI。Clang 探测目标指针宽度、标量对齐和实际三元组。需要 Vyx 运行库的交叉链接须提供目标 ABI 对应的运行库。目标架构与工具链设置隔离在 `.vyx/build/` 下。用 `build.system_profiles` 验收库名、库路径、系统选择和交叉编译钩子。
 
-项目模块接口、Vyx 对象、C 和 C++ 翻译单元均通过 `runtime/parallel/` 的 oneTBB 任务图调度。`-j` 限制单次构建的并发回调数。每个 Vyx 编译任务使用独立编译器进程，接口内容不变时保留时间戳，依赖它的消费者可复用已有对象。项目支持 `-O0` 至 `-O3` 与独立的 `--mir-opt`、`--llvm-opt`，编译产物按目标和优化配置缓存。CMake 与 Ninja 编排依赖和增量构建，归档与链接通过 `vyxc link` 调用目标工具。开发 Vyx 线程库时继续采用 oneTBB 后端，宿主构建器与目标程序分别使用适合各自 ABI 的库。
+项目模块接口、Vyx 对象、C 和 C++ 翻译单元均通过 `runtime/parallel/` 的原生工作窃取任务图调度。`-j` 限制单次构建的并发回调数。每个 Vyx 编译任务使用独立编译器进程，接口内容不变时保留时间戳，依赖它的消费者可复用已有对象。项目支持 `-O0` 至 `-O3` 与独立的 `--mir-opt`、`--llvm-opt`，编译产物按目标和优化配置缓存。CMake 与 Ninja 编排依赖和增量构建，归档与链接通过 `vyxc link` 调用目标工具。开发 Vyx 线程库时继续采用原生并行后端，宿主构建器与目标程序分别使用适合各自 ABI 的库。
 
 ### 项目增量构建与 Cargo 依赖
 
@@ -846,7 +848,7 @@ Vyx 源文件用 `use std.collections;`、`use std.algorithm;` 和 `use std.refl
 
 `std:sqlite` 提供数据库连接、带连接借用的预编译语句、拥有型结果行和事务。`std:orm` 用 serde 派生的模型映射单主键表。参考 [SQLite](stdlib/sqlite/README.md) 和 [ORM](stdlib/orm/README.md)，用 `build.database` 验收实际读写、回滚和语句借用诊断。
 
-Windows 和 Linux 上的 `std:network` 提供 TCP、UDP、TLS、HTTP 和 WebSocket。`NetworkLoop` 使用 oneTBB 分派连接，`runtime/async/scheduler.vyx` 在每个执行线程批量等待套接字。SDK 传入 poll 或 WSAPoll 回调，其他程序无需链接套接字库。更新该运行时时需同时重建 SDK。参考[网络库](stdlib/network/README.md)、[HTTP/2](stdlib/http2/README.md) 和 [gRPC](stdlib/grpc/README.md)。
+Windows 和 Linux 上的 `std:network` 提供 TCP、UDP、TLS、HTTP 和 WebSocket。`NetworkLoop` 使用原生线程池分派连接，`runtime/async/scheduler.vyx` 在每个执行线程批量等待套接字。SDK 传入 poll 或 WSAPoll 回调，其他程序无需链接套接字库。更新该运行时时需同时重建 SDK。参考[网络库](stdlib/network/README.md)、[HTTP/2](stdlib/http2/README.md) 和 [gRPC](stdlib/grpc/README.md)。
 
 `build.network` 验收多线程并发、同一线程多路等待、超时和协议互通。完整测试使用 OpenSSL、libcurl、nghttp2 及独立测试对端 websockets、h2、grpcio。Python 只参与测试。CI 安装这些依赖，用本机回环地址和临时测试证书运行。
 
@@ -987,7 +989,7 @@ Zig 生产端可在生成契约时使用 `--resource acquire=recycle` 声明分�
 
 有 Python 3.8+ 时，CTest 的 `language.combinations` 用 Stage 2 编译并运行四组随机生成的 Vyx 客户程序。每组都检查合法程序的容器状态和一处非法变更的编译诊断。用 `python tests/combinations.py --compiler build/vyxc_stage2 --cases 100 --steps 20` 扩大测试，Windows 传入对应的 exe 路径。失败目录保存两份源码、预期结果和子进程日志。使用同一版本的生成器与容器样例，指定 `--seed N --cases 1 --steps S` 可重放失败种子。用 `--generate-only` 替换 `--compiler PATH` 可单独导出测试源码。
 
-构建需要 MLIR 18 和配套 LLVM 的开发包及工具、oneTBB 开发包、宿主 C/C++ 编译器（当前并行工具需要 C++17，冻结的种子需要 C++20）、CMake 3.20+、Ninja、Clang、llvm-ar（或 ar）和宿主链接器。Ubuntu 24.04 可安装 `libmlir-18-dev`、`llvm-18-dev`、`libzstd-dev`、`mlir-18-tools`、`clang-18` 与 `libtbb-dev`。Windows 可在 x64 开发者终端构建。SDK 安装在独立目录时，可通过 `MLIR_DIR`、`LLVM_DIR` 和 `TBB_DIR` 指定各 CMake 包位置，`VYX_LLVM_BIN` 指定自举工具目录。
+构建需要 MLIR 18 和配套 LLVM 的开发包及工具、宿主 C/C++ 编译器（当前并行工具需要 C++17，冻结的种子需要 C++20）、CMake 3.20+、Ninja、Clang、llvm-ar（或 ar）和宿主链接器。Ubuntu 24.04 可安装 `libmlir-18-dev`、`llvm-18-dev`、`libzstd-dev`、`mlir-18-tools`、`clang-18`。完整历史母本仍可能需要旧版 `libtbb-dev`；新并行库不依赖 oneTBB。Windows 可在 x64 开发者终端构建。SDK 安装在独立目录时，可通过 `MLIR_DIR`、`LLVM_DIR` 和 `TBB_DIR` 指定各 CMake 包位置，`VYX_LLVM_BIN` 指定自举工具目录。
 
 本地 CMake 未传入母本时按阶段清单从源码启动。日常 CI 通过 [seed.sh](.github/ci/seed.sh) 下载对应过渡提交的母本，跳过前面各代的重建。从最早过渡提交自带的 MLIR 快照启动并继续构建后续母本时，在新的构建目录传入 `-DVYX_BOOTSTRAP_FROM_SNAPSHOT=ON`。CMake 将各源文件直接交给母本与后续两代编译器。已有兼容的 Vyx 编译器时，可在新的构建目录指定 `-DVYX_SEED_COMPILER=/absolute/path/to/vyxc`。母本配套的运行库默认位于同一目录的 `vyx_runtime.a`，也可以用 `-DVYX_SEED_RUNTIME=/absolute/path/to/vyx_runtime.a` 指定。构建系统将母本运行库复制到独立的 `boot/` 目录，仅更新宿主所需对象。第一代编译器使用匹配母本的文本 ABI，随后由它生成当前运行库和发布 SDK。安装或移动 SDK 时保留 `stdlib/`，可用 `VYX_STDLIB` 显式选择其路径。
 
@@ -1005,7 +1007,7 @@ ctest --test-dir build --output-on-failure
 
 `vyxc jit SOURCE -- ARG...` 使用 LLVM 的 `lli` 加载当前目标的宿主运行库并执行入口，退出码来自程序。`VYX_LLI` 可指定与工具链配套的 `lli`。`vyxc repl` 可逐行定义函数、常量并求值表达式，`:quit` 退出。`--emit=cpp` 输出可用 Clang++ 编译的目标专用 C++ 翻译单元，其中的文件作用域汇编保留原生 ABI 和符号，编译时须使用相同目标。
 
-项目可用 `kind = "prebuilt"` 配合 `artifact = "lib/name.a"` 将已有的原生库列为具名目标。若库还提供 Vyx 模块，在同一目标下写 `interfaces = ["api/model.vyi"]`。路径相对所属清单，消费者在 `deps` 列出该目标，然后用接口中声明的模块名导入。`-j` 设置并发上限，宿主可用内存不足时，oneTBB 编译任务会等待后再启动子进程。
+项目可用 `kind = "prebuilt"` 配合 `artifact = "lib/name.a"` 将已有的原生库列为具名目标。若库还提供 Vyx 模块，在同一目标下写 `interfaces = ["api/model.vyi"]`。路径相对所属清单，消费者在 `deps` 列出该目标，然后用接口中声明的模块名导入。`-j` 设置并发上限，宿主可用内存不足时，构建任务会等待后再启动子进程。
 
 1. `bootstrap` 目标让当前 `vyxc` 编译整份编译器源码得到第二代，两代再分别编译相同输入，逐字节比较 MLIR 和原生对象。
 2. CTest 用两代编译器分别编译并运行原生测试程序，检查输出 `AB` 和退出码 `42`。`bootstrap.vec` 独立检查句柄表增长、自追加、拷贝独立性、裁剪、越界和只读视图。`tests/ownership.vyx` 检查跨函数借用，`tests/generics.vyx` 检查递归实例、推导及拥有型实参。`tests/aggregates.vyx`、`tests/callables.vyx`、`tests/closures.vyx` 检查成员投影、函数间接调用及捕获的生命周期。两代还检查无效程序的诊断及 MLIR 实例数量。

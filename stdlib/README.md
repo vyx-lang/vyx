@@ -38,7 +38,7 @@
 | [`std:collections`](collections/README.md) | `std.collections` | Vec、Stack、Queue、Deque、Dict、Set、有序容器、堆、位集与切片 | [配置](collections/Vyx.toml) | [代码](../tests/stdlib_borrow_iter.vyx) |
 | [`std:algorithm`](algorithm/README.md) | `std.algorithm` | 排序、区间查找、筛选、归约 | [配置](algorithm/Vyx.toml) | [代码](../tests/stdlib_algorithm.vyx) |
 | [`std:delegate`](delegate/README.md) | `std.delegate` | 单播委托与按订阅顺序执行的多播事件 | [配置](delegate/Vyx.toml) | [代码](../tests/stdlib_delegate.vyx) |
-| [`std:tasks`](tasks/README.md) | `std.tasks` | 协作式任务、定时器与 oneTBB 并行任务 | [配置](tasks/Vyx.toml) | [代码](../tests/stdlib_parallel_tasks.vyx) |
+| [`std:tasks`](tasks/README.md) | `std.tasks` | 协作式任务、定时器与 原生并行任务 | [配置](tasks/Vyx.toml) | [代码](../tests/stdlib_parallel_tasks.vyx) |
 | [`std:sync`](sync/README.md) | `std.sync` | 线程、作业图、同步原语、通道、Arc 与 WeakArc | [配置](sync/Vyx.toml) | [代码](../tests/stdlib_sync.vyx) |
 
 ## 数据、网络与数据库

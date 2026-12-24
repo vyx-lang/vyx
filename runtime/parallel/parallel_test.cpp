@@ -1,11 +1,12 @@
 #include "parallel.h"
-#include <oneapi/tbb/global_control.h>
-#include <oneapi/tbb/info.h>
+#include "sync.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <future>
 #include <thread>
 
 namespace {
@@ -40,7 +41,7 @@ int visit(int id, void* user) {
 }
 
 bool check(bool value, const char* label) {
-    if (!value) std::fprintf(stderr, "oneTBB DAG check failed: %s\n", label);
+    if (!value) std::fprintf(stderr, "native DAG check failed: %s\n", label);
     return value;
 }
 
@@ -66,9 +67,59 @@ bool immediate_waits() {
     return true;
 }
 
+bool steals_local_work() {
+    auto pool = std::make_shared<worker_pool>(2);
+    std::atomic<bool> stolen{false};
+    std::promise<bool> completed;
+    auto result = completed.get_future();
+    if (!pool->post([&] {
+        const auto producer = std::this_thread::get_id();
+        // All child callbacks enter the producer's own queue. At least one
+        // must execute before it can advance, on a different native thread.
+        if (!pool->post([&, producer] {
+            stolen.store(std::this_thread::get_id() != producer, std::memory_order_release);
+        })) { completed.set_value(false); return; }
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!stolen.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until)
+            std::this_thread::yield();
+        completed.set_value(stolen.load(std::memory_order_acquire));
+    })) return false;
+    const bool passed = result.get();
+    pool->close();
+    pool->wait_stopped();
+    return check(passed, "work stolen from busy producer");
+}
+
+bool cancelled_graph() {
+    struct state {
+        std::atomic<bool> entered{false}, release{false};
+        std::atomic<int> second{0};
+    } seen;
+    auto visit = [](int id, void* raw) -> int {
+        auto& s = *static_cast<state*>(raw);
+        if (id == 0) {
+            s.entered.store(true, std::memory_order_release);
+            while (!s.release.load(std::memory_order_acquire)) std::this_thread::yield();
+        } else ++s.second;
+        return 0;
+    };
+    const int from = 0, to = 1;
+    void* run = nullptr;
+    if (!check(vyx_parallel_submit(1, 2, 1, &from, &to, visit, &seen, &run) == 0,
+               "cancel graph submit")) return false;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!seen.entered.load() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+    const bool entered = seen.entered.load();
+    auto first = vyx_parallel_cancel(run);
+    auto repeated = vyx_parallel_cancel(run);
+    seen.release.store(true, std::memory_order_release);
+    const auto status = vyx_parallel_wait(run);
+    vyx_parallel_release(run);
+    return check(entered && first == 1 && repeated == 0 && status == VYX_PARALLEL_CANCELLED &&
+                 seen.second == 0, "cancel running graph and skip future callbacks");
+}
+
 bool runs_before_wait() {
-    using oneapi::tbb::global_control;
-    global_control single_worker(global_control::max_allowed_parallelism, 1);
     std::atomic<int> completed{0};
     int from = 0, to = 1;
     void* run = nullptr;
@@ -105,7 +156,7 @@ int main() {
         if (!check(vyx_parallel_run(workers, 4, 3, from, to, visit, &seen) == 0, "result")) return 1;
         for (const auto& n : seen.calls)
             if (!check(n == 1, "exactly once")) return 1;
-        if (!check(seen.active == 0 && seen.peak == std::min(workers, oneapi::tbb::info::default_concurrency()),
+        if (!check(seen.active == 0 && seen.peak == std::min(workers, native_parallelism()),
                    "parallelism")) return 1;
     }
     trace failed;
@@ -127,5 +178,5 @@ int main() {
         !check(vyx_parallel_run(1, 1, 0, nullptr, nullptr,
               [](int, void*) -> int { throw 1; }, nullptr) == -2, "exception boundary") ||
         !check(vyx_parallel_run(1, 0, 0, nullptr, nullptr, nullptr, nullptr) == 0, "empty")) return 1;
-    return immediate_waits() && runs_before_wait() ? 0 : 1;
+    return immediate_waits() && runs_before_wait() && steals_local_work() && cancelled_graph() ? 0 : 1;
 }

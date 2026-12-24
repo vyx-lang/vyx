@@ -181,7 +181,7 @@ Windows 的 OpenGL 4.5 后端用 `Device::open(Backend::OpenGL)?` 打开。Windo
 
 ### Android 交叉编译
 
-把项目的 `[systems.android].parallel_runtime` 指向含 ARM64 版 `libvyx_parallel.so` 和 `libtbb.so` 的安装前缀。在宿主开发者终端设置 `VYX_HOST_CLANG` 为宿主 Clang 的路径，`VYX_CLANG` 为 NDK 的 `toolchains/llvm/prebuilt/<宿主>/bin/clang`，Windows 上使用 `clang.exe`。运行 `vyxc build --triplet aarch64-linux-android29`。构建脚本在宿主执行，DCI 契约和 C++ 位码由 NDK 按目标生成。
+把项目的 `[systems.android].parallel_runtime` 指向含 ARM64 版 `libvyx_parallel.so`  的安装前缀。在宿主开发者终端设置 `VYX_HOST_CLANG` 为宿主 Clang 的路径，`VYX_CLANG` 为 NDK 的 `toolchains/llvm/prebuilt/<宿主>/bin/clang`，Windows 上使用 `clang.exe`。运行 `vyxc build --triplet aarch64-linux-android29`。构建脚本在宿主执行，DCI 契约和 C++ 位码由 NDK 按目标生成。
 
 ### D3D12 扩展
 

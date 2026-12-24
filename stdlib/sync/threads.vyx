@@ -3,7 +3,28 @@ module std.sync;
 pub fn available_parallelism() -> i32 { return vyx_sync_parallelism(); }
 pub fn yield_thread() -> void { vyx_sync_yield(); }
 
-struct ThreadInvocation<T> { work: Option<fn_once<'static, Send>() -> T>, result: Option<T>, started: *i32 }
+struct ThreadInvocation<T> {
+    work: Option<fn_once<'static, Send>() -> T>, result: Option<T>, started: *i32,
+    done: *i32, references: *i32
+}
+fn release_thread<T>(frame: *ThreadInvocation<T>) -> void {
+    let view = ptr_borrow(frame, &frame);
+    let references = view.references; let started = view.started; let done = view.done;
+    if (ptr_atomic_fetch_add(references, -1) == 1) {
+        delete(started); delete(done); delete(references); delete(frame);
+    }
+}
+fn finish_thread<T>(context: rawptr) -> void {
+    let frame = context as *ThreadInvocation<T>;
+    let view = ptr_borrow(frame, &frame);
+    let done = view.done; notify_sync_work(done as rawptr);
+    release_thread::<T>(frame);
+}
+
+pub fn thread_cancelled() -> bool {
+    let word = vyx_sync_cancel_word() as *i32;
+    return !ptr_is_null(word) && ptr_atomic_load(word) == 2;
+}
 
 fn run_thread_work<T>(work: fn_once<'static, Send>() -> T) -> Option<T> { return Some(work()); }
 
@@ -11,21 +32,36 @@ fn execute_thread<T>(context: rawptr) -> void {
     var pointer = context as *ThreadInvocation<T>;
     let invocation = ptr_borrow_mut(pointer, &mut pointer);
     if (!ptr_atomic_compare_exchange(invocation.started, 0, 1)) { return; }
+    bind_sync_cancel(invocation.started as rawptr);
     let slot = ptr_from_ref(&mut invocation.work);
     let pending = ptr_read(slot);
     ptr_write(slot, None);
     let result = match pending { case Some(work) => run_thread_work::<T>(work), case None => None };
     invocation.result = result;
+    ptr_atomic_compare_exchange(invocation.started, 1, 3);
 }
 
 pub struct JoinHandle<T> { handle: rawptr, invocation: *ThreadInvocation<T>, done: *i32, started: *i32 }
 
+@[thread_contract("Native worker state is synchronized and join ownership is unique")]
 impl<T> Send for JoinHandle<T> where T: Send {}
 impl<T> JoinHandle<T> {
     pub fn ready(&self) -> bool { return ptr_atomic_load(self.done) != 0; }
     pub fn wait_timeout(&self, ms: u64) -> bool { return park_word(self.done, 0, sync_deadline(ms)); }
-    // Only an entry which has not claimed its closure can be stopped safely.
-    pub fn abort(&self) -> bool { return ptr_atomic_compare_exchange(self.started, 0, 2); }
+    // Queued work never enters; running work can observe thread_cancelled().
+    pub fn abort(&self) -> bool {
+        if (ptr_atomic_compare_exchange(self.started, 0, 2) || ptr_atomic_compare_exchange(self.started, 1, 2)) {
+            signal_waiters(); return true;
+        }
+        return false;
+    }
+    pub fn detach(self) -> void {
+        var owner = self;
+        detach_sync_work(owner.handle);
+        release_thread::<T>(owner.invocation);
+        owner.handle = null;
+    }
+    pub fn abort_and_detach(self) -> void { self.abort(); self.detach(); }
     fn park(&self) -> void {
         // Outside a scheduler the native join can execute a queued child
         // inline, which is necessary for nested single-worker pools.
@@ -44,22 +80,25 @@ impl<T> JoinHandle<T> {
     }
 
     fn drop(&mut self) -> void {
+        if (ptr_is_null(self.handle)) { return; }
         self.park();
         release_sync_work(self.handle);
-        delete(self.invocation);
-        delete(self.done);
-        delete(self.started);
+        release_thread::<T>(self.invocation);
     }
 }
 
 fn start_work<T>(pool: rawptr, work: fn_once<'static, Send>() -> T) -> Result<JoinHandle<T>, SyncError> where T: Send {
-    let started = new(0);
-    let frame = new(ThreadInvocation<T> { work: Some(work), result: None, started: started });
+    let started = new(0); let done = new(0);
+    let frame = new(ThreadInvocation<T> { work: Some(work), result: None, started: started,
+        done: done, references: new(2) });
     let entry: cfn(rawptr) -> void = execute_thread::<T>;
     let handle = start_sync_work(pool, entry, frame as rawptr);
-    if (ptr_is_null(handle)) { delete(frame); delete(started); return Err(SyncError::Runtime); }
-    let done = new(0);
-    watch_sync_work(handle, done);
+    if (ptr_is_null(handle)) {
+        release_thread::<T>(frame); release_thread::<T>(frame);
+        return Err(SyncError::Runtime);
+    }
+    let notify: cfn(rawptr) -> void = finish_thread::<T>;
+    watch_sync_entry(handle, notify, frame as rawptr);
     return Ok(JoinHandle<T> { handle: handle, invocation: frame, done: done, started: started });
 }
 
@@ -73,7 +112,9 @@ pub fn spawn_void(work: fn_once<'static, Send>() -> void) -> Result<JoinHandle<(
 
 pub struct ThreadPool { handle: rawptr }
 
+@[thread_contract("Native worker state is synchronized and join ownership is unique")]
 impl Send for ThreadPool {}
+@[thread_contract("Native worker state is synchronized and join ownership is unique")]
 impl Sync for ThreadPool {}
 impl ThreadPool {
     pub fn new(workers: i32) -> Result<Self, SyncError> {

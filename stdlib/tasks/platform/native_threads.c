@@ -1,5 +1,5 @@
 /* Native resources only. Admission, the work queue, task ownership and
-   wakeups are shared with the oneTBB backend in parallel.vyx. */
+   wakeups are shared with the default SDK backend in parallel.vyx. */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif

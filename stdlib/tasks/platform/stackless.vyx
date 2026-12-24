@@ -1,0 +1,147 @@
+module std.tasks;
+
+// Explicit poll-state programs use regular worker call stacks and hand
+// ownership of their state to the next callback. No suspended native frame
+// is retained between polls, and each resubmitted unit may be stolen.
+pub enum PollStep<S,T> { Again(S), Ready(T) }
+struct PollControl { status: *i32, references: *i32 }
+struct PollInvocation<S,T> {
+    state: Option<S>,
+    step: fn<'static, Send>(S) -> PollStep<S,T>,
+    producer: Option<Promise<T>>,
+    control: PollControl,
+    arena: rawptr,
+}
+
+fn pollControl<S,T>(frame: *PollInvocation<S,T>) -> PollControl {
+    let inv = ptr_borrow(frame, &frame); return inv.control;
+}
+
+fn releasePollControl(control: PollControl) -> void {
+    if (ptr_atomic_fetch_add(control.references, -1) == 1) {
+        delete(control.status); delete(control.references);
+    }
+}
+fn takePollProducer<S,T>(frame: *PollInvocation<S,T>) -> Option<Promise<T>> {
+    var pointer = frame;
+    let inv = ptr_borrow_mut(pointer, &mut pointer);
+    let slot = ptr_from_ref(&mut inv.producer);
+    let pending = ptr_read(slot);
+    ptr_write(slot, None);
+    return pending;
+}
+fn destroyPoll<S,T>(frame: *PollInvocation<S,T>) -> void {
+    let control = pollControl::<S,T>(frame);
+    // Close the future only after captured state and the step callback
+    // have been destroyed, including cancellation and failure paths.
+    let producer = takePollProducer::<S,T>(frame);
+    delete(frame);
+    releasePollControl(control);
+}
+
+fn nextPoll<S,T>(frame: *PollInvocation<S,T>) -> PollStep<S,T> {
+    var pointer = frame;
+    let inv = ptr_borrow_mut(pointer, &mut pointer);
+    let slot = ptr_from_ref(&mut inv.state);
+    let pending = ptr_read(slot);
+    ptr_write(slot, None);
+    let value = match pending { case Some(state) => state, case None => taskFailed::<S>() };
+    return inv.step(value);
+}
+
+fn finishPoll<S,T>(frame: *PollInvocation<S,T>, value: T) -> void {
+    let control = pollControl::<S,T>(frame);
+    if (!ptr_atomic_compare_exchange(control.status, 0, 3)) {
+        destroyPoll::<S,T>(frame); return;
+    }
+    let pending = takePollProducer::<S,T>(frame);
+    delete(frame);
+    releasePollControl(control);
+    match pending { case Some(tx) => tx.resolve(value), case None => taskError() };
+}
+
+fn requeuePoll<S,T>(frame: *PollInvocation<S,T>, value: S) -> void {
+    if (ptr_atomic_load(pollControl::<S,T>(frame).status) == 2) { destroyPoll::<S,T>(frame); return; }
+    var pointer = frame;
+    let inv = ptr_borrow_mut(pointer, &mut pointer);
+    inv.state = Some(value);
+    let arena = inv.arena;
+    let entry: cfn(rawptr) -> void = pollEntry::<S,T>;
+    // A thief may consume and destroy frame as soon as enqueue succeeds.
+    if (enqueueStackless(arena, entry, frame as rawptr) != 0) {
+        destroyPoll::<S,T>(frame);
+    }
+}
+
+fn pollEntry<S,T>(context: rawptr) -> void {
+    let frame = context as *PollInvocation<S,T>;
+    if (ptr_atomic_load(pollControl::<S,T>(frame).status) == 2) { destroyPoll::<S,T>(frame); return; }
+    let result = nextPoll::<S,T>(frame);
+    match result {
+        case Again(state) => requeuePoll::<S,T>(frame,state),
+        case Ready(value) => finishPoll::<S,T>(frame,value),
+    };
+}
+
+fn enqueueStackless(arena: rawptr, entry: cfn(rawptr) -> void, context: rawptr) -> i32 {
+    return vyx_sync_enqueue(arena, entry, context);
+}
+
+fn stacklessArena() -> rawptr {
+    // Keep separately bounded poll workers from being exhausted by ordinary
+    // stackful tasks blocking on local scheduler messages.
+    // Deliberately process-lifetime: detached states may still resubmit at
+    // application shutdown and cannot hold a released arena handle.
+    static let arena = openWorkerArena(task_parallelism());
+    return arena;
+}
+
+pub struct StacklessTask<T> { future: *Option<Future<T>>, control: PollControl }
+@[thread_contract("Shared atomic cancellation and producer-owned promise; the waiting endpoint transfers uniquely")]
+impl<T> Send for StacklessTask<T> where T: Send {}
+
+impl<T> StacklessTask<T> {
+    pub fn ready(&self) -> bool {
+        let f = ptr_borrow(self.future, self);
+        return match f { case Some(pending) => pending.ready(), case None => true };
+    }
+    pub fn wait_timeout(&self, ms: u64) -> bool {
+        let f = ptr_borrow(self.future, self);
+        return match f { case Some(pending) => pending.wait_timeout(ms), case None => true };
+    }
+    pub fn abort(&self) -> bool {
+        if (!ptr_atomic_compare_exchange(self.control.status, 0, 2)) { return false; }
+        wakeTasks(); return true;
+    }
+    pub fn wait_result(self) -> Result<T,TaskError> {
+        let slot = self.future;
+        let pending = ptr_read(slot);
+        ptr_write(slot, None);
+        let future = match pending { case Some(item) => item, case None => taskFailed::<Future<T>>() };
+        let result = future.wait();
+        if (ptr_atomic_load(self.control.status) == 2) { return Err(TaskError::Cancelled); }
+        return match result { case Some(value) => Ok(value), case None => Err(TaskError::MissingResult) };
+    }
+    pub fn wait(self) -> T {
+        return match self.wait_result() { case Ok(value) => value, case Err(_) => taskFailed::<T>() };
+    }
+    pub fn detach(self) -> void {}
+    pub fn abort_and_detach(self) -> void { self.abort(); }
+    fn drop(&mut self) -> void { delete(self.future); releasePollControl(self.control); }
+}
+
+// Each step must be nonblocking. Again yields its full state back to the
+// queue; Ready completes the result. A non-Send or borrowed environment
+// cannot cross this scheduling boundary.
+pub fn spawn_stackless<S,T>(initial: S, step: fn<'static, Send>(S) -> PollStep<S,T>) -> StacklessTask<T>
+    where S: Send, T: Send {
+    let (producer, future) = promise::<T>();
+    let control = PollControl { status: new(0), references: new(2) };
+    let arena = stacklessArena();
+    let frame = new(PollInvocation<S,T> {
+        state: Some(initial), step: step, producer: Some(producer), control: control, arena: arena,
+    });
+    let entry: cfn(rawptr) -> void = pollEntry::<S,T>;
+    if (enqueueStackless(arena, entry, frame as rawptr) != 0) { destroyPoll::<S,T>(frame); }
+    return StacklessTask<T> { future: new(Some(future)), control: control };
+}

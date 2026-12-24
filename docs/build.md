@@ -14,7 +14,7 @@ git fetch --tags
 
 请保留完整 Git 历史。已有浅克隆可先运行 `git fetch --unshallow --tags`。自举需要过渡提交的 Git 对象，版本生成还会读取可达标签。GitHub 的源码压缩包不含这段历史。
 
-构建需要 CMake 3.20+、Ninja、Git、宿主 C/C++ 工具链、Clang、LLVM 和 MLIR **18** 的开发库与工具、oneTBB 开发包。冻结的种子使用 C++20。配置时会查找 `mlir-opt`、`mlir-translate` 和 `llvm-ar` 或 `ar`。运行更多测试时还需要 Python 和对应的原生依赖。
+构建需要 CMake 3.20+、Ninja、Git、宿主 C/C++ 工具链、Clang、LLVM 和 MLIR **18** 的开发库与工具。已发布的历史母本可能仍需 oneTBB 开发包；当前并行运行库不链接 oneTBB。冻结的种子使用 C++20。配置时会查找 `mlir-opt`、`mlir-translate` 和 `llvm-ar` 或 `ar`。运行更多测试时还需要 Python 和对应的原生依赖。
 
 | 宿主 | 与 CI 对齐的配置 |
 | --- | --- |

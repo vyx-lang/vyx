@@ -1,10 +1,8 @@
 #include "sync.h"
 #include "completion.h"
 
-#include <oneapi/tbb/info.h>
-#include <oneapi/tbb/mutex.h>
-#include <oneapi/tbb/rw_mutex.h>
-#include <oneapi/tbb/task_arena.h>
+#include "worker_pool.h"
+#include <shared_mutex>
 
 #include <atomic>
 #include <condition_variable>
@@ -18,8 +16,8 @@
 #include <utility>
 
 namespace {
-using mutex_type = oneapi::tbb::mutex;
-using rw_type = oneapi::tbb::rw_mutex;
+using mutex_type = std::mutex;
+using rw_type = std::shared_mutex;
 using condition_type = std::condition_variable_any;
 using atomic_type = std::atomic<uint64_t>;
 
@@ -35,6 +33,8 @@ void retain_reference(std::atomic<std::size_t>& count) {
     if (count.fetch_add(1, std::memory_order_relaxed) >= reference_limit) std::abort();
 }
 
+thread_local void* thread_cancel_word = nullptr;
+
 struct work_state {
     vyx_sync_entry entry;
     void* context;
@@ -48,8 +48,10 @@ struct work_state {
     void run() noexcept {
         if (started.exchange(true)) return;
         int32_t status = 0;
+        void* previous = thread_cancel_word;
         try { entry(context); }
         catch (...) { status = VYX_PARALLEL_RUNTIME_ERROR; }
+        thread_cancel_word = previous;
         signal.finish([&] { completion.set_value(status); });
     }
 
@@ -58,7 +60,7 @@ struct work_state {
     }
 };
 
-using pool_handle = std::shared_ptr<oneapi::tbb::task_arena>;
+using pool_handle = std::shared_ptr<worker_pool>;
 
 struct join_handle {
     std::shared_ptr<work_state> work;
@@ -71,10 +73,7 @@ struct join_handle {
         if (thread.joinable()) thread.join();
         // Nested waits can claim work inline. Wait on an active job without
         // taking an additional slot in its arena.
-        if (pool && !work->started.load()) {
-            try { pool->execute([this] { work->run(); }); }
-            catch (...) { /* The enqueued callback can still finish the job. */ }
-        }
+        if (pool && pool->on_worker() && !work->started.load()) work->run();
         return work->result.get();
     }
 };
@@ -91,45 +90,36 @@ void* vyx_sync_require_handle(void* handle) {
     return handle;
 }
 
-int32_t vyx_sync_parallelism() { return oneapi::tbb::info::default_concurrency(); }
+int32_t vyx_sync_parallelism() { return native_parallelism(); }
 void vyx_sync_yield() { std::this_thread::yield(); }
 
 void* vyx_sync_spawn(vyx_sync_entry entry, void* context) try {
     auto handle = std::make_unique<join_handle>(entry, context);
-    handle->thread = std::thread([work = handle->work] {
-        try {
-            oneapi::tbb::task_arena arena(1, 1);
-            arena.execute([&] { work->run(); });
-        } catch (...) {
-            if (!work->started.exchange(true))
-                work->signal.finish([&] { work->completion.set_value(VYX_PARALLEL_RUNTIME_ERROR); });
-        }
-    });
+    handle->thread = std::thread([work = handle->work] { work->run(); });
     return handle.release();
 } catch (...) { return nullptr; }
 
 void* vyx_sync_pool_new(int32_t workers) try {
     if (workers < 1) return nullptr;
-    auto arena = std::make_shared<oneapi::tbb::task_arena>(workers, 0);
-    arena->initialize();
+    auto arena = std::make_shared<worker_pool>(workers);
     return new pool_handle(std::move(arena));
 } catch (...) { return nullptr; }
 
-void vyx_sync_pool_release(void* handle) { delete static_cast<pool_handle*>(handle); }
+void vyx_sync_pool_release(void* handle) {
+    std::unique_ptr<pool_handle> owner(static_cast<pool_handle*>(handle));
+    if (owner) (*owner)->close();
+}
 
 int32_t vyx_sync_enqueue(void* pool, vyx_sync_entry entry, void* context) try {
     auto arena = *static_cast<pool_handle*>(pool);
-    arena->enqueue([arena, entry, context] { entry(context); });
-    return 0;
+    return arena->post([entry, context] { entry(context); }) ? 0 : VYX_PARALLEL_RUNTIME_ERROR;
 } catch (...) { return VYX_PARALLEL_RUNTIME_ERROR; }
 
 void* vyx_sync_submit(void* pool, vyx_sync_entry entry, void* context) try {
     auto handle = std::make_unique<join_handle>(entry, context);
     handle->pool = *static_cast<pool_handle*>(pool);
     try {
-        handle->pool->enqueue([work = std::weak_ptr<work_state>(handle->work)] {
-            if (auto queued = work.lock()) queued->run();
-        });
+        if (!handle->pool->post([work = handle->work] { work->run(); })) return nullptr;
     } catch (...) {
         handle->work->cancel_start();
         return nullptr;
@@ -149,6 +139,13 @@ void vyx_sync_join_release(void* handle) {
     std::unique_ptr<join_handle> owner(static_cast<join_handle*>(handle));
     vyx_sync_join(owner.get());
 }
+
+void vyx_sync_join_detach(void* handle) {
+    std::unique_ptr<join_handle> owner(static_cast<join_handle*>(handle));
+    if (owner && owner->thread.joinable()) owner->thread.detach();
+}
+void vyx_sync_bind_cancel(void* word) { thread_cancel_word = word; }
+void* vyx_sync_cancel_word() { return thread_cancel_word; }
 
 void* vyx_sync_ref_new() { return make_handle<reference_counts>(); }
 

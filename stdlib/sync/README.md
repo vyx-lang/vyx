@@ -4,7 +4,7 @@
 
 在目标中添加 `std:sync` 依赖，源码导入 `use std.sync;`。详见[清单写法](../../docs/projects.md#第一个带依赖的项目)。
 
-默认目标提供 oneTBB 线程池和作业图。只使用 Arc、原子、锁和通道时，可写 `sync = { sdk = "std:sync", target = "portable" }`，只依赖宿主的 Vyx 调度运行库。它没有线程、线程池和作业图接口。
+默认目标提供 Vyx 原生有界工作窃取线程池和作业图，不依赖 oneTBB。只使用 Arc、原子、锁和通道时，可写 `sync = { sdk = "std:sync", target = "portable" }`，只依赖宿主的 Vyx 调度运行库。它没有线程、线程池和作业图接口。
 
 ```vyx
 module app;
@@ -56,3 +56,16 @@ fn main() -> i32 {
 [JobGraph](jobs.vyx) 用 `add` 或 `add_fallible` 登记工作。`depends_on(b, a)` 表示 a 成功后才可启动 b。`run(workers)` 等待整张图，`submit(workers)` 返回运行句柄，可稍后调用 `wait()`。详见[独立作业与依赖测试](../../tests/stdlib_jobs.vyx)。异步挂起与恢复见 [std:tasks](../tasks/README.md)。
 
 `let a = graph.add_value([]() { 40 });` 发布单次写入的结果。`let b = graph.then(&a, [](n: &i32) { *n + 2 });` 添加依赖并借用该结果。多个后继可共享同一份数据。`b.get()` 在发布前返回 `None`，之后可借用结果，输出句柄可比运行句柄活得更久。`JobRun` 也提供 `ready()`、`wait_timeout(ms)` 和 `abort()`。取消后跳过尚未开始的回调，已开始的回调正常结束，最终返回 `Err(JobError::Cancelled)`。参见[跨线程和协程测试](../../tests/stdlib_cooperative.vyx)。
+
+## 显式释放等待端
+
+`JoinHandle.detach()` 和 `JobRun.detach()` 不等待尚未完成的工作；`abort_and_detach()` 同时请求取消。工作端一直持有捕获、结果或图节点，直至原生完成通知后安全回收。默认析构仍保持汇合语义。已启动的线程闭包可通过 `thread_cancelled()`，作业回调可通过 `job_cancelled()` 查询取消并主动返回。任意外部阻塞调用可能无法立即退出；强制杀死共享进程中的原生执行线程会跳过析构并可能永久锁死，运行库不提供这个不安全保证。
+
+## 裸 WebAssembly 的串行作业图
+
+```toml
+[dependencies]
+sync = { sdk = "std:sync", target = "serial_jobs" }
+```
+
+在无 OS、无宿主导入的 wasm32 上，`serial_jobs` 提供相同的 `JobGraph`、依赖检查、类型化输出和失败传播；`submit` 按拓扑顺序同步执行，返回时 `JobRun` 已完成。没有后台线程、并行执行或阻塞式协程。该目标自带单线程线性内存分配器，不能与共享内存线程配置混用。使用 `build.web.serial_jobs` 验收无宿主导入、依赖图及反复分配释放。

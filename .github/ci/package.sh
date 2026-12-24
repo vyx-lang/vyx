@@ -57,7 +57,7 @@ pack() {
         install -m755 "$bin/vyx-jobs$exe" "$dir/bin/"
         case "$host_id" in
             windows-*)
-                cp "$bin/vyx_parallel.dll" "$bin"/tbb[0-9]*.dll "$dir/bin/"
+                cp "$bin/vyx_parallel.dll" "$dir/bin/"
                 cp "$bin/vyx_parallel.lib" "$dir/lib/"
                 ;;
             macos-*)
@@ -66,8 +66,7 @@ pack() {
                 bundle_macho "$dir/bin/vyx-jobs" "$dir"
                 ;;
             linux-*)
-                cp -L "$bin/libvyx_parallel.so" "$bin"/libtbb.so.* "$dir/lib/"
-                cp "${VYX_TBB_LICENSE:-/usr/share/doc/libtbb12/copyright}" "$dir/licenses/oneTBB.txt"
+                cp -L "$bin/libvyx_parallel.so" "$dir/lib/"
                 ;;
         esac
         "$dir/bin/vyxc$exe" version | tr -d '\r' > "$dir/version.txt"

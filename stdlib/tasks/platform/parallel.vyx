@@ -4,7 +4,26 @@ extern "C" {
     fn vyx_async_worker_run(queue: rawptr, run: cfn(rawptr) -> void, first: rawptr, take: cfn(rawptr) -> rawptr) -> void;
 }
 
-struct WorkerInput { entry: cfn(rawptr) -> void, context: rawptr, done: *i32, next: rawptr }
+struct WorkerCompletion { done: *i32, references: *i32, cleanup: cfn(rawptr) -> void, data: rawptr }
+struct WorkerInput { entry: cfn(rawptr) -> void, context: rawptr, state: *WorkerCompletion, next: rawptr }
+struct ParallelStorage<T> { result: *Option<T>, control: *i32 }
+
+fn destroyParallel<T>(data: rawptr) -> void {
+    let storage = data as *ParallelStorage<T>;
+    delete((*storage).result);
+    delete((*storage).control);
+    delete(storage);
+}
+
+fn releaseCompletion(state: *WorkerCompletion) -> void {
+    if (ptr_atomic_fetch_add((*state).references, -1) == 1) {
+        let cleanup = (*state).cleanup;
+        cleanup((*state).data);
+        delete((*state).done);
+        delete((*state).references);
+        delete(state);
+    }
+}
 struct Queue { head: rawptr, tail: rawptr, active: i32, closed: bool }
 struct Arena { handle: rawptr, lock: rawptr, queue: *Queue, limit: i32 }
 pub struct TaskPool { arena: Arena }
@@ -14,7 +33,8 @@ fn runInput(context: rawptr) -> void {
     let input = ptr_read(pending);
     delete(pending);
     input.entry(input.context);
-    publishFlag(input.done);
+    publishFlag((*input.state).done);
+    releaseCompletion(input.state);
 }
 
 // Only unscheduled inputs are shared. The queue and lock live until both
@@ -55,13 +75,13 @@ fn workerEntry(context: rawptr) -> void {
     delete(context as *Arena);
 }
 
-fn workerReady(handle: rawptr) -> i32 { return ptr_atomic_load(handle as *i32); }
-fn workerWait(handle: rawptr) -> void { waitFlag(handle as *i32); }
-fn workerRelease(handle: rawptr) -> void { workerWait(handle); delete(handle as *i32); }
+fn workerReady(handle: rawptr) -> i32 { return ptr_atomic_load((*(handle as *WorkerCompletion)).done); }
+fn workerWait(handle: rawptr) -> void { waitFlag((*(handle as *WorkerCompletion)).done); }
+fn workerRelease(handle: rawptr) -> void { workerWait(handle); releaseCompletion(handle as *WorkerCompletion); }
+fn workerDetach(handle: rawptr) -> void { releaseCompletion(handle as *WorkerCompletion); }
 
-fn startWorker(arena: Arena, run: cfn(rawptr) -> void, context: rawptr) -> rawptr {
-    let done = new(0);
-    let input = new(WorkerInput { entry: run, context: context, done: done, next: null }) as rawptr;
+fn startWorker(arena: Arena, run: cfn(rawptr) -> void, context: rawptr, state: *WorkerCompletion) -> rawptr {
+    let input = new(WorkerInput { entry: run, context: context, state: state, next: null }) as rawptr;
     vyx_sync_mutex_lock(arena.lock);
     var slot = arena.queue;
     let q = ptr_borrow_mut(slot, &mut slot);
@@ -79,16 +99,22 @@ fn startWorker(arena: Arena, run: cfn(rawptr) -> void, context: rawptr) -> rawpt
     if (launch && vyx_sync_enqueue(arena.handle, workerEntry, new(arena) as rawptr) != 0) {
         rt_panic("cannot submit parallel task");
     }
-    return done as rawptr;
+    return state as rawptr;
 }
 
 fn parallelTask<T>(arena: Arena, run: cfn(rawptr) -> void, context: rawptr, result: *Option<T>, control: *i32) -> Task<T> {
-    let handle = startWorker(arena, run, context);
-    let driver = TaskDriver { ready: workerReady, wait: workerWait, release: workerRelease, local: false };
+    let storage = new(ParallelStorage<T> { result: result, control: control });
+    let destroy: cfn(rawptr) -> void = destroyParallel::<T>;
+    let state = new(WorkerCompletion { done: new(0), references: new(2), cleanup: destroy, data: storage as rawptr });
+    let handle = startWorker(arena, run, context, state);
+    let driver = TaskDriver { ready: workerReady, wait: workerWait, release: workerRelease,
+        detach: workerDetach, detachable: true, local: false };
     return Task<T> { handle: handle, result: result, driver: driver, control: control, deadline: 0 };
 }
 
+@[thread_contract("Pool queue and lifecycle transitions are synchronized by the native lock")]
 impl Send for TaskPool {}
+@[thread_contract("Pool queue and lifecycle transitions are synchronized by the native lock")]
 impl Sync for TaskPool {}
 impl TaskPool {
     pub fn new(workers: i32) -> Self {

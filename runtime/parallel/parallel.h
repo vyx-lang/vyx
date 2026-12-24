@@ -49,7 +49,10 @@ VYX_PARALLEL_API int vyx_parallel_wait(void *handle);
 /* The sole owner registers once. The callback just signals a Vyx word. */
 VYX_PARALLEL_API void vyx_parallel_on_finish(void *handle, vyx_parallel_notify notify, void *context);
 VYX_PARALLEL_API int32_t vyx_parallel_cancel(void *handle);
+VYX_PARALLEL_API int32_t vyx_parallel_is_cancelled(void);
 VYX_PARALLEL_API void vyx_parallel_release(void *handle);
+/* Drop the owner without joining. Context must remain alive through notify. */
+VYX_PARALLEL_API void vyx_parallel_detach(void *handle);
 VYX_PARALLEL_API uint64_t vyx_parallel_graph_id(void);
 
 #ifdef __cplusplus

@@ -9,6 +9,30 @@ if(MODE STREQUAL "webgpu")
     if(BROWSER)
         execute_process(COMMAND "${NODE}" "${SOURCE}/browser.mjs" "${BROWSER}" "${out}" COMMAND_ERROR_IS_FATAL ANY)
     endif()
+elseif(MODE STREQUAL "serial_jobs")
+    set(project_dir "${WORK}/project")
+    file(MAKE_DIRECTORY "${project_dir}")
+    configure_file("${SOURCE}/jobs.vyx" "${project_dir}/app.vyx" COPYONLY)
+    configure_file("${SOURCE}/jobs_allocator.c" "${project_dir}/allocator.c" COPYONLY)
+    file(WRITE "${project_dir}/Vyx.toml" [=[
+[project]
+name = "wasm-serial-jobs"
+default = "app"
+[dependencies]
+sync = { sdk = "std:sync", target = "serial_jobs" }
+[targets.app]
+kind = "wasm"
+sources = ["app.vyx", "allocator.c"]
+deps = ["sync"]
+exports = ["exercise", "allocator_probe"]
+]=])
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env "VYX_CMAKE=${CMAKE_COMMAND}" "VYX_NINJA=${NINJA}"
+        "VYX_CLANG=${CLANG}" "VYX_WASM_LD=${WASM_LD}" "VYX_STDLIB=${SOURCE}/../../stdlib"
+        "${COMPILER}" build --artifact-file artifact.txt
+        WORKING_DIRECTORY "${project_dir}" COMMAND_ERROR_IS_FATAL ANY)
+    file(READ "${project_dir}/artifact.txt" artifact)
+    string(STRIP "${artifact}" artifact)
+    execute_process(COMMAND "${NODE}" "${SOURCE}/jobs.mjs" "${artifact}" TIMEOUT 30 COMMAND_ERROR_IS_FATAL ANY)
 elseif(MODE MATCHES "^(local_statics|shared_statics|text_views)$")
     set(target wasm32-unknown-unknown)
     set(compile_flags)

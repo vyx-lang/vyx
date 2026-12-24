@@ -119,7 +119,7 @@ libs = ["m"]
         if abi in device_abis:
             run_on_device(adb, products["native-probe"], 0)
             run_on_device(adb, products["suite"], 42)
-            # The bare NDK fixture deliberately has no oneTBB runtime.
+            # The bare NDK fixture deliberately has no optional parallel shared runtime.
             run_on_device(adb, products["workers"], 43)
             run_on_device(adb, products["portable_workers"], 42)
             run_on_device(adb, products["client"], 42, [provider])

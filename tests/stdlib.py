@@ -72,6 +72,7 @@ testing_sdk = "std:testing"
                "task_control": ["scheduler", "parallel", "collections"],
                "orders": ["parallel"],
                "thread_types": ["scheduler", "parallel", "collections", "core"],
+               "stackless": ["scheduler", "parallel"],
                "async_files": ["scheduler", "collections", "io_sdk"],
                "vec": ["collections"], "dict": ["collections"], "reflect": ["std_sdk"],
                "binary_heap": ["collections"], "bitset": ["collections"],
@@ -191,7 +192,7 @@ deps = ["scheduler", "sync"]
             process = subprocess.run([executable, "测试参数"], cwd=root, env=env,
                                      text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             assert (process.returncode, process.stdout) == (42, "std.io\n"), process
-        elif target in ("jobs", "sync", "parallel_tasks", "cooperative", "task_control", "orders", "thread_types"):
+        elif target in ("jobs", "sync", "parallel_tasks", "cooperative", "task_control", "orders", "thread_types", "stackless"):
             receipt = root / f"{target}-artifact.txt"
             run("build", "--target", target, "--locked", "--artifact-file", receipt)
             executable = Path(receipt.read_text(encoding="utf-8").strip())
@@ -335,10 +336,14 @@ deps = ["scheduler", "sync"]
         ("parallel async fn bad(x: Rc<i32>) -> void { x.get(); }", "does not implement Send"),
         ("parallel async fn bad() -> Rc<i32> { return Rc<i32>::new(1); }", "does not implement Send"),
         ("impl Send for Rc<i32> {}", "module defining the record"),
-        ("struct Handle { p: rawptr } impl Send for Handle {} "
+        ("struct Handle { p: rawptr } impl Send for Handle {}", "requires @[thread_contract"),
+        ('struct Handle { p: rawptr } @[thread_contract("")] impl Send for Handle {}', "nonempty invariant string"),
+        ('@[thread_contract("invalid")] struct Handle { p: rawptr }', "requires a Send or Sync implementation"),
+        ('struct Handle { p: rawptr } @[thread_contract("invalid")] impl Handle {}', "requires a Send or Sync implementation"),
+        ("struct Handle { p: rawptr } @[thread_contract(\"unique handle\")] impl Send for Handle {} "
          "fn share<T>(v: T) -> void where T: Sync {} fn bad(v: Handle) -> void { share(v); }",
          "does not implement Sync"),
-        ("struct Handle { p: rawptr } impl Send for Handle {} "
+        ("struct Handle { p: rawptr } @[thread_contract(\"unique handle\")] impl Send for Handle {} "
          "fn bad(v: Arc<Handle>) -> void { spawn_void([v]() { v.get(); }); }", "does not implement Send"),
     ):
         invalid.write_text("module invalid; use std.sync; use std.tasks; use std.core; use std.collections; "
@@ -465,7 +470,7 @@ fn invalid(v: &mut Vec<{element}>) -> i32 {{
     tbb_source = relocated / "tasks" / "platform" / "tbb.vyx"
     if sys.platform == "linux":
         # The optional Android backend resolves precisely the same C ABI.
-        # Run that binding against the native oneTBB build as well.
+        # Run that binding against the native worker-pool build as well.
         dynamic = root / "dynamic_workers"
         run(root / "stdlib_parallel_tasks.vyx", "--module-source", task_source,
             "--module-source", parallel_source, "--module-source", tbb_source.with_name("tbb_dynamic.vyx"),
