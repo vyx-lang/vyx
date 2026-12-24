@@ -164,3 +164,23 @@ void vyx_heap_default_release(void *env, void *ptr, size_t bytes, size_t alignme
     (void)env; (void)bytes; (void)alignment;
     free(ptr);
 }
+
+// Vyx passes a str view as its data pointer and native-sized byte length.
+// The wasm backend lowers these aggregate views to scalar table arguments.
+int32_t vyx_wasm_derive_cmp(const unsigned char *, size_t, const unsigned char *, size_t)
+    __asm__("_Z13rt_derive_cmpRKu7vyx_strS1_");
+int32_t vyx_wasm_derive_cmp(const unsigned char *a, size_t n, const unsigned char *b, size_t m) {
+    size_t i = 0;
+    for (; i < n && i < m; ++i) {
+        if (a[i] < b[i]) return -1;
+        if (a[i] > b[i]) return 1;
+    }
+    return n < m ? -1 : n > m ? 1 : 0;
+}
+uint64_t vyx_wasm_derive_hash(const unsigned char *, size_t)
+    __asm__("_Z14rt_derive_hashRKu7vyx_str");
+uint64_t vyx_wasm_derive_hash(const unsigned char *s, size_t n) {
+    uint64_t value = 0;
+    for (size_t i = 0; i < n; ++i) value = value * UINT64_C(16777619) + s[i];
+    return value;
+}

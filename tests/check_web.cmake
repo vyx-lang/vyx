@@ -33,6 +33,39 @@ exports = ["exercise", "allocator_probe"]
     file(READ "${project_dir}/artifact.txt" artifact)
     string(STRIP "${artifact}" artifact)
     execute_process(COMMAND "${NODE}" "${SOURCE}/jobs.mjs" "${artifact}" TIMEOUT 30 COMMAND_ERROR_IS_FATAL ANY)
+elseif(MODE STREQUAL "serial_async")
+    set(project_dir "${WORK}/project")
+    file(MAKE_DIRECTORY "${project_dir}")
+    configure_file("${SOURCE}/async.vyx" "${project_dir}/app.vyx" COPYONLY)
+    file(WRITE "${project_dir}/Vyx.toml" [=[
+[project]
+name = "wasm-serial-async"
+default = "app"
+[dependencies]
+tasks = { sdk = "std:tasks", target = "serial" }
+[targets.app]
+kind = "wasm"
+sources = ["app.vyx"]
+deps = ["tasks"]
+exports = ["exercise", "host_begin", "host_time", "host_next", "host_poll", "host_count"]
+]=])
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env "VYX_CMAKE=${CMAKE_COMMAND}" "VYX_NINJA=${NINJA}"
+        "VYX_CLANG=${CLANG}" "VYX_WASM_LD=${WASM_LD}" "VYX_STDLIB=${SOURCE}/../../stdlib"
+        "${COMPILER}" build --artifact-file artifact.txt
+        WORKING_DIRECTORY "${project_dir}" COMMAND_ERROR_IS_FATAL ANY)
+    file(READ "${project_dir}/artifact.txt" artifact)
+    string(STRIP "${artifact}" artifact)
+    execute_process(COMMAND "${NODE}" "${SOURCE}/async.mjs" "${artifact}" TIMEOUT 30 COMMAND_ERROR_IS_FATAL ANY)
+    foreach(modifier IN ITEMS parallel blocking "movable parallel")
+        file(WRITE "${project_dir}/unsupported.vyx" "module unsupported; use std.tasks; ${modifier} async fn bad()->i32 { yieldNow(); return 42; }")
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E env
+            "VYX_TARGET_TRIPLE=wasm32-unknown-unknown" "VYX_TARGET_LAYOUT=32,4,1,2,4,8,4,8,0"
+            "${COMPILER}" "${project_dir}/unsupported.vyx" --emit=mlir "-o" "${project_dir}/unsupported.mlir"
+            RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
+        if(status EQUAL 0 OR NOT "${output}${error}" MATCHES "bare WebAssembly async requires")
+            message(FATAL_ERROR "Expected explicit bare WebAssembly rejection for '${modifier}': ${output}${error}")
+        endif()
+    endforeach()
 elseif(MODE MATCHES "^(local_statics|shared_statics|text_views)$")
     set(target wasm32-unknown-unknown)
     set(compile_flags)

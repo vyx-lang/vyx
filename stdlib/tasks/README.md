@@ -55,7 +55,7 @@ async fn count() -> i32 {
 
 编译器在帧函数的循环入口自动插入有限预算检查点（每次调度最多消耗 128 个检查点再让出），不必手工给长循环添加 `yieldNow()`。预算按检查点而非指令或时间计数；单次循环中的长同步调用不会被任意中断。
 
-旧的同步锁、通道、网络阻塞 API 和静态初始化仍有兼容的平台栈式协程路径；尚未把任意同步调用链转换成可挂起状态机。自定义函数若会经过不透明的同步调用链等待（如 FIFO 文件 I/O），显式声明 `blocking async fn`，即可保持原栈式执行语义，避免阻塞本地堆帧调度器。未识别的深层同步等待不能视为无栈挂起点。自动生成覆盖符合上述安全点条件的原生普通及并行异步任务；并行帧在所选工作线程自身的调度队列上执行，不另建平台协程栈，也不迁移内部非 Send 局部。DCI 跨模块异常展开及裸 Wasm 未采用该后端。独立的可迁移 `spawn_stackless` 步骤 API 仍用于工作窃取。见[编译器无栈、预算及安全取消测试](../../tests/stdlib_auto_frame.vyx)。
+旧的同步锁、通道、网络阻塞 API 和静态初始化仍有兼容的平台栈式协程路径；尚未把任意同步调用链转换成可挂起状态机。自定义函数若会经过不透明的同步调用链等待（如 FIFO 文件 I/O），显式声明 `blocking async fn`，即可保持原栈式执行语义，避免阻塞本地堆帧调度器。未识别的深层同步等待不能视为无栈挂起点。自动生成覆盖符合上述安全点条件的原生普通及并行异步任务；并行帧在所选工作线程自身的调度队列上执行，不另建平台协程栈，也不迁移内部非 Send 局部。DCI 跨模块异常展开未采用该后端；裸 wasm32 可选下述单线程状态机目标。独立的可迁移 `spawn_stackless` 步骤 API 仍用于工作窃取。见[编译器无栈、预算及安全取消测试](../../tests/stdlib_auto_frame.vyx)。
 
 ## 允许跨 worker 迁移的编译器帧
 
@@ -102,6 +102,15 @@ let answer = task.wait();
 `TaskGroup<T>::new()` 创建任务组，`add(task)` 加入已调度的任务。`wait()` 等待全部结果，`abort()` 通知所有子任务。组离开作用域时先通知全部子任务再逐个回收。默认丢弃任务句柄仍保持等待完成的结构化语义，丢弃定时器可直接回收。对不需要结果的本地或并行已调度任务，`task.detach()` 消费句柄并立即返回 `Ok(())`，之后由本地 executor 或并行生产者完成并清理结果；`task.abort_and_detach()` 还会请求取消。脱离本地句柄不会新建后台线程，只有本地 executor 继续被驱动时任务才会进展；需要独立后台进度时使用并行任务。定时器仍返回 `Err(task)`，原句柄仍在。若需要类似 Rust JoinHandle 的丢弃即分离语义，先用 `task.into_background()` 取得 `BackgroundTask<T>`，保留 `ready/wait_timeout/abort/wait_result/wait`，其默认析构不等待。示例见[任务控制测试](../../tests/stdlib_task_control.vyx)。
 
 `Promise.clone()` 增加一个生产端。多个生产端竞争时首个 `try_resolve(value)` 返回 `Ok(())`，其余得到 `Err(value)`。所有生产端都放弃后，`await future` 返回 `None`；自动无栈消费任务被取消时则在等待安全点退出，兼容路径仍可从取消等待返回 `None`。`future.wait_timeout(ms)` 保留消费端。
+
+## 裸 WebAssembly 的单线程异步状态机
+
+```toml
+[dependencies]
+scheduler = { sdk = "std:tasks", target = "serial" }
+```
+
+独立 `wasm32-unknown-unknown` 目标也降低普通 `async fn` 的所有权检查后的堆帧，支持本地 Task/Future/Promise、延迟、取消、安全点预算和 detach，不依赖原生 fiber 或宿主导入。此环境没有真实 OS 线程或时钟，同步等待在就绪队列空时推进逻辑时间至最近定时器，`delay(ms)` 因而不是现实毫秒睡眠。若由宿主主动调度，可导出 `vyx_wasm_async_step(now_ms)`、`vyx_wasm_async_next_deadline()` 与 `vyx_wasm_async_time()`：step 只推进至宿主传入的时间并执行一个就绪 poll，不自行跳到未来。宿主需持有或分离任务，再按实际时钟调用 step。仍无宿主 imports、无 Worker 并行。`parallel`、`movable`、`blocking async` 及原生同步阻塞 API 不属于裸 Wasm 执行语义。见[无宿主 Wasm 异步验收](../../tests/web/async.vyx)。
 
 ## 部署
 
