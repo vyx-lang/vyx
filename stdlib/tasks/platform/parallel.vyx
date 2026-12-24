@@ -1,14 +1,15 @@
 module std.tasks;
 
 extern "C" {
-    fn vyx_async_worker_run_mixed(queue: rawptr, run: cfn(rawptr) -> void, poll: cfn(rawptr) -> i32,
-        select: cfn(rawptr) -> i32, first: rawptr, take: cfn(rawptr) -> rawptr) -> void;
+    fn vyx_async_worker_run_transfer(queue: rawptr, run: cfn(rawptr) -> void, poll: cfn(rawptr) -> i32,
+        select: cfn(rawptr) -> i32, movable: cfn(rawptr) -> i32, requeue: cfn(rawptr) -> void,
+        first: rawptr, take: cfn(rawptr) -> rawptr) -> void;
 }
 
 struct WorkerCompletion { done: *i32, references: *i32, cleanup: cfn(rawptr) -> void, data: rawptr }
 struct WorkerInput {
-    entry: cfn(rawptr) -> void, poll: cfn(rawptr) -> i32, frame: bool,
-    context: rawptr, state: *WorkerCompletion, next: rawptr,
+    entry: cfn(rawptr) -> void, poll: cfn(rawptr) -> i32, frame: bool, movable: bool,
+    context: rawptr, state: *WorkerCompletion, next: rawptr, arena: Arena,
 }
 struct ParallelStorage<T> { result: *Option<T>, control: *i32 }
 
@@ -52,6 +53,12 @@ fn pollInput(context: rawptr) -> i32 {
     return 1;
 }
 fn frameInput(context: rawptr) -> i32 { return (*(context as *WorkerInput)).frame as i32; }
+fn movableInput(context: rawptr) -> i32 { return (*(context as *WorkerInput)).movable as i32; }
+fn returnInput(context: rawptr) -> void {
+    let pending = context as *WorkerInput;
+    let arena = (*pending).arena; let state = (*pending).state;
+    postWorker(arena, context, state);
+}
 fn invalidWorkerEntry(context: rawptr) -> void { rt_panic("invalid native worker entry"); }
 fn invalidWorkerPoll(context: rawptr) -> i32 { rt_panic("invalid frame worker entry"); return 1; }
 
@@ -87,7 +94,7 @@ fn workerEntry(context: rawptr) -> void {
     let arena = ptr_read(context as *Arena);
     var first = popInput(arena, true);
     while (!ptr_is_null(first)) {
-        vyx_async_worker_run_mixed(context, runInput, pollInput, frameInput, first, takeInputOnYield);
+        vyx_async_worker_run_transfer(context, runInput, pollInput, frameInput, movableInput, returnInput, first, takeInputOnYield);
         first = popInput(arena, true);
     }
     delete(context as *Arena);
@@ -100,17 +107,24 @@ fn workerDetach(handle: rawptr) -> void { releaseCompletion(handle as *WorkerCom
 
 fn startWorker(arena: Arena, run: cfn(rawptr) -> void, context: rawptr, state: *WorkerCompletion) -> rawptr {
     let poll: cfn(rawptr) -> i32 = invalidWorkerPoll;
-    let input = new(WorkerInput { entry: run, poll: poll, frame: false, context: context, state: state, next: null }) as rawptr;
+    let input = new(WorkerInput { entry: run, poll: poll, frame: false, movable: false,
+        context: context, state: state, next: null, arena: arena }) as rawptr;
     return postWorker(arena, input, state);
 }
 
-fn startFrameWorker(arena: Arena, poll: cfn(rawptr) -> i32, context: rawptr, state: *WorkerCompletion) -> rawptr {
+fn startFrameWorker(arena: Arena, poll: cfn(rawptr) -> i32, context: rawptr, state: *WorkerCompletion, movable: bool) -> rawptr {
     let entry: cfn(rawptr) -> void = invalidWorkerEntry;
-    let input = new(WorkerInput { entry: entry, poll: poll, frame: true, context: context, state: state, next: null }) as rawptr;
+    let input = new(WorkerInput { entry: entry, poll: poll, frame: true, movable: movable,
+        context: context, state: state, next: null, arena: arena }) as rawptr;
     return postWorker(arena, input, state);
 }
 
 fn postWorker(arena: Arena, input: rawptr, state: *WorkerCompletion) -> rawptr {
+    {
+        var pointer = input as *WorkerInput;
+        let item = ptr_borrow_mut(pointer, &mut pointer);
+        item.next = null;
+    }
     vyx_sync_mutex_lock(arena.lock);
     var slot = arena.queue;
     let q = ptr_borrow_mut(slot, &mut slot);
@@ -141,11 +155,11 @@ fn parallelTask<T>(arena: Arena, run: cfn(rawptr) -> void, context: rawptr, resu
     return Task<T> { handle: handle, result: result, driver: driver, control: control, deadline: 0 };
 }
 
-fn parallelFrameTask<T>(arena: Arena, poll: cfn(rawptr) -> i32, context: rawptr, result: *Option<T>, control: *i32) -> Task<T> {
+fn parallelFrameTask<T>(arena: Arena, poll: cfn(rawptr) -> i32, context: rawptr, result: *Option<T>, control: *i32, movable: bool) -> Task<T> {
     let storage = new(ParallelStorage<T> { result: result, control: control });
     let destroy: cfn(rawptr) -> void = destroyParallel::<T>;
     let state = new(WorkerCompletion { done: new(0), references: new(2), cleanup: destroy, data: storage as rawptr });
-    let handle = startFrameWorker(arena, poll, context, state);
+    let handle = startFrameWorker(arena, poll, context, state, movable);
     let driver = TaskDriver { ready: workerReady, wait: workerWait, release: workerRelease,
         detach: workerDetach, detachable: true, local: false };
     return Task<T> { handle: handle, result: result, driver: driver, control: control, deadline: 0 };
@@ -241,14 +255,26 @@ pub fn spawn_parallel_void_with<A,F>(input: *Option<A>, entry: *F) -> Task<()> w
 // coroutine is constructed on its chosen worker and remains pinned there,
 // so interior non-Send locals cannot move to another worker.
 pub fn spawn_parallel_frame_with<A,T,F>(input: *Option<A>, entry: *F) -> Task<T> where A: Send, T: Send {
+    return spawnParallelFrame::<A,T,F>(input, entry, false);
+}
+
+pub fn spawn_parallel_movable_frame_with<A,T,F>(input: *Option<A>, entry: *F) -> Task<T> where A: Send, T: Send {
+    return spawnParallelFrame::<A,T,F>(input, entry, true);
+}
+
+fn spawnParallelFrame<A,T,F>(input: *Option<A>, entry: *F, movable: bool) -> Task<T> where A: Send, T: Send {
     let result = new::<Option<T>>(None);
     let control = new(0);
     let frame = new(AutoFrame<A,T> { input: input, entry: entry as rawptr, result: result,
         control: control, coroutine: null, output: null, written: null });
     let poll: cfn(rawptr) -> i32 = pollAuto::<A,T,F>;
-    return parallelFrameTask(defaultArena(), poll, frame as rawptr, result, control);
+    return parallelFrameTask(defaultArena(), poll, frame as rawptr, result, control, movable);
 }
 
 pub fn spawn_parallel_frame_void_with<A,F>(input: *Option<A>, entry: *F) -> Task<()> where A: Send {
     return spawn_parallel_frame_with::<A,(),F>(input, entry);
+}
+
+pub fn spawn_parallel_movable_frame_void_with<A,F>(input: *Option<A>, entry: *F) -> Task<()> where A: Send {
+    return spawn_parallel_movable_frame_with::<A,(),F>(input, entry);
 }

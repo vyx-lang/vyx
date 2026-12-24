@@ -55,6 +55,9 @@ struct ScheduledTask {
     stackless: bool,
     frame_wait: bool,
     frame_budget: i32,
+    movable: bool,
+    offer_move: bool,
+    requeue: cfn(rawptr) -> void,
     io_result: i32,
 }
 
@@ -254,13 +257,22 @@ fn run_one(executor: *Executor) -> void {
         var pointer = task;
         let view = native_view(&mut pointer);
         view.frame_wait = false;
+        view.offer_move = false;
         view.frame_budget = 128;
         view.waiting_for = null;
         let address = view.entry;
         let poll = ptr_read((ptr_from_ref(&address) as rawptr) as *cfn(rawptr) -> i32);
         let userdata = view.userdata;
         if (poll(userdata) != 0) { finish(task); }
-        elif (!(*task).frame_wait) { enqueue(executor, task); }
+        elif (!(*task).frame_wait) {
+            if ((*task).movable && (*task).offer_move) {
+                // Only the worker's ephemeral queue item is retired, not
+                // the shared coroutine state or its completion handle.
+                let resubmit = (*task).requeue;
+                finish(task);
+                resubmit(userdata);
+            } else { enqueue(executor, task); }
+        }
     } else {
         if (!((*task).started)) { start_task(task); }
         resume_frame(root_frame(executor), task_frame(task));
@@ -618,13 +630,18 @@ fn frame_wait_socket(executor: *Executor, fd: usize, events: i32, timeout: i32, 
 }
 
 fn worker_native_only(data: rawptr) -> i32 { return 0; }
+fn worker_ignore_transfer(data: rawptr) -> void { task_error("unexpected worker transfer"); }
 
-fn start_worker_entry(entry: rawptr, poll: rawptr, select: cfn(rawptr) -> i32, userdata: rawptr) -> void {
-    let raw = if (select(userdata) != 0) { vyx_async_spawn_poll(poll, userdata) }
-              else { vyx_async_spawn(entry, userdata) };
+fn start_worker_entry(entry: rawptr, poll: rawptr, select: cfn(rawptr) -> i32,
+                      movable: cfn(rawptr) -> i32, requeue: cfn(rawptr) -> void, userdata: rawptr) -> void {
+    let frame = select(userdata) != 0;
+    let can_move = frame && movable(userdata) != 0;
+    let raw = if (frame) { vyx_async_spawn_poll(poll, userdata) } else { vyx_async_spawn(entry, userdata) };
     var handle = raw as *ScheduledTask;
     let task = native_view(&mut handle);
     task.worker_entry = true;
+    task.movable = can_move;
+    task.requeue = requeue;
 }
 
 export "C" {
@@ -686,11 +703,17 @@ export "C" {
     // without putting a frame callback on an additional platform stack.
     fn vyx_async_worker_run_mixed(queue: rawptr, entry: rawptr, poll: rawptr, select: cfn(rawptr) -> i32,
                                  first: rawptr, take: cfn(rawptr) -> rawptr) -> void {
+        let movable: cfn(rawptr) -> i32 = worker_native_only;
+        let requeue: cfn(rawptr) -> void = worker_ignore_transfer;
+        vyx_async_worker_run_transfer(queue, entry, poll, select, movable, requeue, first, take);
+    }
+    fn vyx_async_worker_run_transfer(queue: rawptr, entry: rawptr, poll: rawptr, select: cfn(rawptr) -> i32,
+        movable: cfn(rawptr) -> i32, requeue: cfn(rawptr) -> void, first: rawptr, take: cfn(rawptr) -> rawptr) -> void {
         let anchor = new_event();
         let executor = (*anchor).executor;
         let root = root_frame(executor);
         enter_root(root);
-        start_worker_entry(entry, poll, select, first);
+        start_worker_entry(entry, poll, select, movable, requeue, first);
         var active = 1usize;
         while (active != 0) {
             let epoch = progress();
@@ -703,7 +726,7 @@ export "C" {
             if (active == 0) { break; }
             let pending = take(queue);
             if (!ptr_is_null(pending)) {
-                start_worker_entry(entry, poll, select, pending);
+                start_worker_entry(entry, poll, select, movable, requeue, pending);
                 active = active + 1;
             } elif (!has_ready(executor)) {
                 if ((*executor).watch_count != 0) { idle_io(executor, 0, true); continue; }
@@ -735,6 +758,14 @@ export "C" {
     fn vyx_async_frame_is_active() -> i32 {
         let executor = local_executor();
         return (!ptr_is_null(executor) && is_stackless((*executor).current)) as i32;
+    }
+
+    fn vyx_async_frame_offer_move() -> void {
+        let executor = local_executor();
+        if (ptr_is_null(executor) || !is_stackless((*executor).current)) { return; }
+        var item = (*executor).current;
+        let state = native_view(&mut item);
+        state.offer_move = state.movable;
     }
 
     fn vyx_async_frame_budget() -> i32 {
