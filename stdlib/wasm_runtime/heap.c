@@ -1,5 +1,5 @@
 /* Freestanding allocator and closure runtime for the explicitly
-   single-threaded wasm32-unknown-unknown JobGraph profile. */
+   single-threaded wasm32-unknown-unknown SDK profiles. */
 #include <stddef.h>
 #include <stdint.h>
 #if !defined(__wasm32__) || defined(__wasm_atomics__)

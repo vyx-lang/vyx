@@ -93,6 +93,8 @@ fn retry(fd: Fd, writing: bool, until: u64, label: &str) -> Result<(),NetError> 
 }
 
 struct Addresses { head: *AddrInfo }
+@[thread_contract("A successful getaddrinfo result owns one immutable address list; freeaddrinfo releases it exactly once on any thread")]
+impl Send for Addresses {}
 impl Addresses { fn drop(&mut self) -> void { freeaddrinfo(self.head); } }
 fn lookup(host: &str, port: u16, kind: i32) -> Result<Addresses,NetError> {
     let status = initialize();
@@ -166,4 +168,176 @@ fn open_socket(host: &str, port: u16, kind: i32, local: bool, timeout: u32) -> R
         current = (*current).next;
     }
     return result;
+}
+
+// Native socket operations use the executor's actual wait set rather than
+// retaining a synchronous call stack or consuming a blocking worker. The
+// owning stream/socket remains inside its frame across readiness suspension.
+fn async_retry(code: i32, label: &str) -> Result<bool,NetError> {
+    if (interrupted(code)) { return Ok(false); }
+    if (!pending(code)) { return Err(failure(code,label)); }
+    return Ok(true);
+}
+fn async_remaining(until: u64) -> Result<u64,NetError> {
+    let now = now_ms();
+    if (now >= until) { return Err(expired()); }
+    return Ok(until - now);
+}
+fn async_ready(status: i32) -> Result<(),NetError> {
+    if (status < 0) { return Err(failure(0 - status,"poll")); }
+    if (status == 0) { return Err(expired()); }
+    return Ok(());
+}
+
+// DNS is an opaque synchronous OS call; isolate it while TCP connection
+// readiness is handled by the calling executor. The parent owns the address
+// list until each local child has finished or completed cancellation cleanup.
+async fn connect_async_attempt(info: *AddrInfo, until: u64, timeout: u32) -> Result<Socket,NetError> {
+    async_remaining(until)?;
+    let fd = socket((*info).family,(*info).kind,(*info).protocol);
+    let owner = take_socket(fd,timeout)?;
+    if (connect(fd,(*info).address,(*info).length as i32) != 0) {
+        let code = os_error();
+        if (!pending(code) && !interrupted(code)) { return Err(failure(code,"connect")); }
+        let remaining = async_remaining(until)?;
+        let status = await_socket(fd as usize,events(true) as i32,remaining,poll_batch);
+        async_ready(status)?;
+        var error = 0; var length = 4;
+        if (getsockopt(fd,socket_level(),error_option(),ptr_from_ref(&mut error),ptr_from_ref(&mut length)) != 0) {
+            return Err(failure(os_error(),"connect status"));
+        }
+        if (error != 0) { return Err(failure(error,"connect")); }
+    }
+    return Ok(owner);
+}
+pub async fn connect_async(host: String, port: u16, timeout: u32 = 30000) -> Result<TcpStream,NetError> {
+    let looked_up = await spawn_blocking([host,port]() { lookup(host.as_str(),port,1) });
+    let addresses = looked_up?;
+    var current = addresses.head;
+    if (ptr_is_null(current)) { return Err(bad("resolve host returned no addresses")); }
+    let until = now_ms() + timeout as u64;
+    var result = await connect_async_attempt(current,until,timeout);
+    current = (*current).next;
+    while (!ptr_is_null(current)) {
+        if (match &result { case Ok(_) => true, default => false }) { break; }
+        result = await connect_async_attempt(current,until,timeout);
+        current = (*current).next;
+    }
+    let owner = result?;
+    return Ok(TcpStream { socket: owner, tls: null, finished: false });
+}
+
+pub async fn accept_async(listener: TcpListener, timeout: u32 = 30000) -> Result<(TcpListener,TcpStream),NetError> {
+    let until = now_ms() + timeout as u64;
+    let fd = listener.socket.fd;
+    while (true) {
+        let client = accept(fd, null, null);
+        if (!invalid(client)) {
+            let stream = TcpStream { finished: false, tls: null, socket: take_socket(client,30000)? };
+            return Ok((listener,stream));
+        }
+        if (async_retry(os_error(),"accept")?) {
+            let remaining = async_remaining(until)?;
+            let status = await_socket(fd as usize,events(false) as i32,remaining,poll_batch);
+            async_ready(status)?;
+        }
+    }
+    return Err(expired());
+}
+
+async fn receive_async_worker(stream: TcpStream, count: usize, exact: bool) -> Result<(TcpStream,Vec<u8>),NetError> {
+    if (count > 16777216 || (!exact && count == 0)) { return Err(bad("invalid read size")); }
+    if (!ptr_is_null(stream.tls)) { return Err(bad("raw async socket I/O requires a non-TLS stream; isolate synchronous TLS in spawn_blocking")); }
+    let fd = stream.socket.fd;
+    let until = stream.socket.deadline();
+    var data = Vec<u8>::with_capacity(count);
+    data.resize(count,0);
+    var pos = 0usize;
+    while (pos < count && !stream.finished) {
+        async_remaining(until)?;
+        let received = recv(fd,ptr_offset(data.as_mut_ptr(),pos),(count - pos) as Size,0);
+        if (received > 0) {
+            pos += received as usize;
+            if (!exact) { break; }
+        } elif (received == 0) {
+            if (exact) { return Err(bad("unexpected EOF")); }
+            break;
+        } elif (async_retry(os_error(),"recv")?) {
+            let remaining = async_remaining(until)?;
+            let status = await_socket(fd as usize,events(false) as i32,remaining,poll_batch);
+            async_ready(status)?;
+        }
+    }
+    if (exact && pos != count) { return Err(bad("unexpected EOF")); }
+    data.truncate(pos);
+    return Ok((stream,data));
+}
+pub fn read_async(stream: TcpStream, count: usize) -> Task<Result<(TcpStream,Vec<u8>),NetError>> {
+    return receive_async_worker(stream,count,false);
+}
+pub fn read_exact_async(stream: TcpStream, count: usize) -> Task<Result<(TcpStream,Vec<u8>),NetError>> {
+    return receive_async_worker(stream,count,true);
+}
+
+pub async fn write_all_async(stream: TcpStream, data: Vec<u8>) -> Result<TcpStream,NetError> {
+    if (stream.finished) { return Err(bad("stream is closed")); }
+    if (!ptr_is_null(stream.tls)) { return Err(bad("raw async socket I/O requires a non-TLS stream; isolate synchronous TLS in spawn_blocking")); }
+    let until = stream.socket.deadline();
+    let fd = stream.socket.fd;
+    var sent = 0usize;
+    while (sent < data.len()) {
+        async_remaining(until)?;
+        var chunk = data.len() - sent;
+        if (chunk > 1048576) { chunk = 1048576; }
+        let n = send(fd,ptr_offset(data.as_ptr(),sent),chunk as Size,send_flags());
+        if (n > 0) { sent += n as usize; }
+        elif (n == 0) { return Err(bad("closed during send")); }
+        elif (async_retry(os_error(),"send")?) {
+            let remaining = async_remaining(until)?;
+            let status = await_socket(fd as usize,events(true) as i32,remaining,poll_batch);
+            async_ready(status)?;
+        }
+    }
+    return Ok(stream);
+}
+
+pub async fn recv_from_async(socket: UdpSocket) -> Result<(UdpSocket,Datagram),NetError> {
+    var data = Vec<u8>::with_capacity(65536);
+    data.resize(65536,0);
+    let until = socket.socket.deadline();
+    let fd = socket.socket.fd;
+    var peer = blank_address();
+    var size = 32;
+    while (true) {
+        let n = recvfrom(fd,data.as_mut_ptr(),65536,0,ptr_from_ref(&mut peer),ptr_from_ref(&mut size));
+        if (n >= 0) {
+            data.truncate(n as usize);
+            return Ok((socket,Datagram { peer: peer, bytes: data }));
+        }
+        if (async_retry(os_error(),"recvfrom")?) {
+            let remaining = async_remaining(until)?;
+            let status = await_socket(fd as usize,events(false) as i32,remaining,poll_batch);
+            async_ready(status)?;
+        }
+    }
+    return Err(expired());
+}
+
+pub async fn send_to_async(socket: UdpSocket, data: Vec<u8>, peer: SocketAddr) -> Result<UdpSocket,NetError> {
+    if (data.len() > 65507) { return Err(bad("datagram too large")); }
+    let until = socket.socket.deadline();
+    let fd = socket.socket.fd;
+    var zero = 0u8;
+    var bytes = data.as_ptr();
+    if (data.is_empty()) { bytes = ptr_from_ref(&zero); }
+    while (true) {
+        let n = sendto(fd,bytes,data.len() as Size,0,ptr_from_ref(&peer),peer.size());
+        if (n >= 0) { return Ok(socket); }
+        if (async_retry(os_error(),"sendto")?) {
+            let remaining = async_remaining(until)?;
+            let status = await_socket(fd as usize,events(true) as i32,remaining,poll_batch);
+            async_ready(status)?;
+        }
+    }
+    return Err(expired());
 }

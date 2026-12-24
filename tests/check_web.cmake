@@ -43,10 +43,11 @@ name = "wasm-serial-async"
 default = "app"
 [dependencies]
 tasks = { sdk = "std:tasks", target = "serial" }
+sync = { sdk = "std:sync", target = "serial_jobs" }
 [targets.app]
 kind = "wasm"
 sources = ["app.vyx"]
-deps = ["tasks"]
+deps = ["tasks","sync"]
 exports = ["exercise", "host_begin", "host_time", "host_next", "host_poll", "host_count"]
 ]=])
     execute_process(COMMAND "${CMAKE_COMMAND}" -E env "VYX_CMAKE=${CMAKE_COMMAND}" "VYX_NINJA=${NINJA}"
@@ -56,7 +57,7 @@ exports = ["exercise", "host_begin", "host_time", "host_next", "host_poll", "hos
     file(READ "${project_dir}/artifact.txt" artifact)
     string(STRIP "${artifact}" artifact)
     execute_process(COMMAND "${NODE}" "${SOURCE}/async.mjs" "${artifact}" TIMEOUT 30 COMMAND_ERROR_IS_FATAL ANY)
-    foreach(modifier IN ITEMS parallel blocking "movable parallel")
+    foreach(modifier IN ITEMS parallel "movable parallel")
         file(WRITE "${project_dir}/unsupported.vyx" "module unsupported; use std.tasks; ${modifier} async fn bad()->i32 { yieldNow(); return 42; }")
         execute_process(COMMAND "${CMAKE_COMMAND}" -E env
             "VYX_TARGET_TRIPLE=wasm32-unknown-unknown" "VYX_TARGET_LAYOUT=32,4,1,2,4,8,4,8,0"

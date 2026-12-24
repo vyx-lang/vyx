@@ -1,7 +1,7 @@
 module std.tasks;
 
 extern "C" {
-    fn vyx_async_spawn(entry: cfn(rawptr) -> void, context: rawptr) -> rawptr;
+    fn vyx_async_frame_is_active() -> i32;
     fn vyx_async_ready(handle: rawptr) -> i32;
     fn vyx_async_wait(handle: rawptr) -> void;
     fn vyx_async_release(handle: rawptr) -> void;
@@ -29,10 +29,8 @@ pub fn cancelled() -> bool {
     return !ptr_is_null(word) && ptr_atomic_load(word) == 2;
 }
 
+pub fn in_async_frame() -> bool { return vyx_async_frame_is_active() != 0; }
 fn taskReady(handle: rawptr) -> i32 { return vyx_async_ready(handle); }
-fn startHandle(entry: cfn(rawptr) -> void, context: rawptr) -> rawptr {
-    return vyx_async_spawn(entry, context);
-}
 fn waitHandle(handle: rawptr) -> void { vyx_async_wait(handle); }
 fn releaseHandle(handle: rawptr) -> void { vyx_async_release(handle); }
 fn canDetachLocal(handle: rawptr) -> bool { return vyx_async_can_detach_local(handle) != 0; }
@@ -96,7 +94,7 @@ struct TaskDriver {
     detachable: bool,
     local: bool,
 }
-pub struct Task<T> { handle: rawptr, result: *Option<T>, driver: TaskDriver, control: *i32, deadline: u64 }
+pub struct Task<T> { handle: rawptr, result: *Option<T>, driver: TaskDriver, control: *i32, deadline: u64, yield_on_await: bool }
 
 // An opt-in Rust-style join handle: losing it detaches the task rather
 // than waiting. Task itself keeps its original structured-drop semantics.
@@ -181,6 +179,22 @@ impl<T> Task<T> {
     }
     fn drop(&mut self) -> void {
         if (ptr_is_null(self.handle)) { return; }
+        // Destructors cannot suspend a heap frame. Cancel and transfer an
+        // unfinished producer to its owner rather than recursively pumping
+        // the executor through a synchronous destructor call.
+        if (in_async_frame() && !self.ready()) {
+            if (self.driver.local && canDetachLocal(self.handle)) {
+                requestCancel(self.control);
+                let data = new(DetachedLocal<T> { result: self.result, control: self.control });
+                let cleanup: cfn(rawptr) -> void = dropDetachedLocal::<T>;
+                detachLocal(self.handle, cleanup, data as rawptr);
+                self.handle = null; return;
+            }
+            if (self.driver.detachable) {
+                requestCancel(self.control); self.driver.detach(self.handle);
+                self.handle = null; return;
+            }
+        }
         self.driver.release(self.handle);
         if (!self.driver.detachable) { delete(self.result); delete(self.control); }
     }
@@ -246,6 +260,13 @@ pub fn timeout<T>(task: Task<T>, ms: u64) -> Result<Result<T,TaskError>,Task<T>>
     return Ok(task.wait_result());
 }
 
+pub async fn timeout_async<T>(task: Task<T>, milliseconds: u64) -> Result<Result<T,TaskError>,Task<T>> {
+    let timer = delay(milliseconds);
+    let choice = select_async(&task,&timer);
+    if (choice == TaskChoice::First) { return Ok(await_result(task)); }
+    return Err(task);
+}
+
 // A task invokes its entry exactly once. Keeping the argument in an Option
 // lets the entry move it out before the allocation is destroyed.
 fn takeInput<A>(slot: *Option<A>) -> A {
@@ -254,75 +275,9 @@ fn takeInput<A>(slot: *Option<A>) -> A {
     delete(slot);
     return match item { case Some(arg) => arg, case None => taskFailed::<A>() };
 }
-struct Invocation<A,T> { input: *Option<A>, entry: rawptr, result: *Option<T>, control: *i32 }
-
-fn complete<A,T,F>(context: rawptr) -> void {
-    let frame = context as *Invocation<A,T>;
-    let callback = (*frame).entry as *F;
-    let control = (*frame).control;
-    if (!enterWork(control)) {
-        delete((*frame).input);
-        delete(callback);
-        delete(frame);
-        return;
-    }
-    let f = ptr_read(callback);
-    let result = f(takeInput::<A>((*frame).input));
-    ptr_write(callback, f);
-    delete(callback);
-    let slot = (*frame).result;
-    *slot = Some(result);
-    leaveWork(control);
-    delete(frame);
-}
-
-fn completeVoid<A,F>(context: rawptr) -> void {
-    let frame = context as *Invocation<A,()>;
-    let callback = (*frame).entry as *F;
-    let control = (*frame).control;
-    if (!enterWork(control)) {
-        delete((*frame).input);
-        delete(callback);
-        delete(frame);
-        return;
-    }
-    let f = ptr_read(callback);
-    f(takeInput::<A>((*frame).input));
-    ptr_write(callback, f);
-    delete(callback);
-    let slot = (*frame).result;
-    *slot = Some(());
-    leaveWork(control);
-    delete(frame);
-}
-
 // Box arguments at the async declaration, where the compiler still knows
 // which incoming references have a static lifetime.
 pub fn taskInput<A>(value: A) -> Option<A> { return Some(value); }
-
-fn invocation<A,T>(input: *Option<A>, entry: rawptr, slot: *Option<T>, control: *i32) -> rawptr {
-    return new::<Invocation<A,T>>(Invocation<A,T> {
-        input: input, entry: entry, result: slot, control: control
-    }) as rawptr;
-}
-
-fn schedule<A,T>(input: *Option<A>, entry: rawptr, run: cfn(rawptr) -> void) -> Task<T> {
-    let slot = new::<Option<T>>(None);
-    let control = new(0);
-    let handle = startHandle(run, invocation::<A,T>(input, entry, slot, control));
-    let driver = TaskDriver { ready: taskReady, wait: waitHandle, release: releaseHandle, detach: releaseHandle, detachable: false, local: true };
-    return Task<T> { handle: handle, result: slot, driver: driver, control: control, deadline: 0 };
-}
-
-pub fn spawn_with<A,T,F>(arg: *Option<A>, entry: *F) -> Task<T> {
-    let run: cfn(rawptr) -> void = complete::<A,T,F>;
-    return schedule::<A,T>(arg, entry as rawptr, run);
-}
-
-pub fn spawn_void_with<A,F>(arg: *Option<A>, entry: *F) -> Task<()> {
-    let run: cfn(rawptr) -> void = completeVoid::<A,F>;
-    return schedule::<A,()>(arg, entry as rawptr, run);
-}
 
 // Each endpoint owns one allocation reference. A separate producer count
 // closes the future only after the last unresolved producer disappears.
@@ -393,7 +348,10 @@ fn timerReady(handle: rawptr) -> i32 {
 }
 fn timerWait(handle: rawptr) -> void {
     let timer = ptr_read(handle as *Timer);
-    if (timer.yield_once && ptr_atomic_load(timer.control) != 2) { yieldNow(); return; }
+    if (timer.yield_once && ptr_atomic_load(timer.control) != 2) {
+        if (!in_async_frame()) { yieldNow(); }
+        return;
+    }
     let parent = vyx_async_cancel_word();
     while (timerReady(handle) == 0 && !cancelled()) {
         if (ptr_is_null(parent)) { vyx_async_wait_word(timer.control, 0, timer.deadline); }
@@ -408,13 +366,39 @@ pub fn delay(milliseconds: u64) -> Task<()> {
     let timer = new(Timer { deadline: ends, control: control, yield_once: milliseconds == 0 });
     let driver = TaskDriver { ready: timerReady, wait: timerWait, release: timerRelease, detach: timerRelease, detachable: false, local: false };
     return Task<()> { handle: timer as rawptr, result: new::<Option<()>>(Some(())), driver: driver,
-        control: control, deadline: ends };
+        control: control, deadline: ends, yield_on_await: milliseconds == 0 };
+}
+
+// Sample before attempting a nonblocking operation, then wait for a
+// publication. Frame await registers the epoch rather than retaining a stack.
+// The same event can be awaited from a local or worker executor.
+pub fn progress_epoch() -> usize { return taskEpoch(); }
+struct ProgressEvent { observed: usize, control: *i32 }
+fn progressReady(handle: rawptr) -> i32 {
+    let event = ptr_read(handle as *ProgressEvent);
+    return (taskEpoch() != event.observed || ptr_atomic_load(event.control) == 2) as i32;
+}
+fn progressWait(handle: rawptr) -> void {
+    let event = ptr_read(handle as *ProgressEvent);
+    while (progressReady(handle) == 0 && !cancelled()) { waitEpoch(event.observed, 0); }
+}
+fn progressRelease(handle: rawptr) -> void { delete(handle as *ProgressEvent); }
+pub fn progress_since(observed: usize) -> Task<()> {
+    let control = new(0);
+    let event = new(ProgressEvent { observed: observed, control: control });
+    let driver = TaskDriver { ready: progressReady, wait: progressWait, release: progressRelease,
+        detach: progressRelease, detachable: false, local: false };
+    return Task<()> { handle: event as rawptr, result: new::<Option<()>>(Some(())), driver: driver,
+        control: control, deadline: 0, yield_on_await: false };
 }
 
 // Private ABI between generated async closures and the native scheduler.
 // The LLVM SDK rewrites their typed bodies to switch-coroutine constructors.
 extern "C" {
     fn vyx_async_spawn_poll(entry: cfn(rawptr) -> i32, context: rawptr) -> rawptr;
+    fn vyx_async_static_try_enter(guard: *usize) -> i32;
+    fn vyx_async_frame_socket_request(fd: usize, events: i32, timeout: u64, poll: cfn(rawptr,usize,i32) -> i32) -> void;
+    fn vyx_async_frame_socket_result() -> i32;
     fn vyx_async_frame_wait_request(epoch: usize, deadline: u64) -> void;
     fn vyx_async_frame_wait_task_request(task: rawptr, epoch: usize, deadline: u64) -> void;
     fn vyx_async_frame_budget() -> i32;
@@ -436,6 +420,34 @@ fn bindFrameControl(control: *i32) -> void { vyx_async_bind_cancel(control); }
 fn frameRequest(epoch: usize, deadline: u64) -> void { vyx_async_frame_wait_request(epoch, deadline); }
 fn frameRequestTask(handle: rawptr, epoch: usize, deadline: u64) -> void { vyx_async_frame_wait_task_request(handle, epoch, deadline); }
 fn frameSuspend() -> void { vyx_async_frame_suspend_marker(); }
+// Direct suspension primitive for native socket SDKs. The consuming frame
+// receives the readiness result after the executor polls its watch set.
+@[platform(windows,linux,macos,darwin,freebsd,android)]
+fn frameSocketRequest(fd: usize, events: i32, timeout: u64, poll: cfn(rawptr,usize,i32) -> i32) -> void {
+    vyx_async_frame_socket_request(fd,events,timeout,poll);
+}
+@[platform(windows,linux,macos,darwin,freebsd,android)]
+fn frameSocketResult() -> i32 { return vyx_async_frame_socket_result(); }
+@[platform(windows,linux,macos,darwin,freebsd,android)]
+pub fn await_socket<Fd>(fd: Fd, events: i32, timeout: u64, poll: cfn(rawptr,usize,i32) -> i32) -> i32 {
+    frameSocketRequest(fd as usize, events, timeout, poll);
+    frameSuspend();
+    return frameSocketResult();
+}
+@[platform(windows,linux,macos,darwin,freebsd,android)]
+fn staticTry(guard: *usize) -> i32 { return vyx_async_static_try_enter(guard); }
+@[platform(windows,linux,macos,darwin,freebsd,android)]
+pub fn frameEnterStatic<Word>(guard: *Word) -> i32 {
+    while (true) {
+        let epoch = taskEpoch();
+        if (cancelled()) { return -1; }
+        let state = staticTry(guard as *usize);
+        if (state != 2) { return state; }
+        frameRequest(epoch, 0); frameSuspend();
+    }
+    return -1;
+}
+
 pub fn frameCheckpoint() -> void { if (vyx_async_frame_budget() != 0) { frameSuspend(); } }
 pub fn frameMoveYield() -> void { frameSuspend(); }
 pub fn frameExit() -> void { taskError(); }
@@ -444,10 +456,14 @@ pub fn frameExit() -> void { taskError(); }
 // LLVM transforms the suspension markers. Poll readiness before consuming
 // the task/future, and register the captured epoch to avoid losing a wakeup.
 pub fn frameJoin<T>(task: Task<T>) -> Option<T> {
+    if (task.yield_on_await && !cancelled()) { frameSuspend(); }
     while (true) {
         let epoch = taskEpoch();
         if (cancelled()) {
             task.abort();
+            if (task.driver.local && !task.ready()) {
+                frameRequestTask(task.handle, epoch, task.deadline); frameSuspend(); continue;
+            }
             if (task.driver.detachable) { task.detach(); }
             return None;
         }
@@ -457,6 +473,40 @@ pub fn frameJoin<T>(task: Task<T>) -> Option<T> {
         frameSuspend();
     }
     return None;
+}
+
+// Explicit result-aware await, and select with borrowed handles, suspend
+// within the calling frame. They are compiler-checked direct poll helpers.
+pub fn await_result<T>(task: Task<T>) -> Result<T,TaskError> {
+    if (task.yield_on_await && !cancelled()) { frameSuspend(); }
+    while (true) {
+        let epoch = taskEpoch();
+        if (cancelled()) {
+            task.abort();
+            if (task.driver.local && !task.ready()) {
+                frameRequestTask(task.handle, epoch, task.deadline); frameSuspend(); continue;
+            }
+            if (task.driver.detachable) { task.detach(); }
+            return Err(TaskError::Cancelled);
+        }
+        if (task.ready()) { return task.wait_result(); }
+        let handle = if (task.driver.local) { task.handle } else { null as rawptr };
+        frameRequestTask(handle, epoch, task.deadline); frameSuspend();
+    }
+    return Err(TaskError::MissingResult);
+}
+pub fn select_async<A,B>(first: &Task<A>, second: &Task<B>, timeout: u64 = 0) -> TaskChoice {
+    let until = if (timeout == 0) { 0u64 } else { taskDeadline(timeout) };
+    let deadline = earlierDeadline(until, earlierDeadline(first.deadline, second.deadline));
+    while (true) {
+        let epoch = taskEpoch();
+        if (cancelled()) { return TaskChoice::Timeout; }
+        if (first.ready()) { return TaskChoice::First; }
+        if (second.ready()) { return TaskChoice::Second; }
+        if (taskExpired(until)) { return TaskChoice::Timeout; }
+        frameRequest(epoch,deadline); frameSuspend();
+    }
+    return TaskChoice::Timeout;
 }
 
 pub fn frameAwaitFuture<T>(future: Future<T>) -> Option<Option<T>> {
@@ -522,7 +572,7 @@ pub fn spawn_frame_with<A,T,F>(arg: *Option<A>, entry: *F) -> Task<T> {
     let handle = startFrame(poll, frame as rawptr);
     let driver = TaskDriver { ready: taskReady, wait: waitHandle, release: releaseHandle,
         detach: releaseHandle, detachable: false, local: true };
-    return Task<T> { handle: handle, result: result, driver: driver, control: control, deadline: 0 };
+    return Task<T> { handle: handle, result: result, driver: driver, control: control, deadline: 0, yield_on_await: false };
 }
 
 pub fn spawn_frame_void_with<A,F>(arg: *Option<A>, entry: *F) -> Task<()> {

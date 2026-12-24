@@ -1,0 +1,152 @@
+module std.sync;
+use std.tasks;
+
+fn async_state_failure() -> void { rt_panic("invalid async synchronization state"); }
+fn impossible_async<T>() -> T {
+    async_state_failure();
+    return impossible_async::<T>();
+}
+fn async_value<T>(value: Option<T>) -> T {
+    return match value { case Some(item) => item, case None => impossible_async::<T>() };
+}
+fn async_some<T>(value: &Option<T>) -> bool {
+    return match value { case Some(_) => true, case None => false };
+}
+fn take_pending<T>(item: &mut Option<T>) -> T {
+    let slot = ptr_from_ref(item); let value = ptr_read(slot); ptr_write(slot, None);
+    return async_value(value);
+}
+
+// Each attempt is nonblocking. Observe the publication epoch before the
+// predicate to close the race between an unsuccessful poll and registration.
+pub async fn receive_async<T>(receiver: Receiver<T>) -> Option<T> {
+    while (true) {
+        let epoch = progress_epoch();
+        let attempt = receiver.poll_recv();
+        let state = match &attempt { case Ok(_) => 0, case Err(error) => match error { case Closed => 1, case Empty => 2 } };
+        if (state == 1) { return None; }
+        if (state == 0) { return match attempt { case Ok(value) => Some(value), default => None }; }
+        await progress_since(epoch);
+    }
+    return None;
+}
+
+pub async fn send_async<T>(sender: Sender<T>, value: T) -> Result<(),T> {
+    var item: Option<T> = Some(value);
+    while (true) {
+        let epoch = progress_epoch();
+        let attempt = sender.poll_send(take_pending(&mut item));
+        let state = match &attempt { case Ok(_) => 0, case Err(error) => match error { case Closed(_) => 1, case Full(_) => 2 } };
+        if (state == 0) { return Ok(()); }
+        item = match attempt { case Err(error) => match error { case Closed(payload) => Some(payload), case Full(payload) => Some(payload) }, default => None };
+        if (state == 1) { return Err(take_pending(&mut item)); }
+        await progress_since(epoch);
+    }
+    return Err(take_pending(&mut item));
+}
+
+pub async fn lock_async<T>(lock: Mutex<T>) -> MutexGuard<T> {
+    while (true) {
+        let epoch = progress_epoch();
+        let attempt = lock.try_lock();
+        if (async_some(&attempt)) { return async_value(attempt); }
+        await progress_since(epoch);
+    }
+    return impossible_async::<MutexGuard<T>>();
+}
+
+pub async fn read_lock_async<T>(lock: RwLock<T>) -> ReadGuard<T> {
+    while (true) {
+        let epoch = progress_epoch();
+        let attempt = lock.try_read();
+        if (async_some(&attempt)) { return async_value(attempt); }
+        await progress_since(epoch);
+    }
+    return impossible_async::<ReadGuard<T>>();
+}
+
+// A queued writer advertises its intent before suspension, so new readers
+// cannot starve it. Cancellation withdraws that intent and wakes readers.
+struct WriteArrival<T> { lock: RwLock<T>, registered: bool }
+impl<T> WriteArrival<T> {
+    fn poll(&mut self) -> Option<WriteGuard<T>> {
+        let data = self.lock.inner.get();
+        let pending = data.state.try_lock();
+        if (!async_some(&pending)) { return None; }
+        var guard = async_value(pending);
+        let state = guard.get_mut();
+        if (!self.registered) { state.writers += 1; self.registered = true; }
+        if (state.count != 0) { return None; }
+        state.writers -= 1; state.count = -1; self.registered = false;
+        return Some(WriteGuard<T> { owner: self.lock.clone() });
+    }
+    fn drop(&mut self) -> void {
+        if (!self.registered) { return; }
+        let data = self.lock.inner.get();
+        var scope = data.state.acquire();
+        let state = data.state.guarded(&mut scope);
+        state.writers -= 1;
+        data.changed.notify_all();
+    }
+}
+pub async fn write_lock_async<T>(lock: RwLock<T>) -> WriteGuard<T> {
+    var arrival = WriteArrival<T> { lock: lock, registered: false };
+    while (true) {
+        let epoch = progress_epoch();
+        let attempt = arrival.poll();
+        if (async_some(&attempt)) { return async_value(attempt); }
+        await progress_since(epoch);
+    }
+    return impossible_async::<WriteGuard<T>>();
+}
+
+pub async fn acquire_async(semaphore: Semaphore) -> Permit {
+    while (true) {
+        let epoch = progress_epoch();
+        let attempt = semaphore.try_acquire();
+        if (async_some(&attempt)) { return async_value(attempt); }
+        await progress_since(epoch);
+    }
+    return impossible_async::<Permit>();
+}
+
+// A cancelled arrival withdraws only if its generation has not completed.
+struct BarrierArrival { barrier: Barrier, phase: u64, registered: bool, leader: bool }
+impl BarrierArrival {
+    fn arrive(barrier: &Barrier) -> (u64,bool) {
+        var scope = barrier.state.acquire();
+        let state = barrier.state.guarded(&mut scope);
+        let phase = state.phase;
+        state.arrived += 1;
+        if (state.arrived == barrier.participants) {
+            state.arrived = 0; state.phase += 1; barrier.changed.notify_all();
+            return (phase,true);
+        }
+        return (phase,false);
+    }
+    fn begin(barrier: Barrier) -> Self {
+        let (phase, leader) = Self::arrive(&barrier);
+        return Self { barrier: barrier, phase: phase, registered: !leader, leader: leader };
+    }
+    fn ready(&self) -> bool {
+        if (self.leader) { return true; }
+        let attempted = self.barrier.state.try_lock();
+        return match attempted { case Some(guard) => guard.get().phase != self.phase, case None => false };
+    }
+    fn drop(&mut self) -> void {
+        if (!self.registered) { return; }
+        var scope = self.barrier.state.acquire();
+        let phase = self.barrier.state.guarded(&mut scope);
+        if (phase.phase == self.phase) { phase.arrived -= 1; }
+    }
+}
+
+pub async fn barrier_async(barrier: Barrier) -> bool {
+    let arrival = BarrierArrival::begin(barrier);
+    while (true) {
+        let epoch = progress_epoch();
+        if (arrival.ready()) { return arrival.leader; }
+        await progress_since(epoch);
+    }
+    return false;
+}

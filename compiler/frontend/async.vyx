@@ -7,8 +7,8 @@ use vyxc.flow;
 use vyxc.modules;
 
 // Normalize async declarations to typed task entries. The compiler checks
-// arguments and ordinary cleanup before choosing a native-stack or heap-frame
-// backend, including move operations after a suspension.
+// arguments and ordinary cleanup before constructing a heap-frame state
+// machine, including move operations after a suspension.
 derive(Copy)
 struct AsyncSourceSpan { start: i32, end: i32, original: i32 }
 
@@ -36,7 +36,7 @@ impl AsyncSource {
         else { Buffers::append_range(dst, cx.parser.source, begin, past); }
     }
 
-    fn declaration(&self, tree: AstTree, start: i32, parallel: bool, blocking: bool, movable: bool, cx: &mut CompilerSession) -> i32 {
+    fn declaration(&self, tree: AstTree, start: i32, parallel: bool, movable: bool, cx: &mut CompilerSession) -> i32 {
         if (tree.kind(start + 4) != NAME) { seek_syntax(start + 4, cx); return vx_syntax_error(NAME, cx); }
         let syntax = tree.signature_at(start + 8); syntax.check(cx);
         let params = syntax.params;
@@ -66,54 +66,43 @@ impl AsyncSource {
         if (tree.kind(body_start) != LBRACE) { seek_syntax(body_start, cx); return vx_syntax_error(LBRACE, cx); }
         let body_end = tree.group_end(body_start);
         if (body_end < 0) { seek_syntax(body_start, cx); return vx_syntax_error(RBRACE, cx); }
-        // Native tasks with explicit suspension/checkpoints can use the
-        // frame ABI. Exceptional bodies retain their existing path.
+        // Every async declaration has the same heap-frame semantics, even
+        // if it never suspends, calls a synchronous helper, or has no loop.
+        // Never infer an execution backend by scanning function spellings.
         let platform = platform_target(cx);
-        // Synchronous SDK calls may park an arbitrary native call chain.
-        // Preserve their stackful execution until those APIs expose a poll
-        // boundary. An ordinary explicit await/yield/sleep can use a frame.
-        var explicit_point = false; var native_blocking = false; var move_point = false;
-        var at = body_start;
-        while (at < body_end) {
-            if (tree.kind(at) == WHILE || tree.kind(at) == TRAIT_FOR) { explicit_point = true; }
-            if (tree.kind(at) == NAME) {
-                let word = tree.at(at).value;
-                if (equals(word,"await") || equals(word,"yieldNow") || equals(word,"sleepMillis")) { explicit_point = true; }
-                if (movable && equals(word,"yieldNow")) {
-                    let previous = tree.kind(at - 4);
-                    let after = tree.group_end(at + 4);
-                    if ((previous != LBRACE && previous != RBRACE && previous != SEMI) ||
-                        tree.kind(at + 4) != LPAREN || after < 0 || tree.kind(after) != SEMI) {
-                        seek_syntax(at, cx); return fail("movable yieldNow must be a standalone statement", cx);
-                    }
-                    move_point = true;
-                }
-                if (equals(word,"static") || equals(word,"select") || equals(word,"select_timeout") ||
-                    (tree.kind(at + 4) == LPAREN && (equals(word,"recv") || equals(word,"send") ||
-                    equals(word,"wait") || equals(word,"wait_result") || equals(word,"wait_timeout") ||
-                    equals(word,"lock") || equals(word,"acquire") || equals(word,"read") || equals(word,"write") ||
-                    equals(word,"read_exact") || equals(word,"write_all") || equals(word,"accept") ||
-                    equals(word,"accept_timeout") || equals(word,"recv_from") || equals(word,"send_to") ||
-                    equals(word,"join")))) { native_blocking = true; }
-            }
-            at += 4;
-        }
         let bare = equals(platform,"wasm32-unknown-unknown");
         let web = platform_target_matches(platform,text_bytes("wasm32")) || platform_target_matches(platform,text_bytes("wasm64"));
-        if (bare && (parallel || blocking || native_blocking)) {
+        if (bare && parallel) {
             seek_syntax(start, cx);
             return fail("bare WebAssembly async requires the single-threaded nonblocking frame executor", cx);
         }
-        let frame = (explicit_point || bare) && !native_blocking && !blocking && cx.dci.unwind_abi == 0 &&
-            (!web || bare);
-        if (movable && (!frame || !move_point)) {
-            seek_syntax(start, cx); return fail("movable parallel async requires an explicit yieldNow and no synchronous blocking boundary", cx);
+        if (web && !bare) {
+            seek_syntax(start, cx); return fail("this WebAssembly target has no async frame executor", cx);
+        }
+        if (cx.dci.unwind_abi != 0) {
+            seek_syntax(start, cx); return fail("async frames do not support the DCI shared native unwind ABI", cx);
+        }
+        var move_point = false;
+        var at = body_start;
+        while (movable && at < body_end) {
+            if (tree.kind(at) == NAME && equals(tree.at(at).value,"yieldNow")) {
+                let previous = tree.kind(at - 4);
+                let after = tree.group_end(at + 4);
+                if ((previous != LBRACE && previous != RBRACE && previous != SEMI) ||
+                    tree.kind(at + 4) != LPAREN || after < 0 || tree.kind(after) != SEMI) {
+                    seek_syntax(at, cx); return fail("movable yieldNow must be a standalone statement", cx);
+                }
+                move_point = true;
+            }
+            at += 4;
+        }
+        if (movable && !move_point) {
+            seek_syntax(start, cx); return fail("movable parallel async requires an explicit yieldNow", cx);
         }
         append(out, "{ return std.tasks.spawn_");
         if (parallel) { append(out, "parallel_"); }
-        if (parallel && blocking) { append(out, "blocking_"); }
         if (movable) { append(out, "movable_"); }
-        if (frame) { append(out, "frame_"); }
+        append(out, "frame_");
         if (unit) { append(out, "void_"); }
         append(out, "with");
         append(out, "(new(std.tasks.taskInput(("); Buffers::append(out, names); append(out, "))), new([](");
@@ -131,7 +120,7 @@ impl AsyncSource {
             if (!found) { break; } append(input, "_");
         }
         Buffers::append(out, input); append(out, ": ("); Buffers::append(out, types); append(out, ")");
-        if (frame) {
+        {
             let slot = Buffers::create(); append(slot, if (movable) { "__vyx_frame_result_movable" } else { "__vyx_frame_result" });
             while (true) {
                 var p = start; var found = false;
@@ -169,26 +158,25 @@ fn lower_async_declarations(cx: &mut CompilerSession) -> void {
     let tree = AstTree::indexed(cx.parser.tokens, true); var copied = 0; var p = 0;
     while (p < tree.limit) {
         if (tree.kind(p + 4) == FN && tree.word(p, "async")) {
-            var parallel = false; var blocking = false; var movable = false;
+            var parallel = false; var movable = false;
             var first = p;
             while (first >= 4) {
                 if (tree.word(first - 4, "parallel")) {
                     if (parallel) { seek_syntax(first - 4, cx); fail("duplicate async modifier", cx); }
                     parallel = true;
                 } elif (tree.word(first - 4, "blocking")) {
-                    if (blocking) { seek_syntax(first - 4, cx); fail("duplicate async modifier", cx); }
-                    blocking = true;
+                    seek_syntax(first - 4, cx); fail("blocking async is not supported; submit a synchronous closure using spawn_blocking", cx);
                 } elif (tree.word(first - 4, "movable")) {
                     if (movable) { seek_syntax(first - 4, cx); fail("duplicate async modifier", cx); }
                     movable = true;
                 } else { break; }
                 first -= 4;
             }
-            if (movable && (!parallel || blocking)) {
-                seek_syntax(first, cx); fail("movable async requires parallel and excludes blocking", cx);
+            if (movable && !parallel) {
+                seek_syntax(first, cx); fail("movable async requires parallel", cx);
             }
             rewrite.original(copied, platform_byte(lines, first, cx), cx);
-            p = rewrite.declaration(tree, p + 4, parallel, blocking, movable, cx);
+            p = rewrite.declaration(tree, p + 4, parallel, movable, cx);
             copied = platform_byte(lines, p - 4, cx) + 1;
         } else { p += 4; }
     }
@@ -315,8 +303,17 @@ fn frame_cancel_checkpoint(cx: &mut CompilerSession) -> void {
     choose(stop, yes, no, cx); label(yes, cx); frame_cancel_exit(cx); label(no, cx);
 }
 
+fn frame_static_initializer(cx: &CompilerSession) -> bool {
+    let locals = cx.ownership.locals; var i = 0;
+    while (i < locals.len()) {
+        if (locals.get(i).value().kind == STATIC_INITIALIZER) { return true; }
+        i += 1;
+    }
+    return false;
+}
 fn frame_loop_checkpoint(cx: &mut CompilerSession) -> void {
     if (!starts(cx.declarations.fn_name, "__vyx_frame_closure_")) { return; }
+    if (frame_static_initializer(cx)) { frame_cancel_checkpoint(cx); return; }
     vx_call_start(text_bytes("std.tasks:frameCheckpoint"), 0, 0, cx); vx_call_end(cx);
     frame_cancel_checkpoint(cx);
 }

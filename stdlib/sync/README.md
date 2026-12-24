@@ -4,7 +4,7 @@
 
 在目标中添加 `std:sync` 依赖，源码导入 `use std.sync;`。详见[清单写法](../../docs/projects.md#第一个带依赖的项目)。
 
-默认目标提供 Vyx 原生有界工作窃取线程池和作业图，不依赖 oneTBB。只使用 Arc、原子、锁和通道时，可写 `sync = { sdk = "std:sync", target = "portable" }`，只依赖宿主的 Vyx 调度运行库。它没有线程、线程池和作业图接口。
+默认目标提供 Vyx 原生有界工作窃取线程池和作业图，不依赖 oneTBB。只使用 Arc、原子、锁和通道时，可写 `sync = { sdk = "std:sync", target = "portable" }`，使用无并行运行库的本地帧调度器。它没有线程、线程池和作业图接口。
 
 ```vyx
 module app;
@@ -51,7 +51,16 @@ fn main() -> i32 {
 
 `Mutex.lock()`、`RwLock.read()`、`RwLock.write()` 返回持有锁的守卫。用 `*guard`、`guard.get()` 或写守卫的 `get_mut()` 访问载荷。离开作用域时自动解锁。对应的 `try_lock()`、`try_read()`、`try_write()` 返回 `Option`。回调接口仍然可用。避免持锁等待另一个需要该锁的任务。
 
-在本地协程或任务池中，锁竞争、条件变量、通道、屏障、信号量和汇合等待会挂起当前协程。普通线程在条件变量上休眠。使用 `JoinHandle.ready()` 查询完成状态，`wait_timeout(ms)` 返回是否完成并保留句柄。`abort()` 只在入口还未取得闭包时成功，此时 `join()` 返回 `Err(SyncError::Cancelled)`。丢弃句柄仍等待清理完成。
+普通同步线程和显式同步 TaskPool 回调可以调用阻塞 API；语言级 async 帧不能通过同步调用链保留栈并挂起。使用下面的异步接口（同时导入 `std.tasks` 和 `std.sync`）。每次尝试失败后订阅进度事件，实际让出堆帧，不消耗一个线程等候。
+
+| 异步操作 | 调用 |
+| --- | --- |
+| 通道 | `await receive_async(receiver)`、`await send_async(sender, value)` |
+| 互斥锁、读写锁 | `await lock_async(mutex)`、`await read_lock_async(rw)`、`await write_lock_async(rw)` |
+| 信号量、屏障 | `await acquire_async(semaphore)`、`await barrier_async(barrier)` |
+| 线程、作业图（默认目标） | `await join_async(worker)`、`await wait_graph_async(run)` |
+
+这些入口消费可克隆的同步句柄；若需要继续使用原对象，传入 `clone()`。未完成的异步 barrier 到达和排队写锁在取消时撤销登记；线程或作业图的等待取消时请求其取消并释放等待所有权。同步 `JoinHandle` 的 `ready`、`wait_timeout`、`abort` 和 `join` 保留独立的同步语义。
 
 [JobGraph](jobs.vyx) 用 `add` 或 `add_fallible` 登记工作。`depends_on(b, a)` 表示 a 成功后才可启动 b。`run(workers)` 等待整张图，`submit(workers)` 返回运行句柄，可稍后调用 `wait()`。详见[独立作业与依赖测试](../../tests/stdlib_jobs.vyx)。异步挂起与恢复见 [std:tasks](../tasks/README.md)。
 

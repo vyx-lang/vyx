@@ -25,7 +25,7 @@ fn main() -> i32 {
 | --- | --- |
 | 在当前线程交替执行 | `async fn` 留在创建线程。`yieldNow()` 或 `await delay(0)` 主动让出，`await delay(ms)` 等待定时器 |
 | 将任务交给工作线程 | `parallel async fn` 或 `spawn_parallel` 提交至所选并行后端。普通任务开始后在同一个工作线程恢复 |
-| 隔离不透明的 OS/FFI 阻塞 | `parallel blocking async fn` 或 `spawn_blocking` 使用独立的有界原生工作池，不占普通异步 arena 的执行槽；仍不能强制杀死已经阻塞的调用 |
+| 隔离不透明的 OS/FFI 阻塞 | `spawn_blocking` 使用独立的有界原生工作池，接收同步 Send 闭包，直接在 OS 线程栈运行，不建立协程栈、不占普通异步 arena 的执行槽；仍不能强制杀死任意已经阻塞的调用 |
 | 控制并行度 | `TaskPool::new(n)` 创建任务池，用 `pool.spawn(work)` 提交 |
 | 由另一方交付结果 | `promise::<T>()` 返回 `Promise<T>` 和 `Future<T>`，等待端接收 `Option<T>` |
 
@@ -39,7 +39,7 @@ fn main() -> i32 {
 
 ## 普通异步函数的自动无栈状态机（原生 SDK 后端）
 
-普通 `async fn` 中能显式识别的 `await`、`yieldNow()`、`sleepMillis(ms)` 与循环检查点可由编译器自动降低为堆上的状态机。编译器保留局部变量及其析构标记，在每次恢复之间不保留平台协程栈。当前帧仍由创建线程的本地调度器拥有。
+所有普通及并行 `async fn` 都自动降低为所有权检查后的堆上状态机，包括没有显式挂起点的函数。`await`、`yieldNow()`、`sleepMillis(ms)`、直接异步 poll API 与循环检查点成为实际挂起点。编译器保留局部变量及其析构标记，在每次恢复之间不保留平台协程栈。当前帧仍由创建线程的本地调度器拥有。
 
 ```vyx
 async fn count() -> i32 {
@@ -53,9 +53,9 @@ async fn count() -> i32 {
 }
 ```
 
-编译器在帧函数的循环入口自动插入有限预算检查点（每次调度最多消耗 128 个检查点再让出），不必手工给长循环添加 `yieldNow()`。预算按检查点而非指令或时间计数；单次循环中的长同步调用不会被任意中断。
+编译器在帧函数的循环入口自动插入有限预算检查点（每次调度最多消耗 128 个检查点再让出），不必手工给长循环添加 `yieldNow()`。预算按检查点而非指令或时间计数；单次循环中的长同步调用不会被任意中断。原生 async 函数中直接声明的静态局部在竞争时挂起堆帧；取得初始化权之后，初始化器本身不能跨挂起点。
 
-旧的同步锁、通道、网络阻塞 API 和静态初始化仍有兼容的平台栈式协程路径；尚未把任意同步调用链转换成可挂起状态机。自定义函数若会经过不透明的同步调用链等待（如 FIFO 文件 I/O），显式声明 `blocking async fn`，即可保持原栈式执行语义，避免阻塞本地堆帧调度器。未识别的深层同步等待不能视为无栈挂起点。自动生成覆盖符合上述安全点条件的原生普通及并行异步任务；并行帧在所选工作线程自身的调度队列上执行，不另建平台协程栈，也不迁移内部非 Send 局部。DCI 跨模块异常展开未采用该后端；裸 wasm32 可选下述单线程状态机目标。独立的可迁移 `spawn_stackless` 步骤 API 仍用于工作窃取。见[编译器无栈、预算及安全取消测试](../../tests/stdlib_auto_frame.vyx)。
+没有按词法名称推断的旧后端，也没有语言级 `blocking async fn`。同步调用链不能秘密递归驱动调度器；若试图在堆帧内调用实际阻塞的 SDK 等待，运行时会报告明确的异步边界错误。使用 [std:sync 的异步通道和锁](../sync/README.md)、[原生 socket await](../network/README.md)、`select_async`、`await_result` 等真实挂起接口。不透明的同步 OS/FFI 调用须显式通过 `spawn_blocking` 交给独立的有界原生工作池，返回句柄仍可直接 await。普通同步函数之外的阻塞边界并不会被自动证明；不透明 FFI 的可阻塞性仍是调用者的安全责任。并行帧在所选工作线程自身的调度队列上执行，不建立平台协程栈，也不迁移内部非 Send 局部。DCI 共享 native unwind 和无帧调度器的 Wasm 目标会明确拒绝异步声明，而不是退回另一种执行语义。独立的可迁移 `spawn_stackless` 步骤 API 仍用于工作窃取。见[编译器无栈、预算及安全取消测试](../../tests/stdlib_auto_frame.vyx)。
 
 ## 允许跨 worker 迁移的编译器帧
 
@@ -83,7 +83,7 @@ let task = spawn_stackless(0, [](n: i32) -> PollStep<i32,i32> {
 let answer = task.wait();
 ```
 
-`StacklessTask` 支持 `ready`、`wait_timeout`、`wait_result`、`abort`、`detach` 和 `abort_and_detach`。取消在两步间生效，完成或取消后清理状态和捕获。显式步骤和编译器自动本地帧分别拥有自己的调度协议；旧栈式协程的运行中栈不可迁移。
+`StacklessTask` 支持 `ready`、`wait_timeout`、`wait_result`、`abort`、`detach` 和 `abort_and_detach`。取消在两步间生效，完成或取消后清理状态和捕获。显式步骤和编译器自动本地帧分别拥有自己的调度协议；显式同步 `TaskPool.spawn` 回调不是语言级 async 声明。
 
 ## 等待、取消和作用域
 
@@ -92,16 +92,20 @@ let answer = task.wait();
 | `task.wait_timeout(ms)` | 在时限内完成返回 `true`。保留句柄，零毫秒只检查状态 |
 | `timeout(task, ms)` | 完成时返回 `Ok(task.wait_result())`，超时返回 `Err(task)`，可继续等待或取消 |
 | `select(&a, &b)` | 等待任一任务完成，返回 `TaskChoice::First` 或 `Second`。同时就绪时先选第一个。两份句柄都保留 |
-| `select_timeout(&a, &b, ms)` | 到期仍未完成时返回 `TaskChoice::Timeout` |
+| `select_timeout(&a, &b, ms)` | 同步调用者等待，到期仍未完成时返回 `TaskChoice::Timeout` |
+| `select_async(&a, &b[, ms])` | 仅在 async 函数中使用的无栈选择；两份句柄都保留，省略 ms 为无限等待 |
+| `await_result(task)` | 在 async 函数中无栈等待并取得 `Result<T,TaskError>` |
+| `await timeout_async(task, ms)` | 在 async 帧中等待任务或定时器，保留超时任务句柄 |
+| `await join_all_async(tasks)` | 在 async 帧中等待整组结果 |
 | `task.abort()` | 首次成功请求取消返回 `true`。排队中的任务跳过入口并释放参数。运行中的任务可用 `cancelled()` 检查 |
 | `task.wait_result()` | 等到清理完成，返回 `Ok(value)`、`Err(TaskError::Cancelled)` 或 `Err(TaskError::MissingResult)` |
 | `join_all(tasks)` | 消费 `Vec<Task<T>>`，按提交顺序交还 `Vec<Result<T,TaskError>>` |
 
-取消是安全点式的。自动无栈帧在 `await`、`yieldNow()`、`sleepMillis` 及循环检查点收到请求时，通过正常所有权清理路径退出，局部对象和延迟析构仍执行，不发布未初始化的结果。等待本地子任务时取消会先请求子任务清理。兼容栈式任务仍需协作检查 `cancelled()`，等待锁或通道仍需满足相应条件，外部阻塞调用会占用执行线程，任意原生调用不能强杀。可能取消的任务请用 `wait_result()`。`await task` 和 `task.wait()` 要求有结果，取不到值会触发 panic。
+取消是安全点式的。自动无栈帧在 `await`、`yieldNow()`、`sleepMillis` 及循环检查点收到请求时，通过正常所有权清理路径退出，局部对象和延迟析构仍执行，不发布未初始化的结果。等待本地子任务时取消会先请求子任务清理并以无栈等待收尾；外部阻塞调用仍需协作检查 `cancelled()`，不透明原生调用不能强杀。可能取消的任务在 async 中请用 `await_result(task)`，在同步调用者中用 `wait_result()`。`await task` 和 `task.wait()` 要求有结果，取不到值会触发 panic。
 
-`TaskGroup<T>::new()` 创建任务组，`add(task)` 加入已调度的任务。`wait()` 等待全部结果，`abort()` 通知所有子任务。组离开作用域时先通知全部子任务再逐个回收。默认丢弃任务句柄仍保持等待完成的结构化语义，丢弃定时器可直接回收。对不需要结果的本地或并行已调度任务，`task.detach()` 消费句柄并立即返回 `Ok(())`，之后由本地 executor 或并行生产者完成并清理结果；`task.abort_and_detach()` 还会请求取消。脱离本地句柄不会新建后台线程，只有本地 executor 继续被驱动时任务才会进展；需要独立后台进度时使用并行任务。定时器仍返回 `Err(task)`，原句柄仍在。若需要类似 Rust JoinHandle 的丢弃即分离语义，先用 `task.into_background()` 取得 `BackgroundTask<T>`，保留 `ready/wait_timeout/abort/wait_result/wait`，其默认析构不等待。示例见[任务控制测试](../../tests/stdlib_task_control.vyx)。
+`TaskGroup<T>::new()` 创建任务组，`add(task)` 加入已调度的任务。`wait()` 供同步调用者等待全部结果，`await group.wait_async()` 供 async 帧使用，`abort()` 通知所有子任务。组离开作用域时先通知全部子任务再逐个回收。同步调用者默认丢弃任务句柄仍等待完成；在异步帧的析构中，未完成的任务会请求取消并移交清理，避免同步析构递归运行调度器。丢弃定时器可直接回收。对不需要结果的本地或并行已调度任务，`task.detach()` 消费句柄并立即返回 `Ok(())`，之后由本地 executor 或并行生产者完成并清理结果；`task.abort_and_detach()` 还会请求取消。脱离本地句柄不会新建后台线程，只有本地 executor 继续被驱动时任务才会进展；需要独立后台进度时使用并行任务。定时器仍返回 `Err(task)`，原句柄仍在。若需要类似 Rust JoinHandle 的丢弃即分离语义，先用 `task.into_background()` 取得 `BackgroundTask<T>`，保留 `ready/wait_timeout/abort/wait_result/wait`，其默认析构不等待。示例见[任务控制测试](../../tests/stdlib_task_control.vyx)。
 
-`Promise.clone()` 增加一个生产端。多个生产端竞争时首个 `try_resolve(value)` 返回 `Ok(())`，其余得到 `Err(value)`。所有生产端都放弃后，`await future` 返回 `None`；自动无栈消费任务被取消时则在等待安全点退出，兼容路径仍可从取消等待返回 `None`。`future.wait_timeout(ms)` 保留消费端。
+`Promise.clone()` 增加一个生产端。多个生产端竞争时首个 `try_resolve(value)` 返回 `Ok(())`，其余得到 `Err(value)`。所有生产端都放弃后，`await future` 返回 `None`；自动无栈消费任务被取消时则在等待安全点退出；同步消费端的取消等待返回 `None`。`future.wait_timeout(ms)` 保留消费端。
 
 ## 裸 WebAssembly 的单线程异步状态机
 
@@ -110,7 +114,7 @@ let answer = task.wait();
 scheduler = { sdk = "std:tasks", target = "serial" }
 ```
 
-独立 `wasm32-unknown-unknown` 目标也降低普通 `async fn` 的所有权检查后的堆帧，支持本地 Task/Future/Promise、延迟、取消、安全点预算和 detach，不依赖原生 fiber 或宿主导入。此环境没有真实 OS 线程或时钟，同步等待在就绪队列空时推进逻辑时间至最近定时器，`delay(ms)` 因而不是现实毫秒睡眠。若由宿主主动调度，可导出 `vyx_wasm_async_step(now_ms)`、`vyx_wasm_async_next_deadline()` 与 `vyx_wasm_async_time()`：step 只推进至宿主传入的时间并执行一个就绪 poll，不自行跳到未来。宿主需持有或分离任务，再按实际时钟调用 step。仍无宿主 imports、无 Worker 并行。`parallel`、`movable`、`blocking async` 及原生同步阻塞 API 不属于裸 Wasm 执行语义。见[无宿主 Wasm 异步验收](../../tests/web/async.vyx)。
+独立 `wasm32-unknown-unknown` 目标也降低普通 `async fn` 的所有权检查后的堆帧，支持本地 Task/Future/Promise、延迟、取消、安全点预算和 detach，不依赖原生 fiber 或宿主导入。此环境没有真实 OS 线程或时钟，同步等待在就绪队列空时推进逻辑时间至最近定时器，`delay(ms)` 因而不是现实毫秒睡眠。若由宿主主动调度，可导出 `vyx_wasm_async_step(now_ms)`、`vyx_wasm_async_next_deadline()` 与 `vyx_wasm_async_time()`：step 只推进至宿主传入的时间并执行一个就绪 poll，不自行跳到未来。宿主需持有或分离任务，再按实际时钟调用 step。仍无宿主 imports、无 Worker 并行。`parallel`、`movable`及原生同步阻塞 API 不属于裸 Wasm 执行语义。见[无宿主 Wasm 异步验收](../../tests/web/async.vyx)。
 
 ## 部署
 

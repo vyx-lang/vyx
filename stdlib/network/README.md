@@ -23,7 +23,7 @@ fn run() -> Result<(),NetError> {
 
 `TcpStream::connect(host, port)` 或 `connect_timeout(host, port, ms)` 打开连接。`read(limit)` 返回一段字节，空向量表示 EOF。`read_exact(n)` 提前读到 EOF 会报错。单次读取上限为 16 MiB。`write_str` 接受 UTF-8，`write_all` 接受字节向量。`UdpSocket::bind` 返回数据报套接字，用 `resolve` 取得目的地址，再调用 `send_to`。用 `recv_from` 取得带来源地址的完整数据报，允许空报文。套接字随所有者释放，默认读写超时 30 秒，用 `set_timeout(ms)` 修改。超时可用 `NetError.timeout()` 区分。
 
-同步调用在 poll 或 WSAPoll 上等待。任务等待套接字时，调度器把描述符加入当前线程的等待集合。线程空闲时一次调用 poll 或 WSAPoll 等待整组就绪事件和最近的超时，恢复对应任务。工作线程还需接收其他线程入队的任务，因此单次系统等待最多 4 毫秒。`NetworkLoop` 用 原生工作窃取线程池并行处理连接。每个作业独占捕获的连接。达到上限后提交方等待可用位置。`serve` 接受指定数量的连接并等待完成，接收或任务失败向调用方返回错误。常驻服务可以自行循环 `accept_timeout` 和 `submit`，用 `reap` 收割完成任务，停止后用 `join` 等待剩余任务。
+同步 API 在 poll 或 WSAPoll 上等待。语言级 async 帧直接使用拥有型非 TLS socket API：`await connect_async(host, port, ms)` 将 DNS 放入独立阻塞池并无栈等待 TCP 连接就绪，`await accept_async(listener, ms)` 交还监听器和已接收连接，`await read_async(stream, limit)` 或 `await read_exact_async(stream, n)` 交还连接和字节，`await write_all_async(stream, bytes)` 交还连接；UDP 对应 `recv_from_async(socket)` 与 `send_to_async(socket, bytes, peer)`。这些 API 将描述符加入当前线程真实的 socket 等待集合，poll/WSAPoll 批量等待整组请求与最近超时，恢复对应堆帧；取消移除 watch、随后释放帧拥有的 socket。其上层同步 DNS、TLS、HTTP、WebSocket 调用链尚不是原生 async API，应显式使用 `spawn_blocking` 隔离潜在阻塞。`NetworkLoop` 用 原生工作窃取线程池并行处理连接。每个作业独占捕获的连接。达到上限后提交方等待可用位置。`serve` 接受指定数量的连接并等待完成，接收或任务失败向调用方返回错误。常驻服务可以自行循环 `accept_timeout` 和 `submit`，用 `reap` 收割完成任务，停止后用 `join` 等待剩余任务。
 
 常驻服务可用 `pool.serve_until(&listener, stop, make, completed)`。监听线程检查 `stop() -> bool`，每接收一个连接就调用 `make(TcpStream) -> ConnectionJob`。达到并发上限时先等待空位。每项作业的结果恰好一次交给监听线程上的 `completed(Result<(),NetError>)`，个别连接断开或握手失败不会中断监听。停止接收或监听器出错后，等待全部已提交作业并交付结果。已接收的长连接依照自己的时限结束。可参考 [TLS 混合协议服务测试](../../tests/stdlib_http2.vyx)。
 

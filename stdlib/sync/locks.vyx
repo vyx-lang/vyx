@@ -3,6 +3,7 @@ module std.sync;
 pub enum SyncError { InvalidWorkers, InvalidCapacity, Runtime, Cancelled }
 
 extern "C" {
+    fn vyx_async_wait_internal_word(flag: *i32, expected: i32) -> void;
     fn vyx_async_wait_word(flag: *i32, expected: i32, deadline: u64) -> i32;
     fn vyx_async_notify() -> void;
     fn vyx_async_deadline(milliseconds: u64) -> u64;
@@ -18,10 +19,25 @@ fn scheduler_active() -> bool { return vyx_async_active() != 0; }
 
 // 0 is free, 1 is held, 2 is held with possible waiters. The exchange
 // registers contention before parking so an unlock cannot be missed.
-fn try_lock_word(word: *i32) -> bool { return ptr_atomic_compare_exchange(word, 0, 1); }
+fn try_lock_word(word: *i32) -> bool {
+    // A failed nonblocking attempt advertises a waiter. In the race where
+    // the old owner unlocks first, retry so an epoch waiter cannot miss it.
+    while (true) {
+        if (ptr_atomic_compare_exchange(word, 0, 1)) { return true; }
+        if (ptr_atomic_compare_exchange(word, 1, 2) || ptr_atomic_load(word) == 2) { return false; }
+    }
+    return false;
+}
 fn lock_word(word: *i32) -> void {
     if (try_lock_word(word)) { return; }
     while (ptr_atomic_exchange(word, 2) != 0) { park_word(word, 2); }
+}
+// Used only by library-internal, short critical sections. If another OS
+// thread holds the metadata lock, wait for its release without reentering
+// an async executor or suspending through a synchronous call chain.
+fn lock_internal_word(word: *i32) -> void {
+    if (try_lock_word(word)) { return; }
+    while (ptr_atomic_exchange(word, 2) != 0) { vyx_async_wait_internal_word(word, 2); }
 }
 fn unlock_word(word: *i32) -> void {
     if (ptr_atomic_exchange(word, 0) == 2) { signal_waiters(); }
@@ -62,8 +78,13 @@ impl<T> Mutex<T> {
 
     fn handle(&self) -> *i32 { return self.inner.get().handle; }
 
+    fn try_scope(&self) -> Option<LockScope> {
+        let handle = self.handle();
+        if (!try_lock_word(handle)) { return None; }
+        return Some(LockScope { handle: handle });
+    }
     fn acquire(&self) -> LockScope {
-        let handle = self.handle(); lock_word(handle);
+        let handle = self.handle(); lock_internal_word(handle);
         return LockScope { handle: handle };
     }
     pub fn lock(&self) -> MutexGuard<T> {
@@ -81,7 +102,8 @@ impl<T> Mutex<T> {
     }
 
     pub fn with_lock<R>(&self, work: fn(&mut T) -> R) -> R {
-        var scope = self.acquire();
+        let handle = self.handle(); lock_word(handle);
+        var scope = LockScope { handle: handle };
         return work(self.guarded(&mut scope));
     }
 
@@ -115,9 +137,8 @@ impl Condvar {
     pub fn clone(&self) -> Self { return Self { inner: self.inner.clone() }; }
     fn notify(&self, all: bool) -> void {
         let state = self.inner.get();
-        lock_word(state.lock);
+        lock_internal_word(state.lock);
         let q = state.queue;
-        let any = !ptr_is_null(q[0].first);
         while (!ptr_is_null(q[0].first)) {
             let first = q[0].first;
             q[0].first = first[0].next;
@@ -126,7 +147,9 @@ impl Condvar {
             if (!all) { break; }
         }
         unlock_word(state.lock);
-        if (any) { signal_waiters(); }
+        // Async predicate waiters subscribe to the global progress epoch,
+        // not the synchronous condition queue. Always publish the change.
+        signal_waiters();
     }
     pub fn notify_one(&self) -> void { self.notify(false); }
     pub fn notify_all(&self) -> void { self.notify(true); }
@@ -136,7 +159,7 @@ impl Condvar {
         var waiter = Waiter { signal: word, next: null };
         let node = ptr_from_ref(&mut waiter);
         let state = self.inner.get();
-        lock_word(state.lock);
+        lock_internal_word(state.lock);
         let q = state.queue;
         let tail = q[0].last;
         if (ptr_is_null(tail)) { q[0].first = node; }
@@ -145,7 +168,7 @@ impl Condvar {
         unlock_word(state.lock);
         unlock_word(mutex);
         while (ptr_atomic_load(word) == 0) { park_word(word, 0); }
-        lock_word(mutex);
+        lock_internal_word(mutex);
     }
 
     pub fn wait_until<T, R>(&self, mutex: &Mutex<T>, ready: fn(&T) -> bool, work: fn(&mut T) -> R) -> R {

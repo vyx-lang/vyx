@@ -39,7 +39,8 @@
 | [`std:algorithm`](algorithm/README.md) | `std.algorithm` | 排序、区间查找、筛选、归约 | [配置](algorithm/Vyx.toml) | [代码](../tests/stdlib_algorithm.vyx) |
 | [`std:delegate`](delegate/README.md) | `std.delegate` | 单播委托与按订阅顺序执行的多播事件 | [配置](delegate/Vyx.toml) | [代码](../tests/stdlib_delegate.vyx) |
 | [`std:tasks`](tasks/README.md) | `std.tasks` | 协作式任务、定时器与 原生并行任务 | [配置](tasks/Vyx.toml) | [代码](../tests/stdlib_parallel_tasks.vyx) |
-| [`std:sync`](sync/README.md) | `std.sync` | 线程、作业图、同步原语、通道、Arc 与 WeakArc | [配置](sync/Vyx.toml) | [代码](../tests/stdlib_sync.vyx) |
+| [`std:sync`](sync/README.md) | `std.sync` | 线程、作业图、同步及异步原语、通道、Arc 与 WeakArc | [配置](sync/Vyx.toml) | [代码](../tests/stdlib_sync.vyx) |
+| [`std:wasm_runtime`](wasm_runtime/README.md) | `std.wasm_runtime` | 内部：单线程裸 WebAssembly 分配器和运行时共同支持 | [配置](wasm_runtime/Vyx.toml) | [代码](wasm_runtime/heap.c) |
 
 ## 数据、网络与数据库
 

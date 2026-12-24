@@ -109,7 +109,7 @@ testing_sdk = "std:testing"
     graph = json.loads(run("metadata"))
     assert {edge["sdk"] for edge in graph["edges"]} == {
         "std:algorithm", "std:args", "std:collections", "std:core", "std:delegate", "std:io", "std:regex", "std:stb_image",
-        "std:math", "std:serde", "std:std", "std:sync", "std:tasks", "std:testing"}
+        "std:math", "std:serde", "std:std", "std:sync", "std:tasks", "std:testing", "std:wasm_runtime"}
     lock = (root / "Vyx.lock").read_bytes()
     assert str(tests.parent).encode() not in lock
     # A moved SDK can consume the same lockfile.
@@ -333,6 +333,9 @@ deps = ["scheduler", "sync"]
         ("struct Bad { x: Option<([Weak<i32>; 2],i32)> } fn bad(b: Bad) -> void { spawn_void([b]() {}); }",
          "does not implement Send"),
         ("fn bad(local: Task<i32>) -> void { spawn([local]() { await local }); }", "does not implement Send"),
+        ("async fn bad()->i32 { static let a = await delay(1); return 0; }", "static initializer cannot suspend"),
+        ("blocking async fn bad()->i32 { return 42; }", "blocking async is not supported"),
+        ("parallel blocking async fn bad()->i32 { return 42; }", "blocking async is not supported"),
         ("parallel async fn bad(x: Rc<i32>) -> void { x.get(); }", "does not implement Send"),
         ("parallel async fn bad() -> Rc<i32> { return Rc<i32>::new(1); }", "does not implement Send"),
         ("movable parallel async fn bad()->i32 { let x=Rc<i32>::new(1); yieldNow(); return 0; }",

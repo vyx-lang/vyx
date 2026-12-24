@@ -1,5 +1,5 @@
 /* A freestanding, single-instance WebAssembly executor. It runs only
-   heap-frame polls (or finite compatibility entries) and never fabricates
+   heap-frame polls and never fabricates
    native threads. Timer deadlines advance a deterministic logical clock
    when the ready queue is empty; there is no host clock import. */
 #include <stddef.h>
@@ -20,7 +20,6 @@ typedef struct task task;
 typedef struct queue { task *first, *last; } queue;
 
 struct task {
-    entry_fn entry;
     poll_fn poll;
     void *context;
     task *next, *waiting_for;
@@ -51,10 +50,10 @@ static task *checked(void *handle) {
     if (!handle) abort();
     return (task *)handle;
 }
-static task *create(entry_fn entry, poll_fn poll, void *data) {
+static task *create(poll_fn poll, void *data) {
     task *t = (task *)malloc(sizeof(task));
     if (!t) abort();
-    *t = (task){.entry = entry, .poll = poll, .context = data};
+    *t = (task){.poll = poll, .context = data};
     ++live;
     return t;
 }
@@ -139,14 +138,9 @@ static void run_one(void) {
     t->parked = 0;
     t->waiting_for = NULL;
     t->budget = 128;
-    if (t->poll) {
-        if (t->poll(t->context)) finish(t);
-        else if (!t->parked) enqueue(t);
-    } else {
-        if (!t->entry) abort();
-        t->entry(t->context);
-        finish(t);
-    }
+    if (!t->poll) abort();
+    if (t->poll(t->context)) finish(t);
+    else if (!t->parked) enqueue(t);
     current = previous;
     if (t->detached && t->done) destroy(t);
 }
@@ -165,6 +159,7 @@ static int drive(uint64_t limit) {
 }
 static void wait_task(task *target) {
     if (target->done) return;
+    if (current && current->poll) abort();
     task *owner = current;
     dependency(owner, target);
     while (!target->done)
@@ -172,22 +167,16 @@ static void wait_task(task *target) {
     if (owner) owner->waiting_for = NULL;
 }
 
-void *vyx_async_spawn(entry_fn entry, void *data) {
-    if (!entry) abort();
-    task *t = create(entry, NULL, data);
-    enqueue(t);
-    return t;
-}
 void *vyx_async_spawn_poll(poll_fn poll, void *data) {
     if (!poll) abort();
-    task *t = create(NULL, poll, data);
+    task *t = create(poll, data);
     enqueue(t);
     return t;
 }
-void *vyx_async_event(void) { return create(NULL, NULL, NULL); }
+void *vyx_async_event(void) { return create(NULL, NULL); }
 void vyx_async_signal(void *handle) {
     task *t = checked(handle);
-    if (t->entry || t->poll) abort();
+    if (t->poll) abort();
     finish(t);
 }
 int32_t vyx_async_ready(void *handle) { return checked(handle)->done; }
@@ -200,7 +189,7 @@ void vyx_async_release(void *handle) {
 }
 int32_t vyx_async_can_detach_local(void *handle) {
     task *t = checked(handle);
-    return !t->detached && (t->entry || t->poll);
+    return !t->detached && t->poll;
 }
 void vyx_async_detach_local(void *handle, entry_fn cleanup, void *data) {
     task *t = checked(handle);
@@ -215,10 +204,12 @@ void vyx_async_detach_local(void *handle, entry_fn cleanup, void *data) {
     t->cleanup_data = data;
 }
 void vyx_async_yield(void) {
+    if (current && current->poll) abort();
     wake();
     if (has_ready()) run_one();
 }
 void vyx_async_sleep(uint64_t ms) {
+    if (current && current->poll) abort();
     if (!ms) { vyx_async_yield(); return; }
     uint64_t deadline = deadline_after(ms);
     while (!expired(deadline) && !(current && current->cancel && *current->cancel != 1))
@@ -235,13 +226,14 @@ void vyx_async_bind_cancel(int32_t *control) {
 }
 int32_t *vyx_async_cancel_word(void) { return current ? current->cancel : NULL; }
 int32_t vyx_async_wait_word(int32_t *word, int32_t expected, uint64_t deadline) {
-    if (!word) abort();
+    if (!word || (current && current->poll && *word == expected && !expired(deadline))) abort();
     while (*word == expected && !expired(deadline))
         if (!drive(deadline)) abort();
     return *word != expected;
 }
 void vyx_async_wait_flag(int32_t *word) { (void)vyx_async_wait_word(word, 0, 0); }
 void vyx_async_wait_epoch(uintptr_t observed, uint64_t deadline) {
+    if (current && current->poll && epoch == observed && !expired(deadline)) abort();
     while (epoch == observed && !expired(deadline))
         if (!drive(deadline)) abort();
 }

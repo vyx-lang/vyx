@@ -1,6 +1,7 @@
 module std.tasks;
 
 extern "C" {
+    fn vyx_async_wait_internal_word(flag: *i32, expected: i32) -> void;
     fn vyx_async_worker_run_transfer(queue: rawptr, run: cfn(rawptr) -> void, poll: cfn(rawptr) -> i32,
         select: cfn(rawptr) -> i32, movable: cfn(rawptr) -> i32, requeue: cfn(rawptr) -> void,
         first: rawptr, take: cfn(rawptr) -> rawptr) -> void;
@@ -30,7 +31,8 @@ fn releaseCompletion(state: *WorkerCompletion) -> void {
     }
 }
 struct Queue { head: rawptr, tail: rawptr, active: i32, closed: bool }
-struct Arena { handle: rawptr, lock: rawptr, queue: *Queue, limit: i32 }
+derive(Copy)
+struct Arena { handle: rawptr, lock: rawptr, queue: *Queue, limit: i32, blocking: bool }
 pub struct TaskPool { arena: Arena }
 
 fn runInput(context: rawptr) -> void {
@@ -94,7 +96,8 @@ fn workerEntry(context: rawptr) -> void {
     let arena = ptr_read(context as *Arena);
     var first = popInput(arena, true);
     while (!ptr_is_null(first)) {
-        vyx_async_worker_run_transfer(context, runInput, pollInput, frameInput, movableInput, returnInput, first, takeInputOnYield);
+        if (arena.blocking) { runInput(first); }
+        else { vyx_async_worker_run_transfer(context, runInput, pollInput, frameInput, movableInput, returnInput, first, takeInputOnYield); }
         first = popInput(arena, true);
     }
     delete(context as *Arena);
@@ -152,7 +155,7 @@ fn parallelTask<T>(arena: Arena, run: cfn(rawptr) -> void, context: rawptr, resu
     let handle = startWorker(arena, run, context, state);
     let driver = TaskDriver { ready: workerReady, wait: workerWait, release: workerRelease,
         detach: workerDetach, detachable: true, local: false };
-    return Task<T> { handle: handle, result: result, driver: driver, control: control, deadline: 0 };
+    return Task<T> { handle: handle, result: result, driver: driver, control: control, deadline: 0, yield_on_await: false };
 }
 
 fn parallelFrameTask<T>(arena: Arena, poll: cfn(rawptr) -> i32, context: rawptr, result: *Option<T>, control: *i32, movable: bool) -> Task<T> {
@@ -162,7 +165,7 @@ fn parallelFrameTask<T>(arena: Arena, poll: cfn(rawptr) -> i32, context: rawptr,
     let handle = startFrameWorker(arena, poll, context, state, movable);
     let driver = TaskDriver { ready: workerReady, wait: workerWait, release: workerRelease,
         detach: workerDetach, detachable: true, local: false };
-    return Task<T> { handle: handle, result: result, driver: driver, control: control, deadline: 0 };
+    return Task<T> { handle: handle, result: result, driver: driver, control: control, deadline: 0, yield_on_await: false };
 }
 
 @[thread_contract("Pool queue and lifecycle transitions are synchronized by the native lock")]
@@ -171,12 +174,7 @@ impl Send for TaskPool {}
 impl Sync for TaskPool {}
 impl TaskPool {
     pub fn new(workers: i32) -> Self {
-        if (workers < 1) { rt_panic("cannot create task pool"); }
-        let handle = openWorkerArena(workers);
-        let lock = vyx_sync_mutex_new();
-        if (ptr_is_null(lock)) { rt_panic("cannot create task pool"); }
-        let queue = new(Queue { head: null, tail: null, active: 0, closed: false });
-        return Self { arena: Arena { handle: handle, lock: lock, queue: queue, limit: workers } };
+        return makeTaskPool(workers, false);
     }
     pub fn spawn<T>(&self, work: fn_once<'static, Send>() -> T) -> Task<T> where T: Send {
         return submitWork(self.arena, work);
@@ -197,18 +195,53 @@ impl TaskPool {
     }
 }
 
+fn makeTaskPool(workers: i32, blocking: bool) -> TaskPool {
+        if (workers < 1) { rt_panic("cannot create task pool"); }
+        let handle = openWorkerArena(workers);
+        let lock = vyx_sync_mutex_new();
+        if (ptr_is_null(lock)) { rt_panic("cannot create task pool"); }
+        let queue = new(Queue { head: null, tail: null, active: 0, closed: false });
+        return TaskPool { arena: Arena { handle: handle, lock: lock, queue: queue, limit: workers, blocking: blocking } };
+}
+
 pub fn task_parallelism() -> i32 { return vyx_sync_parallelism(); }
 
+// These process-wide workers never suspend during initialization. Publish
+// their one owning pointer explicitly so simultaneous first submissions from
+// distinct frames do not encounter an opaque synchronous static guard.
+static var async_pool_state: i32 = 0;
+static var async_pool_pointer: rawptr = null;
+static var blocking_pool_state: i32 = 0;
+static var blocking_pool_pointer: rawptr = null;
+fn arenaView(pool: *TaskPool) -> Arena {
+    let owner = ptr_borrow(pool, &pool); let view = &owner.arena;
+    return Arena { handle: view.handle, lock: view.lock, queue: view.queue, limit: view.limit, blocking: view.blocking };
+}
+fn processPool(state: *i32, storage: *rawptr, workers: i32, blocking: bool) -> Arena {
+    if (ptr_atomic_compare_exchange(state,0,1)) {
+        let pool = new(makeTaskPool(workers,blocking));
+        ptr_write(storage,pool as rawptr);
+        ptr_atomic_store(state,2);
+        vyx_async_notify();
+        return arenaView(pool);
+    }
+    while (ptr_atomic_load(state) != 2) { vyx_async_wait_internal_word(state,1); }
+    return arenaView(ptr_read(storage) as *TaskPool);
+}
 fn defaultArena() -> Arena {
-    static let pool = TaskPool::new(task_parallelism());
-    return pool.arena;
+    return processPool(ptr_from_ref(&mut async_pool_state),ptr_from_ref(&mut async_pool_pointer),task_parallelism(),false);
 }
 
 // Potentially opaque OS/FFI waits never borrow the normal async arena's
 // execution slots. Both arenas retain their own bounded worker limits.
+fn blockingWorkerLimit() -> i32 {
+    let workers = task_parallelism();
+    if (workers < 2) { return 4; }
+    if (workers >= 16) { return 64; }
+    return workers * 4;
+}
 fn defaultBlockingArena() -> Arena {
-    static let pool = TaskPool::new(task_parallelism());
-    return pool.arena;
+    return processPool(ptr_from_ref(&mut blocking_pool_state),ptr_from_ref(&mut blocking_pool_pointer),blockingWorkerLimit(),true);
 }
 
 struct ParallelWork<T> { work: *Option<fn_once<'static, Send>() -> T>, result: *Option<T>, control: *i32 }
@@ -248,35 +281,6 @@ pub fn spawn_blocking<T>(work: fn_once<'static, Send>() -> T) -> Task<T> where T
 }
 pub fn spawn_blocking_void(work: fn_once<'static, Send>() -> void) -> Task<()> {
     return spawn_blocking([work]() { work(); return (); });
-}
-
-// The compiler boxes the argument tuple before starting a parallel async fn.
-pub fn spawn_parallel_with<A,T,F>(input: *Option<A>, entry: *F) -> Task<T> where A: Send, T: Send {
-    let control = new(0);
-    let result = new::<Option<T>>(None);
-    let run: cfn(rawptr) -> void = complete::<A,T,F>;
-    return parallelTask(defaultArena(), run, invocation::<A,T>(input, entry as rawptr, result, control), result, control);
-}
-
-pub fn spawn_parallel_void_with<A,F>(input: *Option<A>, entry: *F) -> Task<()> where A: Send {
-    let control = new(0);
-    let result = new::<Option<()>>(None);
-    let run: cfn(rawptr) -> void = completeVoid::<A,F>;
-    return parallelTask(defaultArena(), run, invocation::<A,()>(input, entry as rawptr, result, control), result, control);
-}
-
-pub fn spawn_parallel_blocking_with<A,T,F>(input: *Option<A>, entry: *F) -> Task<T> where A: Send, T: Send {
-    let control = new(0);
-    let result = new::<Option<T>>(None);
-    let run: cfn(rawptr) -> void = complete::<A,T,F>;
-    return parallelTask(defaultBlockingArena(), run, invocation::<A,T>(input, entry as rawptr, result, control), result, control);
-}
-
-pub fn spawn_parallel_blocking_void_with<A,F>(input: *Option<A>, entry: *F) -> Task<()> where A: Send {
-    let control = new(0);
-    let result = new::<Option<()>>(None);
-    let run: cfn(rawptr) -> void = completeVoid::<A,F>;
-    return parallelTask(defaultBlockingArena(), run, invocation::<A,()>(input, entry as rawptr, result, control), result, control);
 }
 
 // The argument tuple and result cross the native worker boundary. The
