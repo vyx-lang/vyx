@@ -1,0 +1,362 @@
+module vyxc.mlir.sdk;
+
+// Convert only compiler-generated async closures. Their bodies have already
+// been checked with the original Vyx result type, including all normal
+// ownership cleanup edges. The extra final parameter is the result slot.
+// LLVM's switch-coroutine pass spills live SSA values and allocas into its
+// own heap frame. No Vyx stack context is copied or retained.
+
+extern "C" {
+    fn LLVMGetValueName2(value: rawptr, size: *usize) -> *u8;
+    fn LLVMGetReturnType(ty: rawptr) -> rawptr;
+    fn LLVMGetParamTypes(ty: rawptr, params: *rawptr) -> void;
+    fn LLVMGetParam(function: rawptr, index: u32) -> rawptr;
+    fn LLVMGetLinkage(function: rawptr) -> i32;
+    fn LLVMSetLinkage(function: rawptr, linkage: i32) -> void;
+    fn LLVMRemoveBasicBlockFromParent(block: rawptr) -> void;
+    fn LLVMAppendExistingBasicBlock(function: rawptr, block: rawptr) -> void;
+    fn LLVMGetBasicBlockParent(block: rawptr) -> rawptr;
+    fn LLVMIsAReturnInst(instruction: rawptr) -> rawptr;
+    fn LLVMIsAAllocaInst(instruction: rawptr) -> rawptr;
+    fn LLVMGetNumOperands(value: rawptr) -> i32;
+    fn LLVMInt1TypeInContext(ctx: rawptr) -> rawptr;
+    fn LLVMInt8TypeInContext(ctx: rawptr) -> rawptr;
+    fn LLVMInt64TypeInContext(ctx: rawptr) -> rawptr;
+    fn LLVMConstInt(ty: rawptr, number: u64, sign: i32) -> rawptr;
+    fn LLVMLookupIntrinsicID(name: *u8, size: usize) -> u32;
+    fn LLVMGetIntrinsicDeclaration(m: rawptr, id: u32, types: *rawptr, count: usize) -> rawptr;
+    fn LLVMBuildCall2(builder: rawptr, ty: rawptr, callee: rawptr, args: *rawptr, count: u32, name: *u8) -> rawptr;
+    fn LLVMBuildStore(builder: rawptr, value: rawptr, slot: rawptr) -> rawptr;
+    fn LLVMBuildZExt(builder: rawptr, value: rawptr, ty: rawptr, name: *u8) -> rawptr;
+    fn LLVMBuildBr(builder: rawptr, target: rawptr) -> rawptr;
+    fn LLVMBuildCondBr(builder: rawptr, condition: rawptr, yes: rawptr, no: rawptr) -> rawptr;
+    fn LLVMBuildICmp(builder: rawptr, predicate: i32, lhs: rawptr, rhs: rawptr, name: *u8) -> rawptr;
+    fn LLVMBuildRet(builder: rawptr, result: rawptr) -> rawptr;
+    fn LLVMBuildSwitch(builder: rawptr, value: rawptr, fallback: rawptr, count: u32) -> rawptr;
+    fn LLVMAddCase(instruction: rawptr, value: rawptr, destination: rawptr) -> void;
+}
+
+fn llvm_starts(value: rawptr, prefix: &str) -> bool {
+    if (ptr_is_null(value)) { return false; }
+    var size = 0usize;
+    let name = LLVMGetValueName2(value, ptr_from_ref(&mut size));
+    let count = str_len(prefix);
+    if (size < count as usize) { return false; }
+    var i = 0;
+    while (i < count) {
+        if (ptr_read(ptr_offset(name, i as usize)) != str_byte(prefix, i) as u8) { return false; }
+        i += 1;
+    }
+    return true;
+}
+fn llvm_equal(value: rawptr, spelling: &str) -> bool {
+    var size = 0usize;
+    if (ptr_is_null(value)) { return false; }
+    LLVMGetValueName2(value, ptr_from_ref(&mut size));
+    return size == str_len(spelling) as usize && llvm_starts(value, spelling);
+}
+fn coro_named(m: rawptr, name: &str) -> rawptr {
+    let text = sdk_text(name); return LLVMGetNamedFunction(m, text.text.data);
+}
+fn coro_intrinsic(m: rawptr, name: &str, over: rawptr = null) -> rawptr {
+    let text = sdk_text(name);
+    let id = LLVMLookupIntrinsicID(text.text.data, text.text.size);
+    if (id == 0u32) { return null; }
+    var ty = over;
+    let count = if (ptr_is_null(over)) { 0usize } else { 1usize };
+    return LLVMGetIntrinsicDeclaration(m, id, ptr_from_ref(&mut ty), count);
+}
+fn coro_function(m: rawptr, name: &str, result: rawptr, params: *rawptr, count: u32) -> rawptr {
+    let text = sdk_text(name);
+    let existing = LLVMGetNamedFunction(m, text.text.data);
+    if (!ptr_is_null(existing)) { return existing; }
+    return LLVMAddFunction(m, text.text.data, LLVMFunctionType(result, params, count, 0));
+}
+fn coro_attribute(ctx: rawptr, f: rawptr, name: &str) -> bool {
+    let text = sdk_text(name);
+    let kind = LLVMGetEnumAttributeKindForName(text.text.data, text.text.size);
+    if (kind == 0u32) { return false; }
+    LLVMAddAttributeAtIndex(f, 0u32 - 1u32, LLVMCreateEnumAttribute(ctx, kind, 0));
+    return true;
+}
+fn coro_call(builder: rawptr, target: rawptr, args: *rawptr, count: u32) -> rawptr {
+    let blank = sdk_text("");
+    return LLVMBuildCall2(builder, LLVMGlobalGetValueType(target), target, args, count, blank.text.data);
+}
+fn coro_block(ctx: rawptr, f: rawptr, name: &str) -> rawptr {
+    let text = sdk_text(name); return LLVMAppendBasicBlockInContext(ctx, f, text.text.data);
+}
+fn replace_coro_builtin(m: rawptr, source: &str, intrinsic: &str) -> bool {
+    let f = coro_named(m, source);
+    if (ptr_is_null(f)) { return true; }
+    let target = coro_intrinsic(m, intrinsic);
+    if (ptr_is_null(target) || LLVMGlobalGetValueType(f) != LLVMGlobalGetValueType(target)) { return false; }
+    LLVMReplaceAllUsesWith(f, target); LLVMDeleteFunction(f);
+    return true;
+}
+
+struct CoroLowering {
+    module_handle: rawptr, ctx: rawptr, builder: rawptr, id: rawptr, handle: rawptr, alignment: rawptr,
+    size_type: rawptr, bool_type: rawptr, tag_type: rawptr, suspend_fn: rawptr, save_fn: rawptr,
+    pause: rawptr, cleanup: rawptr, invalid: rawptr, final: rawptr, result: rawptr, written: rawptr,
+    request_sleep: rawptr, budget: rawptr,
+}
+impl CoroLowering {
+    fn point(&self, resume: rawptr, terminal: bool) -> void {
+        var h = self.handle;
+        let save = coro_call(self.builder, self.save_fn, ptr_from_ref(&mut h), 1);
+        var args = [save, LLVMConstInt(self.bool_type, if (terminal) { 1u64 } else { 0u64 }, 0)];
+        let state = coro_call(self.builder, self.suspend_fn, ptr_from_ref(&mut args[0]), 2);
+        let branch = LLVMBuildSwitch(self.builder, state, self.pause, 2);
+        LLVMAddCase(branch, LLVMConstInt(self.tag_type, 0, 0), resume);
+        // Early destruction cannot bypass Vyx ownership cleanup. Only the
+        // terminal suspend can be destroyed by the executor.
+        LLVMAddCase(branch, LLVMConstInt(self.tag_type, 1, 0), if (terminal) { self.cleanup } else { self.invalid });
+    }
+    fn move_phi_edge(&self, destination: rawptr, before: rawptr, after: rawptr) -> void {
+        var old = LLVMGetFirstInstruction(destination);
+        let blank = sdk_text("");
+        while (!ptr_is_null(old) && !ptr_is_null(LLVMIsAPHINode(old))) {
+            let next = LLVMGetNextInstruction(old); let count = LLVMCountIncoming(old);
+            LLVMPositionBuilderBefore(self.builder, old);
+            let replacement = LLVMBuildPhi(self.builder, LLVMTypeOf(old), blank.text.data);
+            var i = 0u32;
+            while (i < count) {
+                var value = LLVMGetIncomingValue(old, i);
+                var source = LLVMGetIncomingBlock(old, i);
+                if (source == before) { source = after; }
+                LLVMAddIncoming(replacement, ptr_from_ref(&mut value), ptr_from_ref(&mut source), 1);
+                i += 1u32;
+            }
+            LLVMReplaceAllUsesWith(old, replacement); LLVMInstructionEraseFromParent(old); old = next;
+        }
+    }
+    fn cut(&self, f: rawptr, block: rawptr, marker: rawptr, sleep: bool, budget: bool) -> rawptr {
+        let resume = coro_block(self.ctx, f, "vyx.resume");
+        LLVMPositionBuilderAtEnd(self.builder, resume);
+        var instruction = LLVMGetNextInstruction(marker);
+        while (!ptr_is_null(instruction)) {
+            let next = LLVMGetNextInstruction(instruction);
+            LLVMInstructionRemoveFromParent(instruction);
+            LLVMInsertIntoBuilder(self.builder, instruction); instruction = next;
+        }
+        let term = LLVMGetBasicBlockTerminator(resume);
+        var i = 0u32;
+        while (i < LLVMGetNumSuccessors(term)) {
+            self.move_phi_edge(LLVMGetSuccessor(term, i), block, resume); i += 1u32;
+        }
+        if (sleep) {
+            LLVMPositionBuilderBefore(self.builder, marker);
+            var ms = LLVMGetOperand(marker, 0);
+            coro_call(self.builder, self.request_sleep, ptr_from_ref(&mut ms), 1);
+        }
+        if (budget) {
+            LLVMPositionBuilderBefore(self.builder, marker);
+            let remaining = coro_call(self.builder, self.budget, null, 0);
+            let blank = sdk_text("");
+            let used = LLVMBuildICmp(self.builder, 33, remaining, LLVMConstInt(LLVMTypeOf(remaining), 0, 0), blank.text.data);
+            LLVMInstructionEraseFromParent(marker);
+            let turn = coro_block(self.ctx, f, "vyx.budget");
+            LLVMPositionBuilderAtEnd(self.builder, block);
+            LLVMBuildCondBr(self.builder, used, turn, resume);
+            LLVMPositionBuilderAtEnd(self.builder, turn);
+        } else {
+            LLVMInstructionEraseFromParent(marker);
+            LLVMPositionBuilderAtEnd(self.builder, block);
+        }
+        self.point(resume, false);
+        return resume;
+    }
+    fn body(&self, f: rawptr, start: rawptr) -> void {
+        var block = start;
+        while (!ptr_is_null(block)) {
+            if (block == self.pause || block == self.cleanup || block == self.invalid || block == self.final) {
+                block = LLVMGetNextBasicBlock(block); continue;
+            }
+            var instruction = LLVMGetFirstInstruction(block);
+            var cut = false; var cancelled_exit = false;
+            while (!ptr_is_null(instruction)) {
+                if (!ptr_is_null(LLVMIsACallInst(instruction))) {
+                    let callee = LLVMGetCalledValue(instruction);
+                    let sleep = llvm_equal(callee, "_ZN3std5tasks11sleepMillisEy");
+                    let budget = llvm_equal(callee, "_ZN3std5tasks15frameCheckpointEv");
+                    if (llvm_equal(callee,"_ZN3std5tasks9frameExitEv")) {
+                        let next = LLVMGetNextInstruction(instruction);
+                        LLVMInstructionEraseFromParent(instruction); instruction = next;
+                        cancelled_exit = true; continue;
+                    }
+                    if (sleep || budget || llvm_equal(callee, "_ZN3std5tasks8yieldNowEv") ||
+                        llvm_equal(callee, "_ZN3std5tasks12frameSuspendEv")) {
+                        self.cut(f, block, instruction, sleep, budget);
+                        cut = true; break;
+                    }
+                }
+                if (!ptr_is_null(LLVMIsAReturnInst(instruction))) {
+                    LLVMPositionBuilderBefore(self.builder, instruction);
+                    if (!cancelled_exit) {
+                        if (LLVMGetNumOperands(instruction) != 0) {
+                            LLVMBuildStore(self.builder, LLVMGetOperand(instruction, 0), self.result);
+                        }
+                        LLVMBuildStore(self.builder, LLVMConstInt(LLVMInt32TypeInContext(self.ctx), 1, 0), self.written);
+                    }
+                    LLVMBuildBr(self.builder, self.final);
+                    LLVMInstructionEraseFromParent(instruction);
+                    break;
+                }
+                instruction = LLVMGetNextInstruction(instruction);
+            }
+            // New continuations have been appended and will be visited in
+            // turn, after all original blocks.
+            block = LLVMGetNextBasicBlock(block);
+        }
+    }
+}
+
+fn lower_coro_body(m: rawptr, ctx: rawptr, old: rawptr) -> bool {
+    let count = LLVMCountParams(old);
+    if (count < 2u32 || LLVMIsDeclaration(old) != 0) { return false; }
+    let result_ty = LLVMPointerTypeInContext(ctx, 0);
+    var fixed = [null as rawptr, null, null, null, null, null, null, null];
+    let temp = temporary_memory(ptr_from_ref(&mut fixed[0]) as rawptr, 8, count as usize, sizeof::<rawptr>());
+    let params = temp.address as *rawptr;
+    LLVMGetParamTypes(LLVMGlobalGetValueType(old), params);
+    if (ptr_read(ptr_offset(params, (count - 1u32) as usize)) != result_ty) { return false; }
+    let name = sdk_text("__vyx_frame_lowered");
+    let f = LLVMAddFunction(m, name.text.data, LLVMFunctionType(result_ty, params, count, 0));
+    LLVMSetLinkage(f, LLVMGetLinkage(old));
+    if (!coro_attribute(ctx, f, "presplitcoroutine")) { return false; }
+    var i = 0u32;
+    while (i < count) {
+        LLVMReplaceAllUsesWith(LLVMGetParam(old, i), LLVMGetParam(f, i));
+        i += 1u32;
+    }
+    let entry = coro_block(ctx, f, "vyx.start");
+    let original = LLVMGetFirstBasicBlock(old);
+    while (!ptr_is_null(LLVMGetFirstBasicBlock(old))) {
+        let block = LLVMGetFirstBasicBlock(old);
+        LLVMRemoveBasicBlockFromParent(block); LLVMAppendExistingBasicBlock(f, block);
+    }
+    LLVMReplaceAllUsesWith(old, f);
+    LLVMDeleteFunction(old);
+
+    let builder = LLVMCreateBuilderInContext(ctx);
+    defer [builder]() -> void { LLVMDisposeBuilder(builder); };
+    let u64_type = LLVMInt64TypeInContext(ctx);
+    let bool_type = LLVMInt1TypeInContext(ctx);
+    let tag_type = LLVMInt8TypeInContext(ctx);
+    let null_ptr = LLVMConstNull(result_ty);
+    let void_type = LLVMVoidTypeInContext(ctx);
+    LLVMPositionBuilderAtEnd(builder, entry);
+    // Vyx's fixed local slots live in the original entry block. Once the
+    // constructor prepends its first suspend, preserve entry dominance and
+    // let CoroSplit spill these slots across suspension as necessary.
+    var local_slot = LLVMGetFirstInstruction(original);
+    while (!ptr_is_null(local_slot)) {
+        let next = LLVMGetNextInstruction(local_slot);
+        if (!ptr_is_null(LLVMIsAAllocaInst(local_slot))) {
+            LLVMInstructionRemoveFromParent(local_slot); LLVMInsertIntoBuilder(builder, local_slot);
+        }
+        local_slot = next;
+    }
+    let id_fn = coro_intrinsic(m, "llvm.coro.id");
+    var id_args = [LLVMConstInt(LLVMInt32TypeInContext(ctx), 0, 0), null_ptr, null_ptr, null_ptr];
+    let id = coro_call(builder, id_fn, ptr_from_ref(&mut id_args[0]), 4);
+    let size = coro_call(builder, coro_intrinsic(m, "llvm.coro.size", u64_type), null, 0);
+    let align = coro_call(builder, coro_intrinsic(m, "llvm.coro.align", u64_type), null, 0);
+    var pair = [u64_type, u64_type];
+    let allocator = coro_function(m, "vyx_async_coro_allocate", result_ty, ptr_from_ref(&mut pair[0]), 2);
+    var allocation_args = [size, align];
+    let memory = coro_call(builder, allocator, ptr_from_ref(&mut allocation_args[0]), 2);
+    var begin_args = [id, memory];
+    let handle = coro_call(builder, coro_intrinsic(m, "llvm.coro.begin"), ptr_from_ref(&mut begin_args[0]), 2);
+    let pause = coro_block(ctx, f, "vyx.suspend");
+    let cleanup = coro_block(ctx, f, "vyx.destroy");
+    let invalid = coro_block(ctx, f, "vyx.invalid_destroy");
+    let final = coro_block(ctx, f, "vyx.final");
+    var duration = u64_type;
+    let request = coro_function(m, "vyx_async_frame_sleep_request", void_type, ptr_from_ref(&mut duration), 1);
+    let budget = coro_function(m, "vyx_async_frame_budget", LLVMInt32TypeInContext(ctx), null, 0);
+    let lower = CoroLowering { module_handle: m, ctx: ctx, builder: builder, id: id, handle: handle, alignment: align,
+        size_type: u64_type, bool_type: bool_type, tag_type: tag_type,
+        suspend_fn: coro_intrinsic(m, "llvm.coro.suspend"), save_fn: coro_intrinsic(m, "llvm.coro.save"),
+        pause: pause, cleanup: cleanup, invalid: invalid, final: final, result: LLVMGetParam(f,count - 2u32),
+        written: LLVMGetParam(f,count - 1u32), request_sleep: request, budget: budget,
+    };
+    lower.point(original, false);
+    lower.body(f, original);
+
+    LLVMPositionBuilderAtEnd(builder, final);
+    lower.point(invalid, true);
+    LLVMPositionBuilderAtEnd(builder, invalid);
+    coro_call(builder, coro_intrinsic(m, "llvm.trap"), null, 0);
+    LLVMBuildUnreachable(builder);
+    LLVMPositionBuilderAtEnd(builder, cleanup);
+    var free_args = [id, handle];
+    let allocation = coro_call(builder, coro_intrinsic(m, "llvm.coro.free"), ptr_from_ref(&mut free_args[0]), 2);
+    var free_types = [result_ty, u64_type];
+    let release = coro_function(m, "vyx_async_coro_release", void_type, ptr_from_ref(&mut free_types[0]), 2);
+    var release_args = [allocation, align];
+    coro_call(builder, release, ptr_from_ref(&mut release_args[0]), 2);
+    LLVMBuildBr(builder, pause);
+    LLVMPositionBuilderAtEnd(builder, pause);
+    var end_args = [handle, LLVMConstInt(bool_type,0,0), LLVMConstNull(LLVMTokenTypeInContext(ctx))];
+    coro_call(builder, coro_intrinsic(m, "llvm.coro.end"), ptr_from_ref(&mut end_args[0]), 3);
+    LLVMBuildRet(builder, handle);
+    return true;
+}
+
+fn lower_coro_done(m: rawptr, ctx: rawptr) -> bool {
+    let f = coro_named(m, "vyx_async_coro_done");
+    if (ptr_is_null(f)) { return true; }
+    if (LLVMIsDeclaration(f) == 0) { return false; }
+    // Vyx's native C boolean results use i32, LLVM's intrinsic uses i1.
+    let builder = LLVMCreateBuilderInContext(ctx);
+    defer [builder]() -> void { LLVMDisposeBuilder(builder); };
+    let block = coro_block(ctx, f, "entry");
+    LLVMPositionBuilderAtEnd(builder, block);
+    var handle = LLVMGetParam(f,0);
+    let value = coro_call(builder,coro_intrinsic(m,"llvm.coro.done"),ptr_from_ref(&mut handle),1);
+    let blank = sdk_text("");
+    LLVMBuildRet(builder,LLVMBuildZExt(builder,value,LLVMInt32TypeInContext(ctx),blank.text.data));
+    LLVMSetLinkage(f,8); // LLVMInternalLinkage
+    return true;
+}
+
+fn lower_async_frames(m: rawptr, ctx: rawptr) -> bool {
+    // Generic readiness loops are instantiated by the consuming module.
+    // Inline only these small helpers before turning suspend markers into
+    // coroutine intrinsics; keep ordinary synchronous function bodies intact.
+    var f = LLVMGetFirstFunction(m); var any = false;
+    while (!ptr_is_null(f)) {
+        if (llvm_starts(f, "__vyx_frame_closure_")) { any = true; }
+        f = LLVMGetNextFunction(f);
+    }
+    if (any) {
+        f = LLVMGetFirstFunction(m);
+        while (!ptr_is_null(f)) {
+            if (llvm_starts(f, "_ZN3std5tasks9frameJoin") || llvm_starts(f, "_ZN3std5tasks16frameAwaitFuture")) {
+                if (!coro_attribute(ctx, f, "alwaysinline")) { return false; }
+            }
+            f = LLVMGetNextFunction(f);
+        }
+        let pipeline = sdk_text("always-inline");
+        let options = LLVMCreatePassBuilderOptions();
+        let error = LLVMRunPasses(m, pipeline.text.data, null, options);
+        LLVMDisposePassBuilderOptions(options);
+        if (!ptr_is_null(error)) {
+            let message = LLVMGetErrorMessage(error); llvm_diagnostic(message); LLVMDisposeErrorMessage(message);
+            return false;
+        }
+        f = LLVMGetFirstFunction(m);
+        while (!ptr_is_null(f)) {
+            let next = LLVMGetNextFunction(f);
+            if (llvm_starts(f, "__vyx_frame_closure_")) {
+                if (!lower_coro_body(m, ctx, f)) { return false; }
+            }
+            f = next;
+        }
+    }
+    return replace_coro_builtin(m,"vyx_async_coro_resume","llvm.coro.resume")
+        && replace_coro_builtin(m,"vyx_async_coro_destroy","llvm.coro.destroy")
+        && lower_coro_done(m,ctx);
+}

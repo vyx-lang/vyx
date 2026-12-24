@@ -72,7 +72,7 @@ testing_sdk = "std:testing"
                "task_control": ["scheduler", "parallel", "collections"],
                "orders": ["parallel"],
                "thread_types": ["scheduler", "parallel", "collections", "core"],
-               "stackless": ["scheduler", "parallel"],
+               "stackless": ["scheduler", "parallel"], "auto_frame": ["scheduler", "parallel"],
                "async_files": ["scheduler", "collections", "io_sdk"],
                "vec": ["collections"], "dict": ["collections"], "reflect": ["std_sdk"],
                "binary_heap": ["collections"], "bitset": ["collections"],
@@ -192,7 +192,7 @@ deps = ["scheduler", "sync"]
             process = subprocess.run([executable, "测试参数"], cwd=root, env=env,
                                      text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             assert (process.returncode, process.stdout) == (42, "std.io\n"), process
-        elif target in ("jobs", "sync", "parallel_tasks", "cooperative", "task_control", "orders", "thread_types", "stackless"):
+        elif target in ("jobs", "sync", "parallel_tasks", "cooperative", "task_control", "orders", "thread_types", "stackless", "auto_frame"):
             receipt = root / f"{target}-artifact.txt"
             run("build", "--target", target, "--locked", "--artifact-file", receipt)
             executable = Path(receipt.read_text(encoding="utf-8").strip())
@@ -497,6 +497,9 @@ fn invalid(v: &mut Vec<{element}>) -> i32 {{
         ("async fn f()->i32 { return 1; } "
          "fn main()->i32 { let x=f(); let a=await x; return await x; }", "moved"),
         ("fn main()->i32 { return await 12; }", "await requires"),
+        ("fn main()->i32 { let x=spawn_frame_with(new(taskInput((42,))), "
+         "new([](a:(i32,),out:*i32,written:*i32)->i32 { return 42; })); return await x; }",
+         "compiler-only ABI"),
     ):
         invalid.write_text("module invalid; use std.tasks; " + body, encoding="utf-8")
         assert diagnostic in run(invalid, "--module-source", task_source, "--emit=mlir", status=1)

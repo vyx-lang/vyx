@@ -36,6 +36,26 @@ fn main() -> i32 {
 
 需要把并行任务交给其他线程等待时，调用 `task.try_transfer()`。成功时移动 `Ok(remote)` 中的 `RemoteTask<T>`，在接收端用 `remote.into_task()` 取回等待句柄。本地任务返回 `Err(task)`，调用方仍拥有原句柄。句柄转移不会改变任务栈所在的线程。见[跨线程等待示例](../../tests/stdlib_parallel_tasks.vyx)。
 
+## 普通异步函数的自动无栈状态机（原生 SDK 后端）
+
+普通 `async fn` 中能显式识别的 `await`、`yieldNow()`、`sleepMillis(ms)` 与循环检查点可由编译器自动降低为堆上的状态机。编译器保留局部变量及其析构标记，在每次恢复之间不保留平台协程栈。当前帧仍由创建线程的本地调度器拥有。
+
+```vyx
+async fn count() -> i32 {
+    let label = String::from("owned");
+    var result = 0;
+    while (result < 42) {
+        await delay(1);
+        result += 1;
+    }
+    return if (label == "owned") { result } else { 0 };
+}
+```
+
+编译器在帧函数的循环入口自动插入有限预算检查点（每次调度最多消耗 128 个检查点再让出），不必手工给长循环添加 `yieldNow()`。预算按检查点而非指令或时间计数；单次循环中的长同步调用不会被任意中断。
+
+旧的同步锁、通道、网络阻塞 API 和静态初始化仍有兼容的平台栈式协程路径；尚未把任意同步调用链转换成可挂起状态机。自定义函数若会经过不透明的同步调用链等待（如 FIFO 文件 I/O），显式声明 `blocking async fn`，即可保持原栈式执行语义，避免阻塞本地堆帧调度器。未识别的深层同步等待不能视为无栈挂起点。无栈自动生成目前仅涵盖原生普通本地任务，不包括并行异步、DCI 跨模块异常展开及裸 Wasm。独立的可迁移 `spawn_stackless` 步骤 API 仍用于工作窃取。见[编译器无栈、预算及安全取消测试](../../tests/stdlib_auto_frame.vyx)。
+
 ## 显式无栈状态机（原生 SDK 后端）
 
 `spawn_stackless(initial, step)` 为显式可迁移状态机提供独立的有界工作窃取池，状态和回调均需满足 `Send`。每次调用普通工作线程上的 `step(state)` 只执行一小步，返回 `PollStep::Again(new_state)` 将完整的状态交还队列，或以 `PollStep::Ready(result)` 完成。回调退出时不保留栈帧；后续一步可以由另一线程窃取。步骤不得阻塞，不调用栈式 `await` 或线程阻塞 I/O。
@@ -48,7 +68,7 @@ let task = spawn_stackless(0, [](n: i32) -> PollStep<i32,i32> {
 let answer = task.wait();
 ```
 
-`StacklessTask` 支持 `ready`、`wait_timeout`、`wait_result`、`abort`、`detach` 和 `abort_and_detach`。取消在两步间生效，完成或取消后清理状态和捕获。普通 `async fn` 与任意深层可阻塞同步函数仍使用原来的平台栈式协程，不能迁移运行中的栈：显式无栈 API 不会自动把任意 `await` 降低为状态机。
+`StacklessTask` 支持 `ready`、`wait_timeout`、`wait_result`、`abort`、`detach` 和 `abort_and_detach`。取消在两步间生效，完成或取消后清理状态和捕获。显式步骤和编译器自动本地帧分别拥有自己的调度协议；旧栈式协程的运行中栈不可迁移。
 
 ## 等待、取消和作用域
 
@@ -62,11 +82,11 @@ let answer = task.wait();
 | `task.wait_result()` | 等到清理完成，返回 `Ok(value)`、`Err(TaskError::Cancelled)` 或 `Err(TaskError::MissingResult)` |
 | `join_all(tasks)` | 消费 `Vec<Task<T>>`，按提交顺序交还 `Vec<Result<T,TaskError>>` |
 
-取消是协作式的。等待 `delay`、`sleepMillis` 和未就绪的 `Future` 可被取消请求唤醒。长计算需主动检查 `cancelled()` 并返回。本地任务应周期性让出执行机会。等待锁或通道仍需满足相应条件，外部阻塞调用会占用执行线程。可能取消的任务请用 `wait_result()`。`await task` 和 `task.wait()` 要求有结果，取不到值会触发 panic。
+取消是安全点式的。自动无栈帧在 `await`、`yieldNow()`、`sleepMillis` 及循环检查点收到请求时，通过正常所有权清理路径退出，局部对象和延迟析构仍执行，不发布未初始化的结果。等待本地子任务时取消会先请求子任务清理。兼容栈式任务仍需协作检查 `cancelled()`，等待锁或通道仍需满足相应条件，外部阻塞调用会占用执行线程，任意原生调用不能强杀。可能取消的任务请用 `wait_result()`。`await task` 和 `task.wait()` 要求有结果，取不到值会触发 panic。
 
 `TaskGroup<T>::new()` 创建任务组，`add(task)` 加入已调度的任务。`wait()` 等待全部结果，`abort()` 通知所有子任务。组离开作用域时先通知全部子任务再逐个回收。默认丢弃任务句柄仍会等待完成，丢弃定时器可直接回收。对不需要结果的并行任务，`task.detach()` 消费句柄并立即返回 `Ok(())`，之后由生产者完成并清理结果；`task.abort_and_detach()` 还会请求协作式取消。普通本地任务和定时器返回 `Err(task)`，原句柄仍在。示例见[任务控制测试](../../tests/stdlib_task_control.vyx)。
 
-`Promise.clone()` 增加一个生产端。多个生产端竞争时首个 `try_resolve(value)` 返回 `Ok(())`，其余得到 `Err(value)`。所有生产端都放弃后，或消费任务取消了等待时，`await future` 返回 `None`。`future.wait_timeout(ms)` 保留消费端。
+`Promise.clone()` 增加一个生产端。多个生产端竞争时首个 `try_resolve(value)` 返回 `Ok(())`，其余得到 `Err(value)`。所有生产端都放弃后，`await future` 返回 `None`；自动无栈消费任务被取消时则在等待安全点退出，兼容路径仍可从取消等待返回 `None`。`future.wait_timeout(ms)` 保留消费端。
 
 ## 部署
 

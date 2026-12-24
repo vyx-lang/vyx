@@ -31,6 +31,7 @@ struct Executor {
     watch_capacity: usize,
     poll_batch: PollBatch,
     io_turns: usize,
+    worker_finished: usize,
 }
 
 struct ScheduledTask {
@@ -51,6 +52,9 @@ struct ScheduledTask {
     started: bool,
     done: bool,
     worker_entry: bool,
+    stackless: bool,
+    frame_wait: bool,
+    frame_budget: i32,
     io_result: i32,
 }
 
@@ -240,22 +244,47 @@ fn set_current(executor: *Executor, task: *ScheduledTask) -> void {
     state.current = task;
 }
 
-fn run_one(executor: *Executor) -> *ScheduledTask {
+fn is_stackless(task: *ScheduledTask) -> bool { return !ptr_is_null(task) && (*task).stackless; }
+
+fn run_one(executor: *Executor) -> void {
     let task = pop_ready(executor);
-    if (!((*task).started)) { start_task(task); }
+    let previous = (*executor).current;
     set_current(executor, task);
-    resume_frame(root_frame(executor), task_frame(task));
-    set_current(executor, null);
-    if ((*task).done) { dispose_frame(task_frame(task)); }
-    return task;
+    if ((*task).stackless) {
+        var pointer = task;
+        let view = native_view(&mut pointer);
+        view.frame_wait = false;
+        view.frame_budget = 128;
+        view.waiting_for = null;
+        let address = view.entry;
+        let poll = ptr_read((ptr_from_ref(&address) as rawptr) as *cfn(rawptr) -> i32);
+        let userdata = view.userdata;
+        if (poll(userdata) != 0) { finish(task); }
+        elif (!(*task).frame_wait) { enqueue(executor, task); }
+    } else {
+        if (!((*task).started)) { start_task(task); }
+        resume_frame(root_frame(executor), task_frame(task));
+        if ((*task).done) { dispose_frame(task_frame(task)); }
+    }
+    set_current(executor, previous);
+    // Nested synchronous dispatch must account for completed worker roots.
+    if ((*task).worker_entry && (*task).done) {
+        var owner = executor;
+        let state = native_view(&mut owner);
+        state.worker_finished += 1;
+        release_task(task);
+    }
 }
 
-fn wait_in_task(current: *ScheduledTask, target: *ScheduledTask) -> void {
+fn check_task_dependency(current: *ScheduledTask, target: *ScheduledTask) -> void {
     var dependency = target;
     while (!ptr_is_null(dependency)) {
         if (dependency == current) { task_error("cyclic task wait"); }
         dependency = (*dependency).waiting_for;
     }
+}
+fn wait_in_task(current: *ScheduledTask, target: *ScheduledTask) -> void {
+    check_task_dependency(current, target);
     set_waiting_for(current, target);
     var handle = target;
     let view = native_view(&mut handle);
@@ -271,7 +300,7 @@ fn earlier(first: u64, second: u64) -> u64 {
 
 fn expired(deadline: u64) -> bool { return deadline != 0 && monotonic_us() >= deadline; }
 
-fn wait_on_flag(executor: *Executor, task: *ScheduledTask, flag: *i32, expected: i32, epoch: usize, deadline: u64) -> void {
+fn register_flag_wait(executor: *Executor, task: *ScheduledTask, flag: *i32, expected: i32, epoch: usize, deadline: u64) -> void {
     var handle = executor;
     let state = native_view(&mut handle);
     var item = task;
@@ -283,7 +312,9 @@ fn wait_on_flag(executor: *Executor, task: *ScheduledTask, flag: *i32, expected:
     state.blocked_deadline = earlier(state.blocked_deadline, deadline);
     view.next = state.blocked;
     state.blocked = task;
-    suspend_task(task);
+}
+fn wait_on_flag(executor: *Executor, task: *ScheduledTask, flag: *i32, expected: i32, epoch: usize, deadline: u64) -> void {
+    register_flag_wait(executor, task, flag, expected, epoch, deadline); suspend_task(task);
 }
 
 fn wake_flags(executor: *Executor) -> void {
@@ -435,13 +466,17 @@ fn wait_task(task: *ScheduledTask) -> void {
     if ((*task).done) { return; }
     let executor = (*task).executor;
     let current = (*executor).current;
-    if (!ptr_is_null(current)) {
+    let nested = is_stackless(current);
+    if (!ptr_is_null(current) && !nested) {
         wait_in_task(current, task);
         suspend_task(current);
         return;
     }
     let root = root_frame(executor);
-    enter_root(root);
+    if (nested) {
+        check_task_dependency(current, task);
+        set_waiting_for(current, task);
+    } else { enter_root(root); }
     while (!((*task).done)) {
         let epoch = progress();
         wake_ready(executor);
@@ -451,7 +486,8 @@ fn wait_task(task: *ScheduledTask) -> void {
         elif (!ptr_is_null((*executor).timers)) { sleep_until((*(*executor).timers).deadline); }
         else { task_error("no task can make progress"); }
     }
-    leave_root(root);
+    if (nested) { set_waiting_for(current, null); }
+    else { leave_root(root); }
 }
 
 fn release_task(task: *ScheduledTask) -> void {
@@ -473,7 +509,9 @@ fn yield_ready_task() -> void {
     if (ptr_is_null(executor)) { return; }
     let current = (*executor).current;
     wake_ready(executor);
-    if (!ptr_is_null(current)) {
+    if (is_stackless(current)) {
+        if (has_ready(executor)) { run_one(executor); }
+    } elif (!ptr_is_null(current)) {
         enqueue(executor, current);
         suspend_task(current);
     } elif (has_ready(executor)) {
@@ -509,8 +547,12 @@ fn wait_delay(milliseconds: u64) -> void {
             }
             return;
         }
-        queue_timer(executor, current, until);
-        suspend_task(current);
+        if (is_stackless(current)) {
+            while (!expired(until)) { wait_change(null, 0, progress(), until); }
+        } else {
+            queue_timer(executor, current, until);
+            suspend_task(current);
+        }
         return;
     }
     let root = root_frame(executor);
@@ -530,11 +572,13 @@ fn wait_delay(milliseconds: u64) -> void {
 // checking it and parking, the changed epoch prevents a lost wakeup.
 fn wait_change(flag: *i32, expected: i32, snapshot: usize, deadline: u64) -> void {
     let executor = local_executor();
-    if (!ptr_is_null(executor) && !ptr_is_null((*executor).current)) {
-        wait_on_flag(executor, (*executor).current, flag, expected, snapshot, deadline);
+    let current: *ScheduledTask = if (ptr_is_null(executor)) { null } else { (*executor).current };
+    let nested = is_stackless(current);
+    if (!ptr_is_null(current) && !nested) {
+        wait_on_flag(executor, current, flag, expected, snapshot, deadline);
         return;
     }
-    if (!ptr_is_null(executor)) { enter_root(root_frame(executor)); }
+    if (!ptr_is_null(executor) && !nested) { enter_root(root_frame(executor)); }
     while (true) {
         let epoch = progress();
         if (ptr_is_null(flag)) { if (epoch != snapshot) { break; } }
@@ -546,7 +590,31 @@ fn wait_change(flag: *i32, expected: i32, snapshot: usize, deadline: u64) -> voi
         elif ((*executor).watch_count != 0) { idle_io(executor, deadline, true); }
         else { wait_progress(epoch, next_deadline(executor, deadline)); }
     }
-    if (!ptr_is_null(executor)) { leave_root(root_frame(executor)); }
+    if (!ptr_is_null(executor) && !nested) { leave_root(root_frame(executor)); }
+}
+
+fn frame_wait_socket(executor: *Executor, fd: usize, events: i32, timeout: i32, poll: PollBatch) -> i32 {
+    let until = monotonic_us() + (timeout as u64) * 1000;
+    var item = Descriptor { fd: fd as NativeSocket, events: events as i16, returned: 0 };
+    while (true) {
+        let status = poll(ptr_from_ref(&mut item) as rawptr, 1, 0);
+        if (status < 0) { return status; }
+        if (item.returned != 0) { return item.returned as i32; }
+        if (expired(until)) { return 0; }
+        wake_ready(executor);
+        if ((*executor).watch_count != 0) { poll_sockets(executor, until, 0); }
+        if (has_ready(executor)) { run_one(executor); }
+        else {
+            let now = monotonic_us();
+            if (now >= until) { return 0; }
+            let left = (until - now + 999) / 1000;
+            let wait = if (left > 4) { 4 } else { left as i32 };
+            let waited = poll(ptr_from_ref(&mut item) as rawptr, 1, wait);
+            if (waited < 0) { return waited; }
+            if (item.returned != 0) { return item.returned as i32; }
+        }
+    }
+    return 0;
 }
 
 fn start_worker_entry(entry: rawptr, userdata: rawptr) -> void {
@@ -560,6 +628,7 @@ export "C" {
     fn vyx_async_wait_socket(fd: usize, events: i32, timeout: i32, poll: PollBatch) -> i32 {
         var executor = local_executor();
         if (ptr_is_null(executor) || ptr_is_null((*executor).current)) { return -1; }
+        if (is_stackless((*executor).current)) { return frame_wait_socket(executor, fd, events, timeout, poll); }
         let state = native_view(&mut executor);
         reserve_watches(state);
         var task = state.current;
@@ -614,14 +683,12 @@ export "C" {
         while (active != 0) {
             let epoch = progress();
             wake_ready(executor);
-            if (has_ready(executor)) {
-                let task = run_one(executor);
-                if ((*task).worker_entry && (*task).done) {
-                    release_task(task);
-                    active = active - 1;
-                    if (active == 0) { break; }
-                }
-            }
+            if (has_ready(executor)) { run_one(executor); }
+            var owner = executor;
+            let state = native_view(&mut owner);
+            active -= state.worker_finished;
+            state.worker_finished = 0;
+            if (active == 0) { break; }
             let pending = take(queue);
             if (!ptr_is_null(pending)) {
                 start_worker_entry(entry, pending);
@@ -651,6 +718,67 @@ export "C" {
         let task = checked_task(handle);
         if (!ptr_is_null((*task).entry) || (*task).done) { task_error("invalid promise completion"); }
         finish(task);
+    }
+
+    fn vyx_async_frame_is_active() -> i32 {
+        let executor = local_executor();
+        return (!ptr_is_null(executor) && is_stackless((*executor).current)) as i32;
+    }
+
+    fn vyx_async_frame_budget() -> i32 {
+        let executor = local_executor();
+        if (ptr_is_null(executor) || !is_stackless((*executor).current)) { return 0; }
+        var item = (*executor).current;
+        let state = native_view(&mut item);
+        if (state.frame_budget > 0) { state.frame_budget -= 1; }
+        return (state.frame_budget == 0) as i32;
+    }
+
+    fn vyx_async_frame_wait_request(epoch: usize, deadline: u64) -> void {
+        vyx_async_frame_wait_task_request(null, epoch, deadline);
+    }
+
+    fn vyx_async_frame_wait_task_request(task: rawptr, epoch: usize, deadline: u64) -> void {
+        let executor = local_executor();
+        if (ptr_is_null(executor) || !is_stackless((*executor).current)) {
+            wait_change(null, 0, epoch, deadline); return;
+        }
+        var current = (*executor).current;
+        let target: *ScheduledTask = if (ptr_is_null(task)) { null } else { checked_task(task) };
+        if (!ptr_is_null(target)) { check_task_dependency(current, target); }
+        let view = native_view(&mut current);
+        view.waiting_for = target;
+        view.frame_wait = true;
+        register_flag_wait(executor, current, null, 0, epoch, deadline);
+    }
+
+    fn vyx_async_frame_sleep_request(milliseconds: u64) -> void {
+        if (milliseconds == 0) { return; }
+        let executor = local_executor();
+        if (ptr_is_null(executor) || !is_stackless((*executor).current)) {
+            wait_delay(milliseconds); return;
+        }
+        var current = (*executor).current;
+        let control = (*current).cancellation;
+        if (!ptr_is_null(control) && ptr_atomic_load(control) != 1) { return; }
+        let view = native_view(&mut current);
+        view.frame_wait = true;
+        register_flag_wait(executor, current, control, 1, progress(), deadline_after(milliseconds));
+    }
+
+    fn vyx_async_frame_suspend_marker() -> void {
+        let executor = local_executor();
+        if (!ptr_is_null(executor) && is_stackless((*executor).current)) {
+            task_error("automatic frame suspension marker was not lowered");
+        }
+        yield_ready_task();
+    }
+
+    fn vyx_async_spawn_poll(entry: rawptr, userdata: rawptr) -> rawptr {
+        var task = vyx_async_spawn(entry, userdata) as *ScheduledTask;
+        let view = native_view(&mut task);
+        view.stackless = true;
+        return task as rawptr;
     }
 
     fn vyx_async_spawn(entry: rawptr, userdata: rawptr) -> rawptr {

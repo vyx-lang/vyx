@@ -25,7 +25,7 @@ set(VYX_MLIR_LIBRARY "${bin}/${CMAKE_SHARED_LIBRARY_PREFIX}vyx_mlir${CMAKE_SHARE
 function(vyx_build_mlir target compiler runtime)
     cmake_parse_arguments(PARSE_ARGV 3 stage "" "BOOTSTRAP_SDK" "DEPENDS")
     set(sources runtime/mlir/api.vyx runtime/mlir/builder.vyx runtime/mlir/sdk.vyx
-        runtime/mlir/llvm_opt.vyx runtime/mlir/opt_file.vyx runtime/mlir/call_abi.vyx runtime/mlir/unwind.vyx)
+        runtime/mlir/llvm_opt.vyx runtime/mlir/opt_file.vyx runtime/mlir/call_abi.vyx runtime/mlir/unwind.vyx runtime/mlir/coroutine.vyx)
     list(TRANSFORM sources PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
     set(ir "${bin}/${target}.ll")
     set(object "${bin}/${target}${obj}")

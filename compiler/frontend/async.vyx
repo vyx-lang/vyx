@@ -1,6 +1,10 @@
 module vyxc.core;
 use vyxc.tokens;
 use vyxc.buffers;
+use vyxc.borrow;
+use vyxc.types;
+use vyxc.flow;
+use vyxc.modules;
 
 // The native task switches stacks at suspension points. Its entry function
 // owns a tuple of arguments, so ordinary move and cleanup rules also apply
@@ -32,7 +36,7 @@ impl AsyncSource {
         else { Buffers::append_range(dst, cx.parser.source, begin, past); }
     }
 
-    fn declaration(&self, tree: AstTree, start: i32, parallel: bool, cx: &mut CompilerSession) -> i32 {
+    fn declaration(&self, tree: AstTree, start: i32, parallel: bool, blocking: bool, cx: &mut CompilerSession) -> i32 {
         if (tree.kind(start + 4) != NAME) { seek_syntax(start + 4, cx); return vx_syntax_error(NAME, cx); }
         let syntax = tree.signature_at(start + 8); syntax.check(cx);
         let params = syntax.params;
@@ -62,8 +66,34 @@ impl AsyncSource {
         if (tree.kind(body_start) != LBRACE) { seek_syntax(body_start, cx); return vx_syntax_error(LBRACE, cx); }
         let body_end = tree.group_end(body_start);
         if (body_end < 0) { seek_syntax(body_start, cx); return vx_syntax_error(RBRACE, cx); }
+        // Only ordinary native async functions use the frame ABI for now.
+        // Parallel and exceptional native bodies retain their existing path.
+        let platform = platform_target(cx);
+        // Synchronous SDK calls may park an arbitrary native call chain.
+        // Preserve their stackful execution until those APIs expose a poll
+        // boundary. An ordinary explicit await/yield/sleep can use a frame.
+        var explicit_point = false; var native_blocking = false;
+        var at = body_start;
+        while (at < body_end) {
+            if (tree.kind(at) == WHILE || tree.kind(at) == TRAIT_FOR) { explicit_point = true; }
+            if (tree.kind(at) == NAME) {
+                let word = tree.at(at).value;
+                if (equals(word,"await") || equals(word,"yieldNow") || equals(word,"sleepMillis")) { explicit_point = true; }
+                if (equals(word,"static") || equals(word,"select") || equals(word,"select_timeout") ||
+                    (tree.kind(at + 4) == LPAREN && (equals(word,"recv") || equals(word,"send") ||
+                    equals(word,"wait") || equals(word,"wait_result") || equals(word,"wait_timeout") ||
+                    equals(word,"lock") || equals(word,"acquire") || equals(word,"read") || equals(word,"write") ||
+                    equals(word,"read_exact") || equals(word,"write_all") || equals(word,"accept") ||
+                    equals(word,"accept_timeout") || equals(word,"recv_from") || equals(word,"send_to") ||
+                    equals(word,"join")))) { native_blocking = true; }
+            }
+            at += 4;
+        }
+        let frame = explicit_point && !native_blocking && !parallel && !blocking && cx.dci.unwind_abi == 0 &&
+            !equals(platform,"wasm32") && !equals(platform,"wasm64");
         append(out, "{ return std.tasks.spawn_");
         if (parallel) { append(out, "parallel_"); }
+        elif (frame) { append(out, "frame_"); }
         if (unit) { append(out, "void_"); }
         append(out, "with");
         append(out, "(new(std.tasks.taskInput(("); Buffers::append(out, names); append(out, "))), new([](");
@@ -80,7 +110,31 @@ impl AsyncSource {
             }
             if (!found) { break; } append(input, "_");
         }
-        Buffers::append(out, input); append(out, ": ("); Buffers::append(out, types); append(out, ")) -> ");
+        Buffers::append(out, input); append(out, ": ("); Buffers::append(out, types); append(out, ")");
+        if (frame) {
+            let slot = Buffers::create(); append(slot, "__vyx_frame_result");
+            while (true) {
+                var p = start; var found = false;
+                while (p < body_end) {
+                    if (tree.kind(p) == NAME && Buffers::equal(tree.at(p).value, slot) != 0) { found = true; break; }
+                    p += 4;
+                }
+                if (!found) { break; } append(slot, "_");
+            }
+            append(out, ", "); Buffers::append(out, slot); append(out, ": *");
+            if (unit) { append(out, "()"); } else { self.copy(out, result, end, cx); }
+            let written = Buffers::create(); append(written, "__vyx_frame_written");
+            while (true) {
+                var p = start; var found = false;
+                while (p < body_end) {
+                    if (tree.kind(p) == NAME && Buffers::equal(tree.at(p).value, written) != 0) { found = true; break; }
+                    p += 4;
+                }
+                if (!found) { break; } append(written, "_");
+            }
+            append(out, ", "); Buffers::append(out, written); append(out, ": *i32");
+        }
+        append(out, ") -> ");
         self.copy(out, result, end, cx); append(out, "{ ");
         if (Buffers::len(names) != 0) {
             append(out, "let ("); Buffers::append(out, names); append(out, ") = "); Buffers::append(out, input); append(out, "; ");
@@ -96,8 +150,9 @@ fn lower_async_declarations(cx: &mut CompilerSession) -> void {
     while (p < tree.limit) {
         if (tree.kind(p + 4) == FN && tree.word(p, "async")) {
             let parallel = p >= 4 && tree.word(p - 4, "parallel");
-            rewrite.original(copied, platform_byte(lines, if (parallel) { p - 4 } else { p }, cx), cx);
-            p = rewrite.declaration(tree, p + 4, parallel, cx);
+            let blocking = p >= 4 && tree.word(p - 4, "blocking");
+            rewrite.original(copied, platform_byte(lines, if (parallel || blocking) { p - 4 } else { p }, cx), cx);
+            p = rewrite.declaration(tree, p + 4, parallel, blocking, cx);
             copied = platform_byte(lines, p - 4, cx) + 1;
         } else { p += 4; }
     }
@@ -113,6 +168,67 @@ fn lower_async_declarations(cx: &mut CompilerSession) -> void {
     } else { ptr_write(map.address(), entry); }
     cx.parser.source = rewrite.output; cx.parser.position = 0; cx.parser.tokens = TokenStream::new();
     seek_syntax(0, cx); tokenize(cx);
+}
+
+// Only compiler-generated syntax can select the frame constructor calling
+// convention. Imported interfaces carry compiler-normalized generic bodies.
+fn internal_async_site(pos: i32, sdk: bool, cx: &CompilerSession) -> bool {
+    var path = cx.parser.path; var source = cx.parser.source;
+    if (cx.modules.combined_tokens.exists() && cx.parser.tokens.same_as(cx.modules.combined_tokens)) {
+        let id = cx.modules.units.at(pos);
+        if (!id.present()) { return false; }
+        let unit = module_unit(id, cx);
+        if (unit.interface_file != 0 || (sdk && equals(unit.name,"std.tasks"))) { return true; }
+        path = unit.path; source = unit.source;
+    }
+    if (!cx.async_source_maps.ready()) { return false; }
+    let row = cx.async_source_maps.named(path);
+    if (!row.present()) { return false; }
+    let map = row.value();
+    if (map.generated != source) { return false; }
+    let token = cx.parser.tokens.at(pos);
+    if (token.line < 1 || token.column < 1 || token.line > Buffers::len(map.generated_lines)) { return false; }
+    let offset = Buffers::get(map.generated_lines, token.line - 1) + token.column - 1;
+    var i = 0;
+    while (i < map.spans.len()) {
+        let span = map.spans.get(i);
+        if (offset >= span.start && offset < span.end) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// A cancelled frame returns through the very same ownership cleanup path as
+// a normal return; the private marker keeps its synthetic value unpublished.
+fn frame_cancel_exit(cx: &mut CompilerSession) -> void {
+    let pending = cx.ownership.expression_drops;
+    cx.ownership.expression_drops = overload_copy(pending);
+    finish_temporaries(cx); OwnershipScope::active(cx).drop_locals(0, cx);
+    vx_call_start(text_bytes("std.tasks:frameExit"), 0, 0, cx); vx_call_end(cx);
+    if (cx.emission.result == VOID) { mir_term(MirTerminator::ReturnVoid, cx); }
+    else { mir_term(MirTerminator::Return(zero_value(cx.emission.result, cx)), cx); }
+    cx.emission.live = 0; cx.ownership.expression_drops = pending;
+}
+
+fn frame_await_result(value: i32, cx: &mut CompilerSession) -> i32 {
+    let tag = extract_member(value, I32, 0, cx);
+    let yes = next_label(cx); let no = next_label(cx);
+    choose(vx_binary(EQ, tag, vx_literal(I32, 1, cx), cx), yes, no, cx);
+    label(no, cx); frame_cancel_exit(cx);
+    label(yes, cx); return propagated_field(value, 1, cx);
+}
+
+fn frame_cancel_checkpoint(cx: &mut CompilerSession) -> void {
+    vx_call_start(text_bytes("std.tasks:cancelled"), 0, 0, cx);
+    let stop = vx_call_end(cx);
+    let yes = next_label(cx); let no = next_label(cx);
+    choose(stop, yes, no, cx); label(yes, cx); frame_cancel_exit(cx); label(no, cx);
+}
+
+fn frame_loop_checkpoint(cx: &mut CompilerSession) -> void {
+    if (!starts(cx.declarations.fn_name, "__vyx_frame_closure_")) { return; }
+    vx_call_start(text_bytes("std.tasks:frameCheckpoint"), 0, 0, cx); vx_call_end(cx);
+    frame_cancel_checkpoint(cx);
 }
 
 // Interface publication needs locations in the lowered text. Diagnostics use

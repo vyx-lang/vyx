@@ -348,3 +348,116 @@ pub fn delay(milliseconds: u64) -> Task<()> {
     return Task<()> { handle: timer as rawptr, result: new::<Option<()>>(Some(())), driver: driver,
         control: control, deadline: ends };
 }
+
+// Private ABI between generated async closures and the native scheduler.
+// The LLVM SDK rewrites their typed bodies to switch-coroutine constructors.
+extern "C" {
+    fn vyx_async_spawn_poll(entry: cfn(rawptr) -> i32, context: rawptr) -> rawptr;
+    fn vyx_async_frame_wait_request(epoch: usize, deadline: u64) -> void;
+    fn vyx_async_frame_wait_task_request(task: rawptr, epoch: usize, deadline: u64) -> void;
+    fn vyx_async_frame_budget() -> i32;
+    fn vyx_async_frame_suspend_marker() -> void;
+    fn vyx_async_coro_allocate(bytes: u64, alignment: u64) -> rawptr;
+    fn vyx_async_coro_release(memory: rawptr, alignment: u64) -> void;
+    fn vyx_async_coro_resume(handle: rawptr) -> void;
+    fn vyx_async_coro_destroy(handle: rawptr) -> void;
+    fn vyx_async_coro_done(handle: rawptr) -> i32;
+}
+
+fn startFrame(entry: cfn(rawptr) -> i32, context: rawptr) -> rawptr { return vyx_async_spawn_poll(entry, context); }
+fn allocateFrame(bytes: u64, alignment: u64) -> rawptr { return vyx_async_coro_allocate(bytes, alignment); }
+fn releaseFrame(memory: rawptr, alignment: u64) -> void { vyx_async_coro_release(memory, alignment); }
+fn resumeFrame(handle: rawptr) -> void { vyx_async_coro_resume(handle); }
+fn destroyFrame(handle: rawptr) -> void { vyx_async_coro_destroy(handle); }
+fn frameDone(handle: rawptr) -> bool { return vyx_async_coro_done(handle) != 0; }
+fn frameRequest(epoch: usize, deadline: u64) -> void { vyx_async_frame_wait_request(epoch, deadline); }
+fn frameRequestTask(handle: rawptr, epoch: usize, deadline: u64) -> void { vyx_async_frame_wait_task_request(handle, epoch, deadline); }
+fn frameSuspend() -> void { vyx_async_frame_suspend_marker(); }
+pub fn frameCheckpoint() -> void { if (vyx_async_frame_budget() != 0) { frameSuspend(); } }
+pub fn frameExit() -> void { taskError(); }
+
+// These helpers are inlined into the original checked async function before
+// LLVM transforms the suspension markers. Poll readiness before consuming
+// the task/future, and register the captured epoch to avoid losing a wakeup.
+pub fn frameJoin<T>(task: Task<T>) -> Option<T> {
+    while (true) {
+        let epoch = taskEpoch();
+        if (cancelled()) {
+            task.abort();
+            if (task.driver.detachable) { task.detach(); }
+            return None;
+        }
+        if (task.ready()) { return Some(task.wait()); }
+        let handle = if (task.driver.local) { task.handle } else { null as rawptr };
+        frameRequestTask(handle, epoch, task.deadline);
+        frameSuspend();
+    }
+    return None;
+}
+
+pub fn frameAwaitFuture<T>(future: Future<T>) -> Option<Option<T>> {
+    while (true) {
+        let epoch = taskEpoch();
+        if (cancelled()) { return None; }
+        if (future.ready()) { return Some(future.wait()); }
+        frameRequest(epoch, 0);
+        frameSuspend();
+    }
+    return None;
+}
+
+struct AutoFrame<A,T> {
+    input: *Option<A>, entry: rawptr, result: *Option<T>, control: *i32,
+    coroutine: rawptr, output: *T, written: *i32,
+}
+
+fn pollAuto<A,T,F>(context: rawptr) -> i32 {
+    var pointer = context as *AutoFrame<A,T>;
+    let view = ptr_borrow_mut(pointer, &mut pointer);
+    let control = view.control;
+    if (ptr_is_null(view.coroutine)) {
+        let callback = view.entry as *F;
+        let input = view.input;
+        if (!enterWork(control)) {
+            delete(input); delete(callback); delete(pointer); return 1;
+        }
+        let output = allocateFrame(sizeof::<T>() as u64, alignof::<T>() as u64) as *T;
+        // The compiler-generated closure is captureless. LLVM changes its
+        // physical return type only after checking the original typed body.
+        let written = new(0);
+        let constructor = ptr_read((callback as rawptr) as *fn(A,*T,*i32) -> rawptr);
+        let coroutine = constructor(takeInput::<A>(input), output, written);
+        view.written = written;
+        delete(callback);
+        view.output = output; view.coroutine = coroutine;
+    }
+    let coroutine = view.coroutine;
+    resumeFrame(coroutine);
+    if (!frameDone(coroutine)) { return 0; }
+    let output = view.output;
+    let result = view.result;
+    let written = view.written;
+    if (*written != 0) { *result = Some(ptr_read(output)); }
+    destroyFrame(coroutine);
+    delete(written);
+    releaseFrame(output as rawptr, alignof::<T>() as u64);
+    leaveWork(control);
+    delete(pointer);
+    return 1;
+}
+
+pub fn spawn_frame_with<A,T,F>(arg: *Option<A>, entry: *F) -> Task<T> {
+    let result = new::<Option<T>>(None);
+    let control = new(0);
+    let frame = new(AutoFrame<A,T> { input: arg, entry: entry as rawptr, result: result,
+        control: control, coroutine: null, output: null, written: null });
+    let poll: cfn(rawptr) -> i32 = pollAuto::<A,T,F>;
+    let handle = startFrame(poll, frame as rawptr);
+    let driver = TaskDriver { ready: taskReady, wait: waitHandle, release: releaseHandle,
+        detach: releaseHandle, detachable: false, local: true };
+    return Task<T> { handle: handle, result: result, driver: driver, control: control, deadline: 0 };
+}
+
+pub fn spawn_frame_void_with<A,F>(arg: *Option<A>, entry: *F) -> Task<()> {
+    return spawn_frame_with::<A,(),F>(arg, entry);
+}
