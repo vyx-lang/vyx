@@ -49,14 +49,14 @@ vyxc build --target app -O2 -j4 --artifact-file product.txt
 vyxc build --target app -O2 -j4 --artifact-file product.txt
 ```
 
-第一条命令打印 `42`。`metadata` 输出解析后的包图。最后两行使用相同配置，第二次可以复用第一次的构建结果。`product.txt` 记录单个目标产物的绝对路径。默认构建目录是项目下的 `.vyx/build`，用 `--build-dir DIR` 可单独指定。也可在父目录执行 `vyxc run --manifest totals/Vyx.toml -- arg1 arg2`。
+第一条命令打印 `42`。`metadata` 输出解析后的包图。最后两行使用相同配置，第二次可以复用第一次的构建结果。`product.txt` 记录单个目标/ABI 的产物绝对路径。默认构建目录是项目下的 `.vyx/build`，用 `--build-dir DIR` 可单独指定。也可在父目录执行 `vyxc run --manifest totals/Vyx.toml -- arg1 arg2`。
 
 ## 模块和目标
 
 - `[dependencies]` 中的 `containers` 是清单内的别名。目标通过 `deps` 使用它。源码中的 `use std.collections;` 取自库的 `module` 声明。仅写入 `[dependencies]` 不会自动将名称引入源码。
 - 每个参加项目扫描的 Vyx 源文件都要写 `module`。同一模块可以拆到多个文件。`sources` 按列出顺序收集文件，每个通配符内部按路径排序。`pub` 公开声明，默认可见性为私有。
 - `use app.model as model;` 为模块取别名。导入前缀后可省略该前缀，剩余路径不唯一时要以别名或更长路径区分。详见[模块测试](../tests/check_modules.cmake)。
-- `--target` 选择清单目标，可重复传入。`--triplet` 选择机器和 ABI。`--target-cpu`、`--sysroot` 分别设置处理器和目标系统根。`run` 用于当前宿主可执行的单个程序。
+- `--target` 选择清单目标，可重复传入。`build --triplet` 可重复选择 ABI；`--backend TARGET@TRIPLE` 可显式混合不同后端。`--target-cpu`、`--sysroot` 只覆盖一个 ABI。`run` 用于当前宿主可执行的单个程序。
 
 | `kind` | 产物与配置 |
 | --- | --- |
@@ -67,6 +67,47 @@ vyxc build --target app -O2 -j4 --artifact-file product.txt
 | `nvptx` | PTX 及宿主启动头文件，默认 `nvptx64-nvidia-cuda`，用 `kernels` 指定内核符号 |
 
 原生系统差异可写在 `[targets.app.systems.windows]` 等表中，选择额外源码和 `libs`。裸库名交给链接器搜索，`./lib/example.a` 按所属清单目录解析。`[systems.linux]` 可提供系统默认值，`[platforms."aarch64-linux-android24"]` 可覆盖特定三元组的设置。实际配置见 [std.io](../stdlib/io/Vyx.toml)、[std.network](../stdlib/network/Vyx.toml) 和[系统配置测试](../tests/project_systems.py)。
+
+## 在一个宿主构建多个后端
+
+同一项目、同一种目标需要多个 ABI 时，重复 `--triplet`；多个目标与多个 ABI 形成笛卡尔积：
+
+```sh
+vyxc build --target app --triplet host --triplet aarch64-linux-android24 -j4 --output-dir dist
+```
+
+当项目包含原生程序、Wasm 或 PTX 等不同种类目标时，用 `--backend TARGET@TRIPLE` 指定精确的目标/ABI 对：
+
+```sh
+vyxc build --backend app@host --backend app@aarch64-linux-android24 \
+  --backend web@wasm32-unknown-unknown --backend gpu@nvptx64-nvidia-cuda \
+  --output-dir dist --artifact-manifest artifacts.json -j4
+```
+
+`host` 解析为宿主工具链的 ABI；`auto` 使用目标类型的默认 ABI。不能将 `--backend` 与 `--target`、`--triplet` 合用，重复的目标/ABI 对只构建一次，不相容的类型在任何后端开始编译前报错。每个 ABI 使用独立的工作树、依赖图、编译器参数、钩子与链接器，整个命令共享指定的并行任务预算，不会执行跨平台产物。
+
+多 ABI 构建通过项目的 `systems` 和 `platforms` 表选择工具链；通常无需反复修改宿主环境。例如在 Windows 上同时使用宿主 Clang、Android NDK 和 Linux 交叉 sysroot：
+
+```toml
+[systems.android]
+clang = "C:/Android/ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe"
+clangxx = "C:/Android/ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/clang++.exe"
+
+[platforms."x86_64-unknown-linux-gnu"]
+sysroot = "./toolchains/linux-x64"
+toolchain_args = ["--gcc-toolchain=C:/toolchains/linux-x64/usr", "-fuse-ld=lld"]
+
+[platforms."nvptx64-nvidia-cuda"]
+cpu = "sm_75"
+```
+
+精确 ABI 的设置优先于系统默认值。支持 `clang`、`clangxx`、`archiver`、`nm`、`wasm_ld`、`cpu`、`sysroot`、`runtime`、`parallel_runtime`，以及 `toolchain_args`、`link_args`、`libs`。工具绝对路径和相对清单目录的路径均可指定；裸工具名按 PATH 搜索。`toolchain_args` 会参与目标 C/C++ 的配置检测、编译和链接；不要在其中重写 ABI 或 sysroot。多 ABI 时，把 CPU、sysroot 差异放到各平台表，不使用一个全局覆盖。
+
+跨原生可执行文件/动态库构建时，如果没有指定目标 `runtime`，Windows、Linux、Android 和 macOS 按目标头文件、布局和 ABI 编译应用运行库，不使用宿主 archive。需要 `sdk:parallel` 的跨平台目标可指定预编译 `parallel_runtime`，没有指定且 SDK 中没有该 ABI 的 provider 时，用目标 C++ 工具链构建它。真实的系统库、SDK、启动对象及目标 C++ 标准库必须可用；没有目标 sysroot 时，支持的 CPU 仍可生成不依赖 libc 的对象/静态库，而不是伪造可执行文件。Apple 动态库/可执行文件需要相应的合法 SDK。PTX 生成不要求运行 GPU。
+
+产物导出使用 `--output-dir`，布局为 `dist/<triplet>/<target>/<filename>`。JSON 清单通过 `--artifact-manifest` 指定，未指定时多后端构建默认写入构建目录下的 `artifacts.json`。每条记录包含目标名、请求 ABI、工具链规范化 ABI、系统、产物类型、主产物路径和所有枚举产物的大小与 SHA-256；PTX 头文件、项目动态库依赖、Windows 导入库和部署的 SDK provider 也随对应目标导出。系统安装库及未声明的第三方动态依赖不自动打包。失败的构建不会写出本次成功清单。单个目标/ABI 的旧 `--artifact-file` 仍记录一个路径。
+
+实际回归见 [多后端矩阵](../tests/project_matrix.py)，其 PTX 检查只编译、不运行 GPU。
 
 ## 包、构建脚本与缓存
 
@@ -81,7 +122,7 @@ vyxc build --target app -O2 -j4 --artifact-file product.txt
 
 `[build-dependencies]` 提供宿主构建依赖。`[scripts.名称]` 声明脚本的 `sources`、`deps` 和 `args`，`[hooks]` 把脚本分配到各阶段。同一阶段按数组顺序执行，出错时停止。脚本拥有普通宿主程序的权限，构建陌生项目时请先检查脚本和依赖。
 
-交叉编译时，`VYX_CLANG` 指向目标工具链。若它无法生成宿主可执行文件，可用 `VYX_HOST_CLANG` 指定宿主 Clang。项目用后者确定宿主三元组并编译脚本，运行脚本时 `VYX_BUILD_CLANG` 仍指向目标工具链。参见 [Cacao 的 Android 配置](../stdlib/cacao/README.md#android-交叉编译)。
+交叉编译时，推荐为各 ABI 配置前述工具链设置；单一目标也可用 `VYX_CLANG` 指向目标工具链。若它无法生成宿主可执行文件，可用 `VYX_HOST_CLANG` 指定宿主 Clang。项目用后者确定宿主三元组并编译脚本，运行脚本时 `VYX_BUILD_CLANG` 仍指向目标工具链。参见 [Cacao 的 Android 配置](../stdlib/cacao/README.md#android-交叉编译)。
 
 ```text
 pre-build → pre-configure → post-configure → pre-compile

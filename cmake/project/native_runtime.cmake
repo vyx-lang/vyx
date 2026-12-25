@@ -1,11 +1,11 @@
-# Executable and shared-library clients need an application runtime built for
-# the same Android ABI and API level as their Vyx modules.
-function(vyx_android_runtime target)
+# Executable and shared-library clients need an application runtime built
+# for the exact target ABI and system headers, never the host archive.
+function(vyx_native_runtime target)
     set(src "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../runtime")
-    set(out "${CMAKE_CURRENT_BINARY_DIR}/android-runtime")
+    set(out "${CMAKE_CURRENT_BINARY_DIR}/target-runtime")
     file(MAKE_DIRECTORY "${out}")
     include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../NativeAsync.cmake")
-    vyx_build_async(objects "${compiler}" "${clang}" "${src}" "${out}/async.o" android
+    vyx_build_async(objects "${compiler}" "${clang}" "${src}" "${out}/async.o" "${system}"
         FLAGS ${object_flags} ENVIRONMENT ${frontend_env})
     list(APPEND objects "${out}/memory.o")
     add_custom_command(OUTPUT "${out}/memory.o"
@@ -17,7 +17,7 @@ function(vyx_android_runtime target)
     foreach(unit panic streams text heap console statics)
         set(object "${out}/${unit}.o")
         set(source "${src}/${unit}.vyx")
-        if(unit STREQUAL "streams" AND t MATCHES "android(eabi)?[0-9]+$")
+        if(system STREQUAL "android" AND unit STREQUAL "streams" AND t MATCHES "android(eabi)?[0-9]+$")
             string(REGEX MATCH "[0-9]+$" api "${t}")
             if(api LESS 23)
                 set(source "${src}/android/streams.vyx")

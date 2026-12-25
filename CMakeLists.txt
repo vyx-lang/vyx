@@ -527,6 +527,14 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_systems.py" --compiler "${stage2}"
                 --clang "${VYX_CLANG}" --ar "${VYX_AR}" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}")
             set_tests_properties(build.system_profiles PROPERTIES FIXTURES_REQUIRED bootstrapped)
+            set(matrix_ndk)
+            if(EXISTS "${VYX_ANDROID_NDK}/source.properties")
+                set(matrix_ndk --ndk "${VYX_ANDROID_NDK}")
+            endif()
+            add_test(NAME build.backend_matrix COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_matrix.py" --compiler "${stage2}"
+                --clang "${VYX_CLANG}" --ar "${VYX_AR}" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}" ${matrix_ndk})
+            set_tests_properties(build.backend_matrix PROPERTIES FIXTURES_REQUIRED bootstrapped)
             add_test(NAME build.module_graph COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/module_build.py" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}"
                 --helper "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VyxModules.cmake" --compiler "${stage2}"

@@ -2,6 +2,12 @@
  * The x86 Fiber callback has a system epilogue and calls the Vyx C entry. */
 .text
 #if defined(__i386__)
+/* No SEH handlers are installed by these assembly leaf/trampoline routines.
+ * Declare the object compatible with the Windows x86 SafeSEH linker check,
+ * as Clang does for C-generated x86 COFF objects. */
+.def @feat.00; .scl 3; .type 0; .endef
+.globl @feat.00
+@feat.00 = 1
 .globl _rt_windows_current_fiber
 _rt_windows_current_fiber:
     movl %fs:0x10, %eax
