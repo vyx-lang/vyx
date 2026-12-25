@@ -13,28 +13,62 @@ ANSI = re.compile(rb"\x1b\[[0-9;]+m")
 
 def terminal_stderr(command, root, env):
     import pty
+    import select
+    import termios
+    import threading
 
     master, slave = pty.openpty()
+    # Compare diagnostic bytes, not host PTY output processing (CR/LF or tabs).
+    terminal = termios.tcgetattr(slave)
+    terminal[1] = terminal[1] & ~termios.OPOST
+    termios.tcsetattr(slave, termios.TCSANOW, terminal)
+    os.set_blocking(master, False)
+    output = bytearray()
+    errors = []
+    done = threading.Event()
+
+    def drain():
+        try:
+            while True:
+                ready, _, _ = select.select([master], [], [], 0.05)
+                if not ready:
+                    if done.is_set():
+                        break
+                    continue
+                try:
+                    chunk = os.read(master, 4096)
+                except BlockingIOError:
+                    continue
+                except OSError as error:
+                    if error.errno == errno.EIO and done.is_set():
+                        break
+                    raise
+                if not chunk:
+                    break
+                output.extend(chunk)
+        except Exception as error:
+            errors.append(error)
+
+    # Darwin can discard unread PTY output when the last slave closes.
+    # Keep our slave open while draining the child concurrently; after the
+    # child exits, stop on an empty queue rather than waiting for hangup/EOF.
+    reader = threading.Thread(target=drain, daemon=True)
     try:
+        assert os.isatty(slave), "openpty did not provide a terminal slave"
+        reader.start()
         try:
             result = subprocess.run(command, cwd=root, env=env, stdout=subprocess.PIPE,
                                     stderr=slave, timeout=20)
         finally:
-            os.close(slave)
+            done.set()
+            reader.join(timeout=5)
+        assert not reader.is_alive(), "terminal output reader did not drain"
+        if errors:
+            raise errors[0]
         assert result.returncode == 1 and result.stdout == b"", result
-        output = bytearray()
-        while True:
-            try:
-                chunk = os.read(master, 4096)
-            except OSError as error:
-                if error.errno != errno.EIO:
-                    raise
-                break
-            if not chunk:
-                break
-            output += chunk
-        return bytes(output)
+        return bytes(output).replace(b"\r\n", b"\n")
     finally:
+        os.close(slave)
         os.close(master)
 
 
@@ -69,11 +103,20 @@ def verify(compiler, root):
     missing_file = run("absent.vyx")
     assert missing_file.startswith(b"absent.vyx: error[E0003]: "), missing_file
     if os.name == "posix":
+        # Distinguish a PTY transport problem from the compiler's auto color.
+        control = [sys.executable, "-c", "import os; assert os.isatty(2); "
+                   "os.write(2, b'\\x1b[31mtty-probe\\x1b[0m\\n'); raise SystemExit(1)"]
+        control_output = terminal_stderr(control, root, env)
+        assert control_output == b"\x1b[31mtty-probe\x1b[0m\n", control_output
         command = [compiler, filename]
-        assert ANSI.search(terminal_stderr(command, root, env))
-        assert not ANSI.search(terminal_stderr(command, root, dict(env, NO_COLOR="1")))
-        assert not ANSI.search(terminal_stderr(command, root, dict(env, TERM="dumb")))
-        assert not ANSI.search(terminal_stderr([compiler, "--color=never", filename], root, env))
+        auto = terminal_stderr(command, root, env)
+        assert ANSI.search(auto) and auto == forced, auto
+        no_color = terminal_stderr(command, root, dict(env, NO_COLOR="1"))
+        assert no_color == plain, no_color
+        dumb = terminal_stderr(command, root, dict(env, TERM="dumb"))
+        assert dumb == plain, dumb
+        never = terminal_stderr([compiler, "--color=never", filename], root, env)
+        assert never == plain, never
 
     write("syntax.vyx", "fn f() -> i32 {\n    return 1\n}\n")
     syntax = run("syntax.vyx")
