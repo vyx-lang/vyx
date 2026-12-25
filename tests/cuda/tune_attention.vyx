@@ -1,0 +1,72 @@
+module tune_attention;
+use std.cuda;
+use std.io;
+use std.collections;
+
+fn candidate<'d>(out:&DeviceBuffer<'d,f32>,q:&DeviceBuffer<'d,f32>,k:&DeviceBuffer<'d,f32>,v:&DeviceBuffer<'d,f32>,
+                queries:u64,keys:u64,d:u64,stage:u64,grid:Dim3,wrong_width:bool)->TuneCandidate {
+    var args=Vec::<KernelArg>::new();
+    args.push(out.raw_device_arg());args.push(q.raw_device_arg());args.push(k.raw_device_arg());args.push(v.raw_device_arg());
+    args.push(KernelArg::u64_value(0));args.push(KernelArg::u64_value(1));
+    args.push(KernelArg::u64_value(queries));args.push(KernelArg::u64_value(keys));args.push(KernelArg::u64_value(d));
+    args.push(KernelArg::f32_value(0.125));args.push(KernelArg::u32_value(0));
+    if(wrong_width){args.push(KernelArg::u32_value(stage as u32));}else{args.push(KernelArg::u64_value(stage));}
+    return TuneCandidate { symbol:String::from("attention"), grid:grid,block:Dim3{x:32,y:1,z:1},
+        shared_bytes:(2*8*d*stage*4) as u32, arguments:args };
+}
+fn tune<'d>(device:&'d Device,image:&Module<'d>)->Result<i32,CudaError> {
+    let queries=256u64; let keys=129u64; let d=64u64;
+    let qcount=(queries*d) as usize; let kcount=(keys*d) as usize;
+    var q=device.allocate::<f32>(qcount)?;var k=device.allocate::<f32>(kcount)?;var v=device.allocate::<f32>(kcount)?;
+    var out=device.allocate::<f32>(qcount)?;
+    var hv=Vec::<f32>::new();hv.resize(kcount,0.0);
+    var hq=Vec::<f32>::new();hq.resize(qcount,0.5);
+    var expected=Vec::<f32>::new();expected.resize(qcount,0.0);
+    var i=0usize;while(i<kcount){*hv.at_mut(i)=((i%31) as i32-15) as f32*0.125;i+=1;}
+    let cols=d as usize; let n=keys as usize;
+    var col=0usize;while(col<cols) {
+        var sum=0.0f64; i=0;
+        while(i<n){sum+=*hv.at(i*cols+col) as f64;i+=1;}
+        let avg=(sum/keys as f64) as f32;i=0;
+        while(i<queries as usize){*expected.at_mut(i*cols+col)=avg;i+=1;}
+        col+=1;
+    }
+    q.upload(&hq)?;k.zero()?;v.upload(&hv)?;device.synchronize()?;
+    let geometry=Dim3{x:queries as u32,y:1,z:1};
+    let shape=AttentionTuneShape{batch:1,queries:queries as usize,keys:keys as usize,head_dim:d as usize,scale:0.125,causal:false};
+    let exact=attention_tune_candidates(&out,&q,&k,&v,None,shape,"attention")?;
+    if(exact.len()!=3){return Ok(13);}
+    var list=attention_tune_candidates(&out,&q,&k,&v,None,shape,"attention","attention_tc","attention_tc_staged")?;
+    if(list.len()!=7){return Ok(14);}
+    list.push(candidate(&out,&q,&k,&v,queries,keys,d,1,Dim3{x:queries as u32-1,y:1,z:1},false));
+    list.push(candidate(&out,&q,&k,&v,queries,keys,d,2,geometry,true));
+    list.push(candidate(&out,&q,&k,&k,queries,keys,d,1,geometry,false)); // complete but wrong input
+    let opts=TuneOptions{warmup:2,iterations:6,rounds:5,absolute:0.0002,relative:0.0002};
+    let result=autotune_f32(device,image,&mut out,&expected,&list,opts)?;
+    if(result.selected>=7 || result.measurements.len()!=10){return Ok(10);}
+    i=0;while(i<result.measurements.len()) {
+        let m=result.measurements.at(i);
+        if(m.correct!=(i<7)){return Ok(11);}
+        print("candidate=${i} passed=${m.correct} status=${m.status} nonfinite=${m.nonfinite} median_ms=${m.median_ms} max_abs_error=${m.max_abs_error}\n");
+        if(i<7 && m.median_ms<result.measurements.at(result.selected).median_ms){return Ok(12);}
+        i+=1;
+    }
+    if(result.measurements.at(7).status!=-6 || result.measurements.at(7).nonfinite!=d as usize || result.measurements.at(8).status!=-3 || result.measurements.at(9).status!=-6 || result.measurements.at(9).nonfinite!=0 || result.measurements.at(9).max_abs_error<=0.0002){return Ok(15);}
+    print("selected=${result.selected} symbol=${list.at(result.selected).symbol.as_str()} candidate_count=10 rejected=3\n");
+    return Ok(42);
+}
+fn verify(ptx:&str,code:&Vec<u8>)->Result<i32,CudaError> {
+    let device=Device::open(0)?;
+    let info=device.info()?;print("device=${info.name} sm=${info.major}${info.minor}\n");
+    let p=device.load_ptx(ptx)?;print("image=PTX\n");let first=tune(&device,&p)?;p.unload()?;
+    if(first!=42){return Ok(first);}
+    let c=device.load_image_raw(code.as_ptr() as rawptr)?;print("image=CUBIN\n");let second=tune(&device,&c)?;c.unload()?;
+    device.close()?;
+    return Ok(second);
+}
+fn run_inputs()->Result<i32,IoError> {
+    let ptx=read_text("gpu.ptx")?;let cubin=read_file("gpu.cubin")?;
+    let status=match verify(ptx.as_str(),&cubin){case Ok(v)=>v,case Err(e)=>1000+e.code};
+    return Ok(status);
+}
+fn main()->i32 {return match run_inputs(){case Ok(v)=>v,case Err(_)=>31};}

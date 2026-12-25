@@ -1,0 +1,106 @@
+/* Internal compiler-only bounded parallel region. No per-task process launch,
+   callbacks use independent TLS storage or explicitly immutable input views. */
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdatomic.h>
+#include <time.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <process.h>
+#else
+#include <pthread.h>
+#include <unistd.h>
+#endif
+
+typedef void (*VyxCompilerTask)(void *, int32_t);
+typedef struct {
+    void *context;
+    VyxCompilerTask task;
+    atomic_uint next;
+    atomic_uint participating;
+    uint32_t count;
+} VyxCompilerRegion;
+
+static void drain(VyxCompilerRegion *r) {
+    int worked=0;
+    for (;;) {
+        uint32_t i=atomic_fetch_add_explicit(&r->next,1u,memory_order_relaxed);
+        if(i>=r->count) return;
+        if(!worked){atomic_fetch_add_explicit(&r->participating,1u,memory_order_relaxed);worked=1;}
+        r->task(r->context,(int32_t)i);
+    }
+}
+#ifdef _WIN32
+static unsigned __stdcall worker(void *r) {drain((VyxCompilerRegion *)r);return 0;}
+#else
+static void *worker(void *r) {drain((VyxCompilerRegion *)r);return NULL;}
+#endif
+
+/* Environment fallback is valid for the project runner's per-child budget.
+   Explicit CLI overrides the env only for this driver invocation. */
+int32_t rt_compiler_workers(int32_t request) {
+    if(request>=1 && request<=64) return request;
+    if(request!=0) return -1;
+    const char *s=getenv("VYX_FRONTEND_JOBS");
+    if(s && *s) {
+        unsigned n=0;
+        for(;*s;++s) {
+            if(*s<'0'||*s>'9'||n>64) return -1;
+            n=n*10u+(unsigned)(*s-'0');
+        }
+        return n>=1&&n<=64?(int32_t)n:-1;
+    }
+#ifdef _WIN32
+    return GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)>1?2:1;
+#else
+    return sysconf(_SC_NPROCESSORS_ONLN)>1?2:1;
+#endif
+}
+
+/* The caller participates; creation pressure only reduces the actual team.
+   Every job is claimed once, even if starting some OS threads fails. Join is
+   the publication fence before reading any callback output. */
+int32_t rt_compiler_parallel_for(void *context,VyxCompilerTask task,int32_t count,int32_t workers) {
+    if(!task||count<0||workers<1||workers>64)return -1;
+    if(!count)return 0;
+    if(workers>count)workers=count;
+    VyxCompilerRegion r={context,task,ATOMIC_VAR_INIT(0u),ATOMIC_VAR_INIT(0u),(uint32_t)count};
+    int started=0;
+#ifdef _WIN32
+    HANDLE threads[63];
+    for(int i=1;i<workers;++i) {
+        uintptr_t h=_beginthreadex(NULL,0,worker,&r,0,NULL);
+        if(!h)break;
+        threads[started++]=(HANDLE)h;
+    }
+    drain(&r);
+    for(int i=0;i<started;++i) {if(WaitForSingleObject(threads[i],INFINITE)!=WAIT_OBJECT_0)abort();CloseHandle(threads[i]);}
+#else
+    pthread_t threads[63];
+    for(int i=1;i<workers;++i) {
+        if(pthread_create(&threads[started],NULL,worker,&r)!=0)break;
+        ++started;
+    }
+    drain(&r);
+    for(int i=0;i<started;++i)if(pthread_join(threads[i],NULL)!=0)abort();
+#endif
+    return (int32_t)atomic_load_explicit(&r.participating,memory_order_relaxed);
+}
+
+uint64_t rt_compiler_clock_ns(void) {
+#ifdef _WIN32
+    LARGE_INTEGER t,f;
+    if(!QueryPerformanceCounter(&t)||!QueryPerformanceFrequency(&f)||f.QuadPart<=0)return 0;
+    uint64_t ticks=(uint64_t)t.QuadPart, hz=(uint64_t)f.QuadPart;
+    return (ticks/hz)*UINT64_C(1000000000)+(ticks%hz)*UINT64_C(1000000000)/hz;
+#else
+    struct timespec t;
+    if(clock_gettime(CLOCK_MONOTONIC,&t)!=0)return 0;
+    return (uint64_t)t.tv_sec*UINT64_C(1000000000)+(uint64_t)t.tv_nsec;
+#endif
+}

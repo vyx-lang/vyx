@@ -67,7 +67,7 @@ def cpu(root, compiler, env):
         assert diagnostic in error, error
 
 
-def gpu(root, compiler, env):
+def gpu(root, compiler, env, hardware=False):
     (root / "Vyx.toml").write_text(
         '[project]\nname = "gpu_data"\ndefault = "gpu"\n'
         '[targets.gpu]\nkind = "nvptx"\nsources = ["gpu_shaped_data.vyx"]\n'
@@ -91,6 +91,9 @@ def gpu(root, compiler, env):
     libraries = [] if os.name == "nt" else ["-ldl", "-lm"]
     run([env["VYX_CLANG"], "-std=c11", "-O2", "-I", artifact.parent,
          TESTS / "gpu_shaped_data.c", *libraries, "-o", exe], root, env)
+    if not hardware:
+        print("PTX and host launcher verified without loading the CUDA driver.")
+        return
     result = subprocess.run([exe], cwd=root, env=env, timeout=30)
     if result.returncode == 77:
         print("PTX checked. CUDA hardware unavailable.")
@@ -103,6 +106,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--gpu", action="store_true")
+    parser.add_argument("--hardware", action="store_true")
     parser.add_argument("--clang")
     parser.add_argument("--cmake")
     parser.add_argument("--ninja")
@@ -113,5 +117,7 @@ if __name__ == "__main__":
         if value:
             environment["VYX_" + tool.upper()] = value
     with tempfile.TemporaryDirectory(prefix="vyx-data-") as scratch:
-        verify = gpu if options.gpu else cpu
-        verify(Path(scratch), options.compiler.resolve(strict=True), environment)
+        if options.gpu:
+            gpu(Path(scratch), options.compiler.resolve(strict=True), environment, options.hardware)
+        else:
+            cpu(Path(scratch), options.compiler.resolve(strict=True), environment)

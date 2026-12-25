@@ -1,0 +1,137 @@
+module app;
+use std.cuda;
+use std.collections;
+use std.io;
+
+fn verify_image<'d>(device: &'d Device, module: &Module<'d>) -> Result<i32,CudaError> {
+    let n=185usize;
+    var a=device.allocate::<f32>(n)?;
+    var b=device.allocate::<f32>(n)?;
+    var out=device.allocate::<f32>(n)?;
+    var host=Vec::<f32>::new(); host.resize(n,0.0);
+    var pinned_in=device.pinned::<f32>(n)?;
+    var pinned_out=device.pinned::<f32>(n)?;
+    var stream=device.stream()?;
+    let reader=device.stream()?;
+    let first=device.event()?;
+    let ready=device.event()?;
+    let done=device.event()?;
+    let block=Dim3 { x:128, y:1, z:1 };
+    let grid=Dim3::linear(n,block.x)?;
+    var args=Vec::<KernelArg>::new();
+    args.push(out.raw_device_arg()); args.push(a.raw_device_arg()); args.push(b.raw_device_arg());
+
+    // Reject a scalar with the wrong physical width and missing argument.
+    var bad=Vec::<KernelArg>::new();
+    bad.push(KernelArg::u32_value(1)); bad.push(a.raw_device_arg()); bad.push(b.raw_device_arg());
+    let wrong=module.launch_on_raw(&stream,"add37",grid,block,&bad);
+    if (!(match wrong {case Err(e)=>e.layout_mismatch(),case Ok(_)=>false})) {return Ok(11);}
+    var missing=Vec::<KernelArg>::new(); missing.push(out.raw_device_arg());
+    let short=module.launch_on_raw(&stream,"add37",grid,block,&missing);
+    if (!(match short {case Err(e)=>e.layout_mismatch(),case Ok(_)=>false})) {return Ok(12);}
+
+    // Synchronous upload, zero, copy and download on normal device memory.
+    var i=0usize;
+    while(i<n) { *host.at_mut(i)=((i%31) as i32-15) as f32*0.125f32; i+=1; }
+    a.upload(&host)?; b.zero()?; b.copy_from(&a)?; b.download(&mut host)?;
+    i=0;
+    while(i<n) {
+        let expected=((i%31) as i32-15) as f32*0.125f32;
+        if(*host.at(i)!=expected) {return Ok(13);}
+        pinned_in.set(i,expected)?; i+=1;
+    }
+    device.synchronize()?;
+
+    // Pinned H2D, D2D, actual Vyx generated kernel and cross-stream event.
+    first.record(&stream)?;
+    a.upload_async_raw(&pinned_in,&stream)?;
+    b.copy_async_raw(&a,&stream)?;
+    module.launch_on_raw(&stream,"add37",grid,block,&args)?;
+    ready.record(&stream)?;
+    reader.wait_event(&ready)?;
+    out.download_async_raw(&mut pinned_out,&reader)?;
+    done.record(&reader)?;
+    done.synchronize()?;
+    if (!(ready.ready()? && done.ready()? && reader.ready()? && stream.ready()?)) {return Ok(14);}
+    let elapsed=first.elapsed_ms(&ready)?;
+    if (!(elapsed>=0.0)) {return Ok(15);}
+    i=0;
+    while(i<n) {
+        let expected=((i%31) as i32-15) as f32*0.25f32;
+        let value=match pinned_out.get(i) {case Some(v)=>v,case None=>-999.0};
+        if(value!=expected) {return Ok(16);}
+        i+=1;
+    }
+
+    // Capture a real kernel and prove replay uses new input, not an old output.
+    stream.begin_capture_raw()?;
+    module.launch_on_raw(&stream,"add37",grid,block,&args)?;
+    let graph=device.end_capture_raw(&mut stream)?;
+    let execution=device.instantiate_graph(&graph)?;
+    var replay=1usize;
+    while(replay<=2) {
+        i=0;
+        while(i<n) {pinned_in.set(i,((i%17) as i32-8) as f32*0.125f32+replay as f32)?; i+=1;}
+        a.upload_async_raw(&pinned_in,&stream)?;
+        b.copy_async_raw(&a,&stream)?;
+        execution.launch_raw(&stream)?;
+        out.download_async_raw(&mut pinned_out,&stream)?;
+        stream.synchronize()?;
+        i=0;
+        while(i<n) {
+            let expected=((i%17) as i32-8) as f32*0.25f32+2.0f32*replay as f32;
+            let value=match pinned_out.get(i) {case Some(v)=>v,case None=>-999.0};
+            if(value!=expected) {return Ok(17);}
+            i+=1;
+        }
+        replay+=1;
+    }
+    execution.close()?; graph.close()?;
+    out.zero()?; device.synchronize()?;
+    stream.begin_capture_raw()?;
+    module.launch_on_raw(&stream,"add37",grid,block,&args)?;
+    stream.cancel_capture()?;
+    stream.synchronize()?;
+    out.download(&mut host)?;
+    i=0;
+    while(i<n) { if(*host.at(i)!=0.0) {return Ok(19);} i+=1; }
+    module.launch_and_wait("add37",grid,block,&args)?;
+    out.download(&mut host)?;
+    i=0;
+    while(i<n) {
+        let expected=((i%17) as i32-8) as f32*0.25f32+4.0f32;
+        if(*host.at(i)!=expected) {return Ok(18);}
+        i+=1;
+    }
+    done.close()?; ready.close()?; first.close()?;
+    reader.close()?; stream.close()?;
+    pinned_out.free()?; pinned_in.free()?;
+    out.free()?; b.free()?; a.free()?;
+    return Ok(42);
+}
+fn verify(ptx:&str, cubin:&Vec<u8>) -> Result<i32,CudaError> {
+    let device=Device::open(0)?;
+    let info=device.info()?;
+    if(!info.supports_sm(8,0) || info.warp_size!=32) {return Ok(21);}
+    let f=device.features();
+    if(!(f.streams() && f.events() && f.graphs() && f.async_memory() && f.parameter_info() && f.device_copy())) {return Ok(22);}
+    let image=device.load_ptx(ptx)?;
+    let first=verify_image(&device,&image)?;
+    image.unload()?;
+    if(first!=42) {return Ok(first);}
+    let native=device.load_image_raw(cubin.as_ptr() as rawptr)?;
+    let second=verify_image(&device,&native)?;
+    native.unload()?;
+    if(second!=42) {return Ok(100+second);}
+    device.close()?;
+    return Ok(42);
+}
+fn run_input()->Result<i32,IoError> {
+    let text=read_text("gpu.ptx")?;
+    let code=read_file("gpu.cubin")?;
+    let status=match verify(text.as_str(),&code) {case Ok(v)=>v,case Err(e)=>1000+e.code};
+    return Ok(status);
+}
+fn main()->i32 {
+    return match run_input() {case Ok(v)=>v,case Err(_)=>31};
+}

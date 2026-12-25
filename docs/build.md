@@ -85,6 +85,21 @@ ctest --test-dir build -N
 - 用 `ctest --test-dir build --output-on-failure -j2` 运行已注册的测试。注册列表取决于工具和宿主。Python 3.12、`jsonschema`、libclang、Rust/Cargo、SQLite、OpenSSL、curl 和 nghttp2 等依赖见[日常工作流](../.github/workflows/build.yml)。GPU、设备和可选数值库另有运行条件。
 - Rust 成员位码需要与 rustc 的 LLVM 版本兼容的 Clang。CI 在 Linux 为 Rust 1.85 选择 `-DVYX_TEST_RUST_CLANG=/usr/lib/llvm-19/bin/clang`。编译器本身始终使用 MLIR 18。
 
+## 多线程编译与性能诊断
+
+```sh
+vyxc main.vyx other_part.vyx --jobs 4 --emit=exe -o app
+vyxc main.vyx --jobs 4 -O2 --emit=opt-mlir -o main.mlir
+vyxc opt main.mlir --jobs 4 --input mlir --passes 'builtin.module(func.func(cse))' --emit=mlir -o result.mlir
+vyxc build --target app -j8 -O2
+```
+
+- 直接编译的 `--jobs N` (`-jN`) 为词法分析、大函数所有权检查和 MLIR 优化各阶段设置有界 worker 数量（1–64）；这些阶段不重叠。默认每阶段最多两个。`VYX_FRONTEND_JOBS` 与 `VYX_MLIR_JOBS` 可分别设定缺省值，显式 `--jobs` 优先。独立文件可并行解析词法，结果按原始文件顺序导入；重复模块扫描复用词法快照。符号作用域仍按原顺序解析。大函数中的独立借用约束可按区间同时遍历不可变的控制流和借用数据，最后按原顺序报告首个违规；小函数保留直接检查，避免启动开销。
+- MLIR 函数级优化可并行，模块级全局分析、LLVM 目标代码生成及外部链接器保持各自的执行模型。该预算不限制外部 Clang 或平台链接器内部自行创建的线程。`VYX_COMPILER_PROFILE=1` 在 stderr 输出实际前端阶段耗时和词法 worker 统计；`VYX_MLIR_TRACE=1` 输出 Pass 耗时，`VYX_MLIR_TRACE=workers` 额外记录实际执行函数 Pass 的不同线程数、并发峰值和 Pass 总次数，仅用于诊断。
+- 项目 `build -jN` 限制 DAG 中同时运行的就绪作业，子编译默认分配单 worker，有效避免嵌套过度并行。无环模块可以一次前端同时发布 VYI 和 LLVM IR，按内容更新接口；循环模块组成 SCC 后仍确保所有成员接口在实现编译前就绪。
+- 验证项 `build.compiler_parallel_frontend`、`build.compiler_parallel_ownership`、`build.compiler_symbol_index`、`build.mlir_parallel`、`build.compiler_project_dag` 和 `build.project_fused_frontend` 检查跨线程数确定性、符号遮蔽与回退、诊断顺序、实际 MLIR worker 以及增量构建依赖。
+
+性能对照脚本 `tests/compiler_self_benchmark.py` 可对同一组当前编译器源码交替运行新旧编译器，并逐字节核对生成的 MLIR。旧编译器快照应包含匹配的运行库与 MLIR SDK 动态库。
 ## 发布与排错
 
 [母本工作流](../.github/workflows/bootstrap.yml) 在相关清单、构建脚本或工作流变更时运行，也能手动触发。母本归档名包含完整过渡 SHA 和宿主平台，发布到 `transition/vN`。重跑保留已有文件，只补缺失平台。

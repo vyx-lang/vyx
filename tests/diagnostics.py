@@ -147,6 +147,13 @@ def verify(compiler, root):
     asynchronous = run("async.vyx", "--module-source", tasks)
     assert b"async.vyx:3:12: error[E0301]: expected i32, found bool" in asynchronous, asynchronous
     assert b"3 |     return false;" in asynchronous, asynchronous
+    # Anonymous primary files have no module name; private frame hooks must
+    # still use the generated source map, never compare a missing name handle.
+    for jobs in (1, 4):
+        assert run("--jobs", str(jobs), "async.vyx", "--module-source", tasks) == asynchronous
+    write("async.vyx", "use std.tasks;\nasync fn f(x: i32) -> i32 {\n    return x;\n}\n")
+    for jobs in (1, 4):
+        assert not run("--jobs", str(jobs), "async.vyx", "--module-source", tasks, status=0)
 
     for level, code, color, status in (("info", "I0501", 36, 0), ("warning", "W0501", 33, 0), ("error", "E0501", 31, 1)):
         write("legacy.vyx", f'@[discard(logLevel={level},"use the new entry point")] '

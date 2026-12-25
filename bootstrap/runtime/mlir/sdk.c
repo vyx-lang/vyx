@@ -26,6 +26,40 @@ static void print_diagnostic(MlirStringRef chunk, void *unused) {
     fwrite(chunk.data, 1, chunk.length, stderr);
 }
 
+static int llvm_name_starts(LLVMValueRef value, const char *prefix) {
+    size_t size = 0, len = strlen(prefix);
+    const char *name = LLVMGetValueName2(value, &size);
+    return size >= len && memcmp(name, prefix, len) == 0;
+}
+
+/* Keep the bootstrap translator equivalent to the self-hosted SDK. A
+   callsite attribute survives intrinsic declaration canonicalization by a
+   newer LLVM linker; the direct calling function must also be convergent. */
+static int preserve_nvvm_convergence(LLVMModuleRef module, LLVMContextRef context) {
+    unsigned kind = LLVMGetEnumAttributeKindForName("convergent", 10);
+    if (!kind) return 0;
+    LLVMAttributeRef attr = LLVMCreateEnumAttribute(context, kind, 0);
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        if (llvm_name_starts(f, "llvm.nvvm.mma.")) LLVMAddAttributeAtIndex(f, LLVMAttributeFunctionIndex, attr);
+    int changed;
+    do {
+        changed = 0;
+        for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+            for (LLVMBasicBlockRef b = LLVMGetFirstBasicBlock(f); b; b = LLVMGetNextBasicBlock(b))
+                for (LLVMValueRef i = LLVMGetFirstInstruction(b); i; i = LLVMGetNextInstruction(i)) {
+                    if (!LLVMIsACallInst(i)) continue;
+                    LLVMValueRef callee = LLVMGetCalledValue(i);
+                    if (!LLVMIsAInlineAsm(callee) && (!LLVMIsAFunction(callee) || !LLVMGetEnumAttributeAtIndex(callee, LLVMAttributeFunctionIndex, kind))) continue;
+                    LLVMAddCallSiteAttribute(i, LLVMAttributeFunctionIndex, attr);
+                    if (!LLVMGetEnumAttributeAtIndex(f, LLVMAttributeFunctionIndex, kind)) {
+                        LLVMAddAttributeAtIndex(f, LLVMAttributeFunctionIndex, attr);
+                        changed = 1;
+                    }
+                }
+    } while (changed);
+    return 1;
+}
+
 static void attach_companion(MlirOperation module, const char *key, VyxMlirBytes source) {
     if (!source.data) return;
     MlirAttribute text = mlirStringAttrGet(mlirOperationGetContext(module),
@@ -185,12 +219,13 @@ int vyx_mlir_transform_v2(const VyxMlirInput *input, const char *passes,
             LLVMContextRef llvm_context = LLVMContextCreate();
             LLVMModuleRef output = mlirTranslateModuleToLLVMIR(operation, llvm_context);
             valid = output != NULL;
+            if (valid) valid = preserve_nvvm_convergence(output, llvm_context);
             if (valid) {
                 char *text = LLVMPrintModuleToString(output);
                 write(text, strlen(text), user);
                 LLVMDisposeMessage(text);
-                LLVMDisposeModule(output);
             }
+            if (output) LLVMDisposeModule(output);
             LLVMContextDispose(llvm_context);
         } else if (valid) {
             Output output = {write, user};

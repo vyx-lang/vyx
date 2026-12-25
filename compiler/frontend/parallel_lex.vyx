@@ -1,0 +1,221 @@
+module vyxc.core;
+use vyxc.buffers;
+use vyxc.tokens;
+use std.collections;
+
+extern "C" {
+    fn rt_compiler_workers(request:i32)->i32;
+    fn rt_compiler_parallel_for(context:rawptr,callback:cfn(rawptr,i32)->void,count:i32,workers:i32)->i32;
+    fn rt_compiler_clock_ns()->u64;
+    fn malloc(bytes:usize)->rawptr;
+    fn memcpy(dst:rawptr,src:rawptr,n:usize)->rawptr;
+    fn free(address:rawptr)->void;
+}
+
+// A speculative worker sees only immutable source words and an exclusive
+// result slot. Buffer handles, semantic arena addresses and diagnostics never
+// cross threads. The caller imports serialized values strictly in source order.
+derive(Copy)
+struct LexWork {
+    path:i32, source:i32, input:*i32, length:usize,
+    packed:*i32, words:usize, failed:bool, is_async:bool, pipeline:bool,
+}
+derive(Copy)
+struct LexSnapshot {
+    path:i32, source:i32, tokens:TokenStream, failed:bool, is_async:bool, pipeline:bool,
+}
+fn lex_profile_now(cx:&CompilerSession)->u64 {
+    if(!cx.profile_compiler){return 0;}
+    return rt_compiler_clock_ns();
+}
+fn lex_profile_phase(name:&str,started:u64,cx:&CompilerSession)->void {
+    if(!cx.profile_compiler){return;}
+    let ended=rt_compiler_clock_ns();
+    let out=Buffers::create();append(out,"[vyxc-profile] phase=");append(out,name);
+    append(out," elapsed_us=");print_unsigned(out,(ended-started)/1000u64);append(out,"\n");rt_stderr(out);Buffers::release(out);
+}
+fn lex_profile_report(cx:&CompilerSession)->void {
+    if(!cx.profile_compiler){return;}
+    let out=Buffers::create();append(out,"[vyxc-profile] frontend_workers=");number(out,cx.frontend_workers);
+    append(out," actual_workers=");number(out,cx.frontend_actual_workers);
+    append(out," parallel_files=");number(out,cx.frontend_parallel_files);
+    append(out," cache_hits=");number(out,cx.frontend_cache_hits);append(out,"\n");
+    append(out,"[vyxc-profile] ownership_requirements=");print_unsigned(out,cx.ownership_requirements);
+    append(out," parallel_requirements=");print_unsigned(out,cx.ownership_parallel_requirements);
+    append(out," parallel_bodies=");number(out,cx.ownership_parallel_bodies);
+    append(out," actual_workers=");number(out,cx.ownership_actual_workers);
+    append(out," elapsed_us=");print_unsigned(out,cx.ownership_check_ns/1000u64);append(out,"\n");
+    rt_stderr(out);Buffers::release(out);
+}
+
+fn lex_cache_find(path:i32,cx:&CompilerSession)->i32 {
+    let table=cx.front_lex;var i=0;
+    while(i<table.len()) {
+        let row=table.get(i);
+        if(row.path!=0 && Buffers::equal(path,row.path)!=0){return i;}
+        i+=1;
+    }
+    return -1;
+}
+fn lex_cache_add(row:LexSnapshot,cx:&mut CompilerSession)->void {
+    if(ptr_is_null(cx.front_lex.storage)){cx.front_lex=CompilerTable<LexSnapshot>::new();}
+    cx.front_lex.push(row);
+}
+fn lex_read_speculative(path:i32)->i32 {
+    // Do not let speculative prefetch alter which source error is reported.
+    // Unreadable paths are retried by the existing rt_read diagnostic.
+    let name=Buffers::c_string(path);let mode=Buffers::c_string(text_bytes("rb"));
+    let file=fopen(name.data,mode.data);
+    if(ptr_is_null(file)){return 0;}
+    let source=Buffers::read_stream(file);
+    let failed=ferror(file);
+    if(fclose(file)!=0 || failed!=0){Buffers::release(source);return 0;}
+    return source;
+}
+fn lex_raw_value(kind:i32)->bool {return kind==CHARACTER || kind==TUPLE_INDEX;}
+fn lex_numeric_value(kind:i32)->bool {return kind==NUMBER || kind==FLOATING;}
+
+fn lex_parallel_worker(context:rawptr,index:i32)->void {
+    let storage=StorageScope::enter();
+    let job=ptr_offset(context as rawptr as *LexWork,index as usize);
+    if(job[0].source==0){return;}
+    var local=CompilerSession::new();
+    local.lex_recover=true;
+    local.parser.source=Buffers::create();
+    Buffers::append_words(local.parser.source,job[0].input,job[0].length);
+    local.parser.tokens=TokenStream::new(); local.parser.position=0;
+    tokenize(&mut local);
+    if(local.lex_failed){job[0].failed=true;return;}
+    let tokens=local.parser.tokens;
+    let packed=Buffers::create();
+    var p=0;
+    while(p<tokens.end()) {
+        let token=tokens.at(p);p+=4;
+        Buffers::push(packed,token.kind);Buffers::push(packed,token.line);Buffers::push(packed,token.column);
+        if(lex_raw_value(token.kind) || token.value==0) {
+            Buffers::push(packed,0);Buffers::push(packed,token.value);Buffers::push(packed,0);
+        } elif(lex_numeric_value(token.kind)) {
+            let number=numeric_literal(token.value);
+            Buffers::push(packed,2);Buffers::push(packed,number.suffix);Buffers::push(packed,Buffers::len(number.digits));
+            Buffers::append(packed,number.digits);
+        } else {
+            Buffers::push(packed,1);Buffers::push(packed,0);Buffers::push(packed,Buffers::len(token.value));
+            Buffers::append(packed,token.value);
+        }
+    }
+    let count=Buffers::len(packed) as usize;
+    let result=malloc(count*sizeof::<i32>()) as *i32;
+    if(ptr_is_null(result)){job[0].failed=true;return;}
+    memcpy(result as rawptr,Buffers::data(packed) as rawptr,count*sizeof::<i32>());
+    job[0].packed=result;job[0].words=count;job[0].is_async=local.has_async_declaration;job[0].pipeline=local.has_pipeline;
+}
+
+fn lex_import(job:LexWork,cx:&mut CompilerSession)->void {
+    if(job.failed || ptr_is_null(job.packed)) {
+        // Later module_header replays exactly the serial lexer on this source.
+        lex_cache_add(LexSnapshot{path:job.path,source:job.source,tokens:TokenStream{rows:CompilerTable<SourceToken>::empty()},
+            failed:true,is_async:false,pipeline:false},cx);
+        if(!ptr_is_null(job.packed)){free(job.packed as rawptr);}
+        return;
+    }
+    let tokens=TokenStream::new();
+    var i=0usize;
+    while(i<job.words) {
+        let kind=ptr_read(ptr_offset(job.packed,i));
+        let line=ptr_read(ptr_offset(job.packed,i+1));
+        let column=ptr_read(ptr_offset(job.packed,i+2));
+        let tag=ptr_read(ptr_offset(job.packed,i+3));
+        let scalar=ptr_read(ptr_offset(job.packed,i+4));
+        let length=ptr_read(ptr_offset(job.packed,i+5)) as usize;i+=6;
+        var value=scalar;
+        if(tag!=0) {
+            let word=Buffers::create();
+            Buffers::append_words(word,ptr_offset(job.packed,i),length);
+            if(tag==2){value=Buffers::new_record(NumericLiteral{digits:word,suffix:scalar},CompilerRecordKind::NumericLiteral);}
+            else{value=word;}
+        }
+        i+=length;
+        tokens.push(SourceToken{kind:kind,value:value,line:line,column:column});
+    }
+    free(job.packed as rawptr);
+    lex_cache_add(LexSnapshot{path:job.path,source:job.source,tokens:tokens,
+        failed:false,is_async:job.is_async,pipeline:job.pipeline},cx);
+}
+
+// Direct source groups and unqualified module-source header scans share the
+// cache. Only the parallel lexical phase is concurrent; import/effect/type
+// resolution remains deterministic and invocation-local.
+fn lex_prefetch(paths:i32,cx:&mut CompilerSession)->void {
+    if(cx.frontend_workers<=1 || Buffers::len(paths)<2){return;}
+    var jobs=Vec::<LexWork>::new(); var i=0;
+    while(i<Buffers::len(paths)) {
+        let path=Buffers::get(paths,i);i+=1;
+        if(lex_cache_find(path,cx)<0) {
+            var duplicate=false;var j=0usize;
+            while(j<jobs.len()){if(Buffers::equal(path,jobs.at(j).path)!=0){duplicate=true;break;}j+=1;}
+            if(!duplicate) {
+                let source=lex_read_speculative(path);
+                if(source!=0) {
+                    jobs.push(LexWork{path:path,source:source,input:Buffers::data(source),length:Buffers::len(source) as usize,
+                        packed:null,words:0,failed:false,is_async:false,pipeline:false});
+                }
+            }
+        }
+    }
+    if(jobs.len()<2){
+        // Keep a single already-read file available without another I/O.
+        if(jobs.len()==1){let job=jobs.at(0);lex_cache_add(LexSnapshot{path:job.path,source:job.source,
+            tokens:TokenStream{rows:CompilerTable<SourceToken>::empty()},failed:true,is_async:false,pipeline:false},cx);}
+        return;
+    }
+    let started=lex_profile_now(cx);
+    let actual=rt_compiler_parallel_for(jobs.as_mut_ptr() as rawptr,lex_parallel_worker,jobs.len() as i32,cx.frontend_workers);
+    if(actual<0){rt_fatal(text_bytes("compiler frontend thread region invalid"),cx);}
+    if(actual>cx.frontend_actual_workers){cx.frontend_actual_workers=actual;}
+    cx.frontend_parallel_files+=jobs.len() as i32;
+    lex_profile_phase("parallel_lex",started,cx);
+    var j=0usize;while(j<jobs.len()){lex_import(*jobs.at(j),cx);j+=1;}
+    lex_profile_phase("parallel_lex_and_import",started,cx);
+}
+fn lex_clone_tokens(tokens:TokenStream)->TokenStream {
+    return TokenStream{rows:tokens.rows.fork()};
+}
+fn lex_clone_source(source:i32)->i32 {
+    let copy=Buffers::create();Buffers::append(copy,source);return copy;
+}
+
+// Install lexical snapshots before platform selection or other token/source
+// transformations. A header-only module registration keeps the untouched raw
+// snapshot for later compilation; real module reads consume it. No interned
+// identifier handles are shared between distinct source occurrences.
+fn lex_install(path:i32,keep:bool,cx:&mut CompilerSession)->void {
+    let cached=lex_cache_find(path,cx);
+    cx.parser.path=path;cx.parser.position=0;seek_syntax(0,cx);
+    let prior_pipeline=cx.has_pipeline;
+    cx.has_async_declaration=false;cx.lex_failed=false;cx.lex_recover=false;cx.has_pipeline=false;
+    if(cached>=0) {
+        let row=cx.front_lex.get(cached);cx.frontend_cache_hits+=1;
+        cx.parser.source=if(keep){lex_clone_source(row.source)}else{row.source};
+        if(!row.failed) {
+            cx.parser.tokens=if(keep){lex_clone_tokens(row.tokens)}else{row.tokens};
+            cx.has_async_declaration=row.is_async;cx.has_pipeline=row.pipeline;
+        } else {
+            // Replay recoverable lexical error (or a sole prefetched source)
+            // with the actual path and normal diagnostic behavior.
+            cx.parser.tokens=TokenStream::new(); tokenize(cx);
+            if(keep) {
+                var updated=row;updated.failed=false;updated.tokens=lex_clone_tokens(cx.parser.tokens);
+                updated.is_async=cx.has_async_declaration;updated.pipeline=cx.has_pipeline;
+                cx.front_lex.set(cached,updated);
+            }
+        }
+        if(!keep){var consumed=row;consumed.path=0;cx.front_lex.set(cached,consumed);}
+    } else {
+        let source=rt_read(path,cx);cx.parser.source=source;cx.parser.tokens=TokenStream::new();tokenize(cx);
+        if(keep) {
+            lex_cache_add(LexSnapshot{path:path,source:lex_clone_source(cx.parser.source),tokens:lex_clone_tokens(cx.parser.tokens),
+                failed:false,is_async:cx.has_async_declaration,pipeline:cx.has_pipeline},cx);
+        }
+    }
+    cx.has_pipeline=cx.has_pipeline||prior_pipeline;
+}

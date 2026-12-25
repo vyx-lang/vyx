@@ -11,7 +11,7 @@
 
 // The record layout is shared with compiler/codegen/mlir_sdk.vyx.
 enum { TYPE_ARRAY = 1, TYPE_STRUCT, TYPE_PACKED, TYPE_VECTOR, TYPE_FUNC, TYPE_LLVM_FUNC, TYPE_LLVM_VARARG };
-enum { TYPE_PTR = -100, TYPE_PTR_MARKER = -101, TYPE_INDEX = -102, TYPE_F32 = -103, TYPE_F64 = -104 };
+enum { TYPE_PTR = -100, TYPE_PTR_MARKER = -101, TYPE_INDEX = -102, TYPE_F32 = -103, TYPE_F64 = -104, TYPE_PTR_SHARED = -105, TYPE_F16 = -106, TYPE_BF16 = -107 };
 enum { ATTR_SYMBOL = 1, ATTR_STRING, ATTR_I64, ATTR_INT, ATTR_FLOAT, ATTR_TYPE,
        ATTR_I32_ARRAY, ATTR_I64_ARRAY, ATTR_UNIT, ATTR_BOOL, ATTR_ENUM, ATTR_SYMBOLS,
        ATTR_I32_LIST, ATTR_NESTED_SYMBOL, ATTR_DICT_ARRAY };
@@ -95,6 +95,9 @@ static MlirType type(Builder *builder, int handle) {
         case 0: return mlirLLVMVoidTypeGet(context);
         case TYPE_PTR: return mlirLLVMPointerTypeGet(context, 0);
         case TYPE_PTR_MARKER: return mlirLLVMPointerTypeGet(context, 1);
+        case TYPE_PTR_SHARED: return mlirLLVMPointerTypeGet(context, 3);
+        case TYPE_F16: return mlirF16TypeGet(context);
+        case TYPE_BF16: return mlirBF16TypeGet(context);
         case TYPE_INDEX: return mlirIndexTypeGet(context);
         case TYPE_F32: return mlirF32TypeGet(context);
         case TYPE_F64: return mlirF64TypeGet(context);

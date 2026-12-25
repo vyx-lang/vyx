@@ -16,6 +16,8 @@ struct BufferEntry {
     record: rawptr,
     name: i32,
     kind: CompilerRecordKind,
+    symbol_key: bool,
+    name_hash: u64,
 }
 derive(Eq)
 pub enum CompilerRecordKind {
@@ -98,6 +100,7 @@ struct CompilerStorage {
     remaining: usize,
     cleanup: Vec<StorageCleanup>,
     temporary_paths: i32,
+    symbol_epoch: u64,
 }
 
 fn active_storage() -> *CompilerStorage {
@@ -132,12 +135,53 @@ impl StorageScope {
         static let registered: i32 = atexit(close_on_exit);
         if (registered != 0) { rt_panic("cannot register compiler storage cleanup"); }
         let storage = new(CompilerStorage { parent: current_storage(), entries: Vec<BufferEntry>::with_capacity(16),
-            pages: Vec<HostBuffer>::new(), next: null, remaining: 0, cleanup: Vec<StorageCleanup>::new(), temporary_paths: 0 });
+            pages: Vec<HostBuffer>::new(), next: null, remaining: 0, cleanup: Vec<StorageCleanup>::new(), temporary_paths: 0, symbol_epoch: 1u64 });
         select_storage(storage);
         return Self { storage: storage };
     }
     pub fn drop(&mut self) -> void { close_storage(self.storage); }
 }
+
+// A short-lived explicit, read-only arena view. Borrow-analysis workers only
+// receive this view, not the ambient TLS storage or a writable arena handle.
+// The owning compiler must join all readers before resuming arena mutations.
+derive(Copy)
+pub struct StorageReadView { root:*CompilerStorage }
+impl StorageReadView {
+    pub fn validate_range(&self,first:i32,end:i32,count:i32)->void {
+        if(first<0||end<first||end>count){rt_panic("invalid compiler read range");}
+    }
+    fn entry(&self,id:i32)->*BufferEntry {
+        if(id<=0){rt_panic("invalid buffer handle");}
+        let root=self.root;let entries=&root[0].entries;
+        if(id as usize>entries.len()){rt_panic("invalid buffer handle");}
+        return ptr_offset(entries.as_ptr(),(id-1) as usize);
+    }
+    pub fn len(&self,id:i32)->i32 {
+        let address=self.entry(id);let entry=ptr_borrow(address,&address);
+        if(entry.kind!=CompilerRecordKind::None){Buffers::invalid_record();}
+        return entry.words.len() as i32;
+    }
+    pub fn get(&self,id:i32,index:i32)->i32 {
+        let address=self.entry(id);let entry=ptr_borrow(address,&address);
+        if(entry.kind!=CompilerRecordKind::None){Buffers::invalid_record();}
+        let offset=Buffers::index(index,entry.words.len());
+        return ptr_read(ptr_offset(entry.words.as_ptr(),offset));
+    }
+    pub fn is_record(&self,id:i32,kind:CompilerRecordKind)->bool {
+        if(id<=0){return false;}
+        let address=self.entry(id);return address[0].kind==kind;
+    }
+    fn checked_record(&self,id:i32,kind:CompilerRecordKind)->rawptr {
+        let address=self.entry(id);
+        if(address[0].kind!=kind || ptr_is_null(address[0].record)){Buffers::invalid_record();}
+        return address[0].record;
+    }
+    pub fn read_record<T>(&self,id:i32,kind:CompilerRecordKind)->T where T:Copy {
+        return ptr_read(self.checked_record(id,kind) as *T);
+    }
+}
+pub fn storage_read_view()->StorageReadView {return StorageReadView{root:active_storage()};}
 
 fn release_with_storage(data: rawptr, release: cfn(rawptr) -> void) -> void {
     let storage = active_storage();
@@ -265,7 +309,8 @@ impl<T> SymbolId<T> where T: Copy {
     }
     pub fn from_record(handle: i32, kind: CompilerRecordKind) -> Self {
         let address = Buffers::record::<T>(handle, kind);
-        return Self { address: address, name: SymbolName::from_bytes(Buffers::name(handle)), handle: handle };
+        let key=Buffers::name(handle); Buffers::mark_symbol_key(key);
+        return Self { address: address, name: SymbolName::from_bytes(key), handle: handle };
     }
     pub fn present(&self) -> bool { return !ptr_is_null(self.address); }
     pub fn value(&self) -> T {
@@ -277,50 +322,119 @@ impl<T> SymbolId<T> where T: Copy {
     pub fn raw(&self) -> i32 { return self.handle; }
 }
 
-// Insertion order is significant for shadowing, cleanup, overloads and
-// dynamic dispatch. Forks share existing IDs, but have independent scope ends.
-pub struct SymbolTable<T> where T: Copy { rows: CompilerTable<SymbolId<T>> }
+// Insertion order remains authoritative for scope rollback and diagnostics.
+// A lazy hash chain accelerates large name tables without interning distinct
+// token occurrences. Copies share both ordered rows and the index; forks
+// retain the same symbol IDs but have an independent set of buckets.
+const SYMBOL_INDEX_MIN: i32 = 16;
+struct SymbolIndex {
+    buckets:i32, links:i32, capacity:i32, indexed:i32, epoch:u64,
+}
+fn fresh_symbol_index()->*SymbolIndex {
+    return store_record(SymbolIndex{buckets:0,links:0,capacity:0,indexed:-1,epoch:0u64});
+}
+pub struct SymbolTable<T> where T: Copy { rows: CompilerTable<SymbolId<T>>, index:*SymbolIndex }
 impl<T> SymbolTable<T> where T: Copy {
-    pub fn new() -> Self { return Self { rows: CompilerTable<SymbolId<T>>::new() }; }
-    pub fn empty() -> Self { return Self { rows: CompilerTable<SymbolId<T>>::empty() }; }
+    pub fn new() -> Self { return Self { rows: CompilerTable<SymbolId<T>>::new(),index:fresh_symbol_index() }; }
+    pub fn empty() -> Self { return Self { rows: CompilerTable<SymbolId<T>>::empty(),index:null }; }
     pub fn ready(&self) -> bool { return !ptr_is_null(self.rows.storage); }
-    pub fn fork(&self) -> Self { return Self { rows: self.rows.fork() }; }
+    pub fn fork(&self) -> Self { return Self { rows: self.rows.fork(),index:fresh_symbol_index() }; }
     pub fn len(&self) -> i32 { return self.rows.len(); }
     pub fn get(self, index: i32) -> SymbolId<T> { return self.rows.get(index); }
+    fn index_valid(self) -> bool {
+        return !ptr_is_null(self.index) && self.index[0].indexed==self.len() &&
+            self.index[0].epoch==Buffers::symbol_epoch();
+    }
+    fn bucket(self,bytes:i32)->i32 {
+        return (Buffers::symbol_hash(bytes) & (self.index[0].capacity-1) as u64) as i32;
+    }
+    fn index_add(self,row:i32,id:SymbolId<T>)->void {
+        let ix=self.index;
+        if(id.name.bytes==0){Buffers::push(ix[0].links,-1);return;}
+        let bucket=self.bucket(id.name.bytes);
+        Buffers::push(ix[0].links,Buffers::get(ix[0].buckets,bucket));
+        Buffers::set(ix[0].buckets,bucket,row);
+    }
+    fn build_index(self)->void {
+        let count=self.len();let ix=self.index;
+        if(ptr_is_null(ix)){Buffers::missing_symbol();}
+        var cap=32;
+        if(ix[0].capacity>cap){cap=ix[0].capacity;}
+        while(cap/2<count){
+            if(cap>1073741823){Buffers::symbol_index_failure("compiler symbol index too large");}
+            cap*=2;
+        }
+        if(ix[0].buckets==0){ix[0].buckets=Buffers::create();ix[0].links=Buffers::create();}
+        Buffers::truncate(ix[0].buckets,0);Buffers::truncate(ix[0].links,0);
+        ix[0].capacity=cap;var i=0;
+        while(i<cap){Buffers::push(ix[0].buckets,-1);i+=1;}
+        i=0;while(i<count){self.index_add(i,self.get(i));i+=1;}
+        ix[0].indexed=count;ix[0].epoch=Buffers::symbol_epoch();
+    }
     pub fn set(self, index: i32, id: SymbolId<T>) -> i32 {
         if (!id.present()) { Buffers::missing_symbol(); }
-        self.rows.set(index, id); return 0;
+        self.rows.set(index,id);self.index[0].indexed=-1;return 0;
     }
     pub fn insert(self, id: SymbolId<T>) -> i32 {
         if (!id.present()) { Buffers::missing_symbol(); }
-        self.rows.push(id); return 0;
-    }
-    pub fn append(self, source: Self) -> i32 {
-        let n = source.len(); var i = 0;
-        while (i < n) { self.insert(source.get(i)); i += 1; }
+        let count=self.len();
+        let extend=self.index_valid() && count+1<=self.index[0].capacity/2;
+        self.rows.push(id);
+        if(extend){self.index_add(count,id);self.index[0].indexed=count+1;}
+        else{self.index[0].indexed=-1;}
         return 0;
     }
-    pub fn truncate(self, mark: i32) -> i32 { self.rows.truncate(mark); return 0; }
-    pub fn last(&self) -> SymbolId<T> { return self.get(self.len() - 1); }
-    pub fn pop(&self) -> void { self.rows.truncate(self.len() - 1); }
+    pub fn append(self, source: Self) -> i32 {
+        let n=source.len();var i=0;while(i<n){self.insert(source.get(i));i+=1;}return 0;
+    }
+    pub fn truncate(self, mark: i32) -> i32 {
+        let old=self.len();if(mark<0||mark>old){Buffers::symbol_index_failure("invalid symbol scope mark");}
+        if(old==mark){return 0;}
+        let ix=self.index;
+        if(self.index_valid() && mark>=SYMBOL_INDEX_MIN) {
+            var i=old;
+            while(i>mark){
+                i-=1;let id=self.get(i);
+                if(id.name.bytes!=0){
+                    let bucket=self.bucket(id.name.bytes);
+                    if(Buffers::get(ix[0].buckets,bucket)!=i){Buffers::symbol_index_failure("invalid symbol index rollback");}
+                    Buffers::set(ix[0].buckets,bucket,Buffers::get(ix[0].links,i));
+                }
+            }
+            Buffers::truncate(ix[0].links,mark);ix[0].indexed=mark;
+        }else{ix[0].indexed=-1;}
+        self.rows.truncate(mark);return 0;
+    }
+    pub fn last(&self) -> SymbolId<T> { return self.get(self.len()-1); }
+    pub fn pop(&self) -> void { self.truncate(self.len()-1); }
     pub fn lookup(self, name: SymbolName) -> SymbolId<T> {
-        var end = self.len();
-        while (end > 0) {
-            end -= 1; let id = self.get(end);
-            if (id.name.matches(name)) { return id; }
+        if(name.bytes==0){return SymbolId<T>::missing();}
+        var end=self.len();
+        if(end>=SYMBOL_INDEX_MIN) {
+            if(!self.index_valid()){self.build_index();}
+            let ix=self.index;var row=Buffers::get(ix[0].buckets,self.bucket(name.bytes));
+            while(row>=0){
+                let id=self.get(row);if(id.name.matches(name)){return id;}
+                row=Buffers::get(ix[0].links,row);
+            }
+        }else{
+            while(end>0){end-=1;let id=self.get(end);if(id.name.matches(name)){return id;}}
         }
         return SymbolId<T>::missing();
     }
-    pub fn named(self, bytes: i32) -> SymbolId<T> { return self.lookup(SymbolName::from_bytes(bytes)); }
-    pub fn includes(self, symbol: SymbolId<T>) -> bool {
-        var i = self.len();
-        while (i > 0) {
-            i -= 1;
-            if (self.get(i).same(symbol)) { return true; }
+    pub fn named(self,bytes:i32)->SymbolId<T> {return self.lookup(SymbolName::from_bytes(bytes));}
+    pub fn includes(self,symbol:SymbolId<T>)->bool {
+        var i=self.len();
+        if(i>=SYMBOL_INDEX_MIN && symbol.name.bytes!=0) {
+            if(!self.index_valid()){self.build_index();}
+            let ix=self.index;var row=Buffers::get(ix[0].buckets,self.bucket(symbol.name.bytes));
+            while(row>=0){if(self.get(row).same(symbol)){return true;}row=Buffers::get(ix[0].links,row);}
+            return false;
         }
+        while(i>0){i-=1;if(self.get(i).same(symbol)){return true;}}
         return false;
     }
-    pub fn contains(self, bytes: i32) -> bool { return self.named(bytes).present(); }
+    pub fn contains(self,bytes:i32)->bool{return self.named(bytes).present();}
 }
 
 // The compiler and its host share invocation-local IDs. Each ID keeps referring
@@ -328,10 +442,11 @@ impl<T> SymbolTable<T> where T: Copy {
 pub struct Buffers {}
 impl Buffers {
     pub fn missing_symbol() -> void { rt_panic("missing compiler symbol"); }
+    pub fn symbol_index_failure(reason: &str)->void { rt_panic(reason); }
 
     pub fn create() -> i32 {
         return Self::allocate(BufferEntry { words: Vec<i32>::new(), frozen: false,
-            record: null, name: 0, kind: CompilerRecordKind::None });
+            record: null, name: 0, kind: CompilerRecordKind::None,symbol_key:false,name_hash:0u64 });
     }
 
     fn allocate(entry: BufferEntry) -> i32 {
@@ -346,7 +461,7 @@ impl Buffers {
     pub fn new_record<T>(value: T, kind: CompilerRecordKind, name: i32 = 0) -> i32 where T: Copy {
         let record = store_record(value);
         return Self::allocate(BufferEntry { words: Vec<i32>::new(), frozen: true,
-            record: record as rawptr, name: name, kind: kind });
+            record: record as rawptr, name: name, kind: kind,symbol_key:false,name_hash:0u64 });
     }
 
     pub fn record<T>(id: i32, kind: CompilerRecordKind) -> *T where T: Copy {
@@ -375,6 +490,28 @@ impl Buffers {
         let entries = &root[0].entries;
         if (id as usize > entries.len()) { rt_panic("invalid buffer handle"); }
         return ptr_offset(entries.as_ptr(), (id - 1) as usize);
+    }
+
+    // A name can be deliberately changed by a raw compiler transformation.
+    // Invalidate all lazily built hash chains in that storage arena before
+    // the next lookup; regular temporary buffers never bump this epoch.
+    pub fn mark_symbol_key(id:i32)->void {
+        if(id!=0){let entry=Self::entry(id);entry[0].symbol_key=true;}
+    }
+    pub fn symbol_epoch()->u64 {return active_storage()[0].symbol_epoch;}
+    fn touch(address:*BufferEntry)->void {
+        if(address[0].name_hash!=0){address[0].name_hash=0u64;}
+        if(address[0].symbol_key){let arena=active_storage();arena[0].symbol_epoch+=1u64;}
+    }
+    pub fn symbol_hash(id:i32)->u64 {
+        if(id==0){return 0u64;}
+        let address=Self::entry(id);
+        if(address[0].name_hash!=0){return address[0].name_hash;}
+        let words=&address[0].words;let data=words.as_ptr();let n=words.len();
+        var i=0usize;var hash=14695981039346656037u64;
+        while(i<n){hash=(hash ^ (ptr_read(ptr_offset(data,i)) as u32) as u64)*1099511628211u64;i+=1;}
+        if(hash==0){hash=1;}
+        address[0].name_hash=hash;return hash;
     }
 
     fn check_mutable(frozen: bool) -> void {
@@ -408,7 +545,7 @@ impl Buffers {
     }
 
     pub fn set(id: i32, index: i32, value: i32) -> i32 {
-        var address = Self::entry(id); let entry = ptr_borrow_mut(address, &mut address);
+        var address = Self::entry(id); Self::touch(address); let entry = ptr_borrow_mut(address, &mut address);
         Self::check_mutable(entry.frozen);
         let offset = Self::index(index, entry.words.len());
         ptr_write(ptr_offset(entry.words.as_mut_ptr(), offset), value);
@@ -416,14 +553,14 @@ impl Buffers {
     }
 
     pub fn push(id: i32, value: i32) -> i32 {
-        var address = Self::entry(id); let entry = ptr_borrow_mut(address, &mut address);
+        var address = Self::entry(id); Self::touch(address); let entry = ptr_borrow_mut(address, &mut address);
         Self::check_mutable(entry.frozen); Self::grown_length(entry.words.len(), 1);
         entry.words.push(value);
         return 0;
     }
 
     pub fn truncate(id: i32, length: i32) -> i32 {
-        var address = Self::entry(id); let entry = ptr_borrow_mut(address, &mut address);
+        var address = Self::entry(id); Self::touch(address); let entry = ptr_borrow_mut(address, &mut address);
         Self::check_mutable(entry.frozen);
         if (length < 0 || length as usize > entry.words.len()) { return rt_panic("invalid buffer length"); }
         entry.words.truncate(length as usize);
@@ -435,7 +572,7 @@ impl Buffers {
     }
 
     pub fn append_range(dst: i32, src: i32, first: i32, end: i32) -> i32 {
-        var target_address = Self::entry(dst); let source_address = Self::entry(src);
+        var target_address = Self::entry(dst); Self::touch(target_address); let source_address = Self::entry(src);
         let target = ptr_borrow_mut(target_address, &mut target_address);
         Self::check_mutable(target.frozen);
         if (first < 0 || end < first) { return rt_panic("invalid buffer range"); }
@@ -476,7 +613,7 @@ impl Buffers {
     }
 
     pub fn release(id: i32) -> i32 {
-        var address = Self::entry(id); let entry = ptr_borrow_mut(address, &mut address);
+        var address = Self::entry(id); Self::touch(address); let entry = ptr_borrow_mut(address, &mut address);
         Self::check_mutable(entry.frozen);
         entry.words.reset();
         return 0;
@@ -508,9 +645,19 @@ impl Buffers {
         return buffer;
     }
 
+    // Import an independently owned contiguous word snapshot after join.
+    // Does not retain the worker's arena or foreign pointer.
+    pub fn append_words(id: i32, words:*i32, count:usize) -> void {
+        if(count==0){return;}
+        var address=Self::entry(id); Self::touch(address); let entry=ptr_borrow_mut(address,&mut address);
+        Self::check_mutable(entry.frozen);
+        Self::grown_length(entry.words.len(),count);
+        entry.words.extend_from_ptr(words,count);
+    }
+
     pub fn append_bytes(id: i32, bytes: *u8, count: usize) -> void {
         if (count == 0) { return; }
-        var address = Self::entry(id); let entry = ptr_borrow_mut(address, &mut address);
+        var address = Self::entry(id); Self::touch(address); let entry = ptr_borrow_mut(address, &mut address);
         Self::check_mutable(entry.frozen);
         let length = entry.words.len();
         entry.words.resize(Self::grown_length(length, count), 0);
@@ -565,7 +712,7 @@ pub fn host_is_null(address: rawptr) -> bool { return ptr_is_null(address); }
 pub fn append(dst: i32, text: &str) -> i32 {
     let count = str_len(text) as usize;
     if (count == 0) { return 0; }
-    var address = Buffers::entry(dst); let entry = ptr_borrow_mut(address, &mut address);
+    var address = Buffers::entry(dst); Buffers::touch(address); let entry = ptr_borrow_mut(address, &mut address);
     Buffers::check_mutable(entry.frozen);
     let length = entry.words.len();
     entry.words.resize(Buffers::grown_length(length, count), 0);

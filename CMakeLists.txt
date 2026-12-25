@@ -1,6 +1,27 @@
 cmake_minimum_required(VERSION 3.20)
 project(Vyxc LANGUAGES NONE)
 
+option(VYX_RUN_CUDA_HARDWARE_TESTS "Execute CUDA tests on a real GPU (otherwise compile/assemble only)" OFF)
+set(cuda_hardware_args)
+set(VYX_CUDA_HARDWARE_ARCH "" CACHE STRING "Exact installed CUDA architecture for optional architecture-specific hardware tests")
+set(cuda_exact_hardware_args)
+set(cuda_fp8_hardware_args)
+set(cuda_arch_hardware_args)
+if(VYX_RUN_CUDA_HARDWARE_TESTS)
+    if(VYX_CUDA_HARDWARE_ARCH MATCHES "^sm_(80|120)$")
+        list(APPEND cuda_exact_hardware_args --hardware "${VYX_CUDA_HARDWARE_ARCH}")
+    endif()
+    if(VYX_CUDA_HARDWARE_ARCH MATCHES "^sm_(89|90|100|120)$")
+        list(APPEND cuda_fp8_hardware_args --hardware)
+    endif()
+    if(VYX_CUDA_HARDWARE_ARCH STREQUAL "sm_120")
+        list(APPEND cuda_arch_hardware_args --hardware)
+    endif()
+endif()
+if(VYX_RUN_CUDA_HARDWARE_TESTS)
+    list(APPEND cuda_hardware_args --hardware)
+endif()
+
 set(VYX_LLVM_BIN "" CACHE PATH "LLVM/MLIR tools directory")
 foreach(pair IN ITEMS "VYX_MLIR_OPT|mlir-opt" "VYX_MLIR_TRANSLATE|mlir-translate" "VYX_CLANG|clang")
     string(REPLACE "|" ";" pair "${pair}")
@@ -70,6 +91,10 @@ add_custom_command(OUTPUT "${bin}/tomlc99${obj}"
     COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro}
             -c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vendor/tomlc99/toml.c" -o "${bin}/tomlc99${obj}"
     DEPENDS runtime/vendor/tomlc99/toml.c runtime/vendor/tomlc99/toml.h VERBATIM)
+add_custom_command(OUTPUT "${bin}/compiler_threads${obj}"
+    COMMAND "${VYX_CLANG}" -O2 -std=c11 ${repro}
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/compiler_threads.c" -o "${bin}/compiler_threads${obj}"
+    DEPENDS runtime/host/compiler_threads.c VERBATIM)
 add_custom_command(OUTPUT "${bin}/memory${obj}"
     COMMAND "${VYX_MLIR_OPT}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/memory.mlir"
             --convert-arith-to-llvm --convert-func-to-llvm --reconcile-unrealized-casts -o memory.lowered.mlir
@@ -82,7 +107,7 @@ function(vyx_archive output)
         COMMAND "${VYX_AR}" rcs "${output}" ${ARGN}
         DEPENDS ${ARGN} VERBATIM)
 endfunction()
-set(compiler_runtime "${bin}/memory${obj}" "${bin}/tomlc99${obj}")
+set(compiler_runtime "${bin}/memory${obj}" "${bin}/tomlc99${obj}" "${bin}/compiler_threads${obj}")
 
 set(VYX_SEED_COMPILER "" CACHE FILEPATH "Existing Vyx compiler for the first generation")
 option(VYX_BOOTSTRAP_FROM_CPP "Build the initial seed from frozen C++ and Vyx sources" OFF)
@@ -204,8 +229,8 @@ vyx_host_objects(boot_objects "${boot_dir}")
 add_custom_command(OUTPUT "${boot_runtime}"
     COMMAND "${CMAKE_COMMAND}" -E copy "${seed_archive}" "${boot_runtime}"
     # Keep the seed's memory object with its matching text implementation.
-    COMMAND "${VYX_AR}" rcs "${boot_runtime}" "${bin}/tomlc99${obj}" ${boot_objects}
-    DEPENDS ${seed_inputs} ${seed_archive_deps} "${bin}/tomlc99${obj}" ${boot_objects} VERBATIM)
+    COMMAND "${VYX_AR}" rcs "${boot_runtime}" "${bin}/tomlc99${obj}" "${bin}/compiler_threads${obj}" ${boot_objects}
+    DEPENDS ${seed_inputs} ${seed_archive_deps} "${bin}/tomlc99${obj}" "${bin}/compiler_threads${obj}" ${boot_objects} VERBATIM)
 add_custom_target(vyx_boot_runtime DEPENDS "${boot_runtime}")
 add_custom_command(OUTPUT "${compiler}"
     COMMAND "${CMAKE_COMMAND}" -E env ${seed_environment} "VYX_RUNTIME=${boot_runtime}"
@@ -346,6 +371,7 @@ if(BUILD_TESTING)
     add_test(NAME driver.cuda_bundle COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=${stage2}"
         "-DCLANG=${VYX_CLANG}" "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}" "-DEXE=${exe}"
         "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/test-output/cuda-bundle"
+        "-DHARDWARE=${VYX_RUN_CUDA_HARDWARE_TESTS}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_cuda_bundle.cmake")
     set_tests_properties(driver.cuda_bundle PROPERTIES FIXTURES_REQUIRED bootstrapped)
     find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
@@ -354,6 +380,17 @@ if(BUILD_TESTING)
             add_test(NAME docs.links COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/docs_links.py")
         endif()
+        add_test(NAME build.compiler_parallel_frontend COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/compiler_parallel_frontend.py" --compiler "${stage2}")
+        add_test(NAME build.compiler_parallel_ownership COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/compiler_parallel_ownership.py" --compiler "${stage2}")
+        add_test(NAME build.compiler_symbol_index COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/compiler_symbol_index.py" --compiler "${stage2}"
+            --collections "${collection_interface}" --buffers "${buffer_interface}")
+        add_test(NAME build.mlir_parallel COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/mlir_parallel.py" "${stage2}")
+        set_tests_properties(build.compiler_parallel_frontend build.compiler_parallel_ownership build.compiler_symbol_index build.mlir_parallel
+            PROPERTIES FIXTURES_REQUIRED bootstrapped)
         add_test(NAME driver.options COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/driver_options.py" --compiler "${stage2}")
         set_tests_properties(driver.options PROPERTIES FIXTURES_REQUIRED bootstrapped)
@@ -509,8 +546,32 @@ if(BUILD_TESTING)
             endif()
             add_test(NAME build.gpu_data COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/data_operations.py" --compiler "${stage2}" --gpu
-                --clang "${VYX_CLANG}" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}")
+                --clang "${VYX_CLANG}" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}" ${cuda_hardware_args})
             set_tests_properties(build.gpu_data PROPERTIES FIXTURES_REQUIRED bootstrapped)
+            # Headless GPU infrastructure checks: only CPU execution and offline
+            # PTX/CUBIN/SASS inspection. An explicit manual --hardware run is separate.
+            add_test(NAME build.gpu_foundation COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu_foundation.py" --compiler "${stage2}"
+                --clang "${VYX_CLANG}" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}" ${cuda_hardware_args})
+            set_tests_properties(build.gpu_foundation PROPERTIES FIXTURES_REQUIRED bootstrapped)
+            add_test(NAME build.gpu_fp8 COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu_fp8.py" --compiler "${stage2}"
+                --clang "${VYX_CLANG}" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}" ${cuda_fp8_hardware_args})
+            add_test(NAME build.gpu_arch COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu_arch.py" --compiler "${stage2}"
+                --clang "${VYX_CLANG}" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}" ${cuda_arch_hardware_args})
+            add_test(NAME build.gpu_attention COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu_attention.py" --compiler "${stage2}"
+                --clang "${VYX_CLANG}" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}" ${cuda_exact_hardware_args})
+            add_test(NAME build.gpu_autotune COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu_autotune.py" --compiler "${stage2}"
+                --clang "${VYX_CLANG}" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}" ${cuda_exact_hardware_args})
+            set_tests_properties(build.gpu_fp8 build.gpu_arch build.gpu_attention build.gpu_autotune PROPERTIES FIXTURES_REQUIRED bootstrapped)
+
+            add_test(NAME build.cuda_host_api COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda_host_api.py" --compiler "${stage2}"
+                --clang "${VYX_CLANG}" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}")
+            set_tests_properties(build.cuda_host_api PROPERTIES FIXTURES_REQUIRED bootstrapped)
             set(VYX_ANDROID_NDK "$ENV{ANDROID_NDK_HOME}" CACHE PATH "Android NDK for cross-target async tests")
             if(EXISTS "${VYX_ANDROID_NDK}/source.properties")
                 add_test(NAME build.android_async COMMAND "${Python3_EXECUTABLE}"
@@ -541,6 +602,13 @@ if(BUILD_TESTING)
                 --clang "${VYX_CLANG}" --runtime "${VYX_RUNTIME}")
             set_tests_properties(build.module_graph PROPERTIES FIXTURES_REQUIRED bootstrapped)
             if(Python3_VERSION VERSION_GREATER_EQUAL 3.11)
+                add_test(NAME build.compiler_project_dag COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/compiler_project_dag.py"
+                    --runner $<TARGET_FILE:vyx-jobs> --cmake "${CMAKE_COMMAND}")
+                add_test(NAME build.project_fused_frontend COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_fused_frontend.py" --compiler "${stage2}"
+                    --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}" --runner $<TARGET_FILE:vyx-jobs>)
+                set_tests_properties(build.compiler_project_dag build.project_fused_frontend PROPERTIES FIXTURES_REQUIRED bootstrapped)
                 add_test(NAME build.project COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_build.py" --compiler "${stage2}"
                     --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}")
@@ -558,7 +626,7 @@ if(BUILD_TESTING)
                 set_tests_properties(build.packages PROPERTIES FIXTURES_REQUIRED bootstrapped)
                 add_test(NAME build.device_targets COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_targets.py" --compiler "${stage2}"
-                    --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}")
+                    --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}" ${cuda_hardware_args})
                 set_tests_properties(build.device_targets PROPERTIES FIXTURES_REQUIRED bootstrapped)
                 add_test(NAME bootstrap.project_fixed_point COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_bootstrap.py" --compiler "${stage2}"

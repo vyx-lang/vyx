@@ -12,6 +12,7 @@ struct CompileRequest {
     files: i32,
     source: i32,
     output: i32,
+    secondary: i32,
     format: EmitFormat,
     optimization: i32,
     mir_level: i32,
@@ -21,7 +22,11 @@ struct CompileRequest {
 
 fn compile_command(args: &DriverArgs, cx: &mut CompilerSession) -> i32 {
     var request = CompileRequest::new(cx);
-    request.output = args.text(DriverKey::Output);
+    request.output = args.text(DriverKey::Output); request.secondary=args.text(DriverKey::InterfaceFile);
+    let workers=args.integer(DriverKey::Jobs,0);cx.mlir_workers=workers;
+    cx.frontend_workers=rt_compiler_workers(workers);
+    if(cx.frontend_workers<1){return rt_fatal(text_bytes("VYX_FRONTEND_JOBS expects 1..64"),cx);}
+    let prefetch_started=lex_profile_now(cx);
     request.optimization = args.integer(DriverKey::Level, 0);
     request.mir_level = args.integer(DriverKey::MirLevel);
     request.llvm_level = args.integer(DriverKey::LlvmLevel);
@@ -36,6 +41,21 @@ fn compile_command(args: &DriverArgs, cx: &mut CompilerSession) -> i32 {
     let color = args.text(DriverKey::Color);
     if (color != 0) { select_diagnostic_color(color, cx); }
     cx.dci.unwind_abi = args.text(DriverKey::Unwind);
+    // Lex source operands and unqualified module-source header inputs
+    // together. Named mappings are read only if their import is reached.
+    if(request.format!=EmitFormat::Ast && request.format!=EmitFormat::Syntax && cx.frontend_workers>1) {
+        let paths=Buffers::create();var at=0;
+        while(at<args.cli.items.len() as i32) {
+            let item=args.item(at as usize);at+=1;
+            var take=item.key==DriverKey::Operand;
+            if(item.key==DriverKey::ModuleSource) {
+                take=true;var pos=0;while(pos<Buffers::len(item.raw)){if(Buffers::get(item.raw,pos)==61){take=false;break;}pos+=1;}
+            }
+            if(take && !Buffers::contains_text(paths,item.raw)){Buffers::push(paths,item.raw);}
+        }
+        lex_prefetch(paths,cx);
+    }
+    lex_profile_phase("prefetch",prefetch_started,cx);
     var i = 0;
     while (i < args.cli.items.len() as i32) {
         let item = args.item(i as usize); i += 1;
@@ -73,11 +93,13 @@ impl CompileRequest {
     fn new(cx: &mut CompilerSession) -> Self {
         let files = Buffers::create();
         cx.modules.input_files = files;
-        return Self { files: files, source: 0, output: 0, format: EmitFormat::Mlir, optimization: 0, mir_level: -1,
+        return Self { files: files, source: 0, output: 0, secondary:0, format: EmitFormat::Mlir, optimization: 0, mir_level: -1,
             llvm_level: -1, link_inputs: LinkInputs::new() };
     }
 
     fn prepare_mir(&self, cx: &mut CompilerSession) -> CheckedMirModule {
+        var started=lex_profile_now(cx);
+        cx.interface_destination=self.secondary;
         cx.emission.process_args = false;
         cx.emission.console_used = 0;
         cx.parser.path = self.source;
@@ -97,6 +119,7 @@ impl CompileRequest {
         cx.generics.templates = SymbolTable<FunctionInfo>::new(); cx.generics.instances = InstanceTable<FunctionInfo>::new();
         cx.types.tuple_types = Buffers::create(); cx.types.array_types = CompilerTable<ArrayInfo>::new(); cx.types.aliases = SymbolTable<TypeAlias>::new(); cx.generics.type_names = SymbolTable<GenericParameter>::new();
         load_module_units(cx);
+        lex_profile_phase("load_modules",started,cx); started=lex_profile_now(cx);
         let prelude = append_language_prelude(cx);
         let tree = AstTree::parse(cx.parser.tokens);
         // Builtin declarations live after the file terminator. Index them
@@ -111,6 +134,7 @@ impl CompileRequest {
         collect_statics(cx);
         ct_index(cx);
         collect_constants(cx);
+        lex_profile_phase("ast_and_index",started,cx);started=lex_profile_now(cx);
 
         cx.parser.pass = CompilationPass::Declarations;
         vyx_parse(cx);
@@ -119,6 +143,7 @@ impl CompileRequest {
         check_qualified_uses(cx);
         validate_bound_names(cx);
         validate_derives(cx);
+        lex_profile_phase("declarations",started,cx);started=lex_profile_now(cx);
 
         seek_syntax(0, cx);
         cx.parser.pass = CompilationPass::Bodies;
@@ -128,6 +153,7 @@ impl CompileRequest {
         static_lifecycle(cx);
         check_static_calls(cx);
         validate_c_value_abi(cx);
+        lex_profile_phase("bodies_and_mir",started,cx);
         return CheckedMirModule { items: cx.emission.module_ir, functions: cx.emission.mir_functions };
     }
 
@@ -188,9 +214,9 @@ impl CompileRequest {
         if (self.output == 0) { return rt_stdout(content, cx); }
         return rt_write(self.output, content, cx);
     }
-    fn write_interface(&self, cx: &mut CompilerSession) -> i32 {
+    fn interface_text(&self,cx:&mut CompilerSession)->i32 {
         let contents = cx.modules.interface_output;
-        if (cx.dci.unwind_abi == 0 && !cx.platform_seen) { return self.write_text(contents, cx); }
+        if (cx.dci.unwind_abi == 0 && !cx.platform_seen) { return contents; }
         let stamped = Buffers::create();
         if (cx.dci.unwind_abi != 0) {
             append(stamped, "// vyx-unwind "); Buffers::append(stamped, cx.dci.unwind_abi); append(stamped, "\n");
@@ -199,10 +225,16 @@ impl CompileRequest {
             append(stamped, "// vyx-platform "); Buffers::append(stamped, platform_target(cx)); append(stamped, "\n");
         }
         Buffers::append(stamped, contents);
-        return self.write_text(stamped, cx);
+        return stamped;
     }
+    fn write_interface(&self,cx:&mut CompilerSession)->i32 {return self.write_text(self.interface_text(cx),cx);}
     fn execute(&self, cx: &mut CompilerSession) -> i32 {
         if (self.output != 0) { effect_check_output(self.output, cx); }
+        if(self.secondary!=0) {
+            if(self.format!=EmitFormat::Llvm || self.output==0){return rt_fatal(text_bytes("--interface-file requires --emit=llvm -o OUTPUT"),cx);}
+            if(rt_same_path(self.output,self.secondary)!=0){return rt_fatal(text_bytes("LLVM and interface outputs must differ"),cx);}
+            effect_check_output(self.secondary,cx);
+        }
         if (Buffers::len(self.link_inputs.arguments) != 0 && self.format != EmitFormat::Executable) {
             return rt_fatal(text_bytes("link options require --emit=exe"), cx);
         }
@@ -261,7 +293,7 @@ impl CompileRequest {
             // Zero denotes the fallback search directory for unresolved imports.
             Buffers::push(cx.modules.interface_root, 0);
         }
-        if (self.format == EmitFormat::Interface) { cx.modules.interface_output = Buffers::create(); }
+        if (self.format == EmitFormat::Interface || self.secondary!=0) { cx.modules.interface_output = Buffers::create(); }
         if (self.format == EmitFormat::Executable) { cx.effects.executable_reachability = 1; }
         cx.mir_level = self.optimization; if (self.mir_level >= 0) { cx.mir_level = self.mir_level; }
         cx.mir_record_facts = self.format == EmitFormat::Mir;
@@ -274,7 +306,7 @@ impl CompileRequest {
             let units = cx.modules.units.rows;
             var i = 0;
             while (i < units.len()) {
-                if (rt_same_path(module_unit(units.get(i), cx).path, self.output) != 0) {
+                if (rt_same_path(module_unit(units.get(i), cx).path, self.output) != 0 || (self.secondary!=0 && rt_same_path(module_unit(units.get(i),cx).path,self.secondary)!=0)) {
                     return rt_fatal(text_bytes("output would overwrite module input"), cx);
                 }
                 i = i + 1;
@@ -284,13 +316,21 @@ impl CompileRequest {
         if (self.format == EmitFormat::Mir) { return self.write_text(mir_write_module(&mir, cx), cx); }
         if (self.format == EmitFormat::Interface) { return self.write_interface(cx); }
         if (self.format == EmitFormat::Effects) { return self.write_text(effect_manifest(cx), cx); }
+        var publication=0;
+        if(self.secondary!=0){publication=self.interface_text(cx);cx.modules.interface_output=0;}
+        let cg_started=lex_profile_now(cx);
         let module = codegen_module(&mir, cx);
+        lex_profile_phase("mir_codegen",cg_started,cx); lex_profile_report(cx);
         if (self.format == EmitFormat::OptimizedMlir) { return self.write_text(optimize_module(module, cx), cx); }
         if (self.format == EmitFormat::Mlir) { return self.write_text(sdk_module(module, text_bytes(""), SDK_MLIR_TEXT), cx); }
+        let native_started=lex_profile_now(cx);
         if (self.format == EmitFormat::Llvm && self.backend_level() == 0 && !requires_frame_lowering(cx)) {
-            return rt_copy(native_llvm(module, false, cx), self.output);
+            let result=rt_copy(native_llvm(module, false, cx), self.output);
+            lex_profile_phase("llvm_codegen",native_started,cx);
+            if(result==0 && publication!=0){return rt_atomic_write(self.secondary,publication);}
+            return result;
         }
-        return match self.format {
+        let result=match self.format {
             case EmitFormat::LoweredMlir => self.write_text(lower_mlir_module(module, false, false, cx), cx),
             case EmitFormat::Llvm => self.emit_native(module, cx),
             case EmitFormat::Assembly => self.emit_native(module, cx),
@@ -301,6 +341,9 @@ impl CompileRequest {
             case EmitFormat::DciContract => self.write_contract(module, cx),
             default => rt_fatal(text_bytes("unknown output format"), cx),
         };
+        lex_profile_phase("native_backend",native_started,cx);
+        if(result==0 && publication!=0){return rt_atomic_write(self.secondary,publication);}
+        return result;
     }
 
     fn write_contract(&self, module: i32, cx: &mut CompilerSession) -> i32 {
@@ -402,7 +445,7 @@ fn drive(argc: i32, argv: rawptr, cx: &mut CompilerSession) -> Result<i32, Strin
     let args = DriverArgs { cli: parsed, output: output, argc: argc, argv: argv };
     if (action == DriverAction::Compile) { return Ok(compile_command(&args, cx)); }
     if (action == DriverAction::Link) { return Ok(run_link_command(&args, cx)); }
-    if (action == DriverAction::Optimize) { return Ok(run_opt_command(&args, cx)); }
+    if (action == DriverAction::Optimize) { cx.mlir_workers=args.integer(DriverKey::Jobs,0); return Ok(run_opt_command(&args, cx)); }
     if (action == DriverAction::Jit) { return Ok(jit_command(&args, cx)); }
     if (action == DriverAction::Repl) { return Ok(repl_command(rt_arg(argv, 0, cx), cx)); }
     if (action == DriverAction::Publish || action == DriverAction::Resolve || action == DriverAction::Metadata) {
@@ -416,6 +459,8 @@ fn drive(argc: i32, argv: rawptr, cx: &mut CompilerSession) -> Result<i32, Strin
 
 fn run_driver(argc: i32, argv: rawptr, cx: &mut CompilerSession) -> i32 {
     initialize_driver_state(cx);
+    let profile=rt_pkg_env(text_bytes("VYX_COMPILER_PROFILE"),cx);
+    cx.profile_compiler=profile!=0 && equals(profile,"1");
     let color = rt_pkg_env(text_bytes("VYX_COLOR"), cx);
     if (color != 0 && !select_diagnostic_color(color, cx)) { return rt_fatal(text_bytes("VYX_COLOR expects auto, always or never"), cx); }
     return match drive(argc, argv, cx) {

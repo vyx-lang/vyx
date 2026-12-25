@@ -23,8 +23,14 @@
 extern char **environ;
 #endif
 
+#include "direct_job.h"
+
 namespace fs = std::filesystem;
-struct Job { std::string output, script; std::vector<std::string> inputs; };
+struct Job {
+    std::string output, script;
+    std::vector<std::string> inputs;
+    std::vector<std::string> side_outputs;
+};
 static HostMemory host_memory() {
 #ifdef _WIN32
     MEMORYSTATUSEX info{};
@@ -60,21 +66,16 @@ struct Batch {
     MemoryGate gate{host_memory};
 };
 static int launch(const Batch& batch, const Job& job) {
-#ifdef _WIN32
-    // _spawnv concatenates the argument vector verbatim on Windows.
-    const std::wstring cmake = fs::u8path(batch.cmake).wstring();
-    const std::wstring script = L"\"" + fs::u8path(job.script).wstring() + L"\"";
-    const std::wstring program = L"\"" + cmake + L"\"";
-    const wchar_t *args[] = {program.c_str(), L"-P", script.c_str(), nullptr};
-    return _wspawnv(_P_WAIT, cmake.c_str(), args) == 0 ? 0 : 1;
-#else
-    const char *args[] = {batch.cmake.c_str(), "-P", job.script.c_str(), nullptr};
-    pid_t child;
-    if (posix_spawn(&child, args[0], nullptr, nullptr, const_cast<char**>(args), environ)) return 1;
-    int status;
-    while (waitpid(child, &status, 0) < 0) if (errno != EINTR) return 1;
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-#endif
+    if(fs::u8path(job.script).extension()==".task"){
+        auto record=direct_job::read(fs::u8path(job.script));
+        if(record.side_outputs!=job.side_outputs)throw std::runtime_error("native task outputs differ from graph");
+        return direct_job::run(record,fs::u8path(job.output));
+    }
+    // Old cached plans remain isolated from the parent environment, and
+    // respect exactly the same nested-worker budget as the native format.
+    direct_job::Record record;
+    direct_job::Step step{{batch.cmake,"-P",job.script}};
+    return direct_job::launch(step,record,true);
 }
 static int perform(int index, void *context) {
     auto& batch = *static_cast<Batch*>(context);
@@ -82,7 +83,9 @@ static int perform(int index, void *context) {
     // A published interface keeps its timestamp when a private edit leaves
     // the API unchanged. Record the last successful check separately.
     const auto checked = fs::u8path(job.script + ".checked");
-    bool dirty = !fs::exists(fs::u8path(job.output)) || !fs::exists(checked);
+    bool dirty = !fs::is_regular_file(fs::u8path(job.output)) || !fs::exists(checked);
+    for(const auto& side:job.side_outputs)
+        if(!fs::is_regular_file(fs::u8path(side)))dirty=true;
     const auto previous = dirty ? fs::file_time_type::min() : fs::last_write_time(checked);
     for (const auto& input : job.inputs)
         if (!dirty && (!fs::exists(fs::u8path(input)) || fs::last_write_time(fs::u8path(input)) > previous)) dirty = true;
@@ -97,9 +100,14 @@ static int perform(int index, void *context) {
         }
         batch.gate.finish(status == 0);
         return status;
+    } catch (const std::exception& err) {
+        batch.gate.finish(false);
+        std::cerr<<"native job "<<job.output<<": "<<err.what()<<'\n';
+        return 1;
     } catch (...) {
         batch.gate.finish(false);
-        throw;
+        std::cerr<<"native job "<<job.output<<": unknown failure\n";
+        return 1;
     }
 }
 int main(int argc, char** argv) try {
@@ -113,16 +121,25 @@ int main(int argc, char** argv) try {
         if (line.empty()) continue;
         Job job{line, {}, {}};
         if (!std::getline(plan,job.script)) return 2;
-        while (std::getline(plan,line) && !line.empty()) job.inputs.push_back(line);
+        while (std::getline(plan,line) && !line.empty()) {
+            if(line.rfind("@output ",0)==0)job.side_outputs.push_back(direct_job::unhex(line.substr(8)));
+            else job.inputs.push_back(line);
+        }
         if (!outputs.emplace(job.output, static_cast<int>(batch.jobs.size())).second) return 2;
+        for(const auto& side:job.side_outputs)
+            if(!outputs.emplace(side,static_cast<int>(batch.jobs.size())).second)return 2;
         batch.jobs.push_back(std::move(job));
     }
     std::vector<int> from, to;
     for (int i=0;i<static_cast<int>(batch.jobs.size());++i) {
+        std::vector<int> parents;
         for (const auto& input : batch.jobs[i].inputs) {
             auto j=outputs.find(input);
-            if (j!=outputs.end()) { from.push_back(j->second); to.push_back(i); }
+            if(j!=outputs.end())parents.push_back(j->second);
         }
+        std::sort(parents.begin(),parents.end());
+        parents.erase(std::unique(parents.begin(),parents.end()),parents.end());
+        for(auto parent:parents){from.push_back(parent);to.push_back(i);}
     }
     if (batch.jobs.empty()) return 0;
     return vyx_parallel_run(std::stoi(argv[1]), static_cast<int>(batch.jobs.size()),

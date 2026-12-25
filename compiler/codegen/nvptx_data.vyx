@@ -7,10 +7,7 @@ fn nvptx_register(name: &str, cx: &mut CompilerSession) -> i32 {
     return mir_instruction(MirOpcode::Intrinsic, U32, 0, cx, sdk_one(attr));
 }
 fn nvptx_x_index(cx: &mut CompilerSession) -> i32 {
-    let tid = cast_value(nvptx_register("llvm.nvvm.read.ptx.sreg.tid.x", cx), USIZE, cx);
-    let block = cast_value(nvptx_register("llvm.nvvm.read.ptx.sreg.ctaid.x", cx), USIZE, cx);
-    let width = cast_value(nvptx_register("llvm.nvvm.read.ptx.sreg.ntid.x", cx), USIZE, cx);
-    return vx_binary(PLUS, vx_binary(STAR, block, width, cx), tid, cx);
+    return vx_binary(PLUS, vx_binary(STAR, gpu_block_linear(cx), gpu_block_threads(cx), cx), gpu_local_linear(cx), cx);
 }
 fn data_cell(address: i32, element: i32, index: i32, cx: &mut CompilerSession) -> i32 {
     return mir_gep(element, sdk_type(element, cx), pair(address, index), sdk_one(SDK_DYNAMIC_INDEX), cx);
@@ -119,11 +116,189 @@ fn emit_nvptx_data(op: i32, shape: DataShape, product: MatmulShape, output: i32,
     else {
         let element = shape.element; let value = data_item(a, element, index, cx); var result = 0;
         if (op == DATA_RELU) { result = nvptx_maximum(value, vx_literal(element, 0, cx), cx); }
-        else {
+        elif (op == DATA_FMA) {
             let y = data_item(Buffers::get(inputs, 1), element, index, cx); let z = data_item(Buffers::get(inputs, 2), element, index, cx);
             result = fused_multiply_add(value, y, z, element, cx);
+        } else {
+            result = vx_binary(op, value, data_item(Buffers::get(inputs, 1), element, index, cx), cx);
         }
         store_slot(data_cell(output, element, index, cx), result, cx);
     }
     vx_else_start(cx); vx_if_end(cx);
+}
+
+// The same last-axis reductions and transposition semantics are available on
+// CPU and device. One GPU thread owns one output item/row, while the CPU uses
+// the serial loop over that identical work domain.
+fn data_float_literal(ty: i32, value: f64, cx: &mut CompilerSession) -> i32 {
+    if (ty == F64) { return data_double(value, cx); }
+    return emit_constant(new_constant(F32, rt_bits32(value as f32)), cx);
+}
+fn data_sigmoid(x: i32, gpu: bool, cx: &mut CompilerSession) -> i32 {
+    let ty = value_type(x, cx); let zero = vx_literal(ty, 0, cx); let one = data_float_literal(ty, 1.0, cx);
+    let positive = vx_binary(GE, x, zero, cx);
+    let negated = mir_instruction(MirOpcode::NegateFloat, ty, sdk_one(x), cx);
+    let exponent = scalar_select(positive, negated, x, cx);
+    var e = 0;
+    if (gpu) { e = nvptx_exp(exponent, cx); }
+    else { cx.sdk_data_operations = true; e = mir_instruction(MirOpcode::Exp, ty, sdk_one(exponent), cx); }
+    let divisor = vx_binary(PLUS, one, e, cx);
+    return vx_binary(SLASH, scalar_select(positive, one, e, cx), divisor, cx);
+}
+fn data_activation(op: i32, x: i32, gpu: bool, cx: &mut CompilerSession) -> i32 {
+    if (op == DATA_SIGMOID) { return data_sigmoid(x, gpu, cx); }
+    if (op == DATA_SILU) { return vx_binary(STAR, x, data_sigmoid(x, gpu, cx), cx); }
+    let ty = value_type(x, cx);
+    let cube = vx_binary(STAR, vx_binary(STAR, x, x, cx), x, cx);
+    let t = vx_binary(STAR, data_float_literal(ty, 0.7978845608028654, cx), fused_multiply_add(data_float_literal(ty, 0.044715, cx), cube, x, ty, cx), cx);
+    // 0.5*x*(1+tanh(t)) = x*sigmoid(2*t). The stable sigmoid never
+    // evaluates exp on a positive exponent, even for very large inputs.
+    return vx_binary(STAR, x, data_sigmoid(vx_binary(STAR, t, data_float_literal(ty, 2.0, cx), cx), gpu, cx), cx);
+}
+fn advanced_data_cell(op: i32, shape: DataShape, out: i32, input: i32, index: i32, gpu: bool, cx: &mut CompilerSession) -> void {
+    let columns = Buffers::last(shape.dimensions); let element = shape.element;
+    if (activation_data_operation(op)) {
+        store_slot(data_cell(out, element, index, cx), data_activation(op, data_item(input, element, index, cx), gpu, cx), cx);
+        return;
+    }
+    if (op == DATA_TRANSPOSE) {
+        let rows = Buffers::get(shape.dimensions, Buffers::len(shape.dimensions) - 2);
+        let batch = gpu_quotient(index, rows * columns, cx);
+        let row = gpu_remainder(gpu_quotient(index, rows, cx), columns, cx);
+        let col = gpu_remainder(index, rows, cx);
+        let source = gpu_matrix_index(col, row, columns, gpu_stride(batch, rows * columns, cx), cx);
+        store_slot(data_cell(out, element, index, cx), data_item(input, element, source, cx), cx);
+        return;
+    }
+    let offset = gpu_stride(index, columns, cx);
+    let slot = allocate_slot(element, cx);
+    let first = if (op == DATA_SUM_LAST) { vx_literal(element, 0, cx) } else { data_item(input, element, offset, cx) };
+    store_slot(slot, first, cx);
+    let scan = DataLoop::open(columns, cx);
+    let value = data_item(input, element, vx_binary(PLUS, offset, scan.index, cx), cx);
+    let next = if (op == DATA_SUM_LAST) { vx_binary(PLUS, load_place(slot, cx), value, cx) } else { nvptx_maximum(load_place(slot, cx), value, cx) };
+    store_slot(slot, next, cx); scan.close(cx);
+    store_slot(data_cell(out, element, index, cx), load_place(slot, cx), cx);
+}
+fn emit_advanced_data(op: i32, shape: DataShape, out: i32, input: i32, gpu: bool, cx: &mut CompilerSession) -> void {
+    let count = if (op == DATA_TRANSPOSE || activation_data_operation(op)) { shape.count } else { shape.count / Buffers::last(shape.dimensions) };
+    if (gpu) {
+        let index = nvptx_x_index(cx); vx_if_test(vx_binary(LT, index, vx_literal(USIZE, count, cx), cx), cx);
+        advanced_data_cell(op, shape, out, input, index, gpu, cx); vx_else_start(cx); vx_if_end(cx);
+    } else {
+        let scan = DataLoop::open(count, cx); advanced_data_cell(op, shape, out, input, scan.index, gpu, cx); scan.close(cx);
+    }
+}
+
+struct WarpLaneLoop { frame: i32, slot: i32, index: i32 }
+impl WarpLaneLoop {
+    fn open(lane: i32, count: i32, cx: &mut CompilerSession) -> Self {
+        let slot = allocate_slot(USIZE, cx); store_slot(slot, lane, cx);
+        let frame = open_loop(0, false, cx); let index = load_place(slot, cx);
+        loop_condition(frame, vx_binary(LT, index, vx_literal(USIZE, count, cx), cx), cx);
+        return Self { frame: frame, slot: slot, index: index };
+    }
+    fn close(&self, cx: &mut CompilerSession) -> void {
+        store_slot(self.slot, gpu_offset(self.index, 32, cx), cx); finish_loop(self.frame, cx);
+    }
+}
+
+fn gpu_warp_allreduce_f32(value: i32, maximum: bool, cx: &mut CompilerSession) -> i32 {
+    var result = value; var delta = 16;
+    let mask = vx_literal(U32, -1, cx); let shuffle = text_bytes("gpu_warp_shuffle_xor");
+    while (delta > 0) {
+        let other = gpu_shuffle(shuffle, mask, result, vx_literal(U32, delta, cx), cx);
+        result = if (maximum) { nvptx_maximum(result, other, cx) } else { vx_binary(PLUS, result, other, cx) };
+        delta /= 2;
+    }
+    return result;
+}
+
+// Stable last-axis softmax with an entire warp cooperating on a row. The
+// reduction order is explicit (and differs from the scalar-row operator),
+// so callers opt in rather than quietly receiving a different FP result.
+fn emit_nvptx_warp_softmax(shape: DataShape, out: i32, input: i32, cx: &mut CompilerSession) -> void {
+    gpu_require_target(cx, 70, 60);
+    if (shape.element != F32) { fail("warp softmax requires f32 elements", cx); }
+    let columns = Buffers::last(shape.dimensions); let rows = shape.count / columns;
+    let row = gpu_complete_warp_index(cx);
+    vx_if_test(vx_binary(LT, row, vx_literal(USIZE, rows, cx), cx), cx);
+    let lane = gpu_wide_register("llvm.nvvm.read.ptx.sreg.laneid", cx); let offset = gpu_stride(row, columns, cx);
+    let maximum = allocate_slot(F32, cx); store_slot(maximum, data_negative_infinity(F32, cx), cx);
+    let scan = WarpLaneLoop::open(lane, columns, cx);
+    let scan_at = vx_binary(PLUS, offset, scan.index, cx);
+    store_slot(maximum, nvptx_maximum(load_place(maximum, cx), data_item(input, F32, scan_at, cx), cx), cx);
+    scan.close(cx); let max = gpu_warp_allreduce_f32(load_place(maximum, cx), true, cx);
+    let sum = allocate_slot(F32, cx); store_slot(sum, vx_literal(F32, 0, cx), cx);
+    let reduce = WarpLaneLoop::open(lane, columns, cx);
+    let reduce_at = vx_binary(PLUS, offset, reduce.index, cx);
+    let exp = nvptx_exp(vx_binary(MINUS, data_item(input, F32, reduce_at, cx), max, cx), cx);
+    store_slot(data_cell(out, F32, reduce_at, cx), exp, cx);
+    store_slot(sum, vx_binary(PLUS, load_place(sum, cx), exp, cx), cx); reduce.close(cx);
+    let scale = gpu_warp_allreduce_f32(load_place(sum, cx), false, cx);
+    let normalize = WarpLaneLoop::open(lane, columns, cx);
+    let normalize_at = vx_binary(PLUS, offset, normalize.index, cx);
+    store_slot(data_cell(out, F32, normalize_at, cx), vx_binary(SLASH, data_item(out, F32, normalize_at, cx), scale, cx), cx);
+    normalize.close(cx); vx_else_start(cx); vx_if_end(cx);
+}
+
+fn gpu_norm_call(name: i32, cx: &mut CompilerSession) -> i32 {
+    gpu_require_target(cx, 70, 60); vx_need(LPAREN, cx);
+    let mark = Buffers::len(cx.ownership.temp_loans);
+    let rms = equals(name, "rms_norm_warp_into");
+    let out = argument_expression(0, cx); vx_need(COMMA, cx);
+    let input = argument_expression(0, cx); vx_need(COMMA, cx);
+    let gamma = argument_expression(0, cx); vx_need(COMMA, cx);
+    var beta = 0;
+    if (!rms) { beta = argument_expression(0, cx); vx_need(COMMA, cx); }
+    let epsilon = gpu_argument(F32, cx); vx_need(RPAREN, cx);
+    let ty = data_type_of(input, true, cx); let shape = data_shape(ty, cx);
+    if (shape.element != F32) { return fail("warp normalization requires f32 elements", cx); }
+    check_type(data_type_of(out, true, cx), ty, cx);
+    let columns = Buffers::last(shape.dimensions);
+    let affine = shaped_type(F32, sdk_one(columns), DATA_VECTOR, cx);
+    check_type(data_type_of(gamma, true, cx), affine, cx);
+    if (!rms) { check_type(data_type_of(beta, true, cx), affine, cx); }
+    emit_gpu_norm(shape, out, input, gamma, beta, epsilon, rms, cx);
+    Buffers::truncate(cx.ownership.temp_loans, mark); return new_value(VOID, cx);
+}
+
+// Numerically stable two-pass affine LayerNorm; RMSNorm uses the same
+// warp-cooperative squared reduction without centering or additive bias.
+// The f32 scale/bias vectors are broadcast over the input's last axis.
+fn emit_gpu_norm(shape: DataShape, out: i32, input: i32, gamma: i32, beta: i32,
+                 epsilon: i32, rms: bool, cx: &mut CompilerSession) -> void {
+    let zero = vx_literal(F32, 0, cx);
+    let infinity = mir_instruction(MirOpcode::NegateFloat, F32, sdk_one(data_negative_infinity(F32, cx)), cx);
+    let valid = mir_instruction(MirOpcode::BitAnd, BOOL, pair(vx_binary(GT, epsilon, zero, cx), vx_binary(LT, epsilon, infinity, cx)), cx);
+    let good = next_label(cx); let bad = next_label(cx);
+    choose(valid, good, bad, cx); label(bad, cx); mir_trap(cx); mir_unreachable(cx); label(good, cx);
+    let columns = Buffers::last(shape.dimensions); let rows = shape.count / columns;
+    let row = gpu_complete_warp_index(cx);
+    vx_if_test(vx_binary(LT, row, vx_literal(USIZE, rows, cx), cx), cx);
+    let lane = gpu_wide_register("llvm.nvvm.read.ptx.sreg.laneid", cx); let offset = gpu_stride(row, columns, cx);
+    let count = data_float_literal(F32, columns as f64, cx);
+    var mean = zero;
+    if (!rms) {
+        let sum = allocate_slot(F32, cx); store_slot(sum, zero, cx);
+        let scan = WarpLaneLoop::open(lane, columns, cx);
+        let x = data_item(input, F32, vx_binary(PLUS, offset, scan.index, cx), cx);
+        store_slot(sum, vx_binary(PLUS, load_place(sum, cx), x, cx), cx); scan.close(cx);
+        mean = vx_binary(SLASH, gpu_warp_allreduce_f32(load_place(sum, cx), false, cx), count, cx);
+    }
+    let variance = allocate_slot(F32, cx); store_slot(variance, zero, cx);
+    let reduce = WarpLaneLoop::open(lane, columns, cx);
+    let x = vx_binary(MINUS, data_item(input, F32, vx_binary(PLUS, offset, reduce.index, cx), cx), mean, cx);
+    store_slot(variance, fused_multiply_add(x, x, load_place(variance, cx), F32, cx), cx); reduce.close(cx);
+    let variance_mean = vx_binary(SLASH, gpu_warp_allreduce_f32(load_place(variance, cx), false, cx), count, cx);
+    cx.sdk_data_operations = true;
+    let root = mir_instruction(MirOpcode::Sqrt, F32, sdk_one(vx_binary(PLUS, variance_mean, epsilon, cx)), cx);
+    let normalize = WarpLaneLoop::open(lane, columns, cx);
+    let at = vx_binary(PLUS, offset, normalize.index, cx);
+    let centered = vx_binary(MINUS, data_item(input, F32, at, cx), mean, cx);
+    let normalized = vx_binary(SLASH, centered, root, cx);
+    let scale = data_item(gamma, F32, normalize.index, cx);
+    var result = vx_binary(STAR, normalized, scale, cx);
+    if (!rms) { result = fused_multiply_add(normalized, scale, data_item(beta, F32, normalize.index, cx), F32, cx); }
+    store_slot(data_cell(out, F32, at, cx), result, cx); normalize.close(cx); vx_else_start(cx); vx_if_end(cx);
 }

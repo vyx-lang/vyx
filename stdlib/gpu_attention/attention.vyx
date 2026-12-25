@@ -1,0 +1,158 @@
+module std.gpu_attention;
+
+// Forward attention, one complete 32-lane warp (one CTA) per query.
+// K/V tiles [8,D] are reused through a 1/2/3-stage hardware cp.async ring.
+// No full QK score matrix is allocated; only eight scores and four
+// numerator components per lane are retained. Softmax is merged online.
+fn attention_prefetch(shared: *f32, key: *f32, value: *f32,
+                       base: usize, first: usize, keys: usize,
+                       d: usize, lane: usize, stage: usize) -> void {
+    let tile = 8usize * d;
+    let offset = stage * 2usize * tile;
+    var i=lane;
+    while(i<tile) {
+        let r=first+i/d;
+        let col=i%d;
+        var addr=base;
+        var bytes=0u32;
+        if(r<keys) { addr=base+r*d+col; bytes=4u32; }
+        gpu_cp_async_4(ptr_offset(shared,offset+i),ptr_offset(key,addr),bytes);
+        gpu_cp_async_4(ptr_offset(shared,offset+tile+i),ptr_offset(value,addr),bytes);
+        i+=32usize;
+    }
+    gpu_cp_async_commit();
+}
+
+fn attention_wait(pending:usize)->void {
+    if(pending==1usize) { gpu_cp_async_wait_0(); }
+    else if(pending==2usize) { gpu_cp_async_wait_1(); }
+    else { gpu_cp_async_wait_2(); }
+    gpu_syncwarp(0xffffffffu32);
+}
+
+// Layout Q:[B,Q,D], K,V:[B,K,D], out:[B,Q,D] contiguous f32.
+// mask may be null or [B,Q,K] u8 (0=excluded, nonzero=included).
+// Optional causal mask uses top-left convention k<=q; masks intersect.
+// At most 128 head features, 1..3 pipeline stages; launch exactly one
+// complete 32-lane block per query (additional blocks may safely return).
+// Dynamic shared launch bytes = 2 * 8 * D * stages * sizeof(f32).
+// Returns false uniformly for invalid geometry/dimensions. All-masked
+// rows (including K=0) output zero. Input Q/K/V/scale must be finite,
+// non-overlapping writable output and all pointers valid for their shapes.
+pub fn flash_attention_f32(out:*f32, query:*f32, key:*f32, value:*f32, mask:*u8,
+                           batches:usize, queries:usize, keys:usize, d:usize,
+                           scale:f32, causal:bool, stages:usize)->bool {
+    if(gpu_threads_per_block()!=32usize || d==0usize || d>128usize ||
+       stages==0usize || stages>3usize || queries==0usize) {return false;}
+    let row=gpu_block_linear_idx();
+    if(row/queries>=batches) {return true;}
+    let lane=gpu_local_linear_idx();
+    let batch=row/queries;
+    let qr=row%queries;
+    let qbase=row*d;
+    let kvbase=batch*keys*d;
+    let tile=8usize*d;
+    let shared=gpu_dynamic_shared::<f32>();
+    var q:[f32;4]=[0.0f32,0.0f32,0.0f32,0.0f32];
+    var acc:[f32;4]=[0.0f32,0.0f32,0.0f32,0.0f32];
+    var c=0usize;
+    while(c<4usize) {
+        let col=lane+c*32usize;
+        if(col<d){q[c]=ptr_read(ptr_offset(query,qbase+col));}
+        c+=1usize;
+    }
+    var started=false;
+    var running_max=0.0f32;
+    var denom=0.0f32;
+    let tiles=keys/8usize+if(keys%8usize!=0usize){1usize}else{0usize};
+    var next=0usize;
+    while(next<tiles && next<stages) {
+        attention_prefetch(shared,key,value,kvbase,next*8usize,keys,d,lane,next%stages);
+        next+=1usize;
+    }
+    var t=0usize;
+    while(t<tiles) {
+        attention_wait(next-t);
+        let offset=(t%stages)*2usize*tile;
+        var scores:[f32;8]=[0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32];
+        var allowed:[bool;8]=[false,false,false,false,false,false,false,false];
+        var has_tile=false;
+        var tile_max=0.0f32;
+        var r=0usize;
+        while(r<8usize) {
+            let kr=t*8usize+r;
+            var include=kr<keys && (!causal || kr<=qr);
+            if(include && !ptr_is_null(mask)) {
+                include=ptr_read(ptr_offset(mask,row*keys+kr))!=0u8;
+            }
+            allowed[r]=include;
+            if(include) {
+                var dot=0.0f32;
+                c=0usize;
+                while(c<4usize) {
+                    let col=lane+c*32usize;
+                    if(col<d) {
+                        dot+=q[c]*ptr_read(ptr_offset(shared,offset+r*d+col));
+                    }
+                    c+=1usize;
+                }
+                dot+=gpu_warp_shuffle_xor(0xffffffffu32,dot,16u32);
+                dot+=gpu_warp_shuffle_xor(0xffffffffu32,dot,8u32);
+                dot+=gpu_warp_shuffle_xor(0xffffffffu32,dot,4u32);
+                dot+=gpu_warp_shuffle_xor(0xffffffffu32,dot,2u32);
+                dot+=gpu_warp_shuffle_xor(0xffffffffu32,dot,1u32);
+                // Broadcast to use exactly one accumulation order for the
+                // whole warp, not lane-dependent floating reduction trees.
+                let score=gpu_warp_shuffle_index(0xffffffffu32,dot,0u32)*scale;
+                scores[r]=score;
+                if(!has_tile || score>tile_max) {tile_max=score;}
+                has_tile=true;
+            }
+            r+=1usize;
+        }
+        if(has_tile) {
+            let new_max=if(!started || tile_max>running_max){tile_max}else{running_max};
+            var alpha=0.0f32;
+            if(started) {alpha=gpu_exp_f32(running_max-new_max);}
+            denom*=alpha;
+            c=0usize;
+            while(c<4usize){acc[c]*=alpha;c+=1usize;}
+            r=0usize;
+            while(r<8usize) {
+                if(allowed[r]) {
+                    let weight=gpu_exp_f32(scores[r]-new_max);
+                    denom+=weight;
+                    c=0usize;
+                    while(c<4usize) {
+                        let col=lane+c*32usize;
+                        if(col<d) {
+                            acc[c]+=weight*ptr_read(ptr_offset(shared,offset+tile+r*d+col));
+                        }
+                        c+=1usize;
+                    }
+                }
+                r+=1usize;
+            }
+            running_max=new_max;
+            started=true;
+        }
+        // No lane may overwrite this shared stage while another still
+        // consumes its V tile. Refill the released stage after the barrier.
+        gpu_syncwarp(0xffffffffu32);
+        if(next<tiles) {
+            attention_prefetch(shared,key,value,kvbase,next*8usize,keys,d,lane,next%stages);
+            next+=1usize;
+        }
+        t+=1usize;
+    }
+    c=0usize;
+    while(c<4usize) {
+        let col=lane+c*32usize;
+        if(col<d) {
+            let result=if(started){acc[c]/denom}else{0.0f32};
+            ptr_write(ptr_offset(out,qbase+col),result);
+        }
+        c+=1usize;
+    }
+    return true;
+}

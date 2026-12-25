@@ -1,0 +1,262 @@
+module std.gpu_attention;
+
+// Mixed precision fused online attention, one warp computes 16 query rows.
+// Q, K and V are rounded RN-even to FP16 for QK and PV MMA; P weights are
+// rounded to FP16 before PV MMA. Denominator, online maxima and accumulators
+// remain FP32. No full QK score matrix is allocated. This explicit path
+// has a different numerical contract from flash_attention_f32.
+fn tc_attention_read(ptr:*f32, base:usize, row:usize, rows:usize, col:usize,d:usize)->f32 {
+    if(row>=rows || col>=d){return 0.0f32;}
+    return ptr_read(ptr_offset(ptr,base+row*d+col));
+}
+fn tc_attention_pack(ptr:*f32,base:usize,row:usize,rows:usize,col:usize,d:usize)->u32 {
+    return gpu_pack_f16(tc_attention_read(ptr,base,row,rows,col,d),
+                        tc_attention_read(ptr,base,row,rows,col+1usize,d));
+}
+fn tc_attention_valid(mask:*u8,batch:usize,queries:usize,keys:usize,q:usize,k:usize,causal:bool)->bool {
+    if(q>=queries || k>=keys || (causal && k>q)){return false;}
+    if(!ptr_is_null(mask)){return ptr_read(ptr_offset(mask,(batch*queries+q)*keys+k))!=0u8;}
+    return true;
+}
+fn tc_attention_weight_pack(weights:*f32,row:usize,key:usize)->u32 {
+    return gpu_pack_f16(ptr_read(ptr_offset(weights,row*16usize+key)),
+                        ptr_read(ptr_offset(weights,row*16usize+key+1usize)));
+}
+fn tc_attention_v_pack(value:*f32,kvbase:usize,key:usize,keys:usize,col:usize,d:usize)->u32 {
+    return gpu_pack_f16(tc_attention_read(value,kvbase,key,keys,col,d),
+                        tc_attention_read(value,kvbase,key+1usize,keys,col,d));
+}
+fn tc_attention_store(out:*f32,base:usize,row:usize,rows:usize,col:usize,d:usize,x:f32)->void {
+    if(row<rows && col<d){ptr_write(ptr_offset(out,base+row*d+col),x);}
+}
+fn tc_max(a:f32,b:f32)->f32 {return if(a>b){a}else{b};}
+
+// Reuse native asynchronous copies for the explicit staged-TC variant.
+fn tc_attention_prefetch(shared:*f32,key:*f32,value:*f32,kvbase:usize,
+                          first:usize,keys:usize,d:usize,lane:usize,stage:usize)->void {
+    let tile=16usize*d;
+    let prefix=if(d>=16usize){0usize}else{256usize};
+    let offset=prefix+stage*2usize*tile;
+    var i=lane;
+    while(i<tile){
+        let r=first+i/d;
+        var src=kvbase;var valid=0u32;
+        if(r<keys){src=kvbase+r*d+i%d;valid=4u32;}
+        gpu_cp_async_4(ptr_offset(shared,offset+i),ptr_offset(key,src),valid);
+        gpu_cp_async_4(ptr_offset(shared,offset+tile+i),ptr_offset(value,src),valid);
+        i+=32usize;
+    }
+    gpu_cp_async_commit();
+}
+fn tc_attention_wait(pending:usize)->void {
+    if(pending==1usize){gpu_cp_async_wait_0();}
+    else if(pending==2usize){gpu_cp_async_wait_1();}
+    else{gpu_cp_async_wait_2();}
+    gpu_syncwarp(0xffffffffu32);
+}
+
+
+// The caller launches B*ceil(Q/16) CTAs of exactly 32 threads.
+// Dynamic shared bytes = 16*16*4 = 1024. Q/K/V and scale must be finite,
+// with Q/K/V within finite FP16 representable range and finite QK results.
+// The explicit FP16 probability rounding means this is not bitwise or
+// mathematically identical to an FP32 attention calculation.
+fn tc_attention_impl(out:*f32,query:*f32,key:*f32,value:*f32,mask:*u8,
+                               batches:usize,queries:usize,keys:usize,d:usize,
+                               scale:f32,causal:bool,stages:usize)->bool {
+    if(gpu_threads_per_block()!=32usize || d==0usize || d>128usize || queries==0usize){return false;}
+    let blocks=queries/16usize+if(queries%16usize!=0usize){1usize}else{0usize};
+    let block=gpu_block_linear_idx();
+    let batch=block/blocks;
+    if(batch>=batches){return true;}
+    let qfirst=(block%blocks)*16usize;
+    let qbase=batch*queries*d;
+    let kvbase=batch*keys*d;
+    let lane=gpu_local_linear_idx();
+    let group=lane/4usize;
+    let thread=lane%4usize;
+    let row0=qfirst+group;
+    let row1=row0+8usize;
+    let ccol=thread*2usize;
+    let wave=0xffffffffu32;
+    let shared=gpu_dynamic_shared::<f32>();
+    var running:[f32;2]=[0.0f32,0.0f32];
+    var denom:[f32;2]=[0.0f32,0.0f32];
+    var started:[bool;2]=[false,false];
+    var acc:[f32;64]=[0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32];
+    let cols=d/8usize+if(d%8usize!=0usize){1usize}else{0usize};
+    let tiles=keys/16usize+if(keys%16usize!=0usize){1usize}else{0usize};
+    var next_tile=0usize;
+    while(next_tile<tiles && next_tile<stages) {
+        tc_attention_prefetch(shared,key,value,kvbase,next_tile*16usize,keys,d,lane,next_tile%stages);
+        next_tile+=1usize;
+    }
+    var kr=0usize;
+    while(kr<keys){
+        var ring=0usize;
+        if(stages!=0usize) {
+            tc_attention_wait(next_tile-kr/16usize);
+            let prefix=if(d>=16usize){0usize}else{256usize};
+            ring=prefix+(kr/16usize%stages)*2usize*16usize*d;
+        }
+        // Both QK fragments finish before the shared K tile is recycled
+        // for scores/P. For D>=16 the K allocation is at least 256 f32.
+        let scores=if(stages!=0usize && d>=16usize){ptr_offset(shared,ring)}else{shared};
+        var tile_score:[f32;8]=[0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32];
+        // Two 16x8 output MMA fragments form one 16x16 score tile.
+        var half=0usize;
+        while(half<2usize){
+            var score:[f32;4]=[0.0f32,0.0f32,0.0f32,0.0f32];
+            let krow=kr+half*8usize+group;
+            var kd=0usize;
+            while(kd<d){
+                let lo=kd+thread*2usize;
+                let hi=lo+8usize;
+                let a0=tc_attention_pack(query,qbase,row0,queries,lo,d);
+                let a1=tc_attention_pack(query,qbase,row1,queries,lo,d);
+                let a2=tc_attention_pack(query,qbase,row0,queries,hi,d);
+                let a3=tc_attention_pack(query,qbase,row1,queries,hi,d);
+                var b0=0u32;var b1=0u32;
+                if(stages!=0usize){
+                    b0=tc_attention_pack(shared,ring,half*8usize+group,16usize,lo,d);
+                    b1=tc_attention_pack(shared,ring,half*8usize+group,16usize,hi,d);
+                }else{
+                    b0=tc_attention_pack(key,kvbase,krow,keys,lo,d);
+                    b1=tc_attention_pack(key,kvbase,krow,keys,hi,d);
+                }
+                gpu_mma_f16(a0,a1,a2,a3,b0,b1,score[0],score[1],score[2],score[3],ptr_from_ref(&mut score[0]));
+                kd+=16usize;
+            }
+            var z=0usize;
+            while(z<4usize){tile_score[half*4usize+z]=score[z];z+=1usize;}
+            half+=1usize;
+        }
+        gpu_syncwarp(wave);
+        half=0usize;
+        while(half<2usize){
+            let scol=half*8usize+ccol;
+            let at=half*4usize;
+            ptr_write(ptr_offset(scores,group*16usize+scol),tile_score[at]*scale);
+            ptr_write(ptr_offset(scores,group*16usize+scol+1usize),tile_score[at+1usize]*scale);
+            ptr_write(ptr_offset(scores,(group+8usize)*16usize+scol),tile_score[at+2usize]*scale);
+            ptr_write(ptr_offset(scores,(group+8usize)*16usize+scol+1usize),tile_score[at+3usize]*scale);
+            half+=1usize;
+        }
+        gpu_syncwarp(wave);
+        // Each four-lane group owns two query rows. Compute row-wise
+        // maxima and denominators and overwrite the score tile with P.
+        var alpha:[f32;2]=[1.0f32,1.0f32];
+        var r=0usize;
+        while(r<2usize){
+            let lr=group+r*8usize;
+            let qr=qfirst+lr;
+            var tile_max=-3.402823466e38f32;
+            var any=0u32;
+            var j=thread;
+            while(j<16usize){
+                if(tc_attention_valid(mask,batch,queries,keys,qr,kr+j,causal)){
+                    tile_max=tc_max(tile_max,ptr_read(ptr_offset(scores,lr*16usize+j)));
+                    any=1u32;
+                }
+                j+=4usize;
+            }
+            tile_max=tc_max(tile_max,gpu_warp_shuffle_xor(wave,tile_max,1u32));
+            tile_max=tc_max(tile_max,gpu_warp_shuffle_xor(wave,tile_max,2u32));
+            any|=gpu_warp_shuffle_xor(wave,any,1u32);
+            any|=gpu_warp_shuffle_xor(wave,any,2u32);
+            var local_sum=0.0f32;
+            if(any!=0u32){
+                let new_max=if(!started[r]){tile_max}else{tc_max(running[r],tile_max)};
+                alpha[r]=if(started[r]){gpu_exp_f32(running[r]-new_max)}else{0.0f32};
+                j=thread;
+                while(j<16usize){
+                    var p=0.0f32;
+                    if(tc_attention_valid(mask,batch,queries,keys,qr,kr+j,causal)){
+                        p=gpu_exp_f32(ptr_read(ptr_offset(scores,lr*16usize+j))-new_max);
+                        local_sum+=p;
+                    }
+                    ptr_write(ptr_offset(scores,lr*16usize+j),p);
+                    j+=4usize;
+                }
+                running[r]=new_max;
+                started[r]=true;
+            }else{
+                j=thread;
+                while(j<16usize){ptr_write(ptr_offset(scores,lr*16usize+j),0.0f32);j+=4usize;}
+            }
+            local_sum+=gpu_warp_shuffle_xor(wave,local_sum,1u32);
+            local_sum+=gpu_warp_shuffle_xor(wave,local_sum,2u32);
+            local_sum=gpu_warp_shuffle_index(wave,local_sum,(group*4usize) as u32);
+            denom[r]=denom[r]*alpha[r]+local_sum;
+            r+=1usize;
+        }
+        gpu_syncwarp(wave);
+        // PV MMA uses the same fragment mapping; P is 16x16 and V is
+        // 16xD. The FP32 accumulator is rescaled by the row's old max
+        // ratio before adding this tile's FP16 P*V product.
+        let lo=thread*2usize;
+        let hi=lo+8usize;
+        let a0=tc_attention_weight_pack(scores,group,lo);
+        let a1=tc_attention_weight_pack(scores,group+8usize,lo);
+        let a2=tc_attention_weight_pack(scores,group,hi);
+        let a3=tc_attention_weight_pack(scores,group+8usize,hi);
+        var ct=0usize;
+        while(ct<cols){
+            let vc=ct*8usize+group;
+            var b0=0u32;var b1=0u32;
+            if(stages!=0usize){
+                b0=tc_attention_v_pack(shared,ring+16usize*d,lo,16usize,vc,d);
+                b1=tc_attention_v_pack(shared,ring+16usize*d,hi,16usize,vc,d);
+            }else{
+                b0=tc_attention_v_pack(value,kvbase,kr+lo,keys,vc,d);
+                b1=tc_attention_v_pack(value,kvbase,kr+hi,keys,vc,d);
+            }
+            let at=ct*4usize;
+            gpu_mma_f16(a0,a1,a2,a3,b0,b1,
+                        acc[at]*alpha[0],acc[at+1usize]*alpha[0],
+                        acc[at+2usize]*alpha[1],acc[at+3usize]*alpha[1],
+                        ptr_from_ref(&mut acc[at]));
+            ct+=1usize;
+        }
+        gpu_syncwarp(wave);
+        if(stages!=0usize && next_tile<tiles){
+            tc_attention_prefetch(shared,key,value,kvbase,next_tile*16usize,keys,d,lane,next_tile%stages);
+            next_tile+=1usize;
+        }
+        kr+=16usize;
+    }
+    var ct=0usize;
+    while(ct<cols){
+        let col=ct*8usize+ccol;
+        let at=ct*4usize;
+        let inv0=if(started[0]){1.0f32/denom[0]}else{0.0f32};
+        let inv1=if(started[1]){1.0f32/denom[1]}else{0.0f32};
+        tc_attention_store(out,qbase,row0,queries,col,d,acc[at]*inv0);
+        tc_attention_store(out,qbase,row0,queries,col+1usize,d,acc[at+1usize]*inv0);
+        tc_attention_store(out,qbase,row1,queries,col,d,acc[at+2usize]*inv1);
+        tc_attention_store(out,qbase,row1,queries,col+1usize,d,acc[at+3usize]*inv1);
+        ct+=1usize;
+    }
+    return true;
+}
+
+
+// Ordinary Tensor Core attention: the only dynamic shared tile is scores/P.
+pub fn flash_attention_fp16_tc(out:*f32,query:*f32,key:*f32,value:*f32,mask:*u8,
+                               batches:usize,queries:usize,keys:usize,d:usize,
+                               scale:f32,causal:bool)->bool {
+    return tc_attention_impl(out,query,key,value,mask,batches,queries,keys,d,scale,causal,0usize);
+}
+
+// Explicit asynchronous K/V pipeline for Tensor Core attention. Dynamic
+// shared bytes = 2*16*d*stages*4, plus 1024 when d<16. D>=16 reuses consumed
+// K storage as score/P scratch (D=128, 3 stages fits 48 KiB). The ring does not
+// change tile arithmetic or precision. All other contracts are identical.
+pub fn flash_attention_fp16_tc_staged(out:*f32,query:*f32,key:*f32,value:*f32,mask:*u8,
+                                      batches:usize,queries:usize,keys:usize,d:usize,
+                                      scale:f32,causal:bool,stages:usize)->bool {
+    if(stages==0usize || stages>3usize || d>128usize || (if(d<16usize){1024usize}else{0usize})+2usize*16usize*d*stages*4usize>49152usize){
+        return false;
+    }
+    return tc_attention_impl(out,query,key,value,mask,batches,queries,keys,d,scale,causal,stages);
+}

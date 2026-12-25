@@ -91,6 +91,7 @@ vyxc help build
 | 写泛型、闭包和运算符 | [声明与组合](设计文档.md#声明与组合) · [参数包](tests/packs.vyx) · [闭包](tests/closures.vyx) · [重载](tests/overloads.vyx) |
 | 使用包、脚本和增量构建 | [Vyx.toml 指南](docs/projects.md) · [编译器自己的项目](Vyx.toml) |
 | 选择容器、并发、序列化、网络或图形库 | [标准库包索引](stdlib/README.md) · [Cacao 三角形](examples/cacao-triangle) · [Win32 康奈尔盒路径追踪](examples/cornell-box/README.md) |
+| 编写 CUDA GPU Kernel、Warp 算子或 Tensor Core | [GPU 后端指南](docs/gpu.md) · [CUDA 宿主 API](stdlib/cuda/README.md) |
 | 接入原生库 | [C ABI](设计文档.md#原生互操作) · [DCI 实例与契约](DCI.md) · [生产端工具](tools/dci/README.zh-CN.md) |
 | 使用自定义属性、版本迁移和反射 | [Effect 与事实语义所有权](Effect.md) · [运行时反射](stdlib/std/README.md#反射) |
 | 修改编译器或复现构建 | [自举与测试](docs/build.md) · [源码与回归用例地图](AGENTS.md#源码入口) · [性能基准](tools/bench/performance/README.md) |

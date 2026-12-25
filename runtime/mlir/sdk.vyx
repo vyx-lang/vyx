@@ -80,13 +80,26 @@ fn initialize_mlir() -> MlirHandle {
     return context;
 }
 
+// Pool is attached only after serial MLIR construction and verification.
+// This avoids locking MLIR's storage uniquers during single-threaded emission.
+struct MlirContextOwner { context: MlirHandle, pool: rawptr }
+impl MlirContextOwner {
+    fn drop(&mut self) -> void { vyx_mlir_parallel_destroy(self.context, self.pool); }
+    fn attach(&mut self, requested: i32) -> bool {
+        var pool: rawptr = null;
+        if (vyx_mlir_parallel_setup(self.context, ptr_from_ref(&mut pool), 1, requested) == 0) { return false; }
+        self.pool = pool;
+        return true;
+    }
+}
+
 fn run_passes(context: MlirHandle, operation: MlirHandle, passes: MlirText) -> bool {
     let manager = mlirPassManagerCreate(context);
     defer [manager]() -> void { mlirPassManagerDestroy(manager); };
     let nested = mlirPassManagerGetAsOpPassManager(manager);
     let parsed = mlirParsePassPipeline(nested, passes, diagnostic, null);
     if (parsed.value == 0) { return false; }
-    return mlirPassManagerRunOnOp(manager, operation).value != 0;
+    return vyx_mlir_parallel_run(manager, operation).value != 0;
 }
 
 fn translate_llvm(context: MlirHandle, operation: MlirHandle, output: rawptr) -> bool {
@@ -103,6 +116,10 @@ fn translate_llvm(context: MlirHandle, operation: MlirHandle, output: rawptr) ->
     }
     if (!lower_async_frames(llvm_module, llvm_context)) {
         diagnostic(sdk_text("vyxc: invalid automatic coroutine lowering\n").text, null);
+        return false;
+    }
+    if (!preserve_nvvm_convergence(llvm_module, llvm_context)) {
+        diagnostic(sdk_text("vyxc: cannot preserve NVPTX warp convergence\n").text, null);
         return false;
     }
     let text = LLVMPrintModuleToString(llvm_module);
@@ -125,17 +142,23 @@ fn register_passes() -> void {
 
 export "C" {
     fn vyx_mlir_transform_v4(input: *MlirInput, passes: *u8, format: i32, write: MlirWrite, user: rawptr) -> i32 {
-        if (ptr_read(input).reserved.size != 0) { return 0; }
+        let extension = ptr_read(input).reserved;
+        var requested = 0;
+        if (extension.size != 0) {
+            if (extension.size != 4 || ptr_is_null(extension.data)) { return 0; }
+            requested = ptr_read(extension.data as rawptr as *i32);
+            if (requested < 1 || requested > 64) { return 0; }
+        }
         let pipeline = MlirText { data: passes, size: strlen(passes) };
         if (pipeline.size != 0) { register_passes(); }
         let context = initialize_mlir();
-        defer [context]() -> void { mlirContextDestroy(context); };
+        var owner = MlirContextOwner { context: context, pool: null };
         let module_handle = build_mlir(context, input);
         if (is_nil(module_handle)) { return 0; }
         defer [module_handle]() -> void { mlirModuleDestroy(module_handle); };
         let operation = mlirModuleGetOperation(module_handle);
         if (!mlirOperationVerify(operation)) { return 0; }
-        if (pipeline.size != 0 && !run_passes(context, operation, pipeline)) { return 0; }
+        if (pipeline.size != 0 && (!owner.attach(requested) || !run_passes(context, operation, pipeline))) { return 0; }
         let output = Output { write: write, user: user };
         let destination = ptr_from_ref(&output) as rawptr;
         if (format == 1) { return translate_llvm(context, operation, destination) as i32; }

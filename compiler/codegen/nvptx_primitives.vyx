@@ -1,0 +1,284 @@
+module vyxc.core;
+use vyxc.buffers;
+use vyxc.types;
+use vyxc.tokens;
+
+// SM/PTX are selected by the actual target driver, not the build host. An
+// omitted architecture is allowed for baseline operations but never for an
+// instruction whose capability needs to be stated explicitly.
+fn gpu_target_number(flag: i32, prefix: &str) -> i32 {
+    if (!starts(flag, prefix)) { return 0; }
+    var at = str_len(prefix); var result = 0;
+    while (at < Buffers::len(flag) && digit(Buffers::get(flag, at))) {
+        result = result * 10 + Buffers::get(flag, at) - 48; at += 1;
+        if (result > 1000) { return 0; }
+    }
+    return result;
+}
+
+fn gpu_require_target(cx: &mut CompilerSession, sm: i32 = 0, ptx: i32 = 0) -> void {
+    if (!starts(native_target_triple(cx), "nvptx")) { fail("GPU operation requires an NVPTX device target", cx); }
+    if (sm == 0 && ptx == 0) { return; }
+    let flags = driver_target_flags(cx); var arch = 0; var version = 0; var i = 0;
+    while (i < Buffers::len(flags)) {
+        let flag = Buffers::get(flags, i); i += 1;
+        var candidate = gpu_target_number(flag, "-march=sm_");
+        if (candidate == 0) { candidate = gpu_target_number(flag, "-mcpu=sm_"); }
+        if (candidate != 0) { arch = candidate; }
+        candidate = gpu_target_number(flag, "--cuda-feature=+ptx");
+        if (candidate == 0) { candidate = gpu_target_number(flag, "+ptx"); }
+        if (candidate != 0) { version = candidate; }
+    }
+    if (arch < sm) {
+        let message = Buffers::create(); append(message, "GPU operation requires explicitly selected sm_"); number(message, sm);
+        append(message, " or newer (set target CPU)"); rt_fatal(message, cx);
+    }
+    if (version != 0 && version < ptx) {
+        let message = Buffers::create(); append(message, "GPU operation requires PTX feature +ptx"); number(message, ptx);
+        append(message, " or newer"); rt_fatal(message, cx);
+    }
+}
+
+fn gpu_intrinsic(name: &str, ty: i32, args: i32, cx: &mut CompilerSession) -> i32 {
+    let attrs = sdk_one(sdk_text_attribute("intrin", text_bytes(name)));
+    if (ty == VOID) { mir_emit(MirOpcode::IntrinsicVoid, -1, args, cx, attrs); return new_value(VOID, cx); }
+    return mir_instruction(MirOpcode::Intrinsic, ty, args, cx, attrs);
+}
+
+// Internal compiler-only PTX assembly, never a user-supplied source string.
+// Side effects and convergent callsite attributes survive the LLVM link.
+// Callers with memory effects must include the memory clobber.
+fn gpu_inline_asm(text: &str, constraints: &str, ty: i32, physical: i32, args: i32, cx: &mut CompilerSession) -> i32 {
+    let attrs = sdk_three(sdk_text_attribute("asm_string", text_bytes(text)),
+        sdk_text_attribute("constraints", text_bytes(constraints)), sdk_attribute(SDK_UNIT, "has_side_effects", 0));
+    if (ty == VOID) { mir_emit(MirOpcode::InlineAsmVoid, -1, args, cx, attrs); return new_value(VOID, cx); }
+    return mir_emit_as(MirOpcode::InlineAsm, new_value(ty, cx), physical, args, cx, attrs);
+}
+
+fn gpu_register_name(name: i32) -> &'static str {
+    if (equals(name, "gpu_thread_idx_x")) { return "llvm.nvvm.read.ptx.sreg.tid.x"; }
+    if (equals(name, "gpu_thread_idx_y")) { return "llvm.nvvm.read.ptx.sreg.tid.y"; }
+    if (equals(name, "gpu_thread_idx_z")) { return "llvm.nvvm.read.ptx.sreg.tid.z"; }
+    if (equals(name, "gpu_block_idx_x")) { return "llvm.nvvm.read.ptx.sreg.ctaid.x"; }
+    if (equals(name, "gpu_block_idx_y")) { return "llvm.nvvm.read.ptx.sreg.ctaid.y"; }
+    if (equals(name, "gpu_block_idx_z")) { return "llvm.nvvm.read.ptx.sreg.ctaid.z"; }
+    if (equals(name, "gpu_block_dim_x")) { return "llvm.nvvm.read.ptx.sreg.ntid.x"; }
+    if (equals(name, "gpu_block_dim_y")) { return "llvm.nvvm.read.ptx.sreg.ntid.y"; }
+    if (equals(name, "gpu_block_dim_z")) { return "llvm.nvvm.read.ptx.sreg.ntid.z"; }
+    if (equals(name, "gpu_grid_dim_x")) { return "llvm.nvvm.read.ptx.sreg.nctaid.x"; }
+    if (equals(name, "gpu_grid_dim_y")) { return "llvm.nvvm.read.ptx.sreg.nctaid.y"; }
+    if (equals(name, "gpu_grid_dim_z")) { return "llvm.nvvm.read.ptx.sreg.nctaid.z"; }
+    if (equals(name, "gpu_lane_id")) { return "llvm.nvvm.read.ptx.sreg.laneid"; }
+    if (equals(name, "gpu_warp_size")) { return "llvm.nvvm.read.ptx.sreg.warpsize"; }
+    return "";
+}
+
+fn gpu_builtin(name: i32) -> bool {
+    return str_len(gpu_register_name(name)) != 0 || equals(name, "gpu_global_idx_x") ||
+        equals(name, "gpu_global_idx_y") || equals(name, "gpu_global_idx_z") ||
+        equals(name, "gpu_linear_idx") || equals(name, "gpu_local_linear_idx") ||
+        equals(name, "gpu_block_linear_idx") || equals(name, "gpu_threads_per_block") ||
+        equals(name, "gpu_syncthreads") || equals(name, "gpu_syncwarp") ||
+        equals(name, "gpu_fence_block") || equals(name, "gpu_fence_device") || equals(name, "gpu_fence_system") ||
+        equals(name, "gpu_warp_ballot") || equals(name, "gpu_warp_all") || equals(name, "gpu_warp_any") ||
+        equals(name, "gpu_warp_shuffle_xor") || equals(name, "gpu_warp_shuffle_up") ||
+        equals(name, "gpu_warp_shuffle_down") || equals(name, "gpu_warp_shuffle_index") ||
+        equals(name, "gpu_warp_reduce_add") || equals(name, "gpu_exp_f32") ||
+        equals(name, "gpu_pack_f16") || equals(name, "gpu_mma_f16") || equals(name, "gpu_f16_round") ||
+        equals(name, "gpu_fp8_e4m3_encode") || equals(name, "gpu_fp8_e5m2_encode") ||
+        equals(name, "gpu_fp8_e4m3_decode") || equals(name, "gpu_fp8_e5m2_decode") ||
+        equals(name, "gpu_cp_async_4") || equals(name, "gpu_cp_async_commit") ||
+        equals(name, "gpu_cp_async_wait_0") || equals(name, "gpu_cp_async_wait_1") ||
+        equals(name, "gpu_cp_async_wait_2") || equals(name, "gpu_cp_async_wait_3");
+}
+
+fn gpu_argument(ty: i32, cx: &mut CompilerSession) -> i32 {
+    let value = argument_expression(ty, cx); check_type(value_type(value, cx), ty, cx); return value;
+}
+
+fn gpu_wide_register(name: &str, cx: &mut CompilerSession) -> i32 {
+    return cast_value(gpu_intrinsic(name, U32, 0, cx), USIZE, cx);
+}
+
+fn gpu_index_component(tid: &str, cta: &str, width: &str, cx: &mut CompilerSession) -> i32 {
+    return vx_binary(PLUS, vx_binary(STAR, gpu_wide_register(cta, cx), gpu_wide_register(width, cx), cx), gpu_wide_register(tid, cx), cx);
+}
+
+// A linear ID includes every launch dimension. Warp algorithms use the local
+// ID and require a whole number of warps in each block, independently of the
+// user's grid shape.
+fn gpu_flatten(x: i32, y: i32, z: i32, dx: i32, dy: i32, cx: &mut CompilerSession) -> i32 {
+    return vx_binary(PLUS, x, vx_binary(STAR, dx, vx_binary(PLUS, y, vx_binary(STAR, dy, z, cx), cx), cx), cx);
+}
+fn gpu_local_linear(cx: &mut CompilerSession) -> i32 {
+    return gpu_flatten(gpu_wide_register("llvm.nvvm.read.ptx.sreg.tid.x", cx), gpu_wide_register("llvm.nvvm.read.ptx.sreg.tid.y", cx),
+        gpu_wide_register("llvm.nvvm.read.ptx.sreg.tid.z", cx), gpu_wide_register("llvm.nvvm.read.ptx.sreg.ntid.x", cx),
+        gpu_wide_register("llvm.nvvm.read.ptx.sreg.ntid.y", cx), cx);
+}
+fn gpu_block_linear(cx: &mut CompilerSession) -> i32 {
+    return gpu_flatten(gpu_wide_register("llvm.nvvm.read.ptx.sreg.ctaid.x", cx), gpu_wide_register("llvm.nvvm.read.ptx.sreg.ctaid.y", cx),
+        gpu_wide_register("llvm.nvvm.read.ptx.sreg.ctaid.z", cx), gpu_wide_register("llvm.nvvm.read.ptx.sreg.nctaid.x", cx),
+        gpu_wide_register("llvm.nvvm.read.ptx.sreg.nctaid.y", cx), cx);
+}
+fn gpu_block_threads(cx: &mut CompilerSession) -> i32 {
+    return vx_binary(STAR, vx_binary(STAR, gpu_wide_register("llvm.nvvm.read.ptx.sreg.ntid.x", cx),
+        gpu_wide_register("llvm.nvvm.read.ptx.sreg.ntid.y", cx), cx), gpu_wide_register("llvm.nvvm.read.ptx.sreg.ntid.z", cx), cx);
+}
+fn gpu_complete_warp_index(cx: &mut CompilerSession) -> i32 {
+    let width = gpu_block_threads(cx); let warp = vx_literal(USIZE, 32, cx);
+    // A partial warp cannot legally issue a collective MMA/shuffle. The
+    // launch geometry test is identical for all threads of the block.
+    let invalid = vx_binary(NE, vx_binary(REM, width, warp, cx), vx_literal(USIZE, 0, cx), cx);
+    let bad = next_label(cx); let good = next_label(cx);
+    choose(invalid, bad, good, cx); label(bad, cx); mir_trap(cx); mir_unreachable(cx); label(good, cx);
+    return vx_binary(PLUS, vx_binary(STAR, gpu_block_linear(cx), vx_binary(SLASH, width, warp, cx), cx),
+        vx_binary(SLASH, gpu_local_linear(cx), warp, cx), cx);
+}
+
+fn gpu_shuffle(name: i32, mask: i32, value: i32, delta: i32, cx: &mut CompilerSession) -> i32 {
+    let ty = value_type(value, cx);
+    if (ty != F32 && ty != U32 && ty != I32) { return fail("GPU shuffle requires u32, i32 or f32", cx); }
+    var mode = "bfly"; var clamp = 31;
+    if (equals(name, "gpu_warp_shuffle_up")) { mode = "up"; clamp = 0; }
+    elif (equals(name, "gpu_warp_shuffle_down")) { mode = "down"; }
+    elif (equals(name, "gpu_warp_shuffle_index")) { mode = "idx"; }
+    let intr = Buffers::create(); append(intr, "llvm.nvvm.shfl.sync."); append(intr, mode);
+    append(intr, if (ty == F32) { ".f32" } else { ".i32" });
+    let args = sdk_three(mask, value, delta); Buffers::push(args, vx_literal(U32, clamp, cx));
+    return mir_instruction(MirOpcode::Intrinsic, ty, args, cx, sdk_one(sdk_text_attribute("intrin", intr)));
+}
+
+fn gpu_call(name: i32, cx: &mut CompilerSession) -> i32 {
+    gpu_require_target(cx); vx_need(LPAREN, cx);
+    if (equals(name, "gpu_exp_f32")) {
+        let x = gpu_argument(F32, cx); vx_need(RPAREN, cx); return nvptx_exp(x, cx);
+    }
+    if(equals(name,"gpu_pack_f16")) {
+        gpu_require_target(cx,80,70);
+        let low=gpu_argument(F32,cx);vx_need(COMMA,cx);
+        let high=gpu_argument(F32,cx);vx_need(RPAREN,cx);
+        let a=cast_value(gpu_half_bits(low,GPU_FP16,cx),U32,cx);
+        let b=cast_value(gpu_half_bits(high,GPU_FP16,cx),U32,cx);
+        return vx_binary(BIT_OR,a,vx_binary(SHL,b,vx_literal(U32,16,cx),cx),cx);
+    }
+    if(equals(name,"gpu_f16_round")) {
+        gpu_require_target(cx,80,70);
+        let value=gpu_argument(F32,cx);vx_need(RPAREN,cx);
+        return gpu_inline_asm("{ .reg .b16 h; cvt.rn.f16.f32 h, $1; cvt.f32.f16 $0, h; }","=f,f",F32,0,sdk_one(value),cx);
+    }
+    if(equals(name,"gpu_mma_f16")) {
+        gpu_require_target(cx,80,70);
+        let args=Buffers::create(); var j=0;
+        while(j<10) {
+            Buffers::push(args,gpu_argument(if(j<6){U32}else{F32},cx));vx_need(COMMA,cx);j+=1;
+        }
+        let out=gpu_argument(pointer_type(F32,cx),cx);vx_need(RPAREN,cx);
+        let fields=sdk_three(SDK_F32,SDK_F32,SDK_F32);Buffers::push(fields,SDK_F32);
+        let value=gpu_inline_asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {$0,$1,$2,$3}, {$4,$5,$6,$7}, {$8,$9}, {$10,$11,$12,$13};",
+            "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f",RAWPTR,pair(SDK_STRUCT,fields),args,cx);
+        j=0;while(j<4) {
+            let part=mir_instruction(MirOpcode::Extract,F32,sdk_one(value),cx,sdk_positions(sdk_one(j)));
+            store_slot(data_cell(out,F32,vx_literal(USIZE,j,cx),cx),part,cx);j+=1;
+        }
+        return new_value(VOID,cx);
+    }
+    if(equals(name,"gpu_fp8_e4m3_encode") || equals(name,"gpu_fp8_e5m2_encode")) {
+        gpu_require_target(cx,89,81);
+        let x=gpu_argument(F32,cx); vx_need(RPAREN,cx);
+        let mode=if(equals(name,"gpu_fp8_e4m3_encode")){GPU_FP8_E4M3}else{GPU_FP8_E5M2};
+        return cast_value(gpu_fp8_pair(x,x,mode,cx),U8,cx);
+    }
+    if(equals(name,"gpu_fp8_e4m3_decode") || equals(name,"gpu_fp8_e5m2_decode")) {
+        gpu_require_target(cx,89,81);
+        let bits=gpu_argument(U8,cx); vx_need(RPAREN,cx);
+        let mode=if(equals(name,"gpu_fp8_e4m3_decode")){GPU_FP8_E4M3}else{GPU_FP8_E5M2};
+        return gpu_fp8_decode(bits,mode,cx);
+    }
+    if (equals(name, "gpu_cp_async_4")) {
+        gpu_require_target(cx, 80, 70);
+        let pointer = pointer_type(F32, cx);
+        let dst = gpu_argument(pointer, cx); vx_need(COMMA, cx);
+        let src = gpu_argument(pointer, cx); vx_need(COMMA, cx);
+        let count = gpu_argument(U32, cx); vx_need(RPAREN, cx);
+        let invalid = vx_binary(GT, count, vx_literal(U32, 4, cx), cx);
+        let bad = next_label(cx); let good = next_label(cx);
+        choose(invalid, bad, good, cx); label(bad, cx); mir_trap(cx); mir_unreachable(cx); label(good, cx);
+        return gpu_inline_asm("{ .reg .u64 sd, sg; .reg .u32 d; cvta.to.shared.u64 sd, $0; cvt.u32.u64 d, sd; cvta.to.global.u64 sg, $1; cp.async.ca.shared.global [d], [sg], 4, $2; }",
+            "l,l,r,~{memory}", VOID, 0, sdk_three(dst, src, count), cx);
+    }
+    if (equals(name, "gpu_cp_async_commit") || equals(name, "gpu_cp_async_wait_0") ||
+        equals(name, "gpu_cp_async_wait_1") || equals(name, "gpu_cp_async_wait_2") || equals(name, "gpu_cp_async_wait_3")) {
+        gpu_require_target(cx, 80, 70); vx_need(RPAREN, cx);
+        var asm = "cp.async.commit_group;";
+        if (equals(name, "gpu_cp_async_wait_0")) { asm = "cp.async.wait_group 0;"; }
+        elif (equals(name, "gpu_cp_async_wait_1")) { asm = "cp.async.wait_group 1;"; }
+        elif (equals(name, "gpu_cp_async_wait_2")) { asm = "cp.async.wait_group 2;"; }
+        elif (equals(name, "gpu_cp_async_wait_3")) { asm = "cp.async.wait_group 3;"; }
+        return gpu_inline_asm(asm, "~{memory}", VOID, 0, 0, cx);
+    }
+    let reg = gpu_register_name(name);
+    if (str_len(reg) != 0) { vx_need(RPAREN, cx); return gpu_intrinsic(reg, U32, 0, cx); }
+    if (equals(name, "gpu_global_idx_x")) { vx_need(RPAREN, cx); return gpu_index_component("llvm.nvvm.read.ptx.sreg.tid.x", "llvm.nvvm.read.ptx.sreg.ctaid.x", "llvm.nvvm.read.ptx.sreg.ntid.x", cx); }
+    if (equals(name, "gpu_global_idx_y")) { vx_need(RPAREN, cx); return gpu_index_component("llvm.nvvm.read.ptx.sreg.tid.y", "llvm.nvvm.read.ptx.sreg.ctaid.y", "llvm.nvvm.read.ptx.sreg.ntid.y", cx); }
+    if (equals(name, "gpu_global_idx_z")) { vx_need(RPAREN, cx); return gpu_index_component("llvm.nvvm.read.ptx.sreg.tid.z", "llvm.nvvm.read.ptx.sreg.ctaid.z", "llvm.nvvm.read.ptx.sreg.ntid.z", cx); }
+    if (equals(name, "gpu_linear_idx")) { vx_need(RPAREN, cx); return nvptx_x_index(cx); }
+    if (equals(name, "gpu_local_linear_idx")) { vx_need(RPAREN, cx); return gpu_local_linear(cx); }
+    if (equals(name, "gpu_block_linear_idx")) { vx_need(RPAREN, cx); return gpu_block_linear(cx); }
+    if (equals(name, "gpu_threads_per_block")) { vx_need(RPAREN, cx); return gpu_block_threads(cx); }
+    if (equals(name, "gpu_syncthreads")) { vx_need(RPAREN, cx); return gpu_intrinsic("llvm.nvvm.barrier0", VOID, 0, cx); }
+    if (equals(name, "gpu_fence_block")) { vx_need(RPAREN, cx); return gpu_intrinsic("llvm.nvvm.membar.cta", VOID, 0, cx); }
+    if (equals(name, "gpu_fence_device")) { vx_need(RPAREN, cx); return gpu_intrinsic("llvm.nvvm.membar.gl", VOID, 0, cx); }
+    if (equals(name, "gpu_fence_system")) { vx_need(RPAREN, cx); return gpu_intrinsic("llvm.nvvm.membar.sys", VOID, 0, cx); }
+    gpu_require_target(cx, 70, 60);
+    let mask = gpu_argument(U32, cx);
+    if (equals(name, "gpu_syncwarp")) { vx_need(RPAREN, cx); return gpu_intrinsic("llvm.nvvm.bar.warp.sync", VOID, sdk_one(mask), cx); }
+    vx_need(COMMA, cx);
+    if (equals(name, "gpu_warp_ballot") || equals(name, "gpu_warp_all") || equals(name, "gpu_warp_any")) {
+        let pred = gpu_argument(BOOL, cx); vx_need(RPAREN, cx);
+        if (equals(name, "gpu_warp_ballot")) { return gpu_intrinsic("llvm.nvvm.vote.ballot.sync", U32, pair(mask, pred), cx); }
+        if (equals(name, "gpu_warp_all")) { return gpu_intrinsic("llvm.nvvm.vote.all.sync", BOOL, pair(mask, pred), cx); }
+        return gpu_intrinsic("llvm.nvvm.vote.any.sync", BOOL, pair(mask, pred), cx);
+    }
+    let value = argument_expression(0, cx);
+    if (equals(name, "gpu_warp_reduce_add")) {
+        gpu_require_target(cx, 80, 70); vx_need(RPAREN, cx);
+        let ty = value_type(value, cx);
+        if (ty != U32 && ty != I32) { return fail("GPU hardware warp reduce requires u32 or i32", cx); }
+        return gpu_intrinsic("llvm.nvvm.redux.sync.add", ty, pair(value, mask), cx);
+    }
+    vx_need(COMMA, cx); let delta = gpu_argument(U32, cx); vx_need(RPAREN, cx);
+    return gpu_shuffle(name, mask, value, delta, cx);
+}
+
+// Each static shared allocation is a distinct per-block addrspace(3)
+// object without an initializer. Dynamic shared memory has one externally
+// supplied base address per module, aligned for all supported numeric types.
+fn gpu_shared_call(name: i32, syntax: *AstType, cx: &mut CompilerSession) -> i32 {
+    gpu_require_target(cx); let ty = TypeResolver::local().resolve(syntax, cx).ty.code;
+    vx_need(LPAREN, cx); vx_need(RPAREN, cx);
+    let dynamic = equals(name, "gpu_dynamic_shared"); var element = ty;
+    if (!dynamic) {
+        if (!(type_id(ty).is_array())) { return fail("gpu_shared requires a fixed numeric array type [T; N]", cx); }
+        let array = array_info(ty, cx); element = array.element;
+        if (array.length <= 0 || layout_size(ty, cx) > 49152) { return fail("GPU static shared array must occupy 1 to 49152 bytes", cx); }
+    }
+    if (!(type_id(element).is_numeric())) { return fail("GPU shared memory requires a numeric element type", cx); }
+    let result = pointer_type(element, cx);
+    if (!mir_active(cx)) { return new_value(result, cx); }
+    let symbol = Buffers::create(); append(symbol, if (dynamic) { "__vyx_dynamic_shared" } else { "__vyx_shared_" });
+    if (!dynamic) { number(symbol, Buffers::len(cx.emission.globals)); }
+    if (!dynamic || !cx.sdk_dynamic_shared) {
+        let attrs = pair(sdk_typed_int("addr_space", -32, 3), sdk_int_attribute("alignment", 16));
+        var physical = sdk_type(ty, cx);
+        var region = 0; var linkage = "#llvm.linkage<external>";
+        if (dynamic) { physical = sdk_three(SDK_ARRAY, -8, 0); cx.sdk_dynamic_shared = true; }
+        else {
+            linkage = "#llvm.linkage<internal>";
+            region = Buffers::create(); let init = SdkCode::entry(region, 0);
+            init.ret(init.op("llvm.mlir.undef", physical, 0), true);
+        }
+        sdk_global(cx.emission.globals, symbol, physical, linkage, region, attrs);
+    }
+    let address = mir_address(symbol, RAWPTR, cx, SDK_SHARED_PTR);
+    return mir_emit_as(MirOpcode::AddressSpaceCast, new_value(result, cx), SDK_PTR, sdk_one(address), cx);
+}

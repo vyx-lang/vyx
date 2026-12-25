@@ -28,6 +28,9 @@ endif()
 if(t MATCHES "^nvptx")
     list(APPEND flags -nocudalib)
     set(device nvptx)
+    if(ptxas AND NOT cpu MATCHES "^sm_[0-9]+[af]?$")
+        message(FATAL_ERROR "offline ptxas requires an explicit NVPTX cpu=sm_... for ${t}")
+    endif()
 elseif(t MATCHES "^wasm")
     set(device wasm)
 endif()
@@ -383,6 +386,11 @@ foreach(k IN LISTS selected)
             foreach(symbol IN LISTS kernels_${k})
                 list(APPEND prefix --kernel "${symbol}")
             endforeach()
+            # The device modules are linked as bitcode. Apply the requested
+            # optimization level again after linking so NVPTX can infer
+            # shared/global address spaces and inline device calls across
+            # modules, instead of silently lowering final PTX at -O0.
+            list(APPEND prefix --link-arg "${codegen_optimization}")
             foreach(option IN LISTS options)
                 list(APPEND prefix --link-arg "${option}")
             endforeach()
@@ -396,7 +404,7 @@ foreach(k IN LISTS selected)
         elseif(kind STREQUAL "static")
             list(APPEND device_tools "${llvm-ar}")
         endif()
-        vyx_device_target("${label}" "${k}" "${kind}" BUNDLE_COMPILER "${compiler}" COMMAND_PREFIX ${prefix}
+        vyx_device_target("${label}" "${k}" "${kind}" BUNDLE_COMPILER "${compiler}" PTXAS "${ptxas}" PTXAS_ARCH "${cpu}" PTXAS_ARGS ${ptxas_args} COMMAND_PREFIX ${prefix}
             SOURCES ${vyx_${k}} OBJECTS ${native_${k}} ARCHIVES ${archives} LIBRARIES ${libs} TOOLS ${device_tools})
         if(archive_only)
             foreach(d IN LISTS deps_${k})

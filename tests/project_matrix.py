@@ -145,7 +145,7 @@ cpu = "sm_75"
                         "if(new WebAssembly.Instance(m).exports.answer()!==42)process.exit(1)", web], check=True)
     ptx = Path(products["gpu", gpu]["primary"]).read_text(encoding="utf-8")
     assert ".target sm_75" in ptx and ".address_size 64" in ptx and ".entry _ZN3gpu6kernelEPi" in ptx
-    assert {Path(f["path"]).name for f in products["gpu", gpu]["files"]} == {"gpu.ptx", "gpu.ptx.h", "vyx_cuda.h"}
+    assert {Path(f["path"]).name for f in products["gpu", gpu]["files"]} == {"gpu.ptx", "gpu.ptx.h", "vyx_cuda.h", "vyx_cuda_tma.h"}
     for triple, machine in android.items():
         item = products["app", triple]
         for file in item["files"]:

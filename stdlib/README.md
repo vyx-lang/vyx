@@ -62,6 +62,9 @@
 | 包与用法 | 模块 | 能力和外部依赖 | 清单 | 示例 |
 | --- | --- | --- | --- | --- |
 | [`std:math`](math/README.md) | `std.math` | 标量函数、定形状 Vector、Matrix 和 Tensor | [配置](math/Vyx.toml) | [代码](../tests/stdlib_math.vyx) |
+| [`std:gpu`](gpu/README.md) | `std.gpu` | NVPTX 设备端索引、线程布局及编译器原生 GPU 算子 | [配置](gpu/Vyx.toml) | [代码](../tests/gpu_foundation.vyx) |
+| [`std:gpu_attention`](gpu_attention/README.md) | `std.gpu_attention` | 分块在线 FP32 attention、1/2/3-stage 异步 K/V 流水 | [配置](gpu_attention/Vyx.toml) | [代码](../tests/gpu_attention.vyx) |
+| [`std:cuda`](cuda/README.md) | `std.cuda` | CUDA Driver 宿主 API、设备/显存/模块、Stream、Event、Graph | [配置](cuda/Vyx.toml) | [代码](../tests/cuda/host_api.vyx) |
 | [`std:numerics`](numerics/README.md) | `std.numerics` | GSL、LP64 OpenBLAS 与 SLEEF，统计、拟合、线性代数和 SIMD | [配置](numerics/Vyx.toml) | [代码](../tests/stdlib_numerics.vyx) |
 | [`std:fft`](fft/README.md) | `std.fft` | FFTW 双精度频域变换 | [配置](fft/Vyx.toml) | [代码](../tests/stdlib_fft.vyx) |
 | [`std:ode`](ode/README.md) | `std.ode` | SUNDIALS 6 常微分方程求解 | [配置](ode/Vyx.toml) | [代码](../tests/stdlib_ode.vyx) |

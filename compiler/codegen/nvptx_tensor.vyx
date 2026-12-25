@@ -1,0 +1,203 @@
+module vyxc.core;
+use vyxc.buffers;
+use vyxc.types;
+use vyxc.tokens;
+
+// Explicit mixed precision: the public operands/result are f32 arrays;
+// multiplicands are rounded to TF32 (RNA), FP16 or BF16 (RN) in registers,
+// with f32 accumulation. Normal matmul never silently reduces precision.
+const GPU_TF32: i32 = 0;
+const GPU_FP16: i32 = 1;
+const GPU_BF16: i32 = 2;
+const GPU_FP8_E4M3: i32 = 3;
+const GPU_FP8_E5M2: i32 = 4;
+const GPU_FP8_E4M3_E5M2: i32 = 5;
+const GPU_FP8_E5M2_E4M3: i32 = 6;
+
+fn gpu_fp8_mode(mode:i32)->bool { return mode >= GPU_FP8_E4M3; }
+fn gpu_fp8_left(mode:i32)->i32 {
+    if(mode==GPU_FP8_E4M3_E5M2){return GPU_FP8_E4M3;}
+    if(mode==GPU_FP8_E5M2_E4M3){return GPU_FP8_E5M2;}
+    return mode;
+}
+fn gpu_fp8_right(mode:i32)->i32 {
+    if(mode==GPU_FP8_E4M3_E5M2){return GPU_FP8_E5M2;}
+    if(mode==GPU_FP8_E5M2_E4M3){return GPU_FP8_E4M3;}
+    return mode;
+}
+fn gpu_tensor_tile_k(mode:i32)->i32 {
+    if(mode==GPU_TF32){return 8;}
+    return if(gpu_fp8_mode(mode)){32}else{16};
+}
+fn gpu_fp8_pair(low:i32,high:i32,mode:i32,cx:&mut CompilerSession)->i32 {
+    // PTX places the first f32 input in the high byte, the second in low.
+    let text=if(mode==GPU_FP8_E4M3){"cvt.rn.satfinite.e4m3x2.f32 $0, $2, $1;"}else{"cvt.rn.satfinite.e5m2x2.f32 $0, $2, $1;"};
+    return gpu_inline_asm(text,"=h,f,f",U16,0,pair(low,high),cx);
+}
+fn gpu_fp8_decode(bits:i32,mode:i32,cx:&mut CompilerSession)->i32 {
+    let up=cast_value(bits,U16,cx);
+    let text=if(mode==GPU_FP8_E4M3){
+        "{.reg .b32 packed; .reg .b16 a,b; cvt.rn.f16x2.e4m3x2 packed, $1; mov.b32 {a,b}, packed; cvt.f32.f16 $0,a;}"
+    }else{
+        "{.reg .b32 packed; .reg .b16 a,b; cvt.rn.f16x2.e5m2x2 packed, $1; mov.b32 {a,b}, packed; cvt.f32.f16 $0,a;}"
+    };
+    return gpu_inline_asm(text,"=f,h",F32,0,sdk_one(up),cx);
+}
+fn gpu_pack_fp8(a:i32,b:i32,c:i32,d:i32,mode:i32,packed:bool,cx:&mut CompilerSession)->i32 {
+    var low=0; var high=0;
+    if(packed) {
+        low=vx_binary(BIT_OR,cast_value(a,U32,cx),vx_binary(SHL,cast_value(b,U32,cx),vx_literal(U32,8,cx),cx),cx);
+        high=vx_binary(BIT_OR,cast_value(c,U32,cx),vx_binary(SHL,cast_value(d,U32,cx),vx_literal(U32,8,cx),cx),cx);
+    } else {
+        low=cast_value(gpu_fp8_pair(a,b,mode,cx),U32,cx); high=cast_value(gpu_fp8_pair(c,d,mode,cx),U32,cx);
+    }
+    return vx_binary(BIT_OR,low,vx_binary(SHL,high,vx_literal(U32,16,cx),cx),cx);
+}
+
+fn gpu_offset(value: i32, offset: i32, cx: &mut CompilerSession) -> i32 {
+    return vx_binary(PLUS, value, vx_literal(USIZE, offset, cx), cx);
+}
+fn gpu_stride(value: i32, stride: i32, cx: &mut CompilerSession) -> i32 {
+    return vx_binary(STAR, value, vx_literal(USIZE, stride, cx), cx);
+}
+fn gpu_quotient(value: i32, divisor: i32, cx: &mut CompilerSession) -> i32 {
+    return vx_binary(SLASH, value, vx_literal(USIZE, divisor, cx), cx);
+}
+fn gpu_remainder(value: i32, divisor: i32, cx: &mut CompilerSession) -> i32 {
+    return vx_binary(REM, value, vx_literal(USIZE, divisor, cx), cx);
+}
+fn gpu_matrix_index(row: i32, col: i32, columns: i32, batch: i32, cx: &mut CompilerSession) -> i32 {
+    return vx_binary(PLUS, batch, vx_binary(PLUS, gpu_stride(row, columns, cx), col, cx), cx);
+}
+fn gpu_matrix_valid(row: i32, col: i32, rows: i32, columns: i32, row_edge: bool, col_edge: bool, cx: &mut CompilerSession) -> i32 {
+    if (!row_edge && !col_edge) { return vx_literal(BOOL, 1, cx); }
+    if (!row_edge) { return vx_binary(LT, col, vx_literal(USIZE, columns, cx), cx); }
+    if (!col_edge) { return vx_binary(LT, row, vx_literal(USIZE, rows, cx), cx); }
+    return mir_instruction(MirOpcode::BitAnd, BOOL, pair(vx_binary(LT, row, vx_literal(USIZE, rows, cx), cx),
+        vx_binary(LT, col, vx_literal(USIZE, columns, cx), cx)), cx);
+}
+fn gpu_tile_load(address: i32, element: i32, row: i32, col: i32, rows: i32, columns: i32, batch: i32,
+                 row_edge: bool, col_edge: bool, cx: &mut CompilerSession) -> i32 {
+    if (!row_edge && !col_edge) { return data_item(address, element, gpu_matrix_index(row, col, columns, batch, cx), cx); }
+    let value = allocate_slot(element, cx); store_slot(value, vx_literal(element, 0, cx), cx);
+    vx_if_test(gpu_matrix_valid(row, col, rows, columns, row_edge, col_edge, cx), cx);
+    store_slot(value, data_item(address, element, gpu_matrix_index(row, col, columns, batch, cx), cx), cx);
+    vx_else_start(cx); vx_if_end(cx); return load_place(value, cx);
+}
+fn gpu_tile_store(address: i32, row: i32, col: i32, rows: i32, columns: i32, batch: i32,
+                  value: i32, cx: &mut CompilerSession) -> void {
+    let edge = rows % 16 != 0 || columns % 8 != 0;
+    if (edge) { vx_if_test(gpu_matrix_valid(row, col, rows, columns, rows % 16 != 0, columns % 8 != 0, cx), cx); }
+    store_slot(data_cell(address, F32, gpu_matrix_index(row, col, columns, batch, cx), cx), value, cx);
+    if (edge) { vx_else_start(cx); vx_if_end(cx); }
+}
+
+fn gpu_half_bits(x: i32, mode: i32, cx: &mut CompilerSession) -> i32 {
+    if (mode == GPU_FP16) { return gpu_intrinsic("llvm.nvvm.f2h.rn", U16, sdk_one(x), cx); }
+    let bf = mir_emit_as(MirOpcode::Intrinsic, new_value(U16, cx), SDK_BF16, sdk_one(x), cx,
+        sdk_one(sdk_text_attribute("intrin", text_bytes("llvm.nvvm.f2bf16.rn"))));
+    return mir_emit_as(MirOpcode::LlvmBitcast, new_value(U16, cx), -16, sdk_one(bf), cx);
+}
+fn gpu_pack_halves(low: i32, high: i32, mode: i32, cx: &mut CompilerSession) -> i32 {
+    let a = cast_value(gpu_half_bits(low, mode, cx), U32, cx);
+    let b = cast_value(gpu_half_bits(high, mode, cx), U32, cx);
+    let packed = vx_binary(BIT_OR, a, vx_binary(SHL, b, vx_literal(U32, 16, cx), cx), cx);
+    // LLVM's FP16 MMA intrinsic uses <2 x half>; BF16/TF32 have i32
+    // physical fragment registers. The bitcast preserves exact lane bits.
+    if (mode == GPU_FP16) {
+        return mir_emit_as(MirOpcode::LlvmBitcast, new_value(U32, cx), sdk_three(SDK_VECTOR, SDK_F16, 2), sdk_one(packed), cx);
+    }
+    return packed;
+}
+fn gpu_tensor_a(address: i32, row: i32, col: i32, plan: MatmulShape, batch: i32, mode: i32, packed:bool, cx: &mut CompilerSession) -> i32 {
+    let tile_k=gpu_tensor_tile_k(mode); let e=plan.element;
+    let re=plan.rows%16!=0; let ce=plan.inner%tile_k!=0;
+    let a=gpu_tile_load(address,e,row,col,plan.rows,plan.inner,batch,re,ce,cx);
+    if(mode==GPU_TF32){return gpu_intrinsic("llvm.nvvm.f2tf32.rna",U32,sdk_one(a),cx);}
+    let b=gpu_tile_load(address,e,row,gpu_offset(col,1,cx),plan.rows,plan.inner,batch,re,ce,cx);
+    if(gpu_fp8_mode(mode)) {
+        let c=gpu_tile_load(address,e,row,gpu_offset(col,2,cx),plan.rows,plan.inner,batch,re,ce,cx);
+        let d=gpu_tile_load(address,e,row,gpu_offset(col,3,cx),plan.rows,plan.inner,batch,re,ce,cx);
+        return gpu_pack_fp8(a,b,c,d,mode,packed,cx);
+    }
+    return gpu_pack_halves(a,b,mode,cx);
+}
+fn gpu_tensor_b(address: i32, row: i32, col: i32, plan: MatmulShape, batch: i32, mode: i32, packed:bool, cx: &mut CompilerSession) -> i32 {
+    let tile_k=gpu_tensor_tile_k(mode); let e=plan.element;
+    let re=plan.inner%tile_k!=0; let ce=plan.columns%8!=0;
+    let a=gpu_tile_load(address,e,row,col,plan.inner,plan.columns,batch,re,ce,cx);
+    if(mode==GPU_TF32){return gpu_intrinsic("llvm.nvvm.f2tf32.rna",U32,sdk_one(a),cx);}
+    let b=gpu_tile_load(address,e,gpu_offset(row,1,cx),col,plan.inner,plan.columns,batch,re,ce,cx);
+    if(gpu_fp8_mode(mode)) {
+        let c=gpu_tile_load(address,e,gpu_offset(row,2,cx),col,plan.inner,plan.columns,batch,re,ce,cx);
+        let d=gpu_tile_load(address,e,gpu_offset(row,3,cx),col,plan.inner,plan.columns,batch,re,ce,cx);
+        return gpu_pack_fp8(a,b,c,d,mode,packed,cx);
+    }
+    return gpu_pack_halves(a,b,mode,cx);
+}
+fn gpu_tensor_mma(mode: i32, args: i32, cx: &mut CompilerSession) -> i32 {
+    if(gpu_fp8_mode(mode)) {
+        var text="mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {$0,$1,$2,$3}, {$4,$5,$6,$7}, {$8,$9}, {$10,$11,$12,$13};";
+        if(mode==GPU_FP8_E5M2) {text="mma.sync.aligned.m16n8k32.row.col.f32.e5m2.e5m2.f32 {$0,$1,$2,$3}, {$4,$5,$6,$7}, {$8,$9}, {$10,$11,$12,$13};";}
+        elif(mode==GPU_FP8_E4M3_E5M2) {text="mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e5m2.f32 {$0,$1,$2,$3}, {$4,$5,$6,$7}, {$8,$9}, {$10,$11,$12,$13};";}
+        elif(mode==GPU_FP8_E5M2_E4M3) {text="mma.sync.aligned.m16n8k32.row.col.f32.e5m2.e4m3.f32 {$0,$1,$2,$3}, {$4,$5,$6,$7}, {$8,$9}, {$10,$11,$12,$13};";}
+        let fields=sdk_three(SDK_F32,SDK_F32,SDK_F32); Buffers::push(fields,SDK_F32);
+        return gpu_inline_asm(text,"=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f",RAWPTR,pair(SDK_STRUCT,fields),args,cx);
+    }
+    var symbol = "llvm.nvvm.mma.m16n8k8.row.col.tf32";
+    if (mode == GPU_FP16) { symbol = "llvm.nvvm.mma.m16n8k16.row.col.f32.f32"; }
+    elif (mode == GPU_BF16) { symbol = "llvm.nvvm.mma.m16n8k16.row.col.bf16"; }
+    let fields = sdk_three(SDK_F32, SDK_F32, SDK_F32); Buffers::push(fields, SDK_F32);
+    return mir_emit_as(MirOpcode::Intrinsic, new_value(RAWPTR, cx), pair(SDK_STRUCT, fields), args, cx,
+        sdk_one(sdk_text_attribute("intrin", text_bytes(symbol))));
+}
+
+// One whole warp owns a 16x8 output tile. Edge tiles use predicated zero
+// loads and predicated stores; the MMA itself is always issued by every
+// lane. The register mapping is the NVPTX ISA m16n8k8/m16n8k16 fragment
+// mapping, not a scalar multiply loop or an optimistic target feature flag.
+fn emit_nvptx_tensor(mode: i32, packed:bool, plan: MatmulShape, output: i32, left: i32, right: i32, cx: &mut CompilerSession) -> void {
+    if(gpu_fp8_mode(mode)){gpu_require_target(cx,89,84);}
+    else {gpu_require_target(cx,80,70);}
+    if(packed) {
+        if(!gpu_fp8_mode(mode) || plan.element!=U8){fail("packed FP8 matmul requires u8 encoded inputs and f32 output",cx);}
+    } else if (plan.element != F32) { fail("Tensor Core matmul requires f32 input and output; precision is explicit in the operator name", cx); }
+    let tile_rows = (plan.rows - 1) / 16 + 1; let tile_cols = (plan.columns - 1) / 8 + 1;
+    let tile_k = gpu_tensor_tile_k(mode);
+    let warp = gpu_complete_warp_index(cx);
+    vx_if_test(vx_binary(LT, warp, vx_literal(USIZE, plan.batch * tile_rows * tile_cols, cx), cx), cx);
+    let batch = gpu_quotient(warp, tile_rows * tile_cols, cx);
+    let tile_r = gpu_remainder(gpu_quotient(warp, tile_cols, cx), tile_rows, cx);
+    let tile_c = gpu_remainder(warp, tile_cols, cx);
+    let lane = gpu_wide_register("llvm.nvvm.read.ptx.sreg.laneid", cx);
+    let group = gpu_quotient(lane, 4, cx); let thread = gpu_remainder(lane, 4, cx);
+    let row = vx_binary(PLUS, gpu_stride(tile_r, 16, cx), group, cx);
+    let row_hi = gpu_offset(row, 8, cx);
+    let b_col = vx_binary(PLUS, gpu_stride(tile_c, 8, cx), group, cx);
+    let out_col = vx_binary(PLUS, gpu_stride(tile_c, 8, cx), gpu_stride(thread, 2, cx), cx);
+    let a_batch = gpu_stride(batch, plan.rows * plan.inner, cx);
+    let b_batch = gpu_stride(batch, plan.inner * plan.columns, cx);
+    let c_batch = gpu_stride(batch, plan.rows * plan.columns, cx);
+    let accum = Buffers::create(); var j = 0;
+    while (j < 4) { let slot = allocate_slot(F32, cx); store_slot(slot, vx_literal(F32, 0, cx), cx); Buffers::push(accum, slot); j += 1; }
+    let steps = DataLoop::open((plan.inner - 1) / tile_k + 1, cx);
+    let k = vx_binary(PLUS, gpu_stride(steps.index, tile_k, cx), gpu_stride(thread, tile_k/8, cx), cx);
+    let high = gpu_offset(k, tile_k / 2, cx);
+    let args = sdk_three(gpu_tensor_a(left, row, k, plan, a_batch, gpu_fp8_left(mode), packed, cx),
+        gpu_tensor_a(left, row_hi, k, plan, a_batch, gpu_fp8_left(mode), packed, cx), gpu_tensor_a(left, row, high, plan, a_batch, gpu_fp8_left(mode), packed, cx));
+    Buffers::push(args, gpu_tensor_a(left, row_hi, high, plan, a_batch, gpu_fp8_left(mode), packed, cx));
+    Buffers::push(args, gpu_tensor_b(right, k, b_col, plan, b_batch, gpu_fp8_right(mode), packed, cx));
+    Buffers::push(args, gpu_tensor_b(right, high, b_col, plan, b_batch, gpu_fp8_right(mode), packed, cx));
+    j = 0; while (j < 4) { Buffers::push(args, load_place(Buffers::get(accum, j), cx)); j += 1; }
+    let result = gpu_tensor_mma(mode, args, cx);
+    j = 0; while (j < 4) {
+        let fragment = mir_instruction(MirOpcode::Extract, F32, sdk_one(result), cx, sdk_positions(sdk_one(j)));
+        store_slot(Buffers::get(accum, j), fragment, cx); j += 1;
+    }
+    steps.close(cx);
+    gpu_tile_store(output, row, out_col, plan.rows, plan.columns, c_batch, load_place(Buffers::get(accum, 0), cx), cx);
+    gpu_tile_store(output, row, gpu_offset(out_col, 1, cx), plan.rows, plan.columns, c_batch, load_place(Buffers::get(accum, 1), cx), cx);
+    gpu_tile_store(output, row_hi, out_col, plan.rows, plan.columns, c_batch, load_place(Buffers::get(accum, 2), cx), cx);
+    gpu_tile_store(output, row_hi, gpu_offset(out_col, 1, cx), plan.rows, plan.columns, c_batch, load_place(Buffers::get(accum, 3), cx), cx);
+    vx_else_start(cx); vx_if_end(cx);
+}

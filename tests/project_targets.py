@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 
-def verify(root, compiler, env):
+def verify(root, compiler, env, hardware=False):
     manifest = root / "Vyx.toml"
     config = """[project]
 name = "device"
@@ -59,6 +59,7 @@ if (new Int32Array(api.memory.buffer)[0] !== 45) process.exit(1);
     ptx = gpu.read_text()
     bundle = gpu.with_suffix(".ptx.h")
     assert (gpu.parent / "vyx_cuda.h").is_file()
+    assert (gpu.parent / "vyx_cuda_tma.h").is_file()
     assert "vyx_gpu_k0_launch" in bundle.read_text()
     bundle.unlink()
     assert product("gpu", "--target-cpu", "sm_75") == gpu and bundle.is_file()
@@ -86,8 +87,9 @@ int main(void) {
     subprocess.run([env.get("VYX_CLANG", "clang"), "-std=c11", "-I", gpu.parent, client,
                     *(["-ldl"] if sys.platform.startswith("linux") else []), "-o", host_exe],
                    env=env, check=True)
-    status = subprocess.run([host_exe], env=env).returncode
-    assert status in (0, 77), f"PTX host launcher returned {status}"
+    if hardware:
+        status = subprocess.run([host_exe], env=env).returncode
+        assert status in (0, 77), f"PTX host launcher returned {status}"
     assert gpu.suffix == ".ptx" and ".target sm_75" in ptx and ".address_size 64" in ptx
     assert re.search(r"\.visible\s+\.entry\s+_ZN6device6kernelEPi\(", ptx)
     assert not re.search(r"\.extern\s+\.func[^;]*\badjust\b", ptx)
@@ -114,7 +116,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("compiler", "cmake", "ninja"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--hardware", action="store_true")
     args = parser.parse_args()
     env = dict(os.environ, VYX_PYTHON=str(Path(tempfile.gettempdir()) / "vyx-unavailable-python"), VYX_CMAKE=args.cmake, VYX_NINJA=args.ninja)
     with tempfile.TemporaryDirectory(prefix="vyx devices ") as tmp:
-        verify(Path(tmp), Path(args.compiler).resolve(strict=True), env)
+        verify(Path(tmp), Path(args.compiler).resolve(strict=True), env, args.hardware)

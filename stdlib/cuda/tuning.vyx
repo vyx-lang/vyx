@@ -1,0 +1,242 @@
+module std.cuda;
+use std.collections;
+
+// Candidate kernels must be semantically equivalent, idempotent writes of
+// the entire checked output, with read-only inputs and retained raw args.
+pub struct TuneCandidate {
+    pub symbol: String,
+    pub grid: Dim3,
+    pub block: Dim3,
+    pub shared_bytes: u32,
+    pub arguments: Vec<KernelArg>
+}
+derive(Copy)
+pub struct TuneOptions {
+    pub warmup: u32, pub iterations: u32, pub rounds: u32,
+    pub absolute: f32, pub relative: f32
+}
+impl TuneOptions {
+    pub fn default() -> Self { return Self { warmup: 2, iterations: 10, rounds: 5, absolute: 0.00001, relative: 0.00001 }; }
+}
+derive(Copy)
+pub struct TuneMeasurement {
+    pub candidate: usize, pub correct: bool, pub status: i32, pub nonfinite: usize, pub median_ms: f32, pub max_abs_error: f64
+}
+pub struct TuneResult {
+    pub selected: usize, pub measurements: Vec<TuneMeasurement>
+}
+fn tuning_finite(x: f64) -> bool { return x-x==0.0; }
+fn tuning_abs(x: f64) -> f64 { return if(x<0.0) {-x} else {x}; }
+
+fn tuning_compare(actual: &Vec<f32>, reference: &Vec<f32>, options:TuneOptions) -> (bool,f64,usize) {
+    var i=0usize; var max=0.0f64; var valid=true; var nonfinite=0usize;
+    while(i<reference.len()) {
+        let a=*actual.at(i) as f64; let b=*reference.at(i) as f64;
+        if(!tuning_finite(a) || !tuning_finite(b)) { valid=false; nonfinite+=1; }
+        else {
+            let delta=tuning_abs(a-b);
+            if(delta>max) {max=delta;}
+            if(delta>(options.absolute as f64)+options.relative as f64*tuning_abs(b)) {valid=false;}
+        }
+        i+=1;
+    }
+    return (valid,max,nonfinite);
+}
+fn tuning_launch<'d>(image:&Module<'d>, stream:&Stream<'d>, c:&TuneCandidate)->Result<(),CudaError> {
+    return image.launch_on_raw(stream,c.symbol.as_str(),c.grid,c.block,&c.arguments,c.shared_bytes);
+}
+fn tuning_reset<'d>(output:&mut DeviceBuffer<'d,f32>)->Result<(),CudaError> {
+    // 0xff for every byte is a quiet NaN f32. A partial writer cannot
+    // pass merely because a previous candidate already wrote that output.
+    cuda_status(native_fill(output.device.native(),output.address,255u8,output.bytes()))?;
+    return output.device.synchronize();
+}
+fn tuning_recoverable(e:CudaError)->bool {
+    // No ignored device execution faults or poisoned contexts.
+    return e.invalid_argument() || e.layout_mismatch() || e.unsupported();
+}
+fn tuning_median(values:&mut Vec<f32>, base:usize, count:usize)->f32 {
+    var i=1usize;
+    while(i<count) {
+        var j=i;
+        while(j>0 && *values.at(base+j)<*values.at(base+j-1)) {
+            values.swap(base+j,base+j-1); j-=1;
+        }
+        i+=1;
+    }
+    return *values.at(base+count/2);
+}
+
+// Synchronous explicit autotuning. Numerical equivalence is checked before
+// timing, after repeated launches, and after restoring the winner. GPU event
+// timings exclude copies, validation, setup and synchronization. Candidate
+// traversal rotates across rounds to reduce fixed-order effects.
+pub fn autotune_f32<'d>(device: &'d Device, image:&Module<'d>,
+    output:&mut DeviceBuffer<'d,f32>, reference:&Vec<f32>, candidates:&Vec<TuneCandidate>,
+    options:TuneOptions)->Result<TuneResult,CudaError> {
+    if(device.native()!=image.device.native() || device.native()!=output.device.native() ||
+        output.len()!=reference.len() || candidates.len()==0 || candidates.len()>1024 ||
+        options.rounds==0 || options.rounds>31 || options.rounds%2==0 || options.iterations==0 ||
+        options.iterations>10000 || options.warmup>10000 ||
+        !tuning_finite(options.absolute as f64) || !tuning_finite(options.relative as f64) ||
+        options.absolute<0.0 || options.relative<0.0) { return Err(invalid()); }
+    var i=0usize;
+    while(i<reference.len()) { if(!tuning_finite(*reference.at(i) as f64)){return Err(invalid());} i+=1; }
+    let info=device.info()?;
+    let stream=device.stream()?;
+    let start=device.event()?;
+    let end=device.event()?;
+    var actual=Vec::<f32>::new(); actual.resize(reference.len(),0.0);
+    var report=Vec::<TuneMeasurement>::with_capacity(candidates.len());
+    let count=options.rounds as usize;
+    var samples=Vec::<f32>::new(); samples.resize(candidates.len()*count,0.0);
+    i=0;
+    while(i<candidates.len()) {
+        let c=candidates.at(i);
+        var entry=TuneMeasurement {candidate:i,correct:false,status:-2,nonfinite:0,median_ms:0.0,max_abs_error:0.0};
+        // Bound geometry using actual device capability; avoid overflow in
+        // the dimension product before submitting any potentially bad launch.
+        let max=info.max_threads_per_block as u64;
+        let bx=c.block.x as u64; let by=c.block.y as u64; let bz=c.block.z as u64;
+        if(c.grid.valid() && c.block.valid() && bx<=max && by<=max/bx && bz<=max/(bx*by) &&
+           c.shared_bytes as u64<=info.max_shared_per_block as u64) {
+            tuning_reset(output)?;
+            let launch=tuning_launch(image,&stream,c);
+            let code=match launch {case Ok(_)=>0,case Err(e)=>e.code};
+            if(code==0) {
+                stream.synchronize()?; output.download(&mut actual)?;
+                let (ok,error,nonfinite)=tuning_compare(&actual,reference,options);
+                entry.correct=ok; entry.status=if(ok){0}else{-6}; entry.nonfinite=nonfinite; entry.max_abs_error=error;
+                if(ok) {
+                    var warm=0u32;
+                    while(warm<options.warmup) {tuning_launch(image,&stream,c)?; warm+=1;}
+                    stream.synchronize()?;
+                }
+            } else {
+                let err=CudaError {code:code};
+                if(!tuning_recoverable(err)){return Err(err);} entry.status=code;
+            }
+        }
+        report.push(entry); i+=1;
+    }
+    var round=0usize;
+    while(round<count) {
+        var position=0usize;
+        while(position<candidates.len()) {
+            let ix=(position+round)%candidates.len();
+            if(report.at(ix).correct) {
+                let c=candidates.at(ix); tuning_reset(output)?;
+                start.record(&stream)?;
+                var iteration=0u32;
+                while(iteration<options.iterations) {tuning_launch(image,&stream,c)?; iteration+=1;}
+                end.record(&stream)?; end.synchronize()?;
+                let ms=start.elapsed_ms(&end)? / options.iterations as f32;
+                if(!tuning_finite(ms as f64) || ms<0.0) {return Err(CudaError {code:-6});}
+                *samples.at_mut(ix*count+round)=ms;
+                output.download(&mut actual)?;
+                let (ok,error,nonfinite)=tuning_compare(&actual,reference,options);
+                let entry=report.at_mut(ix);
+                if(!ok){entry.correct=false;entry.status=-6;entry.nonfinite=nonfinite;}
+                if(error>entry.max_abs_error){entry.max_abs_error=error;}
+            }
+            position+=1;
+        }
+        round+=1;
+    }
+    var selected=candidates.len(); var best=0.0f32; i=0;
+    while(i<candidates.len()) {
+        let entry=report.at_mut(i);
+        if(entry.correct) {
+            let ms=tuning_median(&mut samples,i*count,count);
+            entry.median_ms=ms;
+            if(selected==candidates.len() || ms<best) {selected=i;best=ms;}
+        }
+        i+=1;
+    }
+    if(selected==candidates.len()){return Err(CudaError {code:-6});}
+    tuning_reset(output)?;
+    tuning_launch(image,&stream,candidates.at(selected))?;
+    stream.synchronize()?; output.download(&mut actual)?;
+    let (valid,error,nonfinite)=tuning_compare(&actual,reference,options);
+    if(!valid || nonfinite!=0){return Err(CudaError {code:-6});}
+    let winner=report.at_mut(selected);
+    if(error>winner.max_abs_error){winner.max_abs_error=error;}
+    end.close()?; start.close()?; stream.close()?;
+    return Ok(TuneResult {selected:selected,measurements:report});
+}
+
+// Host geometry and ABI for the public std.gpu_attention fixture.
+// The mixed-precision variant is included only if its symbol is supplied;
+// a normal FP32 request is never silently converted to FP16.
+derive(Copy)
+pub struct AttentionTuneShape {
+    pub batch:usize, pub queries:usize, pub keys:usize, pub head_dim:usize,
+    pub scale:f32, pub causal:bool
+}
+fn tuning_product(a:usize,b:usize)->Result<usize,CudaError> {
+    if(a!=0 && b>(0usize-1usize)/a){return Err(invalid());}
+    return Ok(a*b);
+}
+pub fn attention_tune_candidates<'d>(
+    out:&DeviceBuffer<'d,f32>,q:&DeviceBuffer<'d,f32>,k:&DeviceBuffer<'d,f32>,v:&DeviceBuffer<'d,f32>,
+    mask:Option<&DeviceBuffer<'d,u8>>,shape:AttentionTuneShape,f32_kernel:&str,
+    fp16_kernel:&str="",fp16_staged_kernel:&str="")->Result<Vec<TuneCandidate>,CudaError> {
+    if(shape.batch==0 || shape.queries==0 || shape.head_dim==0 || shape.head_dim>128 ||
+        !tuning_finite(shape.scale as f64) || f32_kernel.len()==0 ||
+        out.device.native()!=q.device.native() || out.device.native()!=k.device.native() || out.device.native()!=v.device.native() ||
+        out.address==q.address || out.address==k.address || out.address==v.address) {return Err(invalid());}
+    let rows=tuning_product(shape.batch,shape.queries)?;
+    let qcount=tuning_product(rows,shape.head_dim)?;
+    let kvrows=tuning_product(shape.batch,shape.keys)?;
+    let kvcount=tuning_product(kvrows,shape.head_dim)?;
+    if(rows>4294967295usize || out.len()!=qcount || q.len()<qcount || k.len()<kvcount || v.len()<kvcount){return Err(invalid());}
+    let mask_count=tuning_product(rows,shape.keys)?;
+    let mask_arg=match mask {
+        case Some(buf)=>buf.raw_device_arg(),
+        case None=>KernelArg::u64_value(0),
+    };
+    // The optional descriptor is Copy (a shared reference), and its
+    // actual device provenance and span are checked before launch.
+    let mask_valid=match mask {case Some(buf)=>buf.device.native()==out.device.native() && buf.len()>=mask_count,case None=>true};
+    if(!mask_valid){return Err(invalid());}
+    let info=out.device.info()?;
+    let block=Dim3{x:32,y:1,z:1};
+    let grid=Dim3{x:rows as u32,y:1,z:1};
+    var candidates=Vec::<TuneCandidate>::new();
+    var stage=1usize;
+    while(stage<=3) {
+        let shared=2usize*8usize*shape.head_dim*stage*4usize;
+        if(shared<=info.max_shared_per_block as usize) {
+            var args=Vec::<KernelArg>::new();
+            args.push(out.raw_device_arg());args.push(q.raw_device_arg());args.push(k.raw_device_arg());args.push(v.raw_device_arg());args.push(mask_arg);
+            args.push(KernelArg::u64_value(shape.batch as u64));args.push(KernelArg::u64_value(shape.queries as u64));
+            args.push(KernelArg::u64_value(shape.keys as u64));args.push(KernelArg::u64_value(shape.head_dim as u64));
+            args.push(KernelArg::f32_value(shape.scale));args.push(KernelArg::u32_value(if(shape.causal){1}else{0}));
+            args.push(KernelArg::u64_value(stage as u64));
+            candidates.push(TuneCandidate{symbol:String::from(f32_kernel),grid:grid,block:block,shared_bytes:shared as u32,arguments:args});
+        }
+        stage+=1;
+    }
+    if((fp16_kernel.len()!=0 || fp16_staged_kernel.len()!=0) && info.supports_sm(8,0)) {
+        let tiles=tuning_product(shape.batch,(shape.queries-1)/16+1)?;
+        if(tiles>4294967295usize){return Err(invalid());}
+        var variant=0usize;
+        while(variant<=3) {
+            let symbol=if(variant==0){fp16_kernel}else{fp16_staged_kernel};
+            let prefix=if(shape.head_dim<16){1024usize}else{0usize};
+            let bytes=if(variant==0){1024usize}else{prefix+2*16*shape.head_dim*variant*4};
+            if(symbol.len()!=0 && bytes<=49152usize && bytes<=info.max_shared_per_block as usize) {
+                var args=Vec::<KernelArg>::new();
+                args.push(out.raw_device_arg());args.push(q.raw_device_arg());args.push(k.raw_device_arg());args.push(v.raw_device_arg());args.push(mask_arg);
+                args.push(KernelArg::u64_value(shape.batch as u64));args.push(KernelArg::u64_value(shape.queries as u64));
+                args.push(KernelArg::u64_value(shape.keys as u64));args.push(KernelArg::u64_value(shape.head_dim as u64));
+                args.push(KernelArg::f32_value(shape.scale));args.push(KernelArg::u32_value(if(shape.causal){1}else{0}));
+                if(variant!=0){args.push(KernelArg::u64_value(variant as u64));}
+                candidates.push(TuneCandidate{symbol:String::from(symbol),grid:Dim3{x:tiles as u32,y:1,z:1},
+                    block:block,shared_bytes:bytes as u32,arguments:args});
+            }
+            variant+=1;
+        }
+    }
+    return Ok(candidates);
+}

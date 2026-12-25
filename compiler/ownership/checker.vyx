@@ -152,9 +152,9 @@ impl<T> BorrowWalk<T> where T: Copy {
         }
         return false;
     }
-    fn check_loan(&mut self, loan: LoanConstraint<T>, site: &Requirement<T>) -> Violation {
+    fn check_loan(&mut self, loan: LoanConstraint<T>, site: &Requirement<T>, view:StorageReadView) -> Violation {
         let sources = if (loan.write) { loan.sources } else { loan.exclusive };
-        if (!loan_overlaps(sources, loan.access.root, loan.access.path)) { return Violation::None; }
+        if (!loan_overlaps_in(sources, loan.access.root, loan.access.path,view)) { return Violation::None; }
         if (loan.holder.present() && !self.needed(site.point, loan.holder)) { return Violation::None; }
         return match loan.kind {
             case LoanKind::Local => if (loan.write) { Violation::Borrowed } else { Violation::Exclusive },
@@ -168,20 +168,29 @@ impl<T> BorrowWalk<T> where T: Copy {
 }
 
 impl<T> BorrowProgram<T> where T: Copy {
+    pub fn requirement_count(&self)->i32 {return self.checks.len();}
+    pub fn block_count(&self)->i32 {return self.blocks.len();}
     pub fn check(&self) -> BorrowIssue {
+        return self.check_range(storage_read_view(),0,self.requirement_count());
+    }
+    // Requirement order defines diagnostic priority. Ranges own their
+    // traversal scratch, share only immutable CFG/fact data, and may execute
+    // concurrently before the caller selects the first failing range.
+    pub fn check_range(&self,view:StorageReadView,first:i32,end:i32)->BorrowIssue {
+        view.validate_range(first,end,self.requirement_count());
         var walk = self.walk();
-        var i = 0;
-        while (i < self.checks.len()) {
+        var i = first;
+        while (i < end) {
             let site = self.checks.get(i);
             let problem = match site.rule {
-                case OwnershipRule::Loan(loan) => walk.check_loan(loan, &site),
+                case OwnershipRule::Loan(loan) => walk.check_loan(loan, &site,view),
                 case OwnershipRule::Region(region) => check_region(region),
                 case OwnershipRule::Signature(signature) => check_signature(signature),
                 case OwnershipRule::Use(value) => check_use(value),
-                case OwnershipRule::Member(member) => check_member(member),
+                case OwnershipRule::Member(member) => check_member(member,view),
                 case OwnershipRule::Pointer(pointer) => if (pointer.shared && pointer.write) { Violation::SharedPointer } else { Violation::None },
-                case OwnershipRule::Backedge(edge) => check_backedge(edge),
-                case OwnershipRule::Store(store) => check_store::<T>(store),
+                case OwnershipRule::Backedge(edge) => check_backedge(edge,view),
+                case OwnershipRule::Store(store) => check_store::<T>(store,view),
             };
             if (problem != Violation::None) {
                 return BorrowIssue { problem: problem, token: site.token, name: site.name };
@@ -192,11 +201,11 @@ impl<T> BorrowProgram<T> where T: Copy {
     }
 }
 
-fn check_store<T>(store: StoreConstraint<T>) -> Violation where T: Copy {
+fn check_store<T>(store: StoreConstraint<T>,view:StorageReadView) -> Violation where T: Copy {
     if (store.sources == 0) { return Violation::None; }
     if (store.storage == BorrowStorage::Static) { return Violation::StaticStore; }
     if (store.storage == BorrowStorage::Raw) { return Violation::RawStore; }
-    if (loan_overlaps(store.sources, store.owner.raw(), 0)) { return Violation::SelfBorrow; }
+    if (loan_overlaps_in(store.sources, store.owner.raw(), 0,view)) { return Violation::SelfBorrow; }
     return Violation::None;
 }
 
@@ -206,19 +215,19 @@ pub struct LoanNode { pub sources: i32, pub children: i32 }
 pub fn loan_node(id: i32) -> LoanNode {
     return ptr_read(Buffers::record::<LoanNode>(id, CompilerRecordKind::LoanNode));
 }
-fn same_loan_children(a: i32, b: i32) -> bool {
+fn same_loan_children(a: i32, b: i32, view:StorageReadView) -> bool {
     if (a == b) { return true; }
-    if (a == 0 || b == 0 || Buffers::len(a) != Buffers::len(b)) { return false; }
+    if (a == 0 || b == 0 || view.len(a) != view.len(b)) { return false; }
     var i = 0;
-    while (i < Buffers::len(a)) {
-        let left = loan_node(Buffers::get(a, i));
-        let right = loan_node(Buffers::get(b, i));
-        if (left.sources != right.sources || !same_loan_children(left.children, right.children)) { return false; }
+    while (i < view.len(a)) {
+        let left = view.read_record::<LoanNode>(view.get(a,i),CompilerRecordKind::LoanNode);
+        let right = view.read_record::<LoanNode>(view.get(b,i),CompilerRecordKind::LoanNode);
+        if (left.sources != right.sources || !same_loan_children(left.children, right.children,view)) { return false; }
         i += 1;
     }
     return true;
 }
-fn check_backedge(loop: BackedgeConstraint) -> Violation {
+fn check_backedge(loop: BackedgeConstraint,view:StorageReadView) -> Violation {
     let entry = loop.entry; let edge = loop.edge;
     if (entry.size() != edge.size()) { return Violation::Backedge; }
     var i = 0;
@@ -228,7 +237,7 @@ fn check_backedge(loop: BackedgeConstraint) -> Violation {
         // pointees at loop exit, separately from these ownership invariants.
         if (left.initialized != right.initialized || left.origin != right.origin ||
             left.partial_moves != right.partial_moves ||
-            !same_loan_children(left.member_loans, right.member_loans)) { return Violation::Backedge; }
+            !same_loan_children(left.member_loans, right.member_loans,view)) { return Violation::Backedge; }
         i += 1;
     }
     return Violation::None;
@@ -272,13 +281,13 @@ fn check_use(value: UseConstraint) -> Violation {
     }
     return Violation::None;
 }
-fn check_member(member: MemberConstraint) -> Violation {
+fn check_member(member: MemberConstraint,view:StorageReadView) -> Violation {
     var i = 0;
-    while (i < Buffers::len(member.moved)) {
-        let other = Buffers::get(member.moved, i);
-        if (overlaps(other, member.path)) {
+    while (i < view.len(member.moved)) {
+        let other = view.get(member.moved, i);
+        if (overlaps_in(other, member.path,view)) {
             if (!member.write) { return Violation::Member; }
-            if (Buffers::len(other) < Buffers::len(member.path)) { return Violation::WriteMember; }
+            if (view.len(other) < view.len(member.path)) { return Violation::WriteMember; }
         }
         i += 1;
     }
@@ -303,19 +312,31 @@ pub fn loan_path(atom: i32) -> i32 {
     return 0;
 }
 pub fn loan_overlaps(sources: i32, root: i32, path: i32) -> bool {
-    if (sources == 0) { return false; }
-    var i = 0; while (i < Buffers::len(sources)) {
-        let atom = Buffers::get(sources, i);
-        if (loan_root(atom) == root && overlaps(loan_path(atom), path)) { return true; }
-        i = i + 1;
+    if(sources==0){return false;}
+    return loan_overlaps_in(sources,root,path,storage_read_view());
+}
+fn loan_overlaps_in(sources:i32,root:i32,path:i32,view:StorageReadView)->bool {
+    if(sources==0){return false;}
+    var i=0;while(i<view.len(sources)) {
+        let atom=view.get(sources,i);var base=atom;var projection=0;
+        if(view.is_record(atom,CompilerRecordKind::LoanProjection)) {
+            let loan=view.read_record::<LoanProjection>(atom,CompilerRecordKind::LoanProjection);
+            base=loan.root;projection=loan.path;
+        }
+        if(base==root && overlaps_in(projection,path,view)){return true;}
+        i+=1;
     }
     return false;
 }
 pub fn overlaps(a: i32, b: i32) -> bool {
+    if(a==0||b==0){return true;}
+    return overlaps_in(a,b,storage_read_view());
+}
+fn overlaps_in(a:i32,b:i32,view:StorageReadView)->bool {
     if (a == 0 || b == 0) { return true; }
-    var i = 0; while (i < Buffers::len(a)) {
-        if (i == Buffers::len(b)) { return true; }
-        let x = Buffers::get(a, i); let y = Buffers::get(b, i);
+    var i = 0; while (i < view.len(a)) {
+        if (i == view.len(b)) { return true; }
+        let x = view.get(a, i); let y = view.get(b, i);
         if (x != y) {
             // A split of an aggregate loan only distinguishes members of
             // that split. It may still overlap any projection of the owner.

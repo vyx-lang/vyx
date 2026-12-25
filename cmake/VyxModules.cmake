@@ -30,6 +30,7 @@ function(vyx_module_task output label inputs)
         vyx_json_quote(path_json "${output}")
         vyx_json_quote(label_json "${label}")
         vyx_json_array(inputs_json "${inputs}")
+        vyx_json_array(side_json task_side_outputs)
         set(commands "")
         set(separator "")
         foreach(command_name IN LISTS ARGN)
@@ -40,7 +41,7 @@ function(vyx_module_task output label inputs)
         if(plan_tasks)
             string(APPEND plan_tasks ",\n")
         endif()
-        string(APPEND plan_tasks "{\"output\":${path_json},\"label\":${label_json},\"inputs\":${inputs_json},\"commands\":[${commands}]}")
+        string(APPEND plan_tasks "{\"output\":${path_json},\"label\":${label_json},\"inputs\":${inputs_json},\"side_outputs\":${side_json},\"commands\":[${commands}]}")
         set(plan_tasks "${plan_tasks}" PARENT_SCOPE)
     else()
         set(commands)
@@ -267,7 +268,7 @@ function(vyx_compile_modules target)
 
     set(plan_tasks "")
     if(arg_PLAN)
-        # The project task script sets the target environment and publishes
+        # The native project task sets the target environment and publishes
         # its own temporary output without spawning cmake -E for every step.
         set(compiler_command "${arg_COMPILER}")
         string(ASCII 1 2 3 4 5 6 7 8 11 12 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 plan_control_chars)
@@ -308,25 +309,46 @@ function(vyx_compile_modules target)
             -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake")
         set(iface_inputs "${arg_COMPILER}" ${prelude_inputs} ${schema_inputs} ${contract_inputs} ${parts_${mod}} ${interface_inputs}
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/publish-interface.cmake")
-        if(arg_PLAN)
-            vyx_module_task("${iface}" "Publishing Vyx interface ${mod}" iface_inputs emit_iface)
-        else()
-            vyx_module_task("${iface}" "Publishing Vyx interface ${mod}" iface_inputs make_iface_dir emit_iface publish_iface)
-        endif()
-
         set(make_obj_dir "${CMAKE_COMMAND}" -E make_directory "${root}/objects")
         set(compile ${compiler_command} ${parts_${mod}} ${object_flags} ${schema_flags} ${arg_COMPILE_OPTIONS})
+        set(fused FALSE)
+        if(arg_PLAN AND arg_TARGET_FLAGS AND NOT "$ENV{VYX_PROJECT_FUSED_FRONTEND}" STREQUAL "0"
+                AND NOT mod IN_LIST reachable_${mod} AND "${peer_flags}" STREQUAL "${object_flags}")
+            set(fused TRUE)
+        endif()
         if(arg_TARGET_FLAGS)
-            list(APPEND compile --emit=llvm -o "${obj}.ll")
             set(assemble "${arg_CLANG}" ${arg_TARGET_FLAGS} ${arg_CODEGEN_OPTIONS} -Wno-override-module -x ir -c "${obj}.ll" -o "${obj}.tmp")
-            set(compile_steps compile assemble)
+        endif()
+        if(fused)
+            # Acyclic modules use identical imported interfaces for semantic
+            # checking and code generation. Publish both checked products
+            # from one compiler invocation, then parallelize native codegen.
+            set(task_side_outputs "${obj}.ll")
+            set(frontend ${compile} --emit=llvm -o "${obj}.ll.tmp" --interface-file "${iface}.tmp")
+            list(APPEND iface_inputs "${arg_CLANG}" ${arg_TOOL_INPUTS})
+            vyx_module_task("${iface}" "Compiling Vyx module ${mod} (checking, interface and LLVM)" iface_inputs frontend)
+            unset(task_side_outputs)
+            set(compile_steps assemble)
+            # Frontend side-output publication is an explicit DAG edge. If
+            # the actual LLVM is unchanged, no native object work is needed.
+            set(obj_inputs "${arg_CLANG}" "${obj}.ll" ${arg_TOOL_INPUTS})
         else()
-            list(APPEND compile --emit=obj -o "${obj}.tmp")
-            set(compile_steps compile)
+            if(arg_PLAN)
+                vyx_module_task("${iface}" "Publishing Vyx interface ${mod}" iface_inputs emit_iface)
+            else()
+                vyx_module_task("${iface}" "Publishing Vyx interface ${mod}" iface_inputs make_iface_dir emit_iface publish_iface)
+            endif()
+            if(arg_TARGET_FLAGS)
+                list(APPEND compile --emit=llvm -o "${obj}.ll")
+                set(compile_steps compile assemble)
+            else()
+                list(APPEND compile --emit=obj -o "${obj}.tmp")
+                set(compile_steps compile)
+            endif()
+            set(obj_inputs "${arg_COMPILER}" "${arg_CLANG}" ${prelude_inputs} ${arg_TOOL_INPUTS} ${schema_inputs} ${contract_inputs}
+                "${iface}" ${parts_${mod}} ${final_interfaces})
         endif()
         set(publish_obj "${CMAKE_COMMAND}" -E rename "${obj}.tmp" "${obj}")
-        set(obj_inputs "${arg_COMPILER}" "${arg_CLANG}" ${prelude_inputs} ${arg_TOOL_INPUTS} ${schema_inputs} ${contract_inputs}
-            "${iface}" ${parts_${mod}} ${final_interfaces})
         if(arg_PLAN)
             vyx_module_task("${obj}" "Compiling Vyx module ${mod}" obj_inputs ${compile_steps})
         else()
@@ -374,7 +396,7 @@ function(vyx_add_executable target)
 endfunction()
 
 function(vyx_device_target name output_name kind)
-    cmake_parse_arguments(PARSE_ARGV 3 arg "" "BUNDLE_COMPILER" "COMMAND_PREFIX;SOURCES;OBJECTS;ARCHIVES;LIBRARIES;TOOLS")
+    cmake_parse_arguments(PARSE_ARGV 3 arg "" "BUNDLE_COMPILER;PTXAS;PTXAS_ARCH" "COMMAND_PREFIX;SOURCES;OBJECTS;ARCHIVES;LIBRARIES;TOOLS;PTXAS_ARGS")
     set(objects ${arg_OBJECTS})
     foreach(src IN LISTS arg_SOURCES)
         get_property(inactive SOURCE "${src}" PROPERTY VYX_INACTIVE)
@@ -411,15 +433,30 @@ function(vyx_device_target name output_name kind)
         COMMAND "${CMAKE_COMMAND}" -E rename "${output}.tmp" "${output}"
         DEPENDS ${objects} ${archives} ${library_files} ${arg_TOOLS} VERBATIM)
     set(products "${output}")
+    set(cubin "")
+    if(kind STREQUAL "nvptx" AND arg_PTXAS)
+        # Physical machine code is an additional artifact, not a replacement
+        # for portable/JIT PTX. ptxas is an offline, host-side tool.
+        set(cubin "${CMAKE_BINARY_DIR}/out/${output_name}.cubin")
+        add_custom_command(OUTPUT "${cubin}"
+            COMMAND "${CMAKE_COMMAND}" -E rm -f "${cubin}.tmp"
+            COMMAND "${arg_PTXAS}" "-arch=${arg_PTXAS_ARCH}" ${arg_PTXAS_ARGS} "${output}" -o "${cubin}.tmp"
+            COMMAND "${CMAKE_COMMAND}" -E rename "${cubin}.tmp" "${cubin}"
+            DEPENDS "${output}" "${arg_PTXAS}" VERBATIM)
+        list(APPEND products "${cubin}")
+    endif()
     if(kind STREQUAL "nvptx" AND arg_BUNDLE_COMPILER)
         set(runtime_header "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/cuda/vyx_cuda.h")
         set(deployed_header "${CMAKE_BINARY_DIR}/out/vyx_cuda.h")
+        set(tma_header "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/cuda/vyx_cuda_tma.h")
+        set(deployed_tma "${CMAKE_BINARY_DIR}/out/vyx_cuda_tma.h")
         if(NOT TARGET vyx_deploy_cuda_header)
-            add_custom_command(OUTPUT "${deployed_header}"
+            add_custom_command(OUTPUT "${deployed_header}" "${deployed_tma}"
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/out"
                 COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${runtime_header}" "${deployed_header}"
-                DEPENDS "${runtime_header}" VERBATIM)
-            add_custom_target(vyx_deploy_cuda_header DEPENDS "${deployed_header}")
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${tma_header}" "${deployed_tma}"
+                DEPENDS "${runtime_header}" "${tma_header}" VERBATIM)
+            add_custom_target(vyx_deploy_cuda_header DEPENDS "${deployed_header}" "${deployed_tma}")
         endif()
         string(MAKE_C_IDENTIFIER "vyx_${output_name}" identifier)
         add_custom_command(OUTPUT "${output}.h"
@@ -434,7 +471,14 @@ function(vyx_device_target name output_name kind)
     set_property(TARGET "${name}" PROPERTY VYX_DEVICE_ARTIFACT "${output}")
     set(companions "")
     if(kind STREQUAL "nvptx" AND arg_BUNDLE_COMPILER)
-        set(companions "${output}.h\n${deployed_header}")
+        set(companions "${output}.h\n${deployed_header}\n${deployed_tma}")
+    endif()
+    if(cubin)
+        if(companions)
+            string(APPEND companions "\n${cubin}")
+        else()
+            set(companions "${cubin}")
+        endif()
     endif()
     file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/products/${name}.companions.txt" CONTENT "${companions}")
     file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/products/${name}.txt" CONTENT "${output}")

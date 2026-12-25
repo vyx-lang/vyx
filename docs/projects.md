@@ -51,6 +51,7 @@ vyxc build --target app -O2 -j4 --artifact-file product.txt
 
 第一条命令打印 `42`。`metadata` 输出解析后的包图。最后两行使用相同配置，第二次可以复用第一次的构建结果。`product.txt` 记录单个目标/ABI 的产物绝对路径。默认构建目录是项目下的 `.vyx/build`，用 `--build-dir DIR` 可单独指定。也可在父目录执行 `vyxc run --manifest totals/Vyx.toml -- arg1 arg2`。
 
+`build -jN` 使用同一个依赖图调度就绪模块、目标及不同 ABI 任务；内部直接执行编译工具，不为每个作业启动脚本解释器。普通无环 Vyx 模块只执行一次前端得到接口与 LLVM IR，循环依赖仍分组等待完整接口。增量构建保留内容未变化的接口时间戳，私有实现修改无需让使用方重复编译。项目子编译默认各占一个 worker，避免与外层作业并行预算相乘。
 ## 模块和目标
 
 - `[dependencies]` 中的 `containers` 是清单内的别名。目标通过 `deps` 使用它。源码中的 `use std.collections;` 取自库的 `module` 声明。仅写入 `[dependencies]` 不会自动将名称引入源码。
@@ -101,13 +102,15 @@ toolchain_args = ["--gcc-toolchain=C:/toolchains/linux-x64/usr", "-fuse-ld=lld"]
 cpu = "sm_75"
 ```
 
-精确 ABI 的设置优先于系统默认值。支持 `clang`、`clangxx`、`archiver`、`nm`、`wasm_ld`、`cpu`、`sysroot`、`runtime`、`parallel_runtime`，以及 `toolchain_args`、`link_args`、`libs`。工具绝对路径和相对清单目录的路径均可指定；裸工具名按 PATH 搜索。`toolchain_args` 会参与目标 C/C++ 的配置检测、编译和链接；不要在其中重写 ABI 或 sysroot。多 ABI 时，把 CPU、sysroot 差异放到各平台表，不使用一个全局覆盖。
+精确 ABI 的设置优先于系统默认值。支持 `clang`、`clangxx`、`archiver`、`nm`、`wasm_ld`、`cpu`、`sysroot`、`runtime`、`parallel_runtime`，以及 `toolchain_args`、`link_args`、`libs`。NVPTX 还支持可选 `ptxas`、`ptxas_args` 输出实际 CUBIN，同时保留 PTX。工具绝对路径和相对清单目录的路径均可指定；裸工具名按 PATH 搜索。`toolchain_args` 会参与目标 C/C++ 的配置检测、编译和链接；不要在其中重写 ABI 或 sysroot。多 ABI 时，把 CPU、sysroot 差异放到各平台表，不使用一个全局覆盖。
 
 跨原生可执行文件/动态库构建时，如果没有指定目标 `runtime`，Windows、Linux、Android 和 macOS 按目标头文件、布局和 ABI 编译应用运行库，不使用宿主 archive。需要 `sdk:parallel` 的跨平台目标可指定预编译 `parallel_runtime`，没有指定且 SDK 中没有该 ABI 的 provider 时，用目标 C++ 工具链构建它。真实的系统库、SDK、启动对象及目标 C++ 标准库必须可用；没有目标 sysroot 时，支持的 CPU 仍可生成不依赖 libc 的对象/静态库，而不是伪造可执行文件。Apple 动态库/可执行文件需要相应的合法 SDK。PTX 生成不要求运行 GPU。
 
-产物导出使用 `--output-dir`，布局为 `dist/<triplet>/<target>/<filename>`。JSON 清单通过 `--artifact-manifest` 指定，未指定时多后端构建默认写入构建目录下的 `artifacts.json`。每条记录包含目标名、请求 ABI、工具链规范化 ABI、系统、产物类型、主产物路径和所有枚举产物的大小与 SHA-256；PTX 头文件、项目动态库依赖、Windows 导入库和部署的 SDK provider 也随对应目标导出。系统安装库及未声明的第三方动态依赖不自动打包。失败的构建不会写出本次成功清单。单个目标/ABI 的旧 `--artifact-file` 仍记录一个路径。
+产物导出使用 `--output-dir`，布局为 `dist/<triplet>/<target>/<filename>`。JSON 清单通过 `--artifact-manifest` 指定，未指定时多后端构建默认写入构建目录下的 `artifacts.json`。每条记录包含目标名、请求 ABI、工具链规范化 ABI、系统、产物类型、主产物路径和所有枚举产物的大小与 SHA-256；PTX 头文件（含 CUDA host 公共接口和 TMA TensorMap 编码头）、项目动态库依赖、Windows 导入库和部署的 SDK provider 也随对应目标导出。系统安装库及未声明的第三方动态依赖不自动打包。失败的构建不会写出本次成功清单。单个目标/ABI 的旧 `--artifact-file` 仍记录一个路径。
 
 实际回归见 [多后端矩阵](../tests/project_matrix.py)，其 PTX 检查只编译、不运行 GPU。
+
+NVPTX 设备端的原生线程、共享内存、Warp/Tensor Core 算子及宿主 CUDA 资源管理，详见 [GPU 后端指南](gpu.md)。
 
 ## 包、构建脚本与缓存
 

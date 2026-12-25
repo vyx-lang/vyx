@@ -24,6 +24,7 @@ set(vyx_compiler_sources
     declarations/local_statics.vyx
     declarations/wasm_statics.vyx
     frontend/lexer.vyx
+    frontend/parallel_lex.vyx
     frontend/ast.vyx
     frontend/type_syntax.vyx
     frontend/signatures.vyx
@@ -42,6 +43,9 @@ set(vyx_compiler_sources
     codegen/linalg.vyx
     codegen/data_operations.vyx
     codegen/nvptx_data.vyx
+    codegen/nvptx_primitives.vyx
+    codegen/nvptx_arch.vyx
+    codegen/nvptx_tensor.vyx
     evaluation/constant_values.vyx
     evaluation/integer128.vyx
     evaluation/comptime_loans.vyx
