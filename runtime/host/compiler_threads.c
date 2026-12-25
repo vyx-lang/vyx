@@ -2,6 +2,10 @@
    callbacks use independent TLS storage or explicitly immutable input views. */
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+/* Darwin's processor-count selector is an extension to strict POSIX. */
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
 #endif
 #include <stdint.h>
 #include <stddef.h>
@@ -57,8 +61,12 @@ int32_t rt_compiler_workers(int32_t request) {
     }
 #ifdef _WIN32
     return GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)>1?2:1;
-#else
+#elif defined(_SC_NPROCESSORS_ONLN)
     return sysconf(_SC_NPROCESSORS_ONLN)>1?2:1;
+#else
+    /* POSIX does not require a processor-count selector. Avoid guessing
+       hardware concurrency; explicit --jobs still works on these hosts. */
+    return 1;
 #endif
 }
 

@@ -12,7 +12,7 @@ import tempfile
 def verify(compiler, nm, root):
     repo = Path(__file__).resolve().parents[1]
     sdk = root / "relocated SDK"
-    for name in ("logger", "io", "collections", "tasks", "prelude"):
+    for name in ("logger", "io", "collections", "tasks", "wasm_runtime", "prelude"):
         shutil.copytree(repo / "stdlib" / name, sdk / name)
     tool = repo / "tools" / "dci" / "dci.py"
     env = dict(os.environ, VYX_STDLIB=str(sdk), VYX_DCI_TOOL=str(tool), VYX_PYTHON=sys.executable)

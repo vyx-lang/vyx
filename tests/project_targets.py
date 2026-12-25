@@ -45,6 +45,23 @@ kernels = ["_ZN6device6kernelEPi"]
         build("--target", key, "--artifact-file", "artifact", *args)
         return Path((root / "artifact").read_text().strip())
 
+    # An installed launcher may point at a tool not present on the host.
+    # Native and freestanding static builds must ignore this unused linker,
+    # while a real Wasm link must diagnose an explicitly invalid override.
+    previous_wasm_ld = env.get("VYX_WASM_LD")
+    env["VYX_WASM_LD"] = str(root / "missing-wasm-ld")
+    try:
+        native = product("math")
+        assert native.is_file()
+        wasm_archive = product("math", "--triplet", "wasm32-unknown-unknown")
+        assert wasm_archive.read_bytes()[:8] == b"!<arch>\n"
+        assert "target tool not found" in build("--target", "web", success=False)
+    finally:
+        if previous_wasm_ld is None:
+            env.pop("VYX_WASM_LD")
+        else:
+            env["VYX_WASM_LD"] = previous_wasm_ld
+
     web = product("web")
     assert web.suffix == ".wasm" and web.read_bytes()[:8] == b"\0asm\1\0\0\0"
     engine = shutil.which("node")

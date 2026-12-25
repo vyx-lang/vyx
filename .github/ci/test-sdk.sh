@@ -14,7 +14,47 @@ clang=$(native_path "$(command -v clang)")
 if [[ $host_id == linux-* ]]; then clang=$(command -v clang-18); fi
 cd "$root"
 "$cc" new hello
-"$cc" run --manifest hello/Vyx.toml -j2
+# A native installed-SDK project must not need a WebAssembly linker.
+VYX_WASM_LD="$(native_path "$root/missing-wasm-ld")" "$cc" run --manifest hello/Vyx.toml -j2
+# A real Wasm link from the relocated SDK must discover the host LLVM
+# toolchain, without reusing the intentionally invalid native override.
+mkdir web
+cat > web/Vyx.toml <<'TOML'
+[project]
+name = "installed_wasm"
+default = "web"
+[targets.web]
+kind = "wasm"
+sources = ["main.vyx"]
+TOML
+cat > web/main.vyx <<'VYX'
+module installed_wasm;
+export "C" { fn answer() -> i32 { return 42; } }
+VYX
+wasm_ld=
+for candidate in "$(dirname "$clang")/wasm-ld$exe" "$(dirname "$clang")/wasm-ld-18$exe" "wasm-ld$exe" wasm-ld-18; do
+    if tool=$(command -v "$candidate" 2>/dev/null); then
+        wasm_ld=$tool
+        break
+    fi
+done
+[[ -n $wasm_ld ]] || die "Installed CI toolchain lacks wasm-ld"
+"$wasm_ld" --version
+# Apple/other vendor Clang builds may omit the WebAssembly code generator.
+# Probe the actual target, and only skip the specific unsupported-backend case.
+printf 'int probe(void) { return 42; }\n' > web-probe.c
+if "$clang" --target=wasm32-unknown-unknown -c web-probe.c -o web-probe.o > web-probe.log 2>&1; then
+    VYX_CLANG="$clang" "$cc" build --manifest web/Vyx.toml -j2 --artifact-file "$root/web.txt"
+    test "$(od -An -tx1 -N8 "$(tr -d '\r' < web.txt)" | tr -d ' \r\n')" = 0061736d01000000
+    echo "Installed SDK WebAssembly link verified"
+elif grep -Eiq 'no available targets|unable to create target.*wasm|unknown target triple.*wasm|unsupported target.*wasm' web-probe.log; then
+    cat web-probe.log
+    echo "Installed WebAssembly link not exercised: selected Clang has no Wasm backend (LLD available)"
+else
+    cat web-probe.log >&2
+    die "Unexpected WebAssembly compiler probe failure"
+fi
+
 # The version hook stores its own CMake cache next to the manifest. Use a
 # fresh source bundle so it cannot pick up a previous SDK's install path.
 mkdir src
