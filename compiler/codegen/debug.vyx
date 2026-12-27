@@ -1,0 +1,122 @@
+module vyxc.core;
+use vyxc.buffers;
+use vyxc.types;
+
+// Debug provenance belongs to the checked MIR, not to a textual approximation
+// of emitted instructions. All rows are absent when -g was not requested.
+derive(Copy)
+struct DebugPoint {path:i32,line:i32,column:i32,scope:i32}
+struct MirDebugVariable {name:i32,ty:i32,value:i32,address:bool,arg:i32,block:i32,at:i32,site:DebugPoint}
+fn debug_empty()->DebugPoint{return DebugPoint{path:0,line:0,column:0,scope:0};}
+fn debug_path(path:i32,cx:&mut CompilerSession)->i32 {
+    if(path==0){return 0;}
+    if(cx.debug_paths==0){cx.debug_paths=Buffers::create();}
+    let paths=cx.debug_paths;var i=0;
+    while(i<Buffers::len(paths)){if(pkg_eq(Buffers::get(paths,i),path)){return Buffers::get(paths,i+1);}i+=2;}
+    let canonical=if(rt_pkg_exists(path)==1){rt_pkg_canonical(path)}else{path};
+    Buffers::push(paths,path);Buffers::push(paths,canonical);return canonical;
+}
+fn debug_point_at(pos:i32,cx:&mut CompilerSession)->DebugPoint {
+    if(!cx.debug_info){return debug_empty();}
+    let site=DiagnosticSite::token(pos,cx);
+    if(site.path==0||site.source==0||site.line<=0){return debug_empty();}
+    let point=DebugPoint{path:debug_path(site.path,cx),line:site.line,column:site.column,scope:cx.emission.mir.debug_scope};return point;
+}
+fn debug_current(cx:&mut CompilerSession)->DebugPoint {
+    let frame=cx.emission.mir;let pos=cx.parser.statement_pos;
+    let at=if(pos>=frame.source_token&&pos<=cx.parser.here()){pos}else{cx.parser.here()};
+    let point=debug_point_at(at,cx);return if(point.line>0){point}else{frame.debug_origin};
+}
+fn debug_scope_open(cx:&mut CompilerSession)->void {
+    if(!cx.debug_info||!mir_active(cx)){return;}
+    var point=debug_point_at(cx.parser.here(),cx);let parent=cx.emission.mir.debug_scope;
+    if(point.line==0){point=cx.emission.mir.debug_origin;}
+    // Persistent linked scope chain: a child never mutates locations already saved in MIR.
+    if(point.line>0){cx.emission.mir.debug_scope=sdk_three(parent,point.path,point.line);Buffers::push(cx.emission.mir.debug_scope,point.column);}
+}
+fn debug_scope_close(cx:&mut CompilerSession)->void {
+    if(cx.debug_info&&mir_active(cx)&&cx.emission.mir.debug_scope!=0){cx.emission.mir.debug_scope=Buffers::get(cx.emission.mir.debug_scope,0);}
+}
+fn debug_variable(name:i32,ty:i32,value:i32,address:bool,arg:i32,cx:&mut CompilerSession)->void {
+    if(!cx.debug_info||!mir_active(cx)||name==0||ty<=0){return;}
+    let point=debug_current(cx);if(point.line==0){return;}
+    if(address){observe_operand(value,cx);}
+    let frame=cx.emission.mir;frame.debug_variables.push(MirDebugVariable{name:name,ty:ty,value:value,address:address,arg:arg,
+        block:frame.blocks.len()-1,at:frame.instructions.len(),site:point});
+}
+fn debug_location(point:DebugPoint)->i32 {
+    if(point.line==0||point.path==0){return 0;}
+    let row=sdk_three(point.path,point.line,point.column);Buffers::push(row,point.scope);return row;
+}
+const SDK_DEBUG_FUNCTION:i32=16;
+const SDK_DEBUG_LOCATION:i32=17;
+const SDK_DEBUG_VARIABLE:i32=18;
+const DEBUG_BASIC:i32=1;
+const DEBUG_POINTER:i32=2;
+const DEBUG_RECORD:i32=3;
+const DEBUG_ARRAY:i32=4;
+fn debug_type_name(ty:i32,cx:&mut CompilerSession)->i32 {
+    let name=Buffers::create();ir_type(name,ty,cx);return name;
+}
+// Build physical debug type descriptors with actual layout metadata. Recursion
+// through an indirection is bounded; unresolved pointees stay opaque rather
+// than inventing fields, while ordinary records expose their real byte offsets.
+fn debug_type(ty:i32,cx:&mut CompilerSession,depth:i32=0)->i32 {
+    if(ty<=0||ty==VOID||depth>8){return 0;}
+    let kind=type_id(ty);
+    if(ty==BOOL||ty==CHAR||kind.is_integer()||kind.is_float()){
+        let bits=if(ty==BOOL){8}else{scalar_width(ty)};
+        let encoding=if(ty==BOOL){2}elif(kind.is_float()){4}elif(kind.is_unsigned()||ty==CHAR){7}else{5};
+        let d=sdk_three(DEBUG_BASIC,debug_type_name(ty,cx),bits);Buffers::push(d,encoding);return d;
+    }
+    if(ty==RAWPTR||kind.is_pointer()||kind.is_cfn()||(kind.is_view()&&!text_view_type(ty)&&!kind.is_dynamic())){
+        var base=0;
+        if(kind.is_pointer()){base=debug_type(pointee(ty,cx),cx,depth+1);}
+        elif(kind.is_view()&&!kind.is_dynamic()){base=debug_type(referent_type(ty,cx),cx,depth+1);}
+        let d=sdk_three(DEBUG_POINTER,debug_type_name(ty,cx),rt_pointer_bits());Buffers::push(d,rt_pointer_align()*8);Buffers::push(d,base);return d;
+    }
+    if(kind.is_array()){
+        let info=array_info(ty,cx);if(info.length<0){return 0;}
+        let element=debug_type(info.element,cx,depth+1);if(element==0){return 0;}
+        let bytes=layout_size(ty,cx);if(bytes>268435455u64){return 0;}
+        let d=sdk_three(DEBUG_ARRAY,debug_type_name(ty,cx),(bytes*8) as i32);Buffers::push(d,layout_alignment(ty,cx)*8);Buffers::push(d,element);Buffers::push(d,info.length);return d;
+    }
+    if(kind.is_product()){
+        let bytes=layout_size(ty,cx);if(bytes>268435455u64){return 0;}
+        let members=tuple_info(ty,cx);let layout=c_record_layout(ty,cx);let fields=Buffers::create();var offset=0u64;var i=0;
+        while(i<Buffers::len(members)){
+            let member=Buffers::get(members,i);let alignment=c_field_alignment(layout,member,cx);offset=align_offset(offset,alignment,cx);
+            let descriptor=debug_type(member,cx,depth+1);if(descriptor==0){return 0;}
+            var name=Buffers::create();append(name,"field");number(name,i);
+            if(kind.is_record()){
+                let info=record_info(ty,cx);var j=0;while(j<info.fields.len()){let field=info.fields.get(j).value();j+=1;if(field.index==i){name=field.name;break;}}
+            }
+            let width=layout_size(member,cx);let entry=sdk_three(name,descriptor,(width*8) as i32);Buffers::push(entry,alignment*8);Buffers::push(entry,(offset*8) as i32);Buffers::push(fields,entry);
+            offset=layout_sum(offset,width,cx);i+=1;
+        }
+        let d=sdk_three(DEBUG_RECORD,debug_type_name(ty,cx),(bytes*8) as i32);Buffers::push(d,layout_alignment(ty,cx)*8);Buffers::push(d,fields);return d;
+    }
+    return 0;
+}
+fn debug_operation_range(code:i32,first:i32,point:DebugPoint)->void {
+    let location=debug_location(point);if(location==0){return;}
+    let row=sdk_three(SDK_DEBUG_LOCATION,text_bytes(""),location);var i=first;
+    while(i<Buffers::len(code)){let attrs=Buffers::create();let previous=Buffers::get(code,i+4);
+        if(previous!=0){Buffers::append(attrs,previous);}Buffers::push(attrs,row);Buffers::set(code,i+4,attrs);i+=7;
+    }
+}
+fn debug_function_attrs(name:i32,symbol:i32,ty:i32,cx:&mut CompilerSession)->i32 {
+    if(!cx.debug_info){return 0;}
+    let point=cx.emission.mir.debug_origin;if(point.line==0){return 0;}
+    let signature=Buffers::create();Buffers::push(signature,debug_type(ty,cx));
+    let params=cx.declarations.params;var i=0;
+    while(i<params.len()){Buffers::push(signature,debug_type(params.get(i).value().ty,cx));i+=1;}
+    let payload=sdk_three(debug_location(point),module_source_name(name),symbol);Buffers::push(payload,signature);Buffers::push(payload,(cx.mir_level>0) as i32);
+    return sdk_one(sdk_three(SDK_DEBUG_FUNCTION,text_bytes(""),payload));
+}
+fn debug_variable_emit(code:i32,variable:MirDebugVariable,cx:&mut CompilerSession)->void {
+    let ty=debug_type(variable.ty,cx);if(ty==0){return;}
+    let payload=sdk_three(debug_location(variable.site),variable.name,ty);Buffers::push(payload,variable.arg);Buffers::push(payload,layout_alignment(variable.ty,cx)*8);
+    let attrs=pair(sdk_three(SDK_DEBUG_LOCATION,text_bytes(""),debug_location(variable.site)),sdk_three(SDK_DEBUG_VARIABLE,text_bytes("varInfo"),payload));
+    sdk_operation(code,if(variable.address){"llvm.intr.dbg.declare"}else{"llvm.intr.dbg.value"},-1,0,sdk_one(variable.value),attrs);
+}

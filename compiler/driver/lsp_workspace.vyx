@@ -1,0 +1,221 @@
+module vyxc.core;
+use vyxc.buffers;
+use std.collections;
+
+// Workspace files are discovered from explicit project manifests, never arbitrary disk crawl.
+
+fn lsp_file_path(uri:i32)->i32{
+    if(uri==0||!starts(uri,"file://")){return 0;}
+    var p=7;
+    if(p>=Buffers::len(uri)||Buffers::get(uri,p)!=47){return 0;}
+    if(rt_windows()!=0&&p+3<Buffers::len(uri)&&alpha(Buffers::get(uri,p+1))&&Buffers::get(uri,p+2)==58&&Buffers::get(uri,p+3)==47){p+=1;}
+    let out=Buffers::create();
+    while(p<Buffers::len(uri)){
+        var c=Buffers::get(uri,p);p+=1;
+        if(c==37){
+            if(p+1>=Buffers::len(uri)){return 0;}
+            let hi=lsp_json_hex(Buffers::get(uri,p));let lo=lsp_json_hex(Buffers::get(uri,p+1));if(hi<0||lo<0){return 0;}
+            c=hi*16+lo;p+=2;
+        }elif(c==35||c==63){return 0;}
+        if(c<32||c==127){return 0;}Buffers::push(out,c);
+    }
+    p=0;while(p<Buffers::len(out)){let width=lsp_utf8_width(out,p);if(width==0){return 0;}p+=width;}
+    return out;
+}
+fn lsp_file_uri(path:i32)->i32 {
+    let out=Buffers::create();append(out,"file://");
+    if(Buffers::len(path)>1&&Buffers::get(path,1)==58){append(out,"/");}
+    var i=0;
+    while(i<Buffers::len(path)){
+        var c=Buffers::get(path,i);i+=1;if(rt_windows()!=0&&c==92){c=47;}
+        if(alpha(c)||digit(c)||c==45||c==46||c==126||c==47||c==58){Buffers::push(out,c);}
+        else {
+            Buffers::push(out,37);let hi=c/16;let lo=c%16;
+            Buffers::push(out,if(hi<10){48+hi}else{55+hi});Buffers::push(out,if(lo<10){48+lo}else{55+lo});
+        }
+    }
+    return out;
+}
+fn lsp_try_read(path:i32)->i32{
+    let name=Buffers::c_string(path);let mode=Buffers::c_string(text_bytes("rb"));let stream=fopen(name.data,mode.data);
+    if(ptr_is_null(stream)){return 0;}
+    let source=Buffers::read_stream(stream);let failure=ferror(stream)!=0;let closed=fclose(stream);
+    if(failure||closed!=0||Buffers::len(source)>LSP_DOCUMENT_LIMIT){return 0;}return source;
+}
+fn lsp_match_query(name:i32,query:i32)->bool {
+    if(query==0||Buffers::len(query)==0){return true;}
+    let n=Buffers::len(name);let m=Buffers::len(query);var at=0;
+    while(at<=n-m){
+        var j=0;
+        while(j<m){
+            var a=Buffers::get(name,at+j);var b=Buffers::get(query,j);
+            if(a>=65&&a<=90){a+=32;}if(b>=65&&b<=90){b+=32;}
+            if(a!=b){break;}j+=1;
+        }
+        if(j==m){return true;}at+=1;
+    }
+    return false;
+}
+// The workspace catalog stores declarations outside the LSP JSON protocol.
+// The finite document/result limits protect transport only, never index coverage.
+struct LspGraphRow { path:i32, uri:i32, module_name:i32, imports:i32, overlay:i32 }
+struct LspGraph { rows:CompilerTable<LspGraphRow>, complete:bool }
+struct LspReferencePaths { paths:i32, complete:bool }
+struct LspDependencySelection { snapshots:CompilerTable<LspSnapshot>, complete:bool }
+struct LspWarmDependencies { selection:LspDependencySelection, available:bool }
+struct LspOwnedHeader { module_name:Vec<u8>, imports:Vec<Vec<u8>>, complete:bool }
+struct LspWorkspacePage { result:i32, total:u64, valid:bool }
+
+fn lsp_graph_owned_header(path:&Vec<u8>)->LspOwnedHeader{
+    let scope=StorageScope::enter();let p=lsp_buffer(path);let source=lsp_try_read(p);
+    var names=Vec<Vec<u8>>::new();if(source==0){return LspOwnedHeader{module_name:Vec<u8>::new(),imports:names,complete:false};}
+    let meta=lsp_header_metadata(source,p);var i=0;while(i<Buffers::len(meta.imports)){names.push(lsp_owned(Buffers::get(meta.imports,i)));i+=1;}
+    return LspOwnedHeader{module_name:if(meta.module_name==0){Vec<u8>::new()}else{lsp_owned(meta.module_name)},imports:names,complete:meta.complete};
+}
+fn lsp_graph_imports(meta:&LspOwnedHeader)->i32{
+    let out=Buffers::create();var i=0usize;while(i<meta.imports.len()){Buffers::push(out,lsp_buffer(meta.imports.at(i)));i+=1usize;}return out;
+}
+fn lsp_module_equal(a:i32,b:i32)->bool{return a!=0&&b!=0&&Buffers::len(a)>0&&Buffers::len(b)>0&&pkg_eq(a,b);}
+fn lsp_graph_add_module(modules:i32,name:i32)->void{if(name!=0&&Buffers::len(name)>0&&!Buffers::contains_text(modules,name)){Buffers::push(modules,name);}}
+fn lsp_graph_add_imports(modules:i32,imports:i32)->void{var i=0;while(i<Buffers::len(imports)){lsp_graph_add_module(modules,Buffers::get(imports,i));i+=1;}}
+fn lsp_graph_intersects(modules:i32,imports:i32)->bool{var i=0;while(i<Buffers::len(imports)){if(Buffers::contains_text(modules,Buffers::get(imports,i))){return true;}i+=1;}return false;}
+fn lsp_decimal_u64(out:i32,value:u64)->void{
+    if(value==0u64){append(out,"0");return;}let digits=Buffers::create();var n=value;while(n>0u64){Buffers::push(digits,48+(n%10u64) as i32);n/=10u64;}
+    var i=Buffers::len(digits);while(i>0){i-=1;Buffers::push(out,Buffers::get(digits,i));}
+}
+
+impl LspServer {
+    fn add_root(&mut self,uri:i32)->void{
+        let path=lsp_file_path(uri);if(path==0){return;}var i=0usize;while(i<self.roots.len()){if(lsp_matches(self.roots.at(i),path)){return;}i+=1usize;}self.roots.push(lsp_owned(path));
+    }
+    fn configure_roots(&mut self,json:&LspJson,params:i32)->void {
+        let folders=json.field(params,"workspaceFolders");var item=json.child(folders);while(item>=0){self.add_root(json.text(json.field(item,"uri")));item=json.next(item);}if(self.roots.len()==0){self.add_root(json.text(json.field(params,"rootUri")));}
+    }
+    fn refresh_workspace(&mut self,cx:&mut CompilerSession,enumerate:bool=true)->void{
+        self.workspace_all_paths.clear();self.workspace_complete=self.roots.len()!=0;let seen=LspMap::new();
+        var r=0usize;while(r<self.roots.len()){
+            let root=lsp_buffer(self.roots.at(r));r+=1usize;let manifest=pkg_join(root,text_bytes("Vyx.toml"));if(rt_source_kind(manifest)!=1){self.workspace_complete=false;continue;}
+            var paths=0;if(self.catalog_ready){let catalog=lsp_catalog_open(root,&self.compiler);if(!ptr_is_null(catalog.handle)&&rt_lsp_catalog_status(catalog.handle)==1){if(!enumerate){continue;}paths=lsp_catalog_sources(catalog.handle,0);}}
+            if(paths==0){paths=lsp_manifest_paths(manifest,cx);}
+            var i=0;while(i<Buffers::len(paths)){let path=Buffers::get(paths,i);i+=1;let key=lsp_map_key(path);if(path==0||Buffers::len(path)<4||!tool_source_extension(path)||Buffers::last(path)!=120||seen.get(key)>=0){continue;}seen.set(key,1);self.workspace_all_paths.push(lsp_owned(path));}
+        }seen.release();
+    }
+    fn has_module(&self,source:i32,cx:&mut CompilerSession)->bool{return lsp_header_metadata(source,0).module_name!=0;}
+    fn graph(&self,cx:&mut CompilerSession)->LspGraph{
+        let rows=CompilerTable<LspGraphRow>::new();var complete=self.workspace_complete;let seen=LspMap::new();var i=0usize;
+        // Every open document takes precedence over the corresponding disk file.
+        while(i<self.docs.len()){
+            let doc=self.docs.at(i);i+=1usize;let uri=doc.uri_buffer();let path=lsp_file_path(uri);let meta=lsp_header_metadata(doc.content(),path);
+            if(!meta.complete){complete=false;}if(path!=0){seen.set(lsp_map_key(path),1);}
+            rows.push(LspGraphRow{path:path,uri:uri,module_name:meta.module_name,imports:meta.imports,overlay:(i-1usize) as i32});
+        }
+        var r=0usize;while(r<self.roots.len()&&self.catalog_ready){
+            let root=lsp_buffer(self.roots.at(r));r+=1usize;let catalog=lsp_catalog_open(root,&self.compiler);
+            if(ptr_is_null(catalog.handle)||rt_lsp_catalog_status(catalog.handle)!=1){continue;}
+            let paths=lsp_catalog_sources(catalog.handle,0);var j=0;while(j<Buffers::len(paths)){
+                let p=Buffers::get(paths,j);j+=1;if(Buffers::last(p)!=120){continue;}let uri=lsp_file_uri(p);if(self.find(uri)>=0||seen.get(lsp_map_key(p))>=0){continue;}
+                let name=lsp_catalog_module(catalog.handle,p);let imports=lsp_catalog_imports(catalog.handle,p);if(name==-1||imports==0){complete=false;continue;}
+                seen.set(lsp_map_key(p),1);rows.push(LspGraphRow{path:p,uri:uri,module_name:name,imports:imports,overlay:-1});
+            }
+        }
+        // Cold/local requests need only true module/use headers. The fallback
+        // never scans function signatures in unrelated files and releases each
+        // source arena before advancing to the next file.
+        i=0usize;while(i<self.workspace_all_paths.len()){
+            let owned=self.workspace_all_paths.at(i);i+=1usize;let path=lsp_buffer(owned);let uri=lsp_file_uri(path);
+            if(self.find(uri)>=0||seen.get(lsp_map_key(path))>=0){continue;}
+            let meta=lsp_graph_owned_header(owned);if(!meta.complete){complete=false;}let name=if(meta.module_name.is_empty()){0}else{lsp_buffer(&meta.module_name)};
+            seen.set(lsp_map_key(path),1);rows.push(LspGraphRow{path:path,uri:uri,module_name:name,imports:lsp_graph_imports(&meta),overlay:-1});
+        }
+        seen.release();return LspGraph{rows:rows,complete:complete};
+    }
+    fn compiler_dependencies(&self,uri:i32,source:i32,cx:&mut CompilerSession)->CompilerTable<LspSnapshot>{return self.compiler_dependencies_checked(uri,source,cx).snapshots;}
+    fn compiler_dependencies_warm(&self,uri:i32,source:i32)->LspWarmDependencies {
+        let out=CompilerTable<LspSnapshot>::new();var catalogs=Vec<LspCatalog>::new();var complete=self.workspace_complete;var r=0usize;
+        while(r<self.roots.len()){
+            let root=lsp_buffer(self.roots.at(r));r+=1usize;let manifest=pkg_join(root,text_bytes("Vyx.toml"));if(rt_source_kind(manifest)!=1){complete=false;continue;}
+            let catalog=lsp_catalog_open(root,&self.compiler);if(ptr_is_null(catalog.handle)||rt_lsp_catalog_status(catalog.handle)!=1){return LspWarmDependencies{selection:LspDependencySelection{snapshots:out,complete:false},available:false};}catalogs.push(catalog);
+        }
+        let meta=lsp_header_metadata(source,lsp_file_path(uri));complete=complete&&meta.complete;
+        let wanted=Buffers::create();lsp_graph_add_module(wanted,meta.module_name);lsp_graph_add_imports(wanted,meta.imports);
+        let overlays=CompilerTable<LspGraphRow>::new();let done=LspMap::new();var i=0usize;
+        while(i<self.docs.len()){
+            let doc=self.docs.at(i);i+=1usize;let other=doc.uri_buffer();if(lsp_same_uri(other,uri)){continue;}let path=lsp_file_path(other);let header=lsp_header_metadata(doc.content(),path);if(!header.complete){complete=false;}
+            overlays.push(LspGraphRow{path:path,uri:other,module_name:header.module_name,imports:header.imports,overlay:(i-1usize) as i32});
+        }
+        var n=0;while(n<Buffers::len(wanted)){
+            let module_name=Buffers::get(wanted,n);n+=1;var resolved=lsp_module_equal(module_name,meta.module_name);var j=0;
+            while(j<overlays.len()){
+                let row=overlays.get(j);j+=1;if(!lsp_module_equal(row.module_name,module_name)){continue;}resolved=true;let key=lsp_map_key(row.uri);if(done.get(key)>=0){continue;}done.set(key,1);lsp_graph_add_imports(wanted,row.imports);out.push(LspSnapshot{path:row.path,uri:row.uri,source:self.docs.at(row.overlay as usize).content()});
+            }
+            r=0usize;while(r<catalogs.len()){
+                let catalog=catalogs.at(r);r+=1usize;let paths=lsp_catalog_sources(catalog.handle,module_name);if(paths==0){complete=false;continue;}j=0;
+                while(j<Buffers::len(paths)){
+                    let path=Buffers::get(paths,j);j+=1;if(Buffers::last(path)!=120){continue;}let other=lsp_file_uri(path);if(lsp_same_uri(other,uri)||self.find(other)>=0){continue;}
+                    let key=lsp_map_key(other);if(done.get(key)>=0){resolved=true;continue;}let contents=lsp_try_read(path);if(contents==0){complete=false;continue;}
+                    let header=lsp_header_metadata(contents,path);if(!header.complete||!lsp_module_equal(header.module_name,module_name)){complete=false;continue;}
+                    resolved=true;done.set(key,1);lsp_graph_add_imports(wanted,header.imports);out.push(LspSnapshot{path:path,uri:other,source:contents});
+                }
+            }
+            if(!resolved){complete=false;}
+        }done.release();return LspWarmDependencies{selection:LspDependencySelection{snapshots:out,complete:complete},available:true};
+    }
+    fn compiler_dependencies_checked(&self,uri:i32,source:i32,cx:&mut CompilerSession)->LspDependencySelection{
+        if(self.catalog_ready){let warm=self.compiler_dependencies_warm(uri,source);if(warm.available){return warm.selection;}}
+        let roots=self.graph(cx);let seen=Buffers::create();let wanted=Buffers::create();let resolved=Buffers::create();let path=lsp_file_path(uri);let meta=lsp_header_metadata(source,path);var complete=roots.complete&&meta.complete;
+        lsp_graph_add_module(wanted,meta.module_name);lsp_graph_add_module(resolved,meta.module_name);lsp_graph_add_imports(wanted,meta.imports);
+        let out=CompilerTable<LspSnapshot>::new();var k=0;while(k<roots.rows.len()){Buffers::push(seen,0);k+=1;}var changed=true;
+        while(changed){changed=false;var i=0;while(i<roots.rows.len()){
+            let row=roots.rows.get(i);i+=1;if(lsp_same_uri(uri,row.uri)||row.module_name==0||!Buffers::contains_text(wanted,row.module_name)||Buffers::get(seen,i-1)!=0){continue;}
+            Buffers::set(seen,i-1,1);changed=true;lsp_graph_add_imports(wanted,row.imports);lsp_graph_add_module(resolved,row.module_name);
+            let content=if(row.overlay>=0){self.docs.at(row.overlay as usize).content()}else{lsp_try_read(row.path)};
+            if(content!=0){let latest=lsp_header_metadata(content,row.path);if(!latest.complete||!lsp_module_equal(latest.module_name,row.module_name)){complete=false;}lsp_graph_add_imports(wanted,latest.imports);out.push(LspSnapshot{path:row.path,uri:row.uri,source:content});}else{complete=false;}
+        }}var n=0;while(n<Buffers::len(wanted)){if(!Buffers::contains_text(resolved,Buffers::get(wanted,n))){complete=false;}n+=1;}return LspDependencySelection{snapshots:out,complete:complete};
+    }
+    fn reference_paths(&self,uri:i32,source:i32,cx:&mut CompilerSession)->LspReferencePaths{
+        let graph=self.graph(cx);let path=lsp_file_path(uri);let meta=lsp_header_metadata(source,path);let names=Buffers::create();let paths=Buffers::create();let done=Buffers::create();
+        lsp_graph_add_module(names,meta.module_name);var k=0;while(k<graph.rows.len()){Buffers::push(done,0);k+=1;}var selected=true;while(selected){selected=false;var i=0;while(i<graph.rows.len()){
+            let row=graph.rows.get(i);i+=1;if(Buffers::get(done,i-1)!=0){continue;}
+            if((row.module_name!=0&&Buffers::contains_text(names,row.module_name))||lsp_graph_intersects(names,row.imports)){
+                Buffers::set(done,i-1,1);selected=true;lsp_graph_add_module(names,row.module_name);if(row.overlay<0&&row.path!=0&&!lsp_same_uri(row.uri,uri)){Buffers::push(paths,row.path);}
+            }
+        }}
+        return LspReferencePaths{paths:paths,complete:graph.complete&&meta.complete};
+    }
+    fn workspace_page(&self,query:i32,offset:i32,limit:i32,cx:&mut CompilerSession)->LspWorkspacePage {
+        let out=Buffers::create();append(out,"[");var total=0u64;var count=0;var i=0usize;var exclude=Vec<u8>::new();
+        // Unsaved buffers are indexed in-memory first; disk shard matches from
+        // their canonical path are excluded natively, not filtered after cap.
+        while(i<self.docs.len()){
+            let doc=self.docs.at(i);i+=1usize;let source=doc.content();let uri=doc.uri_buffer();let path=lsp_file_path(uri);if(path!=0){lsp_pack_text(&mut exclude,path);}
+            let rows=self.ast(source,cx);let lines=lsp_line_index(source);var j=0;while(j<rows.len()){
+                let row=rows.get(j);j+=1;let kind=lsp_symbol_kind(row,rows,source);if(kind==0){continue;}let range=lsp_name_range(row,source);if(Buffers::len(range)!=2){continue;}
+                let first=Buffers::get(range,0);let end=Buffers::get(range,1);let name=doc_slice(source,first,end);if(!lsp_match_query(name,query)){continue;}
+                let position=total;total+=1u64;if(position<offset as u64||count>=limit){continue;}
+                if(count!=0){append(out,",");}count+=1;append(out,"{\"name\":");pkg_quote(out,name);append(out,",\"kind\":");number(out,kind);append(out,",\"location\":{\"uri\":");pkg_quote(out,uri);append(out,",\"range\":");lsp_indexed_range(out,source,lines,first,end);append(out,"}}");
+            }
+        }
+        i=0usize;let query_bytes=lsp_owned(query);
+        while(i<self.roots.len()){
+            let root=lsp_buffer(self.roots.at(i));i+=1usize;let manifest=pkg_join(root,text_bytes("Vyx.toml"));if(rt_source_kind(manifest)!=1){continue;}
+            let catalog=lsp_catalog_open(root,&self.compiler);if(ptr_is_null(catalog.handle)||rt_lsp_catalog_status(catalog.handle)!=1){return LspWorkspacePage{result:0,total:total,valid:false};}
+            var matches=0u64;var n=0;let skip=if(total>=offset as u64){0}else{(offset as u64-total) as i32};
+            let raw=rt_lsp_catalog_query(catalog.handle,query_bytes.as_ptr(),query_bytes.len() as i32,skip,limit-count,exclude.as_ptr(),exclude.len() as i32,ptr_from_ref(&mut matches),ptr_from_ref(&mut n));
+            var reader=lsp_catalog_reader(raw,n);let entries=reader.integer();var j=0u32;while(j<entries&&!reader.failed){
+                let path=reader.string();let module_name=reader.string();let name=reader.string();let kind=reader.integer() as i32;let line=reader.integer() as i32;let begin=reader.integer() as i32;let end_line=reader.integer() as i32;let end_col=reader.integer() as i32;j+=1u32;
+                if(count!=0){append(out,",");}count+=1;append(out,"{\"name\":");pkg_quote(out,name);append(out,",\"kind\":");number(out,kind);append(out,",\"containerName\":");pkg_quote(out,module_name);append(out,",\"location\":{\"uri\":");pkg_quote(out,lsp_file_uri(path));append(out,",\"range\":{\"start\":");lsp_pos_json(out,LspPosition{line:line,character:begin});append(out,",\"end\":");lsp_pos_json(out,LspPosition{line:end_line,character:end_col});append(out,"}}}");
+            }
+            if(reader.failed||reader.at!=reader.bytes.len()){return LspWorkspacePage{result:0,total:total,valid:false};}total+=matches;
+        }
+        append(out,"]");return LspWorkspacePage{result:out,total:total,valid:true};
+    }
+    fn workspace_stats(&self)->i32 {
+        let out=Buffers::create();var total=0u64;var functions=0u64;var types=0u64;var files=0u64;var i=0usize;
+        while(i<self.roots.len()){
+            let root=lsp_buffer(self.roots.at(i));i+=1usize;let manifest=pkg_join(root,text_bytes("Vyx.toml"));if(rt_source_kind(manifest)!=1){continue;}
+            let catalog=lsp_catalog_open(root,&self.compiler);if(ptr_is_null(catalog.handle)||rt_lsp_catalog_status(catalog.handle)!=1){return 0;}
+            total+=rt_lsp_catalog_count(catalog.handle);functions+=rt_lsp_catalog_kind_count(catalog.handle,12)+rt_lsp_catalog_kind_count(catalog.handle,6);types+=rt_lsp_catalog_kind_count(catalog.handle,23)+rt_lsp_catalog_kind_count(catalog.handle,5)+rt_lsp_catalog_kind_count(catalog.handle,10)+rt_lsp_catalog_kind_count(catalog.handle,11);files+=rt_lsp_catalog_files(catalog.handle) as u64;
+        }
+        append(out,"{\"complete\":true,\"diskFiles\":");lsp_decimal_u64(out,files);append(out,",\"diskSymbols\":");lsp_decimal_u64(out,total);append(out,",\"diskFunctions\":");lsp_decimal_u64(out,functions);append(out,",\"diskTypes\":");lsp_decimal_u64(out,types);append(out,",\"openOverlays\":");number(out,self.docs.len() as i32);append(out,"}");return out;
+    }
+}

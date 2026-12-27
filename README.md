@@ -79,6 +79,13 @@ vyxc src/main.vyx --emit=ast -o hello.ast
 vyxc src/main.vyx --emit=mir -o hello.mir
 vyxc src/main.vyx --emit=mlir -o hello.mlir
 vyxc help build
+vyxc fmt --check
+vyxc check
+vyxc doc --format html -o api.html
+vyxc lsp  # 编辑器 LSP stdio 服务
+vyxc build --debug  # 生成原生调试信息
+vyxc dap  # 原生 LLDB/GDB DAP
+vyxc test  # 在清单中添加测试目标后运行
 ```
 
 `program.txt` 记录产物的绝对路径。`--` 后的参数原样交给程序。单文件模式也能直接构建可执行文件，Unix 用 `vyxc src/main.vyx --emit=exe -o hello`，Windows 用 `vyxc src/main.vyx --emit=exe -o hello.exe`。

@@ -1,0 +1,381 @@
+module vyxc.core;
+use vyxc.buffers;
+use std.collections;
+
+extern "C" {
+    fn rt_capture_status(args:i32,output:i32,input:i32)->i32;
+    fn fflush(stream:rawptr)->i32;
+}
+
+const LSP_MESSAGE_LIMIT:i32=16777216;
+const LSP_DOCUMENT_LIMIT:i32=8388608;
+struct LspFrame { code:i32, body:i32 }
+struct LspPosition { line:i32, character:i32 }
+struct LspDocument { uri:Vec<u8>, text:Vec<u8>, version:i32, diagnostics:Vec<u8>, diagnostic_generation:u64 }
+struct LspServer { compiler:Vec<u8>, docs:Vec<LspDocument>, state:i32, roots:Vec<Vec<u8>>, generation:u64, queued:bool, last_checked:bool, history:Vec<LspHistory>, versioned_edits:bool, workspace_all_paths:Vec<Vec<u8>>, workspace_complete:bool, catalog_ready:bool, watch_dynamic:bool, watch_registered:bool }
+
+fn lsp_owned(bytes:i32)->Vec<u8>{
+    var out=Vec<u8>::with_capacity(Buffers::len(bytes) as usize);var i=0;
+    while(i<Buffers::len(bytes)){out.push(Buffers::get(bytes,i) as u8);i+=1;}return out;
+}
+fn lsp_buffer(bytes:&Vec<u8>)->i32{
+    let out=Buffers::create();Buffers::append_bytes(out,bytes.as_ptr(),bytes.len());return out;
+}
+fn lsp_matches(bytes:&Vec<u8>,value:i32)->bool{
+    if(value==0||bytes.len()!=Buffers::len(value) as usize){return false;}
+    var i=0usize;while(i<bytes.len()){if(*bytes.at(i)!=Buffers::get(value,i as i32) as u8){return false;}i+=1;}return true;
+}
+fn lsp_ascii_equal(source:i32,first:i32,end:i32,word:&str)->bool{
+    if(end-first!=str_len(word)){return false;}
+    var i=0;while(i<str_len(word)){var c=Buffers::get(source,first+i);if(c>=65&&c<=90){c+=32;}
+        if(c!=str_byte(word,i)){return false;}i+=1;}return true;
+}
+fn lsp_charset_ok(line:i32,first:i32,end:i32)->bool{
+    var p=first;var seen=false;
+    while(p<end&&Buffers::get(line,p)!=59){p+=1;}
+    while(p<end){
+        p+=1;var a=p;while(a<end&&(Buffers::get(line,a)==32||Buffers::get(line,a)==9)){a+=1;}
+        var b=a;while(b<end&&Buffers::get(line,b)!=59){b+=1;}
+        var equals_at=a;while(equals_at<b&&Buffers::get(line,equals_at)!=61){equals_at+=1;}
+        var key_end=equals_at;
+        while(key_end>a&&(Buffers::get(line,key_end-1)==32||Buffers::get(line,key_end-1)==9)){key_end-=1;}
+        if(lsp_ascii_equal(line,a,key_end,"charset")){
+            if(seen||equals_at>=b){return false;}seen=true;
+            var v=equals_at+1;var tail=b;
+            while(v<tail&&(Buffers::get(line,v)==32||Buffers::get(line,v)==9)){v+=1;}
+            while(tail>v&&(Buffers::get(line,tail-1)==32||Buffers::get(line,tail-1)==9)){tail-=1;}
+            if(tail-v>=2&&Buffers::get(line,v)==34&&Buffers::get(line,tail-1)==34){v+=1;tail-=1;}
+            if(!lsp_ascii_equal(line,v,tail,"utf-8")&&!lsp_ascii_equal(line,v,tail,"utf8")){return false;}
+        }
+        p=b;
+    }
+    return true;
+}
+fn lsp_int_valid(json:&LspJson,node:i32)->bool {
+    return json.kind(node)==LSP_JSON_NUMBER&&(json.integer(node,-2147483648)!=-2147483648||equals(json.raw(node),"-2147483648"));
+}
+fn lsp_send(body:i32,cx:&mut CompilerSession)->void {
+    let out=Buffers::create();append(out,"Content-Length: ");number(out,Buffers::len(body));append(out,"\r\n\r\n");
+    Buffers::append(out,body);rt_stdout(out,cx);fflush(rt_stdout_stream());
+}
+fn lsp_reply(id:i32,result:i32,cx:&mut CompilerSession)->void {
+    let out=Buffers::create();append(out,"{\"jsonrpc\":\"2.0\",\"id\":");Buffers::append(out,id);
+    append(out,",\"result\":");Buffers::append(out,result);append(out,"}");lsp_send(out,cx);
+}
+fn lsp_error(id:i32,code:i32,message:&str,cx:&mut CompilerSession)->void {
+    let out=Buffers::create();append(out,"{\"jsonrpc\":\"2.0\",\"id\":");Buffers::append(out,id);
+    append(out,",\"error\":{\"code\":");signed_decimal(out,code);append(out,",\"message\":");pkg_quote(out,text_bytes(message));append(out,"}}");
+    lsp_send(out,cx);
+}
+fn lsp_position(source:i32,offset:i32)->LspPosition {
+    let end=if(offset<0){0}elif(offset>Buffers::len(source)){Buffers::len(source)}else{offset};
+    var p=0;var line=0;var column=0;
+    while(p<end){
+        let c=Buffers::get(source,p);
+        if(c==13){p+=1;if(p<end&&Buffers::get(source,p)==10){p+=1;}line+=1;column=0;}
+        elif(c==10){p+=1;line+=1;column=0;}
+        else {
+            let width=lsp_utf8_width(source,p);
+            if(width==0||p+width>end){break;}
+            column+=if(width==4){2}else{1};p+=width;
+        }
+    }
+    return LspPosition{line:line,character:column};
+}
+fn lsp_pos_json(out:i32,pos:LspPosition)->void {
+    append(out,"{\"line\":");number(out,pos.line);append(out,",\"character\":");number(out,pos.character);append(out,"}");
+}
+fn lsp_range(out:i32,source:i32,first:i32,end:i32)->void{
+    append(out,"{\"start\":");lsp_pos_json(out,lsp_position(source,first));append(out,",\"end\":");lsp_pos_json(out,lsp_position(source,end));append(out,"}");
+}
+fn lsp_json_offset(json:&LspJson,node:i32,source:i32)->i32{
+    let index=lsp_line_index(source);let at=lsp_indexed_absolute(source,index,json.integer(json.field(node,"line")),json.integer(json.field(node,"character")));lsp_line_index_release(index);return at;
+}
+fn lsp_edit(source:i32,first:i32,end:i32,replacement:i32)->i32{
+    if(first<0||end<first||end>Buffers::len(source)||Buffers::len(replacement)>LSP_DOCUMENT_LIMIT-(Buffers::len(source)-(end-first))){return 0;}
+    let out=Buffers::create();Buffers::append_range(out,source,0,first);Buffers::append(out,replacement);
+    Buffers::append_range(out,source,end,Buffers::len(source));return out;
+}
+fn lsp_prefix_bytes(value:i32,prefix:i32)->bool {
+    if(Buffers::len(prefix)>Buffers::len(value)){return false;}
+    var i=0;while(i<Buffers::len(prefix)){if(Buffers::get(value,i)!=Buffers::get(prefix,i)){return false;}i+=1;}return true;
+}
+fn lsp_parse_decimal(source:i32,first:i32,end:i32)->i32 {
+    if(first>=end){return -1;}var i=first;var n=0;
+    while(i<end){let c=Buffers::get(source,i);if(!digit(c)||n>(2147483647-(c-48))/10){return -1;}n=n*10+c-48;i+=1;}
+    return n;
+}
+fn lsp_byte_offset(lines:i32,source:i32,line:i32,column:i32)->i32 {
+    if(line<1||line>Buffers::len(lines)||column<1){return -1;}
+    let offset=Buffers::get(lines,line-1)+column-1;
+    if(offset>Buffers::len(source)){return -1;}return offset;
+}
+fn lsp_diag(out:i32,source:i32,lines:i32,index:i32,path:i32,line:i32)->bool {
+    // Compiler diagnostic headers are path:line:byte-column: severity[CODE]: message.
+    // Accept only the current isolated document, not an imported file/excerpt.
+    if(!lsp_prefix_bytes(line,path)){return false;}
+    var p=Buffers::len(path);
+    if(p>=Buffers::len(line)||Buffers::get(line,p)!=58){return false;}p+=1;
+    let first=p;while(p<Buffers::len(line)&&digit(Buffers::get(line,p))){p+=1;}
+    let row=lsp_parse_decimal(line,first,p);if(p>=Buffers::len(line)||Buffers::get(line,p)!=58){return false;}p+=1;
+    let begin=p;while(p<Buffers::len(line)&&digit(Buffers::get(line,p))){p+=1;}
+    let col=lsp_parse_decimal(line,begin,p);
+    if(p+2>=Buffers::len(line)||Buffers::get(line,p)!=58||Buffers::get(line,p+1)!=32){return false;}p+=2;
+    let label=p;while(p<Buffers::len(line)&&Buffers::get(line,p)!=91){p+=1;}
+    let severity=doc_slice(line,label,p);
+    let level=if(equals(severity,"error")){1}elif(equals(severity,"warning")){2}elif(equals(severity,"info")){3}else{0};
+    if(level==0||p>=Buffers::len(line)){return false;}p+=1;let code=p;
+    while(p<Buffers::len(line)&&Buffers::get(line,p)!=93){p+=1;}
+    if(p+2>=Buffers::len(line)||Buffers::get(line,p+1)!=58||Buffers::get(line,p+2)!=32){return false;}
+    let code_text=doc_slice(line,code,p);p+=3;
+    let offset=lsp_byte_offset(lines,source,row,col);if(offset<0){return false;}
+    var end=offset;
+    if(end<Buffers::len(source)&&Buffers::get(source,end)!=10&&Buffers::get(source,end)!=13){end+=lsp_utf8_width(source,end);}
+    if(Buffers::len(out)>1){append(out,",");}
+    append(out,"{\"range\":");lsp_indexed_range(out,source,index,offset,end);append(out,",\"severity\":");number(out,level);
+    append(out,",\"source\":\"vyxc\",\"code\":");pkg_quote(out,code_text);append(out,",\"message\":");
+    pkg_quote(out,doc_slice(line,p,Buffers::len(line)));append(out,"}");return true;
+}
+fn lsp_diagnostics(stderr:i32,source:i32,path:i32,status:i32)->i32 {
+    let out=Buffers::create();append(out,"[");let lines=platform_line_offsets(source);let index=lsp_line_index(source);var p=0;
+    while(p<Buffers::len(stderr)){
+        var end=p;while(end<Buffers::len(stderr)&&Buffers::get(stderr,end)!=10){end+=1;}
+        var trim=end;if(trim>p&&Buffers::get(stderr,trim-1)==13){trim-=1;}
+        lsp_diag(out,source,lines,index,path,doc_slice(stderr,p,trim));p=end+1;
+    }
+    if(status!=0&&Buffers::len(out)==1){
+        // A linker/module/context failure is not a clean semantic result;
+        // it may have no location in the currently open buffer.
+        append(out,"{\"range\":");lsp_range(out,source,0,0);
+        append(out,",\"severity\":3,\"source\":\"vyxc\",\"message\":");
+        let message=Buffers::create();append(message,"Compiler check incomplete: ");
+        if(Buffers::len(stderr)>0){
+            var end=0;while(end<Buffers::len(stderr)&&end<512&&Buffers::get(stderr,end)!=10&&Buffers::get(stderr,end)!=13){end+=1;}
+            while(end>0&&end<Buffers::len(stderr)&&Buffers::get(stderr,end)>=128&&Buffers::get(stderr,end)<192){end-=1;}
+            Buffers::append_range(message,stderr,0,end);
+        }else{append(message,"subprocess exit ");signed_decimal(message,status);}
+        pkg_quote(out,message);append(out,"}");
+    }
+    lsp_line_index_release(index);append(out,"]");return out;
+}
+
+derive(Copy)
+struct LspAstRow { parent:i32, kind:i32, first:i32, end:i32, anchor:i32 }
+fn lsp_symbol_kind(row:LspAstRow,rows:CompilerTable<LspAstRow>,source:i32)->i32{
+    var p=row.parent;var member=false;
+    while(p>=0){
+        let parent=rows.get(p);
+        if(equals(parent.kind,"function")||equals(parent.kind,"binding")||equals(parent.kind,"expression")||equals(parent.kind,"lambda")){return 0;}
+        if(equals(parent.kind,"record")||equals(parent.kind,"trait")||equals(parent.kind,"impl")){member=true;}
+        p=parent.parent;
+    }
+    if(equals(row.kind,"module")){return 2;}
+    if(equals(row.kind,"function")){return if(member){6}else{12};}
+    if(equals(row.kind,"trait")){return 11;}
+    if(equals(row.kind,"record")){
+        var i=row.anchor;
+        while(i>row.first&&doc_is_space(Buffers::get(source,i-1))){i-=1;}
+        let end=i;while(i>row.first&&alpha(Buffers::get(source,i-1))){i-=1;}
+        let form=doc_slice(source,i,end);if(equals(form,"enum")){return 10;}if(equals(form,"class")){return 5;}return 23;
+    }
+    if(equals(row.kind,"member")&&member){return 8;}
+    if(equals(row.kind,"variant")){return 22;}
+    if(equals(row.kind,"binding")){return 13;}
+    if(equals(row.kind,"type")){return 5;}
+    return 0;
+}
+fn lsp_name_range(row:LspAstRow,source:i32)->i32 {
+    let out=Buffers::create();var p=row.anchor;
+    if(equals(row.kind,"module")){
+        p+=6;while(p<row.end&&doc_is_space(Buffers::get(source,p))){p+=1;}
+    }
+    let first=p;
+    if(p>=row.end||!alpha(Buffers::get(source,p))){return out;}
+    while(p<row.end){
+        let c=Buffers::get(source,p);if(!alpha(c)&&!digit(c)&&!(equals(row.kind,"module")&&c==46)){break;}p+=1;
+    }
+    Buffers::push(out,first);Buffers::push(out,p);return out;
+}
+fn lsp_symbols(rows:CompilerTable<LspAstRow>,uri:i32,source:i32)->i32 {
+    let out=Buffers::create();append(out,"[");let lines=lsp_line_index(source);var i=0;
+    while(i<rows.len()){
+        let row=rows.get(i);i+=1;let kind=lsp_symbol_kind(row,rows,source);if(kind==0){continue;}
+        let name=lsp_name_range(row,source);if(Buffers::len(name)!=2){continue;}
+        let first=Buffers::get(name,0);let end=Buffers::get(name,1);
+        if(Buffers::len(out)>1){append(out,",");}
+        append(out,"{\"name\":");pkg_quote(out,doc_slice(source,first,end));append(out,",\"kind\":");number(out,kind);
+        append(out,",\"location\":{\"uri\":");pkg_quote(out,uri);append(out,",\"range\":");lsp_indexed_range(out,source,lines,row.first,row.end);append(out,"}}");
+    }
+    append(out,"]");return out;
+}
+fn lsp_decl_hover(rows:CompilerTable<LspAstRow>,source:i32,byte:i32)->i32 {
+    var i=0;
+    while(i<rows.len()){
+        let row=rows.get(i);let kind=lsp_symbol_kind(row,rows,source);i+=1;if(kind==0){continue;}
+        let name=lsp_name_range(row,source);if(Buffers::len(name)!=2){continue;}
+        let first=Buffers::get(name,0);let end=Buffers::get(name,1);if(byte<first||byte>=end){continue;}
+        var tail=row.end;var j=i;
+        while(j<rows.len()&&rows.get(j).first<tail){
+            let child=rows.get(j);
+            if(child.parent==i-1&&equals(child.kind,"block")){tail=child.first;break;}j+=1;
+        }
+        let out=Buffers::create();append(out,"{\"contents\":{\"kind\":\"plaintext\",\"value\":");
+        pkg_quote(out,doc_trim(source,row.first,tail));append(out,"},\"range\":");lsp_range(out,source,first,end);append(out,"}");return out;
+    }
+    return text_bytes("null");
+}
+
+impl LspDocument {
+    fn matches_uri(&self,uri:i32)->bool{return lsp_matches(&self.uri,uri);}
+    fn content(&self)->i32{return lsp_buffer(&self.text);}
+    fn uri_buffer(&self)->i32{return lsp_buffer(&self.uri);}
+    fn cache(&mut self,bytes:i32,generation:u64)->void{self.diagnostics=lsp_owned(bytes);self.diagnostic_generation=generation;}
+    fn cached(&self,generation:u64)->i32{if(self.diagnostic_generation!=generation||self.diagnostics.is_empty()){return 0;}return lsp_buffer(&self.diagnostics);}
+    fn advance_version(&mut self,version:i32)->void{self.version=version;}
+}
+impl LspServer {
+    fn find(&self,uri:i32)->i32{
+        var i=0usize;while(i<self.docs.len()){if(self.docs.at(i).matches_uri(uri)){return i as i32;}i+=1;}return -1;
+    }
+    fn can_replace(&self,uri:i32,text:i32)->bool{
+        var total=Buffers::len(text) as usize;var i=0usize;while(i<self.docs.len()){let d=self.docs.at(i);if(!d.matches_uri(uri)){total+=d.text.len();}i+=1;}
+        return total<=33554432usize;
+    }
+    fn replace(&mut self,uri:i32,text:i32,version:i32)->void{
+        let index=self.find(uri);if(index>=0){self.docs.remove(index as usize);}
+        self.docs.push(LspDocument{uri:lsp_owned(uri),text:lsp_owned(text),version:version,diagnostics:Vec<u8>::new(),diagnostic_generation:0u64});
+        self.generation+=1u64;
+    }
+    fn publish(&self,uri:i32,version:i32,diagnostics:i32,cx:&mut CompilerSession,versioned:bool=true)->void{
+        let out=Buffers::create();append(out,"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":");
+        pkg_quote(out,uri);if(versioned){append(out,",\"version\":");signed_decimal(out,version);}
+        append(out,",\"diagnostics\":");Buffers::append(out,diagnostics);append(out,"}}");lsp_send(out,cx);
+    }
+    fn command(&self,verb:&str)->i32{
+        let args=Buffers::create();Buffers::push(args,lsp_buffer(&self.compiler));push_text(args,verb);return args;
+    }
+    fn diagnose(&mut self,uri:i32,cx:&mut CompilerSession)->void{
+        self.last_checked=false;let index=self.find(uri);if(index<0){return;}
+        let doc=self.docs.at(index as usize);let source=doc.content();let version=doc.version;
+        let snapshots=self.compiler_input(uri,source,"check",cx);let path=snapshots.get(0).path;
+        let args=self.command("check");lsp_compiler_snapshot_args(args,snapshots);push_text(args,"--color");push_text(args,"never");push_text(args,"--jobs");push_text(args,"1");
+        let output=Buffers::create();let status=rt_capture_status(args,output,0);
+        let stderr=if(Buffers::len(output)==2){Buffers::get(output,1)}else{Buffers::create()};
+        let diagnostics=lsp_diagnostics(stderr,source,path,if(Buffers::len(output)==2){status}else{-1});
+        let generation=self.generation;self.docs.at_mut(index as usize).cache(diagnostics,generation);
+        self.last_checked=status==0&&Buffers::len(output)==2;if(self.last_checked){self.remember_checked(uri,source);}
+        self.publish(uri,version,diagnostics,cx);
+    }
+    fn ast(&self,source:i32,cx:&mut CompilerSession)->CompilerTable<LspAstRow>{return lsp_direct_ast(source,0);}
+    fn format(&self,source:i32,width:i32)->i32{
+        if(width<1||width>16){return 0;}
+        let args=self.command("fmt");push_text(args,"-");push_text(args,"--indent");
+        let n=Buffers::create();number(n,width);Buffers::push(args,n);
+        let output=Buffers::create();let status=rt_capture_status(args,output,source);
+        if(status!=0||Buffers::len(output)!=2){return 0;}return Buffers::get(output,0);
+    }
+    fn change(&mut self,json:&LspJson,params:i32,cx:&mut CompilerSession)->void {
+        let document=json.field(params,"textDocument");let uri=json.text(json.field(document,"uri"));
+        let index=self.find(uri);if(index<0){return;}
+        let doc=self.docs.at(index as usize);let version_node=json.field(document,"version");
+        if(!lsp_int_valid(json,version_node)){return;}let version=json.integer(version_node,-2147483648);
+        if(version<=doc.version){return;}
+        let original=doc.content();var source=original;let cached=doc.cached(self.generation);let changes=json.field(params,"contentChanges");
+        if(json.kind(changes)!=LSP_JSON_ARRAY){return;}var c=json.child(changes);if(c<0){return;}
+        while(c>=0){
+            let text=json.text(json.field(c,"text"));if(text==0||Buffers::len(text)>LSP_DOCUMENT_LIMIT){return;}
+            let range=json.field(c,"range");
+            if(range<0){source=text;}
+            else{
+                let first=lsp_json_offset(json,json.field(range,"start"),source);let end=lsp_json_offset(json,json.field(range,"end"),source);
+                source=lsp_edit(source,first,end,text);if(source==0){return;}
+            }
+            c=json.next(c);
+        }
+        if(cached!=0&&pkg_eq(source,original)){let previous=self.generation;self.generation+=1u64;let next=self.generation;var i=0usize;while(i<self.docs.len()){let d=self.docs.at_mut(i);if(d.diagnostic_generation==previous){d.diagnostic_generation=next;}i+=1usize;}self.docs.at_mut(index as usize).advance_version(version);self.publish(uri,version,cached,cx);return;}
+        if(!self.can_replace(uri,source)){return;}self.replace(uri,source,version);if(!self.queued){self.diagnose(uri,cx);}
+    }
+    // Return -1 to continue, otherwise the process exit status.
+    fn dispatch(&mut self,json:&LspJson,cx:&mut CompilerSession)->i32 {
+        let null_id=text_bytes("null");
+        if(json.failed){lsp_error(null_id,-32700,"Parse error",cx);return -1;}
+        if(json.kind(0)!=LSP_JSON_OBJECT){lsp_error(null_id,-32600,"Invalid Request",cx);return -1;}
+        let method=json.text(json.field(0,"method"));let id_node=json.field(0,"id");let request=id_node>=0;
+        if(request&&json.kind(id_node)!=LSP_JSON_STRING&&!lsp_int_valid(json,id_node)){
+            lsp_error(null_id,-32600,"Invalid Request",cx);return -1;
+        }
+        let id=if(request){json.raw(id_node)}else{null_id};
+        let protocol=json.text(json.field(0,"jsonrpc"));
+        if(protocol!=0&&equals(protocol,"2.0")&&method==0&&request&&self.watch_dynamic&&equals(json.text(id_node),"vyx-watch-register")){self.watch_registered=json.field(0,"result")>=0&&json.field(0,"error")<0;return -1;}
+        if(protocol==0||!equals(protocol,"2.0")||method==0){lsp_error(id,-32600,"Invalid Request",cx);return -1;}
+        let params=json.field(0,"params");
+        if(equals(method,"exit")){if(request){lsp_error(id,-32600,"Exit is a notification",cx);return -1;}return if(self.state==2){0}else{1};}
+        if(equals(method,"initialize")){
+            if(!request){return -1;}
+            if(self.state!=0){lsp_error(id,-32600,"Already initialized",cx);return -1;}
+            if(json.kind(params)!=LSP_JSON_OBJECT){lsp_error(id,-32602,"Invalid params",cx);return -1;}
+            self.state=1; self.configure_roots(json,params);self.configure_editing(json,params);let workspace=json.field(json.field(params,"capabilities"),"workspace");let watched=json.field(workspace,"didChangeWatchedFiles");self.watch_dynamic=equals(json.raw(json.field(watched,"dynamicRegistration")),"true");
+            let result=text_bytes("{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":{\"includeText\":false}},\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"workspaceSymbolProvider\":true,\"completionProvider\":{\"resolveProvider\":false}},\"serverInfo\":{\"name\":\"vyxc language server\"}}");
+            lsp_reply(id,result,cx);return -1;
+        }
+        if(self.state==0){if(request){lsp_error(id,-32002,"Server not initialized",cx);}return -1;}
+        if(self.state==2){if(request){lsp_error(id,-32600,"Server has shut down",cx);}return -1;}
+        if(equals(method,"shutdown")){if(request){self.state=2;lsp_reply(id,null_id,cx);}return -1;}
+        if(starts(method,"$/")&&request){lsp_error(id,-32601,"Method not found",cx);return -1;}
+        if(equals(method,"initialized")){if(!request){if(self.queued){self.generation+=1u64;if(self.watch_dynamic){lsp_send(text_bytes("{\"jsonrpc\":\"2.0\",\"id\":\"vyx-watch-register\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"vyx-file-watch\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/*.vyx\"},{\"globPattern\":\"**/*.vyi\"},{\"globPattern\":\"**/Vyx.toml\"}]}}]}}"),cx);}}else{self.refresh_workspace(cx);}}else{lsp_error(id,-32600,"Initialized is a notification",cx);}return -1;}
+        if(equals(method,"$/cancelRequest")){return -1;}
+        if((equals(method,"workspace/didChangeWatchedFiles")||equals(method,"vyx/refreshWorkspaceIndex"))&&!request){if(self.queued){self.generation+=1u64;}else{self.refresh_workspace(cx);var i=0usize;while(i<self.docs.len()){let open_uri=self.docs.at(i).uri_buffer();i+=1;self.diagnose(open_uri,cx);}}return -1;}
+        if((equals(method,"workspace/symbol")||equals(method,"vyx/workspaceSymbolPage"))&&request){
+            let query=json.text(json.field(params,"query"));if(query==0){lsp_error(id,-32602,"Invalid workspace symbol query",cx);return -1;}
+            let page=equals(method,"vyx/workspaceSymbolPage");let offset=if(page){json.integer(json.field(params,"offset"),0)}else{0};let limit=if(page){json.integer(json.field(params,"limit"),1000)}else{1000};
+            if(offset<0||limit<1||limit>1000){lsp_error(id,-32602,"Invalid symbol page bounds",cx);return -1;}
+            let result=self.workspace_page(query,offset,limit,cx);if(!result.valid){lsp_error(id,-32000,"Workspace symbol index unavailable; refresh the workspace",cx);return -1;}
+            if(!page&&result.total>limit as u64){lsp_error(id,-32000,"Workspace symbol query exceeds response page; refine query or use vyx/workspaceSymbolPage",cx);return -1;}
+            if(page){let out=Buffers::create();append(out,"{\"symbols\":");Buffers::append(out,result.result);append(out,",\"total\":");lsp_decimal_u64(out,result.total);append(out,",\"offset\":");number(out,offset);append(out,",\"limit\":");number(out,limit);append(out,"}");lsp_reply(id,out,cx);}else{lsp_reply(id,result.result,cx);}return -1;
+        }
+        if(equals(method,"vyx/workspaceIndexStats")&&request){let result=self.workspace_stats();if(result==0){lsp_error(id,-32000,"Workspace symbol index unavailable",cx);}else{lsp_reply(id,result,cx);}return -1;}
+        let document=json.field(params,"textDocument");let uri=json.text(json.field(document,"uri"));
+        if(equals(method,"textDocument/didOpen")&&!request){
+            let source=json.text(json.field(document,"text"));let version_node=json.field(document,"version");let version=json.integer(version_node,-2147483648);
+            if(uri!=0&&source!=0&&lsp_int_valid(json,version_node)&&Buffers::len(source)<=LSP_DOCUMENT_LIMIT&&self.find(uri)<0&&self.docs.len()<128usize&&self.can_replace(uri,source)){
+                self.replace(uri,source,version);if(!self.queued){self.diagnose(uri,cx);}
+            }return -1;
+        }
+        if(equals(method,"textDocument/didChange")&&!request){self.change(json,params,cx);return -1;}
+        if(equals(method,"textDocument/didClose")&&!request){
+            let index=self.find(uri);if(index>=0){self.docs.remove(index as usize);self.forget_checked(uri);self.generation+=1u64;self.publish(uri,0,text_bytes("[]"),cx,false);}return -1;
+        }
+        if(equals(method,"textDocument/didSave")&&!request){if(uri!=0&&self.find(uri)>=0){if(self.queued){self.generation+=1u64;}else{self.diagnose(uri,cx);}}return -1;}
+        if(!request){return -1;}
+        if(equals(method,"textDocument/definition")||equals(method,"textDocument/references")||equals(method,"textDocument/prepareRename")||equals(method,"textDocument/rename")){
+            let index=self.find(uri); if(index<0){lsp_error(id,-32602,"Document is not open",cx);return -1;}
+            let source=self.docs.at(index as usize).content(); self.semantic_request(method,json,params,id,uri,source,cx);return -1;
+        }
+        if(equals(method,"textDocument/documentSymbol")||equals(method,"textDocument/formatting")||equals(method,"textDocument/hover")||equals(method,"textDocument/completion")){
+            let index=self.find(uri);
+            if(index<0){lsp_error(id,-32602,"Document is not open",cx);return -1;}
+            let source=self.docs.at(index as usize).content();
+            if(equals(method,"textDocument/documentSymbol")){
+                let rows=self.ast(source,cx);lsp_reply(id,lsp_symbols(rows,uri,source),cx);
+            }elif(equals(method,"textDocument/hover")){
+                let byte=lsp_json_offset(json,json.field(params,"position"),source);
+                if(byte<0){lsp_error(id,-32602,"Invalid position",cx);}
+                else{lsp_reply(id,self.semantic_hover(uri,source,byte,cx),cx);}
+            }elif(equals(method,"textDocument/completion")){
+                let byte=lsp_json_offset(json,json.field(params,"position"),source);
+                if(byte<0){lsp_error(id,-32602,"Invalid position",cx);}else{lsp_reply(id,self.completion(uri,source,byte,cx),cx);}
+            }else{
+                let options=json.field(params,"options");let width=json.integer(json.field(options,"tabSize"),4);
+                if(equals(json.raw(json.field(options,"insertSpaces")),"false")){lsp_error(id,-32602,"Native Vyx formatter requires space indentation",cx);return -1;}
+                let result=self.format(source,width);
+                if(result==0){lsp_error(id,-32603,"Formatter rejected this document or indentation",cx);}
+                elif(pkg_eq(source,result)){lsp_reply(id,text_bytes("[]"),cx);}
+                else{
+                    let edits=Buffers::create();append(edits,"[{\"range\":");lsp_range(edits,source,0,Buffers::len(source));append(edits,",\"newText\":");
+                    pkg_quote(edits,result);append(edits,"}]");lsp_reply(id,edits,cx);
+                }
+            }return -1;
+        }
+        lsp_error(id,-32601,"Method not found",cx);return -1;
+    }
+}

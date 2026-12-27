@@ -1,0 +1,230 @@
+module vyxc.core;
+use vyxc.tokens;
+use vyxc.buffers;
+
+// Formatter works on the compiler's lossless concrete token stream. Interpolated
+// strings (including nested interpolation) and all comments are opaque source spans.
+derive(Copy)
+struct FmtToken {kind:i32, first:i32, end:i32, role:i32}
+const FMT_GENERIC_OPEN:i32=1;
+const FMT_GENERIC_CLOSE:i32=2;
+const FMT_PREFIX:i32=4;
+const FMT_ATTRIBUTE_END:i32=8;
+const FMT_BINARY:i32=16;
+
+fn fmt_mark(roles:i32,pos:i32,flag:i32)->void {
+    let i=pos/4;if(i>=0&&i<Buffers::len(roles)){Buffers::set(roles,i,Buffers::get(roles,i)|flag);}
+}
+fn fmt_type_roles(ty:*AstType,roles:i32,depth:i32)->void {
+    if(ptr_is_null(ty)||depth>=128){return;}
+    let ref=ty[0];
+    if(ref.kind==TypeKind::Arguments){fmt_mark(roles,ref.first,FMT_GENERIC_OPEN);fmt_mark(roles,ref.end-4,FMT_GENERIC_CLOSE);}
+    elif(ref.kind==TypeKind::Borrow||ref.kind==TypeKind::Pointer){fmt_mark(roles,ref.first,FMT_PREFIX);}
+    fmt_type_roles(ref.target,roles,depth+1);fmt_type_roles(ref.arguments,roles,depth+1);fmt_type_roles(ref.member,roles,depth+1);
+    var item=ref.items;while(!ptr_is_null(item)){fmt_type_roles(item[0].syntax,roles,depth+1);item=item[0].next;}
+}
+fn fmt_ast_roles(head:*AstNode,roles:i32,depth:i32)->void {
+    if(depth>=128){return;}
+    var node=head;while(!ptr_is_null(node)){
+        let n=node[0];
+        if(n.kind==AstKind::Unary){fmt_mark(roles,n.anchor,FMT_PREFIX);}
+        elif(n.kind==AstKind::Binary||n.kind==AstKind::Assign){fmt_mark(roles,n.anchor,FMT_BINARY);}
+        elif(n.kind==AstKind::Generics){fmt_mark(roles,n.first,FMT_GENERIC_OPEN);fmt_mark(roles,n.end-4,FMT_GENERIC_CLOSE);}
+        elif(n.kind==AstKind::Attribute){fmt_mark(roles,n.end-4,FMT_ATTRIBUTE_END);}
+        fmt_type_roles(n.type_node,roles,0);fmt_ast_roles(n.first_child,roles,depth+1);node=n.next_sibling;
+    }
+}
+fn fmt_line_comment(source:i32,token:FmtToken)->bool {
+    return (token.kind==SYNTAX_COMMENT||token.kind==SYNTAX_DOC)&&token.end-token.first>=2&&Buffers::get(source,token.first+1)==47;
+}
+fn fmt_capture(path:i32,source:i32,cx:&mut CompilerSession,roles_needed:bool)->CompilerTable<FmtToken> {
+    cx.parser.path=path;cx.parser.source=source;cx.parser.tokens=TokenStream::new();cx.parser.ast.root=null;
+    cx.parser.position=0;seek_syntax(0,cx);cx.syntax_lines=platform_line_offsets(source);
+    cx.syntax_parents=Buffers::create();Buffers::push(cx.syntax_parents,0);
+    let nodes=CompilerTable<ConcreteSyntaxNode>::new();cx.syntax_nodes=nodes;cx.syntax_expected=Buffers::create();
+    syntax_node(SYNTAX_ROOT,0,Buffers::len(source),cx);tokenize(cx);
+    if(Buffers::len(cx.syntax_expected)>0){lex_error("unclosed delimiter",cx,"insert the matching closing delimiter");}
+    cx.syntax_nodes=CompilerTable<ConcreteSyntaxNode>::empty();
+    let roles=Buffers::create();var i=0;
+    while(i<cx.parser.tokens.end()/4){Buffers::push(roles,0);i+=1;}
+    if(roles_needed){
+        let tree=AstTree::parse(cx.parser.tokens,true);fmt_ast_roles(tree.root,roles,0);i=0;
+        while(i<tree.limit/4){let leaf=tree.leaves.get(i)[0];fmt_type_roles(leaf.type_node,roles,0);i+=1;}
+        tree.groups.release();tree.leaves.release();tree.blocks.release();
+    }
+    let out=CompilerTable<FmtToken>::new();i=1;var token_index=0;
+    while(i<nodes.len()){
+        let n=nodes.get(i);i+=1;
+        if(n.kind==SYNTAX_GROUP){
+            let t=nodes.get(i);
+            if(t.kind==TEXT_START){
+                out.push(FmtToken{kind:STRING,first:n.begin,end:n.end,role:0});
+                while(i<nodes.len()&&nodes.get(i).begin<n.end){let inner=nodes.get(i);i+=1;
+                    if(inner.kind!=SYNTAX_GROUP&&inner.kind!=SYNTAX_COMMENT&&inner.kind!=SYNTAX_DOC){token_index+=1;}
+                }
+            }
+            continue;
+        }
+        var t=FmtToken{kind:n.kind,first:n.begin,end:n.end,role:0};
+        if(n.kind==SYNTAX_DOC||n.kind==SYNTAX_COMMENT){
+            // CR belongs to the line separator, not the comment body.
+            if(fmt_line_comment(source,t)&&t.end>t.first&&Buffers::get(source,t.end-1)==13){t.end-=1;}
+        }else{t.role=Buffers::get(roles,token_index);token_index+=1;}
+        out.push(t);
+    }
+    nodes.release();Buffers::release(roles);Buffers::release(cx.syntax_lines);Buffers::release(cx.syntax_parents);Buffers::release(cx.syntax_expected);
+    return out;
+}
+fn fmt_word(source:i32,t:FmtToken,word:&str)->bool {
+    if(t.end-t.first!=str_len(word)){return false;}
+    var k=0;while(k<str_len(word)){if(Buffers::get(source,t.first+k)!=str_byte(word,k)){return false;}k+=1;}return true;
+}
+fn fmt_comment(t:FmtToken)->bool{return t.kind==SYNTAX_COMMENT||t.kind==SYNTAX_DOC;}
+fn fmt_line_breaks(source:i32,first:i32,end:i32)->i32 {
+    var i=first;var lines=0;while(i<end){if(Buffers::get(source,i)==10){lines+=1;}i+=1;}return lines;
+}
+fn fmt_crlf(source:i32)->bool {
+    var i=0;while(i<Buffers::len(source)){if(Buffers::get(source,i)==10){return i>0&&Buffers::get(source,i-1)==13;}i+=1;}return false;
+}
+fn fmt_newline(out:i32,crlf:bool)->void {if(crlf){Buffers::push(out,13);}Buffers::push(out,10);}
+fn fmt_is_operator(k:i32)->bool {
+    return k==ASSIGN||k==PLUS||k==MINUS||k==STAR||k==SLASH||k==REM||k==AMP||k==BIT_OR||k==BIT_XOR||k==LT||k==GT||k==EQ||k==NE||k==LE||k==GE||k==ARROW||k==AS||k==LOGICAL_AND||k==LOGICAL_OR||k==PIPE||k==SHL||k==SHR||(k>=ADD_ASSIGN&&k<=SHR_ASSIGN);
+}
+fn fmt_tight(source:i32,previous:FmtToken,current:FmtToken,before:FmtToken)->bool {
+    let a=previous.kind;let b=current.kind;
+    if(fmt_comment(previous)||fmt_comment(current)){return false;}
+    // Vyx uses adjacent > tokens to represent a right shift, so the original
+    // boundary must survive even when AST recognizes adjacent generic brackets.
+    if(a==GT&&b==GT){return previous.end==current.first;}
+    if(a==GT&&before.kind==GT&&before.end==previous.first&&(before.role&FMT_BINARY)!=0){return false;}
+    if(a==39){return true;} // lifetime or loop label prefix, not a character literal
+    if((a==AMP&&b==AMP)||(a==STAR&&b==STAR)||(a==SLASH&&(b==STAR||b==SLASH))||
+        (a==46&&b==NUMBER)||(a==64&&b==NUMBER)||(a==ASSIGN&&b==ASSIGN)){return previous.end==current.first;}
+    if((a==AMP||a==STAR||a==MINUS||a==PLUS)&&((previous.role&FMT_PREFIX)!=0)){return true;}
+    if((current.role&FMT_GENERIC_OPEN)!=0||(current.role&FMT_GENERIC_CLOSE)!=0||(previous.role&FMT_GENERIC_OPEN)!=0){return true;}
+    if(a==LT||b==LT||a==GT||b==GT){
+        // Unclassified angle syntax can be a generic or a relational operand.
+        // Preserve its original tightness except a recognized close before punctuation.
+        if(a==GT&&(previous.role&FMT_GENERIC_CLOSE)!=0){return b==LPAREN||b==LBRACKET||b==46||b==COLON||b==COMMA||b==SEMI||b==RPAREN||b==RBRACKET;}
+        if((a==LT||a==GT)&&(previous.role&FMT_BINARY)!=0){return false;}
+        if((b==LT||b==GT)&&(current.role&FMT_BINARY)!=0){return false;}
+        return previous.end==current.first;
+    }
+    if(b==COMMA||b==SEMI||b==RPAREN||b==RBRACKET||b==46||b==TUPLE_INDEX||b==ELLIPSIS||b==VERSION_SELECTOR||b==63||b==COLON){return true;}
+    if(a==LPAREN||a==LBRACKET||a==46||a==64||a==35||a==TEXT_RANGE||b==TEXT_RANGE){return true;}
+    if(a==COLON){return before.kind==COLON;}
+    if(a==BANG||a==BIT_NOT){return true;}
+    if((a==AMP||a==STAR||a==MINUS||a==PLUS)&&(previous.role&FMT_BINARY)==0&&previous.end==current.first){return true;}
+    if(b==LPAREN){
+        if(a==IF||a==WHILE||a==TRAIT_FOR||a==RETURN||fmt_word(source,previous,"elif")||fmt_word(source,previous,"match")||fmt_word(source,previous,"with")){return false;}
+        return !fmt_is_operator(a)&&a!=COMMA&&a!=SEMI&&a!=COLON&&a!=LBRACE&&a!=RBRACE&&a!=LET&&a!=VAR;
+    }
+    if(b==LBRACKET){return !fmt_is_operator(a)&&a!=COMMA&&a!=SEMI&&a!=COLON&&a!=LBRACE&&a!=RETURN;}
+    if(a==RBRACE&&b==LBRACE){return false;}
+    if(a==LBRACE&&b==RBRACE){return true;}
+    // Do not accidentally form a new multi-character operator, comment, number
+    // suffix or version selector; the verification pass also compares raw tokens.
+    return false;
+}
+fn fmt_break_after(source:i32,a:FmtToken,b:FmtToken,parent:i32)->bool {
+    if(fmt_line_comment(source,a)){return true;}
+    if(a.kind==LBRACE&&b.kind!=RBRACE){return true;}
+    if(b.kind==RBRACE&&a.kind!=LBRACE){return true;}
+    if((a.role&FMT_ATTRIBUTE_END)!=0&&parent!=LPAREN&&parent!=LBRACKET){return true;}
+    if(a.kind==SEMI&&(parent==0||parent==LBRACE)){return true;}
+    if(a.kind==COMMA&&parent==LBRACE){return true;}
+    if(a.kind==RBRACE&&(parent==0||parent==LBRACE)&&!fmt_is_operator(b.kind)&&b.kind!=RBRACE&&b.kind!=SEMI&&b.kind!=COMMA&&b.kind!=RPAREN&&b.kind!=RBRACKET&&b.kind!=46&&b.kind!=TUPLE_INDEX&&b.kind!=63&&b.kind!=LPAREN&&b.kind!=LBRACKET&&b.kind!=ELSE&&!fmt_word(source,b,"elif")&&!fmt_word(source,b,"catch")&&!fmt_word(source,b,"while")){return true;}
+    return false;
+}
+fn fmt_equal_token(a:i32,x:FmtToken,b:i32,y:FmtToken)->bool {
+    if(x.kind!=y.kind||x.end-x.first!=y.end-y.first){return false;}
+    var i=0;while(i<x.end-x.first){if(Buffers::get(a,x.first+i)!=Buffers::get(b,y.first+i)){return false;}i+=1;}return true;
+}
+fn fmt_format(path:i32,source:i32,width:i32,cx:&mut CompilerSession)->i32 {
+    let tokens=fmt_capture(path,source,cx,true);let out=Buffers::create();let parents=Buffers::create();let crlf=fmt_crlf(source);
+    var previous=FmtToken{kind:0,first:0,end:0,role:0};var before=previous;var i=0;
+    while(i<tokens.len()){
+        let current=tokens.get(i);let parent=if(Buffers::len(parents)>0){Buffers::last(parents)}else{0};
+        if(current.kind==RBRACE||current.kind==RPAREN||current.kind==RBRACKET){if(Buffers::len(parents)>0){Buffers::pop(parents);}}
+        if(i>0){
+            var lines=fmt_line_breaks(source,previous.end,current.first);
+            var required=fmt_break_after(source,previous,current,parent);
+            if(fmt_comment(current)&&lines==0&&previous.kind!=LBRACE){required=false;}
+            if(required&&lines==0){lines=1;}
+            // Blank lines are retained but excessive vertical whitespace is normalized.
+            if(lines>2){lines=2;}
+            if(lines>0){var j=0;while(j<lines){fmt_newline(out,crlf);j+=1;}
+                j=0;while(j<Buffers::len(parents)*width){Buffers::push(out,32);j+=1;}
+            }elif(!fmt_tight(source,previous,current,before)){Buffers::push(out,32);}
+        }
+        Buffers::append_range(out,source,current.first,current.end);
+        if(current.kind==LBRACE||current.kind==LPAREN||current.kind==LBRACKET){Buffers::push(parents,current.kind);}
+        before=previous;previous=current;i+=1;
+    }
+    if(tokens.len()!=0){fmt_newline(out,crlf);}
+    let result=fmt_capture(path,out,cx,false);
+    if(tokens.len()!=result.len()){return pkg_error("fmt: refusing to change the concrete token stream: ",path,cx);}
+    i=0;while(i<tokens.len()){
+        let a=tokens.get(i);let b=result.get(i);
+        if(!fmt_equal_token(source,a,out,b)){return pkg_error("fmt: refusing to change source token/comment spelling: ",path,cx);}
+        if(i>0&&a.kind==GT&&tokens.get(i-1).kind==GT&&((tokens.get(i-1).end==a.first)!=(result.get(i-1).end==b.first))){return rt_fatal(text_bytes("fmt: refusing to change a right-shift boundary"),cx);}
+        i+=1;
+    }
+    tokens.release();result.release();Buffers::release(parents);return out;
+}
+
+fn fmt_lines(source:i32)->i32 {
+    let lines=Buffers::create();var first=0;var i=0;
+    while(i<Buffers::len(source)){i+=1;if(Buffers::get(source,i-1)==10){Buffers::push(lines,pkg_part(source,first,i));first=i;}}
+    if(first<i){Buffers::push(lines,pkg_part(source,first,i));}return lines;
+}
+fn fmt_diff_line(out:i32,prefix:i32,line:i32)->void {
+    Buffers::push(out,prefix);Buffers::append(out,line);
+    if(Buffers::len(line)==0||Buffers::last(line)!=10){append(out,"\n\\ No newline at end of file\n");}
+}
+fn fmt_diff(path:i32,old:i32,replacement:i32,cx:&mut CompilerSession)->void {
+    let a=fmt_lines(old);let b=fmt_lines(replacement);let an=Buffers::len(a);let bn=Buffers::len(b);var first=0;var last=0;
+    while(first<an&&first<bn&&pkg_eq(Buffers::get(a,first),Buffers::get(b,first))){first+=1;}
+    while(last<an-first&&last<bn-first&&pkg_eq(Buffers::get(a,an-last-1),Buffers::get(b,bn-last-1))){last+=1;}
+    let start=if(first>3){first-3}else{0};let context=if(last>3){3}else{last};let old_end=an-last;let new_end=bn-last;
+    let out=Buffers::create();append(out,"--- ");Buffers::append(out,path);append(out,"\n+++ ");Buffers::append(out,path);append(out," (formatted)\n@@ -");
+    number(out,if(old_end+context-start==0){start}else{start+1});append(out,",");number(out,old_end+context-start);append(out," +");
+    number(out,if(new_end+context-start==0){start}else{start+1});append(out,",");number(out,new_end+context-start);append(out," @@\n");
+    var i=start;while(i<first){fmt_diff_line(out,32,Buffers::get(a,i));i+=1;}
+    i=first;while(i<old_end){fmt_diff_line(out,45,Buffers::get(a,i));i+=1;}
+    i=first;while(i<new_end){fmt_diff_line(out,43,Buffers::get(b,i));i+=1;}
+    i=0;while(i<context){fmt_diff_line(out,32,Buffers::get(a,old_end+i));i+=1;}
+    rt_stdout(out,cx);
+}
+fn run_fmt_command(args:&DriverArgs,cx:&mut CompilerSession)->i32 {
+    let check=args.cli.has(DriverKey::FormatCheck);let diff=args.cli.has(DriverKey::Diff);let stdout=args.cli.has(DriverKey::Stdout);
+    let width=args.integer(DriverKey::Indent,4);
+    if(rt_stdout_binary()<0){return rt_fatal(text_bytes("fmt: cannot set binary output mode"),cx);}
+    if(args.cli.operands.len()==1&&equals(args.operand(0),"-")){
+        if(args.cli.has(DriverKey::Manifest)||args.cli.has(DriverKey::Target)){return rt_fatal(text_bytes("fmt: stdin cannot select a project"),cx);}
+        if(rt_stdin_binary()<0){return rt_fatal(text_bytes("fmt: cannot set binary input mode"),cx);}
+        let stream=rt_stdin_stream();let source=Buffers::read_stream(stream);
+        if(ferror(stream)!=0){return rt_fatal(text_bytes("fmt: failed reading stdin"),cx);}
+        let path=text_bytes("<stdin>");let out=fmt_format(path,source,width,cx);let changed=!pkg_eq(source,out);
+        if(diff&&changed){fmt_diff(path,source,out,cx);}elif(!diff&&!check){rt_stdout(out,cx);}
+        return if((check||diff)&&changed){1}else{0};
+    }
+    let paths=tool_paths(args,cx);let originals=Buffers::create();let products=Buffers::create();
+    if(stdout&&Buffers::len(paths)!=1){return rt_fatal(text_bytes("fmt: --stdout expects exactly one source"),cx);}
+    var i=0;var changed=false;
+    // Validate every candidate before editing any file, and never rewrite an
+    // unchanged source. Each changed file is replaced atomically after validation.
+    while(i<Buffers::len(paths)){let path=Buffers::get(paths,i);let source=rt_read(path,cx);let out=fmt_format(path,source,width,cx);
+        Buffers::push(originals,source);Buffers::push(products,out);i+=1;
+    }
+    i=0;while(i<Buffers::len(paths)){let path=Buffers::get(paths,i);let source=Buffers::get(originals,i);let out=Buffers::get(products,i);i+=1;
+        if(stdout){return rt_stdout(out,cx);}
+        if(!pkg_eq(source,out)){
+            changed=true;
+            if(diff){fmt_diff(path,source,out,cx);}
+            elif(check){let msg=Buffers::create();append(msg,"would format ");Buffers::append(msg,path);append(msg,"\n");rt_stderr(msg);}
+            else{if(!pkg_eq(rt_read(path,cx),source)){return pkg_error("fmt: source changed during formatting: ",path,cx);}rt_source_write(path,out);}
+        }
+    }
+    return if((check||diff)&&changed){1}else{0};
+}

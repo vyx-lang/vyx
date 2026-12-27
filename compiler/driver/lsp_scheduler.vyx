@@ -1,0 +1,293 @@
+module vyxc.core;
+use vyxc.buffers;
+use std.collections;
+
+extern "C" {
+    fn rt_editor_read(target:*u8,capacity:i32,timeout_ms:i32)->i32;
+    fn rt_editor_job_start(program:*u8,input:*u8,size:i32)->rawptr;
+    fn rt_editor_job_poll(job:rawptr,status:*i32)->i32;
+    fn rt_editor_job_output(job:rawptr,which:i32,length:*i32)->rawptr;
+    fn rt_editor_job_destroy(job:rawptr)->void;
+    fn rt_editor_free(address:rawptr)->void;
+    fn rt_editor_worker_guard()->i32;
+}
+
+const LSP_WORKER_LIMIT:usize=67108864usize;
+const LSP_QUEUE_LIMIT:usize=32usize;
+const LSP_QUEUE_BYTES:usize=33554432usize;
+const LSP_READ_CHUNK:usize=32768usize;
+const LSP_DEBOUNCE_NS:u64=40000000u64;
+
+struct LspHeader { length:i32, charset:bool }
+fn lsp_header(source:i32)->LspHeader {
+    var length=-1;var charset=true;var seen_type=false;var start=0;
+    while(start<Buffers::len(source)){
+        var end=start;while(end<Buffers::len(source)&&Buffers::get(source,end)!=10){if(Buffers::get(source,end)>127){return LspHeader{length:-1,charset:false};}end+=1;}
+        if(end>=Buffers::len(source)||end==start||Buffers::get(source,end-1)!=13){return LspHeader{length:-1,charset:false};}
+        let line=doc_slice(source,start,end);let n=Buffers::len(line);start=end+1;
+        if(n==1){return LspHeader{length:if(start==Buffers::len(source)){length}else{-1},charset:charset};}
+        var colon=0;while(colon<n-1&&Buffers::get(line,colon)!=58){colon+=1;}
+        if(colon==0||colon==n-1){return LspHeader{length:-1,charset:false};}
+        if(lsp_ascii_equal(line,0,colon,"content-length")){
+            if(length>=0){return LspHeader{length:-1,charset:false};}
+            var p=colon+1;while(p<n-1&&(Buffers::get(line,p)==32||Buffers::get(line,p)==9)){p+=1;}
+            var value=0;let first=p;
+            while(p<n-1&&digit(Buffers::get(line,p))){let d=Buffers::get(line,p)-48;if(value>(LSP_MESSAGE_LIMIT-d)/10){return LspHeader{length:-1,charset:false};}value=value*10+d;p+=1;}
+            if(p==first){return LspHeader{length:-1,charset:false};}
+            while(p<n-1&&(Buffers::get(line,p)==32||Buffers::get(line,p)==9)){p+=1;}
+            if(p!=n-1){return LspHeader{length:-1,charset:false};}length=value;
+        }elif(lsp_ascii_equal(line,0,colon,"content-type")){
+            if(seen_type){return LspHeader{length:-1,charset:false};}seen_type=true;charset=lsp_charset_ok(line,colon+1,n-1);
+        }
+    }
+    return LspHeader{length:-1,charset:false};
+}
+struct LspTransport { bytes:Vec<u8>, cursor:usize, scratch:Vec<u8> }
+impl LspTransport {
+    fn new()->Self{
+        var scratch=Vec<u8>::with_capacity(LSP_READ_CHUNK);var i=0usize;while(i<LSP_READ_CHUNK){scratch.push(0u8);i+=1;}
+        return Self{bytes:Vec<u8>::new(),cursor:0usize,scratch:scratch};
+    }
+    fn available(&self)->usize{return self.bytes.len()-self.cursor;}
+    fn at(&self,i:usize)->i32{return *self.bytes.at(i) as i32;}
+    fn range(&self,start:usize,end:usize)->i32{let out=Buffers::create();Buffers::append_bytes(out,ptr_offset(self.bytes.as_ptr(),start),end-start);return out;}
+    fn compact(&mut self)->void{
+        if(self.cursor==self.bytes.len()){self.bytes.clear();self.cursor=0usize;return;}
+        if(self.cursor>65536usize&&self.cursor>self.bytes.len()/2usize){
+            var next=Vec<u8>::with_capacity(self.available());var i=self.cursor;
+            while(i<self.bytes.len()){next.push(*self.bytes.at(i));i+=1;}self.bytes=next;self.cursor=0usize;
+        }
+    }
+    fn read(&mut self,timeout:i32)->i32{
+        self.compact();let n=rt_editor_read(self.scratch.as_mut_ptr(),LSP_READ_CHUNK as i32,timeout);if(n<=0){return n;}
+        if(self.available()+n as usize> LSP_MESSAGE_LIMIT as usize+8192usize+LSP_READ_CHUNK){return -2;}
+        var i=0usize;while(i<n as usize){self.bytes.push(*self.scratch.at(i));i+=1;}return n;
+    }
+    fn next(&mut self)->LspFrame {
+        let start=self.cursor;var p=start;let end=self.bytes.len();
+        while(p+3usize<end){
+            if(self.at(p)==13&&self.at(p+1usize)==10&&self.at(p+2usize)==13&&self.at(p+3usize)==10){
+                let body=p+4usize;if(body-start>8192usize){return LspFrame{code:-1,body:0};}
+                let header=lsp_header(self.range(start,body));if(header.length<0){return LspFrame{code:-1,body:0};}
+                if(end-body<header.length as usize){return LspFrame{code:0,body:0};}
+                let last=body+header.length as usize;let value=self.range(body,last);self.cursor=last;
+                return LspFrame{code:if(header.charset){1}else{2},body:value};
+            }
+            p+=1usize;if(p-start>8192usize){return LspFrame{code:-1,body:0};}
+        }
+        return LspFrame{code:0,body:0};
+    }
+}
+
+fn lsp_server(program:i32,queued:bool)->LspServer{
+    return LspServer{compiler:lsp_owned(lsp_program_path(program)),docs:Vec<LspDocument>::new(),state:0,roots:Vec<Vec<u8>>::new(),generation:1u64,queued:queued,last_checked:false,history:Vec<LspHistory>::new(),versioned_edits:false,workspace_all_paths:Vec<Vec<u8>>::new(),workspace_complete:false,catalog_ready:false,watch_dynamic:false,watch_registered:false};
+}
+fn lsp_wire_u32(out:&mut Vec<u8>,word:u32)->void{
+    out.push((word&255u32) as u8);out.push(((word>>8u32)&255u32) as u8);out.push(((word>>16u32)&255u32) as u8);out.push(((word>>24u32)&255u32) as u8);
+}
+fn lsp_wire_blob(out:&mut Vec<u8>,bytes:&Vec<u8>)->bool{
+    if(out.len()>LSP_WORKER_LIMIT-4usize||bytes.len()>LSP_WORKER_LIMIT-out.len()-4usize){return false;}
+    lsp_wire_u32(out,bytes.len() as u32);var i=0usize;while(i<bytes.len()){out.push(*bytes.at(i));i+=1;}return true;
+}
+struct LspWire { bytes:Vec<u8>, at:usize, failed:bool }
+impl LspWire {
+    fn integer(&mut self)->u32{
+        if(self.at>self.bytes.len()||self.bytes.len()-self.at<4usize){self.failed=true;return 0u32;}
+        let p=self.at;self.at+=4usize;return (*self.bytes.at(p) as u32)|((*self.bytes.at(p+1usize) as u32)<<8u32)|((*self.bytes.at(p+2usize) as u32)<<16u32)|((*self.bytes.at(p+3usize) as u32)<<24u32);
+    }
+    fn blob(&mut self,max:usize)->Vec<u8>{
+        let n=self.integer() as usize;if(self.failed||n>max||self.at>self.bytes.len()||n>self.bytes.len()-self.at){self.failed=true;return Vec<u8>::new();}
+        var out=Vec<u8>::with_capacity(n);let end=self.at+n;while(self.at<end){out.push(*self.bytes.at(self.at));self.at+=1usize;}return out;
+    }
+}
+fn lsp_worker_input()->LspWire{
+    var transport=LspTransport::new();var failed=false;
+    while(true){let n=rt_editor_read(transport.scratch.as_mut_ptr(),LSP_READ_CHUNK as i32,1000);if(n== -1){break;}if(n<0){failed=true;break;}if(transport.bytes.len()+n as usize>LSP_WORKER_LIMIT){failed=true;break;}
+        var i=0usize;while(i<n as usize){transport.bytes.push(*transport.scratch.at(i));i+=1;}
+    }
+    return LspWire{bytes:transport.bytes,at:0usize,failed:failed};
+}
+fn run_lsp_worker(program:i32,cx:&mut CompilerSession)->i32{
+    if(rt_stdin_binary()<0||rt_stdout_binary()<0||rt_editor_worker_guard()!=1){return 1;}var wire=lsp_worker_input();
+    if(wire.failed||wire.integer()!=0x3157534cu32){return 1;}
+    let kind=wire.integer();let versioned=wire.integer();let ready=wire.integer();if(kind>2u32||versioned>1u32||ready>1u32){return 1;}
+    var server=lsp_server(program,false);server.state=1;server.versioned_edits=versioned==1u32;server.catalog_ready=ready==1u32;
+    let roots=wire.integer();if(roots>256u32){return 1;}var i=0u32;while(i<roots){let path=wire.blob(65536usize);if(wire.failed||path.is_empty()){return 1;}server.roots.push(path);i+=1u32;}
+    let docs=wire.integer();if(docs>128u32){return 1;}i=0u32;
+    while(i<docs){let version=wire.integer() as i32;let uri=wire.blob(65536usize);let text=wire.blob(LSP_DOCUMENT_LIMIT as usize);if(wire.failed||uri.is_empty()){return 1;}
+        server.docs.push(LspDocument{uri:uri,text:text,version:version,diagnostics:Vec<u8>::new(),diagnostic_generation:0u64});i+=1u32;}
+    let history=wire.integer();if(history>32u32){return 1;}i=0u32;
+    while(i<history){let uri=wire.blob(65536usize);let source=wire.blob(LSP_DOCUMENT_LIMIT as usize);if(wire.failed||uri.is_empty()){return 1;}server.history.push(LspHistory{uri:uri,source:source});i+=1u32;}
+    let body=wire.blob(LSP_MESSAGE_LIMIT as usize);if(wire.failed||wire.at!=wire.bytes.len()){return 1;}
+    let payload=lsp_buffer(&body);
+    if(kind==2u32){return if(server.build_catalog(cx)){0}else{1};}
+    if(kind==1u32){if(server.find(payload)<0){return 1;}let enumerate=!server.catalog_ready;server.refresh_workspace(cx,enumerate);server.diagnose(payload,cx);return if(server.last_checked){0}else{2};}
+    let json=LspJson::parse(payload);let method=json.text(json.field(0,"method"));if(!lsp_catalog_method(method)&&!equals(method,"textDocument/documentSymbol")&&!equals(method,"textDocument/formatting")){let global=equals(method,"textDocument/references")||equals(method,"textDocument/prepareRename")||equals(method,"textDocument/rename");let enumerate=global||!server.catalog_ready;server.refresh_workspace(cx,enumerate);}
+    let status=server.dispatch(&json,cx);return if(status<0){0}else{status};
+}
+
+struct LspJob { diagnostic:bool, needs_catalog:bool, id:Vec<u8>, key:Vec<u8>, uri:Vec<u8>, payload:Vec<u8>, generation:u64, version:i32, handle:rawptr }
+impl LspJob {
+    fn snapshot(&self,server:&LspServer,index:bool=false)->Vec<u8>{
+        var out=Vec<u8>::with_capacity(4096usize);lsp_wire_u32(&mut out,0x3157534cu32);lsp_wire_u32(&mut out,if(index){2u32}elif(self.diagnostic){1u32}else{0u32});lsp_wire_u32(&mut out,if(server.versioned_edits){1u32}else{0u32});lsp_wire_u32(&mut out,if(server.catalog_ready){1u32}else{0u32});
+        lsp_wire_u32(&mut out,server.roots.len() as u32);var i=0usize;while(i<server.roots.len()){if(!lsp_wire_blob(&mut out,server.roots.at(i))){return Vec<u8>::new();}i+=1usize;}
+        lsp_wire_u32(&mut out,if(index){0u32}else{server.docs.len() as u32});i=0usize;while(!index&&i<server.docs.len()){let doc=server.docs.at(i);lsp_wire_u32(&mut out,doc.version as u32);
+            if(!lsp_wire_blob(&mut out,&doc.uri)||!lsp_wire_blob(&mut out,&doc.text)){return Vec<u8>::new();}i+=1usize;}
+        lsp_wire_u32(&mut out,if(index){0u32}else{server.history.len() as u32});i=0usize;while(!index&&i<server.history.len()){let prior=server.history.at(i);if(!lsp_wire_blob(&mut out,&prior.uri)||!lsp_wire_blob(&mut out,&prior.source)){return Vec<u8>::new();}i+=1usize;}
+        if(!lsp_wire_blob(&mut out,&self.payload)){return Vec<u8>::new();}return out;
+    }
+    fn id_buffer(&self)->i32{return lsp_buffer(&self.id);}
+    fn matches_key(&self,key:i32)->bool{return lsp_matches(&self.key,key);}
+    fn uri_buffer(&self)->i32{return lsp_buffer(&self.uri);}
+    fn destroy(&mut self)->void{if(!ptr_is_null(self.handle)){rt_editor_job_destroy(self.handle);self.handle=null;}}
+    fn drop(&mut self)->void{self.destroy();}
+}
+fn lsp_request_key(json:&LspJson,node:i32)->i32{
+    let out=Buffers::create();if(json.kind(node)==LSP_JSON_STRING){append(out,"s:");Buffers::append(out,json.text(node));return out;}
+    if(lsp_int_valid(json,node)){append(out,"n:");signed_decimal(out,json.integer(node));return out;}return 0;
+}
+fn lsp_catalog_method(method:i32)->bool{return equals(method,"workspace/symbol")||equals(method,"vyx/workspaceSymbolPage")||equals(method,"vyx/workspaceIndexStats");}
+fn lsp_heavy(method:i32)->bool {
+    return lsp_catalog_method(method)||equals(method,"textDocument/definition")||equals(method,"textDocument/references")||equals(method,"textDocument/prepareRename")||equals(method,"textDocument/rename")||equals(method,"textDocument/documentSymbol")||equals(method,"textDocument/formatting")||equals(method,"textDocument/hover")||equals(method,"textDocument/completion");
+}
+fn lsp_workers(cx:&mut CompilerSession)->usize{
+    let setting=rt_pkg_env(text_bytes("VYX_LSP_WORKERS"),cx);if(setting==0){return 2usize;}
+    let n=lsp_parse_decimal(setting,0,Buffers::len(setting));return if(n>=1&&n<=8){n as usize}else{2usize};
+}
+fn lsp_job_body(job:rawptr,which:i32)->i32{
+    var n=0;let address=rt_editor_job_output(job,which,ptr_from_ref(&mut n));if(ptr_is_null(address)||n<0){return 0;}
+    let out=Buffers::create();Buffers::append_bytes(out,address as *u8,n as usize);rt_editor_free(address);return out;
+}
+fn lsp_job_packet(bytes:i32)->i32{
+    if(bytes==0){return 0;}let n=Buffers::len(bytes);var p=0;while(p+3<n&&p<8192){if(Buffers::get(bytes,p)==13&&Buffers::get(bytes,p+1)==10&&Buffers::get(bytes,p+2)==13&&Buffers::get(bytes,p+3)==10){
+        let start=p+4;let h=lsp_header(doc_slice(bytes,0,start));if(h.length<0||!h.charset||h.length!=n-start){return 0;}return doc_slice(bytes,start,n);
+    }p+=1;}return 0;
+}
+
+fn lsp_empty_job()->LspJob{return LspJob{diagnostic:true,needs_catalog:false,id:Vec<u8>::new(),key:Vec<u8>::new(),uri:Vec<u8>::new(),payload:Vec<u8>::new(),generation:0u64,version:0,handle:null};}
+struct LspScheduler { catalog:rawptr,catalog_dirty:bool,catalog_failed:bool,pending:Vec<LspJob>, active:Vec<LspJob>, dirty:Vec<Vec<u8>>, pending_bytes:usize, not_before:u64, workers:usize }
+impl LspScheduler {
+    fn new(workers:usize)->Self{return Self{catalog:null,catalog_dirty:false,catalog_failed:false,pending:Vec<LspJob>::new(),active:Vec<LspJob>::new(),dirty:Vec<Vec<u8>>::new(),pending_bytes:0usize,not_before:0u64,workers:workers};}
+    fn has_work(&self)->bool{return !ptr_is_null(self.catalog)||self.catalog_dirty||!self.pending.is_empty()||!self.active.is_empty()||!self.dirty.is_empty();}
+    fn stop_catalog(&mut self)->void{if(!ptr_is_null(self.catalog)){rt_editor_job_destroy(self.catalog);self.catalog=null;}}
+    fn invalidate_catalog(&mut self,server:&mut LspServer)->void{self.stop_catalog();self.catalog_failed=false;self.catalog_dirty=!server.roots.is_empty();server.catalog_ready=server.roots.is_empty();}
+    fn start_catalog(&mut self,server:&LspServer)->void{
+        if(!self.catalog_dirty||!ptr_is_null(self.catalog)){return;}let job=lsp_empty_job();let snapshot=job.snapshot(server,true);let program=Buffers::c_string(lsp_buffer(&server.compiler));
+        if(snapshot.is_empty()){self.catalog_failed=true;self.catalog_dirty=false;return;}
+        self.catalog=rt_editor_job_start(program.data,snapshot.as_ptr(),snapshot.len() as i32);self.catalog_dirty=false;if(ptr_is_null(self.catalog)){self.catalog_failed=true;}
+    }
+    fn available(&self)->usize{return self.workers-self.active.len()-if(ptr_is_null(self.catalog)){0usize}else{1usize};}
+    fn duplicate(&self,key:i32)->bool{
+        var i=0usize;while(i<self.pending.len()){if(self.pending.at(i).matches_key(key)){return true;}i+=1usize;}
+        i=0usize;while(i<self.active.len()){let job=self.active.at(i);if(!job.diagnostic&&job.matches_key(key)){return true;}i+=1usize;}return false;
+    }
+    fn stop(&mut self,cx:&mut CompilerSession,respond:bool,modified:bool=false)->void{
+        while(!self.pending.is_empty()){let job=match self.pending.pop(){case Some(item)=>item,default=>lsp_empty_job()};if(respond){lsp_error(job.id_buffer(),if(modified){-32801}else{-32800},if(modified){"Content modified"}else{"Request cancelled"},cx);}}
+        self.pending_bytes=0usize;
+        while(!self.active.is_empty()){let job=match self.active.pop(){case Some(item)=>item,default=>lsp_empty_job()};if(respond&&!job.diagnostic){lsp_error(job.id_buffer(),if(modified){-32801}else{-32800},if(modified){"Content modified"}else{"Request cancelled"},cx);}}
+        self.dirty.clear();
+    }
+    fn cancel(&mut self,key:i32,cx:&mut CompilerSession)->void{
+        if(key==0){return;}var i=0usize;
+        while(i<self.pending.len()){
+            if(self.pending.at(i).matches_key(key)){let job=match self.pending.remove(i){case Some(item)=>item,default=>lsp_empty_job()};self.pending_bytes-=job.payload.len();lsp_error(job.id_buffer(),-32800,"Request cancelled",cx);return;}i+=1usize;
+        }
+        i=0usize;while(i<self.active.len()){
+            let job=self.active.at(i);if(!job.diagnostic&&job.matches_key(key)){let cancelled=match self.active.remove(i){case Some(item)=>item,default=>lsp_empty_job()};lsp_error(cancelled.id_buffer(),-32800,"Request cancelled",cx);return;}i+=1usize;
+        }
+    }
+    fn invalidate(&mut self,server:&LspServer,preferred:i32,cx:&mut CompilerSession)->void{
+        self.stop(cx,true,true);let chosen=server.find(preferred);
+        if(chosen>=0){let doc=server.docs.at(chosen as usize);if(doc.cached(server.generation)==0){self.dirty.push(lsp_owned(doc.uri_buffer()));}}
+        var i=0usize;while(i<server.docs.len()){let doc=server.docs.at(i);if(i as i32!=chosen&&doc.cached(server.generation)==0){self.dirty.push(lsp_owned(doc.uri_buffer()));}i+=1usize;}
+        self.not_before=rt_compiler_clock_ns()+LSP_DEBOUNCE_NS;
+    }
+    fn enqueue(&mut self,server:&LspServer,json:&LspJson,body:i32,id_node:i32,cx:&mut CompilerSession)->void{
+        let id=json.raw(id_node);let key=lsp_request_key(json,id_node);if(key==0){lsp_error(text_bytes("null"),-32600,"Invalid Request",cx);return;}
+        if(self.duplicate(key)){lsp_error(id,-32600,"Duplicate pending request ID",cx);return;}
+        if(self.pending.len()>=LSP_QUEUE_LIMIT||Buffers::len(body) as usize>LSP_QUEUE_BYTES-self.pending_bytes){lsp_error(id,-32000,"Language server request queue is full",cx);return;}
+        let params=json.field(0,"params");let doc=json.field(params,"textDocument");let uri=json.text(json.field(doc,"uri"));
+        if(lsp_catalog_method(json.text(json.field(0,"method")))&&!server.catalog_ready&&!server.roots.is_empty()&&ptr_is_null(self.catalog)&&!self.catalog_failed){self.catalog_dirty=true;}
+        let payload=lsp_owned(body);self.pending_bytes+=payload.len();
+        self.pending.push(LspJob{diagnostic:false,needs_catalog:lsp_catalog_method(json.text(json.field(0,"method"))),id:lsp_owned(id),key:lsp_owned(key),uri:if(uri==0){Vec<u8>::new()}else{lsp_owned(uri)},payload:payload,generation:server.generation,version:0,handle:null});
+    }
+    fn launch(&mut self,server:&LspServer,job:LspJob,cx:&mut CompilerSession)->void{
+        var work=job;let snapshot=work.snapshot(server);
+        if(snapshot.is_empty()){if(!work.diagnostic){lsp_error(work.id_buffer(),-32000,"Workspace snapshot exceeds worker limit",cx);}return;}
+        let program=Buffers::c_string(lsp_buffer(&server.compiler));let handle=rt_editor_job_start(program.data,snapshot.as_ptr(),snapshot.len() as i32);
+        if(ptr_is_null(handle)){if(work.diagnostic){let diagnostics=text_bytes("[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"severity\":3,\"source\":\"vyxc\",\"message\":\"Cannot start isolated language-service worker\"}]");server.publish(work.uri_buffer(),work.version,diagnostics,cx);}else{lsp_error(work.id_buffer(),-32603,"Cannot start isolated language-service worker",cx);}return;}
+        work.handle=handle;self.active.push(work);
+    }
+    fn pump(&mut self,server:&LspServer,cx:&mut CompilerSession)->void{
+        // One worker can be reclaimed from a background catalog for an urgent
+        // local request, but an explicit workspace query waits for the catalog.
+        var workspace_waiting=false;var local_waiting=false;var k=0usize;while(k<self.pending.len()){if(self.pending.at(k).needs_catalog){workspace_waiting=true;}else{local_waiting=true;}k+=1usize;}
+        if(self.workers==1usize&&!ptr_is_null(self.catalog)&&!workspace_waiting&&(local_waiting||!self.dirty.is_empty())){self.stop_catalog();self.catalog_dirty=true;}
+        if(self.workers==1usize&&!self.pending.is_empty()&&self.active.len()==1usize&&self.active.at(0usize).diagnostic){
+            let job=match self.active.pop(){case Some(item)=>item,default=>lsp_empty_job()};self.dirty.push(lsp_owned(job.uri_buffer()));
+        }
+        if(workspace_waiting&&!server.catalog_ready&&!self.catalog_failed&&self.available()>0usize&&self.catalog_dirty){self.start_catalog(server);}
+        var j=0usize;while(j<self.pending.len()&&self.available()>0usize){
+            let pending=self.pending.at(j);if(pending.needs_catalog&&!server.catalog_ready&&!server.roots.is_empty()){
+                if(self.catalog_failed){let job=match self.pending.remove(j){case Some(item)=>item,default=>lsp_empty_job()};self.pending_bytes-=job.payload.len();lsp_error(job.id_buffer(),-32000,"Workspace index build failed; check project sources or refresh",cx);continue;}
+                j+=1usize;continue;
+            }
+            let job=match self.pending.remove(j){case Some(item)=>item,default=>lsp_empty_job()};self.pending_bytes-=job.payload.len();self.launch(server,job,cx);
+        }
+        if(self.available()>0usize&&self.dirty.is_empty()&&self.catalog_dirty){self.start_catalog(server);}
+        if(self.available()==0usize||self.dirty.is_empty()||rt_compiler_clock_ns()<self.not_before){return;}
+        var i=0usize;while(i<self.active.len()){if(self.active.at(i).diagnostic){return;}i+=1usize;}
+        let uri=match self.dirty.remove(0usize){case Some(item)=>item,default=>Vec<u8>::new()};let raw=lsp_buffer(&uri);let index=server.find(raw);if(index>=0){let doc=server.docs.at(index as usize);self.launch(server,LspJob{diagnostic:true,needs_catalog:false,id:Vec<u8>::new(),key:Vec<u8>::new(),uri:lsp_owned(raw),payload:uri,generation:server.generation,version:doc.version,handle:null},cx);}
+    }
+    fn complete(&mut self,server:&mut LspServer,job:LspJob,status:i32,cx:&mut CompilerSession)->void{
+        if(job.generation!=server.generation){if(!job.diagnostic){lsp_error(job.id_buffer(),-32801,"Content modified",cx);}return;}
+        let packet=lsp_job_packet(lsp_job_body(job.handle,0));
+        if(packet!=0){let json=LspJson::parse(packet);let protocol=json.text(json.field(0,"jsonrpc"));
+            if(!json.failed&&protocol!=0&&equals(protocol,"2.0")){
+                if(job.diagnostic){let uri=job.uri_buffer();let index=server.find(uri);let params=json.field(0,"params");let method=json.text(json.field(0,"method"));
+                    let version_node=json.field(params,"version");let diagnostics=json.field(params,"diagnostics");
+                    if(index>=0&&server.docs.at(index as usize).version==job.version&&method!=0&&equals(method,"textDocument/publishDiagnostics")&&pkg_eq(json.text(json.field(params,"uri")),uri)&&lsp_int_valid(&json,version_node)&&json.integer(version_node)==job.version&&json.kind(diagnostics)==LSP_JSON_ARRAY){
+                        let data=json.raw(diagnostics);let generation=server.generation;server.docs.at_mut(index as usize).cache(data,generation);
+                        if(status==0){let source=server.docs.at(index as usize).content();server.remember_checked(uri,source);}
+                        server.publish(uri,job.version,data,cx);return;
+                    }
+                }elif(status==0&&job.matches_key(lsp_request_key(&json,json.field(0,"id")))&&(json.field(0,"result")>=0||json.field(0,"error")>=0)){
+                    lsp_send(packet,cx);return;
+                }
+            }
+        }
+        if(job.diagnostic){let uri=job.uri_buffer();let index=server.find(uri);if(index>=0&&server.docs.at(index as usize).version==job.version){let diagnostic=text_bytes("[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"severity\":3,\"source\":\"vyxc\",\"message\":\"Isolated compiler worker failed\"}]");server.publish(uri,job.version,diagnostic,cx);}}
+        else{lsp_error(job.id_buffer(),-32603,"Isolated compiler worker failed",cx);}
+    }
+    fn poll(&mut self,server:&mut LspServer,cx:&mut CompilerSession)->void{
+        if(!ptr_is_null(self.catalog)){var status=-1;let ready=rt_editor_job_poll(self.catalog,ptr_from_ref(&mut status));if(ready!=0){self.stop_catalog();server.catalog_ready=ready==1&&status==0;self.catalog_failed=!server.catalog_ready;}}
+        var i=0usize;while(i<self.active.len()){let handle=self.active.at(i).handle;var status=-1;let ready=rt_editor_job_poll(handle,ptr_from_ref(&mut status));
+            if(ready==0){i+=1usize;continue;}let job=match self.active.remove(i){case Some(item)=>item,default=>lsp_empty_job()};self.complete(server,job,status,cx);
+        }
+    }
+    fn dispatch(&mut self,server:&mut LspServer,json:&LspJson,body:i32,cx:&mut CompilerSession)->i32{
+        let method=json.text(json.field(0,"method"));let id_node=json.field(0,"id");let request=id_node>=0;
+        let protocol=json.text(json.field(0,"jsonrpc"));let valid=!json.failed&&json.kind(0)==LSP_JSON_OBJECT&&protocol!=0&&equals(protocol,"2.0")&&method!=0;
+        if(valid&&server.state==1&&!request&&equals(method,"$/cancelRequest")){self.cancel(lsp_request_key(json,json.field(json.field(0,"params"),"id")),cx);return -1;}
+        if(valid&&server.state==1&&request&&lsp_request_key(json,id_node)!=0&&lsp_heavy(method)){self.enqueue(server,json,body,id_node,cx);return -1;}
+        if(valid&&server.state==1&&request&&lsp_request_key(json,id_node)!=0&&equals(method,"shutdown")){self.stop(cx,true);self.stop_catalog();self.catalog_dirty=false;}
+        let before=server.generation;let result=server.dispatch(json,cx);
+        if(valid&&!request&&(equals(method,"initialized")||equals(method,"workspace/didChangeWatchedFiles")||equals(method,"vyx/refreshWorkspaceIndex")||equals(method,"textDocument/didSave"))){self.invalidate_catalog(server);}
+        if(server.state==1&&server.generation!=before){let uri=json.text(json.field(json.field(json.field(0,"params"),"textDocument"),"uri"));self.invalidate(server,uri,cx);}
+        return result;
+    }
+}
+fn run_lsp_command(program:i32,cx:&mut CompilerSession)->i32 {
+    if(rt_stdin_binary()<0||rt_stdout_binary()<0){return rt_fatal(text_bytes("lsp: binary stdio required"),cx);}
+    var server=lsp_server(program,true);var input=LspTransport::new();var scheduler=LspScheduler::new(lsp_workers(cx));
+    while(true){
+        let storage=StorageScope::enter();var request_cx=CompilerSession::new();scheduler.poll(&mut server,&mut request_cx);scheduler.pump(&server,&mut request_cx);
+        let frame=input.next();
+        if(frame.code<0){scheduler.stop(&mut request_cx,false);scheduler.stop_catalog();return 1;}
+        if(frame.code==0){let received=input.read(if(scheduler.has_work()){15}else{100});if(received<0){scheduler.stop(&mut request_cx,false);scheduler.stop_catalog();return if(received== -1&&input.available()==0usize&&server.state==2){0}else{1};}continue;}
+        if(frame.code==2){lsp_error(text_bytes("null"),-32700,"Unsupported Content-Type charset",&mut request_cx);continue;}
+        let json=LspJson::parse(frame.body);let status=scheduler.dispatch(&mut server,&json,frame.body,&mut request_cx);
+        if(status>=0){scheduler.stop(&mut request_cx,false);scheduler.stop_catalog();return status;}
+    }
+    return 1;
+}

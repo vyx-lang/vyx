@@ -35,7 +35,7 @@ def verify(compiler, root):
         assert cmd["usage"] == help_text.splitlines()[0], name
         assert run("help", *prefix) == help_text
         assert cmd["usage"] in manual
-        assert cmd["passthrough"] == (name in ("run", "jit"))
+        assert cmd["passthrough"] == (name in ("run", "jit", "test", "dap"))
         assert cmd["maxOperands"] is None or cmd["minOperands"] <= cmd["maxOperands"]
         seen = set()
         for opt in cmd["options"]:

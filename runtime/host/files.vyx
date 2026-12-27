@@ -92,7 +92,7 @@ fn publish_copy(source: i32, destination: i32) -> i32 {
     return 0;
 }
 
-fn publish_file(path: i32, data: i32) -> i32 {
+fn publish_file(path: i32, data: i32, preserve: bool = false) -> i32 {
     let target = Buffers::c_string(path);
     let temporary = publish_temp(path);
     let name = temporary.name.data;
@@ -101,6 +101,11 @@ fn publish_file(path: i32, data: i32) -> i32 {
     if (!ptr_is_null(stream)) {
         success = Buffers::write_stream(stream, data);
         if (fclose(stream) != 0) { success = false; }
+    }
+    if (success && preserve) {
+        let original = open_file(target.data, false);
+        copy_permissions(original, name);
+        fclose(original);
     }
     if (success) { success = publish_replace(name, target.data); }
     if (!success) {
@@ -158,7 +163,127 @@ fn make_directories(path: *u8) -> bool {
     return ptr_read(host_errno()) == HOST_EEXIST as i32 && file_kind(path) == 2;
 }
 
+fn native_debug_bundle(path:i32,base:i32)->bool {
+    let root=Buffers::c_string(path);if(source_file_kind(root.data)!=2){return false;}
+    let contents=host_path_child(path,text_bytes("Contents"));
+    let resources=host_path_child(contents,text_bytes("Resources"));
+    let dwarf=host_path_child(resources,text_bytes("DWARF"));
+    let plist=host_path_child(contents,text_bytes("Info.plist"));
+    let binary=host_path_child(dwarf,base);
+    let a=Buffers::c_string(contents);let b=Buffers::c_string(resources);let c=Buffers::c_string(dwarf);
+    let d=Buffers::c_string(plist);let e=Buffers::c_string(binary);
+    if(source_file_kind(a.data)!=2||source_file_kind(b.data)!=2||source_file_kind(c.data)!=2||
+       source_file_kind(d.data)!=1||source_file_kind(e.data)!=1){return false;}
+    let stream=open_file(e.data,false);var byte:u8=0;
+    let count=fread(ptr_from_ref(&mut byte),1,1,stream);fclose(stream);return count==1;
+}
+// Only the exact convention produced by dsymutil is disposable. Enumerate
+// special entries too, so user-added symlinks never make a partial cleanup.
+fn debug_child(parent:i32,child:i32,name:i32)->bool {
+    return Buffers::equal(child,host_path_child(parent,name))!=0;
+}
+fn native_debug_known_tree(path:i32,base:i32,level:i32)->bool {
+    let text=Buffers::c_string(path);if(source_file_kind(text.data)!=2){return false;}
+    let children=Buffers::create();collect_host_files(path,children,false,true);
+    let count=Buffers::len(children);
+    if((level==0||level==3||level==5)&&count!=1){return false;}
+    if(level==1&&count!=2){return false;}
+    if(level==2&&(count<1||count>2)){return false;}
+    var i=0;while(i<count){
+        let child=Buffers::get(children,i);i+=1;let name=Buffers::c_string(child);let kind=source_file_kind(name.data);
+        if(level==0){if(!debug_child(path,child,text_bytes("Contents"))||!native_debug_known_tree(child,base,1)){return false;}}
+        elif(level==1){
+            if(debug_child(path,child,text_bytes("Info.plist"))){if(kind!=1){return false;}}
+            elif(debug_child(path,child,text_bytes("Resources"))){if(!native_debug_known_tree(child,base,2)){return false;}}
+            else{return false;}
+        } elif(level==2){
+            if(debug_child(path,child,text_bytes("DWARF"))){if(!native_debug_known_tree(child,base,3)){return false;}}
+            elif(debug_child(path,child,text_bytes("Relocations"))){if(!native_debug_known_tree(child,base,4)){return false;}}
+            else{return false;}
+        } elif(level==3){if(kind!=1||!debug_child(path,child,base)){return false;}}
+        elif(level==4){
+            let known=debug_child(path,child,text_bytes("aarch64"))||debug_child(path,child,text_bytes("arm64"))||
+                debug_child(path,child,text_bytes("arm64e"))||debug_child(path,child,text_bytes("arm64_32"))||
+                debug_child(path,child,text_bytes("armv7"))||debug_child(path,child,text_bytes("armv7k"))||
+                debug_child(path,child,text_bytes("x86_64"))||debug_child(path,child,text_bytes("x86_64h"))||debug_child(path,child,text_bytes("i386"));
+            if(!known||!native_debug_known_tree(child,base,5)){return false;}
+        } elif(level==5){
+            let yaml=Buffers::create();Buffers::append(yaml,base);append(yaml,".yml");
+            if(kind!=1||!debug_child(path,child,yaml)){return false;}
+        } else{return false;}
+    }
+    return true;
+}
+fn native_debug_remove(path:i32)->bool {
+    let text=Buffers::c_string(path);let kind=source_file_kind(text.data);
+    if(kind==0){return true;}
+    if(kind==1){return remove(text.data)==0;}
+    if(kind!=2){return false;}
+    let children=Buffers::create();collect_host_files(path,children,false);
+    var i=0;var ok=true;
+    while(i<Buffers::len(children)){if(!native_debug_remove(Buffers::get(children,i))){ok=false;}i+=1;}
+    // An unenumerated symlink or other unusual file makes rmdir fail; keep
+    // that directory rather than traversing or deleting an unknown entry.
+    if(remove_directory(text.data)!=0){ok=false;}return ok;
+}
+fn native_debug_rename(a:i32,b:i32)->bool {
+    let from=Buffers::c_string(a);let to=Buffers::c_string(b);
+    return publish_replace(from.data,to.data);
+}
+
 export "C" {
+    fn rt_debug_reserve_output(destination:i32)->i32 {
+        let temp=publish_temp(destination);
+        if(ptr_is_null(temp.stream)){return 0;}
+        let closed=fclose(temp.stream);let reservation=host_text(temp.name.data);
+        let path=Buffers::create();Buffers::append(path,reservation);append(path,".debug-dir");
+        let name=Buffers::c_string(path);
+        let made=if(closed==0){make_directory(name.data)}else{-1};
+        remove(temp.name.data);
+        return if(made==0){path}else{0};
+    }
+    fn rt_debug_bundle_valid(path:i32,base:i32)->i32 {return native_debug_bundle(path,base) as i32;}
+    fn rt_debug_publish_pair(reserved:i32,native:i32,source:i32,binary:i32,destination:i32,base:i32)->i32 {
+        if(!native_debug_bundle(source,base)){return 0;}
+        let old=Buffers::c_string(destination);let kind=source_file_kind(old.data);
+        let old_native=Buffers::c_string(binary);let native_kind=source_file_kind(old_native.data);
+        if(native_kind!=0&&native_kind!=1){return 0;}
+        let backup=host_path_child(reserved,text_bytes("previous.dSYM"));
+        let backup_native=host_path_child(reserved,text_bytes("previous-executable"));
+        let new_native=host_path_child(reserved,text_bytes("new-executable"));
+        var disposable=false;
+        if(kind!=0){
+            if(kind!=2||!native_debug_bundle(destination,base)){return 0;}
+            disposable=native_debug_known_tree(destination,base,0);
+        }
+        // Copy and preserve executable permissions on the destination volume
+        // before moving either prior output. No old pair changes on failure.
+        publish_copy(native,new_native);
+        if(native_kind!=0&&!native_debug_rename(binary,backup_native)){return 0;}
+        if(kind!=0&&!native_debug_rename(destination,backup)){
+            if(native_kind!=0&&!native_debug_rename(backup_native,binary)){rt_panic("link: cannot restore previous executable; backup retained");}
+            return 0;
+        }
+        if(!native_debug_rename(source,destination)){
+            if(kind!=0&&!native_debug_rename(backup,destination)){rt_panic("link: cannot restore prior dSYM after publish failure; backup retained");}
+            if(native_kind!=0&&!native_debug_rename(backup_native,binary)){rt_panic("link: cannot restore previous executable; backup retained");}
+            return 0;
+        }
+        if(!native_debug_rename(new_native,binary)){
+            if(!native_debug_rename(destination,source)){rt_panic("link: cannot roll back new dSYM; backup retained");}
+            if(kind!=0&&!native_debug_rename(backup,destination)){rt_panic("link: cannot restore previous dSYM; backup retained");}
+            if(native_kind!=0&&!native_debug_rename(backup_native,binary)){rt_panic("link: cannot restore previous executable; backup retained");}
+            return 0;
+        }
+        // Only a validated previous debug bundle can be discarded. Unknown
+        // links/special entries remain in the reserved backup instead.
+        var keep=false;
+        if(native_kind!=0&&((kind!=0&&!disposable)||!native_debug_remove(backup_native))){keep=true;}
+        if(kind!=0&&(!disposable||!native_debug_remove(backup))){keep=true;}
+        if(keep){return 2;}
+        return 1;
+    }
+    fn rt_debug_cleanup_output(path:i32)->i32 {return native_debug_remove(path) as i32;}
     fn rt_pkg_mkdir(path: i32) -> i32 { return package_mkdir(path); }
     fn rt_pkg_exists(path: i32) -> i32 {
         let name = Buffers::c_string(path);
@@ -187,7 +312,18 @@ export "C" {
     fn rt_temp() -> i32 { return register_temporary_file(); }
     fn rt_interface_files(directory: i32) -> i32 {
         let files = Buffers::create();
-        collect_interfaces(directory, files);
+        collect_host_files(directory, files, true);
         return files;
+    }
+    fn rt_source_children(directory: i32) -> i32 {
+        let files = Buffers::create(); collect_host_files(directory, files, false); return files;
+    }
+    fn rt_source_kind(path: i32) -> i32 {
+        let name = Buffers::c_string(path); return source_file_kind(name.data);
+    }
+    fn rt_source_write(path: i32, data: i32) -> i32 {
+        let name = Buffers::c_string(path);
+        if (source_file_kind(name.data) != 1) { return rt_panic("fmt: source is not a regular file"); }
+        return publish_file(path, data, true);
     }
 }

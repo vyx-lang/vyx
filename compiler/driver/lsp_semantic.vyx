@@ -1,0 +1,555 @@
+module vyxc.core;
+use vyxc.buffers;
+use vyxc.tokens;
+use std.collections;
+
+extern "C" {
+    fn rt_lsp_semcache_get(path:*u8,pathlen:i32,key:*u8,keylen:i32,outlen:*i32)->rawptr;
+    fn rt_lsp_semcache_put(path:*u8,pathlen:i32,key:*u8,keylen:i32,payload:*u8,payloadlen:i32)->i32;
+}
+derive(Copy)
+struct LspSnapshot { path:i32, uri:i32, source:i32 }
+derive(Copy)
+struct LspSemantic { uri:i32, source:i32, kind:i32, identity:i32, name:i32, first:i32, end:i32, decl:bool, detail:i32, module_name:i32, world:bool, members:i32 }
+
+// Unlike handle equality, these keys compare the actual bytes after hashing.
+// Separate tuple coordinates avoid allocating concatenated occurrence strings.
+derive(Copy)
+struct LspMapKey { a:i32, b:i32, first:i32, end:i32 }
+derive(Copy)
+struct LspMapEntry { key:LspMapKey, value:i32 }
+derive(Copy)
+struct LspMap { buckets:i32, entries:CompilerTable<LspMapEntry> }
+fn lsp_map_key(a:i32,b:i32=0,first:i32=0,end:i32=0)->LspMapKey{return LspMapKey{a:a,b:b,first:first,end:end};}
+fn lsp_map_same(a:LspMapKey,b:LspMapKey)->bool {
+    return a.first==b.first&&a.end==b.end&&pkg_eq(a.a,b.a)&&pkg_eq(a.b,b.b);
+}
+fn lsp_map_hash(key:LspMapKey)->u64 {
+    var hash=Buffers::symbol_hash(key.a);hash=(hash^Buffers::symbol_hash(key.b))*1099511628211u64;
+    hash=(hash^(key.first as u32) as u64)*1099511628211u64;
+    hash=(hash^(key.end as u32) as u64)*1099511628211u64;
+    return hash^(hash>>32u64);
+}
+impl LspMap {
+    fn new()->Self {
+        let buckets=Buffers::create();var i=0;while(i<32){Buffers::push(buckets,-1);i+=1;}
+        return Self{buckets:buckets,entries:CompilerTable<LspMapEntry>::new()};
+    }
+    fn locate(&self,key:LspMapKey)->i32 {
+        let mask=Buffers::len(self.buckets)-1;var at=(lsp_map_hash(key)&(mask as u64)) as i32;
+        while(true){let index=Buffers::get(self.buckets,at);
+            if(index<0||lsp_map_same(self.entries.get(index).key,key)){return at;}at=(at+1)&mask;}
+        return -1;
+    }
+    fn get(&self,key:LspMapKey)->i32 {
+        let index=Buffers::get(self.buckets,self.locate(key));return if(index<0){-1}else{self.entries.get(index).value};
+    }
+    fn set(&self,key:LspMapKey,value:i32)->void {
+        var at=self.locate(key);let index=Buffers::get(self.buckets,at);
+        if(index>=0){self.entries.set(index,LspMapEntry{key:key,value:value});return;}
+        let n=Buffers::len(self.buckets);
+        if(self.entries.len()+1>n/2){
+            if(n>1073741823){Buffers::symbol_index_failure("LSP hash index too large");}
+            var j=0;while(j<n){Buffers::set(self.buckets,j,-1);Buffers::push(self.buckets,-1);j+=1;}
+            j=0;while(j<self.entries.len()){let k=self.entries.get(j).key;Buffers::set(self.buckets,self.locate(k),j);j+=1;}
+            at=self.locate(key);
+        }
+        Buffers::set(self.buckets,at,self.entries.len());self.entries.push(LspMapEntry{key:key,value:value});
+    }
+    fn release(&self)->void {Buffers::release(self.buckets);self.entries.release();}
+}
+fn lsp_record_key(row:LspSemantic)->LspMapKey{return lsp_map_key(row.uri,row.identity,row.first,row.end);}
+fn lsp_record_same(a:LspSemantic,b:LspSemantic)->bool{return lsp_map_same(lsp_record_key(a),lsp_record_key(b));}
+fn lsp_canonical_id(row:LspSemantic)->i32 {
+    let id=Buffers::create();append(id,if(equals(row.kind,"local")){"local-uri:"}else{"function-uri:"});
+    Buffers::append(id,row.uri);append(id,":");number(id,row.first);return id;
+}
+fn lsp_normalize_rows(rows:CompilerTable<LspSemantic>)->void {
+    let declarations=LspMap::new();var i=0;
+    while(i<rows.len()){
+        let row=rows.get(i);i+=1;if(!row.decl){continue;}
+        let key=lsp_map_key(row.identity);let prior=declarations.get(key);
+        declarations.set(key,if(prior==-1){lsp_canonical_id(row)}else{-2});
+    }
+    i=0;while(i<rows.len()){
+        var row=rows.get(i);let identity=declarations.get(lsp_map_key(row.identity));
+        if(identity>0){row.identity=identity;rows.set(i,row);}i+=1;
+    }
+    declarations.release();
+}
+derive(Copy)
+struct LspSemanticIndex {
+    rows:CompilerTable<LspSemantic>, declarations:LspMap, positions:LspMap, sources:LspMap, valid:bool, cached:bool,
+}
+impl LspSemanticIndex {
+    fn from_rows(rows:CompilerTable<LspSemantic>)->Self {
+        let declarations=LspMap::new();let positions=LspMap::new();let sources=LspMap::new();var i=0;
+        while(i<rows.len()){
+            let row=rows.get(i);let span=lsp_map_key(row.uri,0,row.first);let old=positions.get(span);
+            if(old==-1){positions.set(span,i);}
+            elif(old>=0){let other=rows.get(old);if(other.end!=row.end||!pkg_eq(other.identity,row.identity)){positions.set(span,-2);}}
+            if(row.decl){let key=lsp_map_key(row.identity);let prior=declarations.get(key);declarations.set(key,if(prior==-1){i}else{-2});}
+            if(sources.get(lsp_map_key(row.uri))<0){sources.set(lsp_map_key(row.uri),row.source);}i+=1;
+        }
+        return Self{rows:rows,declarations:declarations,positions:positions,sources:sources,valid:true,cached:false};
+    }
+    fn new()->Self{return Self::from_rows(CompilerTable<LspSemantic>::new());}
+    fn len(&self)->i32{return self.rows.len();}
+    fn get(&self,index:i32)->LspSemantic{return self.rows.get(index);}
+    fn release_indexes(&self)->void{self.declarations.release();self.positions.release();self.sources.release();}
+}
+fn lsp_semantic_rows(raw:i32,snapshots:CompilerTable<LspSnapshot>)->LspSemanticIndex {
+    let rows=CompilerTable<LspSemantic>::new();let json=LspJson::parse(raw);
+    if(json.failed||json.kind(json.field(0,"occurrences"))!=LSP_JSON_ARRAY){var invalid=LspSemanticIndex::from_rows(rows);invalid.valid=false;return invalid;}
+    let paths=LspMap::new();let seen=LspMap::new();var i=0;
+    while(i<snapshots.len()){paths.set(lsp_map_key(snapshots.get(i).path),i);i+=1;}
+    var item=json.child(json.field(0,"occurrences"));
+    while(item>=0){
+        let path=json.text(json.field(item,"path"));let n=paths.get(lsp_map_key(path));
+        if(n>=0){
+            let snap=snapshots.get(n);
+            let first=json.integer(json.field(item,"first"));let end=json.integer(json.field(item,"end"));
+            let name=json.text(json.field(item,"name"));let key=json.text(json.field(item,"id"));let kind=json.text(json.field(item,"kind"));
+            if(first>=0&&end>first&&end<=Buffers::len(snap.source)&&name!=0&&key!=0&&kind!=0&&pkg_eq(doc_slice(snap.source,first,end),name)){
+                let row=LspSemantic{uri:snap.uri,source:snap.source,kind:kind,identity:key,name:name,first:first,end:end,
+                    decl:equals(json.raw(json.field(item,"declaration")),"true"),detail:json.text(json.field(item,"detail")),
+                    module_name:json.text(json.field(item,"module")),world:equals(json.raw(json.field(item,"world")),"true"),members:if(json.kind(json.field(item,"members"))==LSP_JSON_ARRAY){json.raw(json.field(item,"members"))}else{0}};
+                let record=lsp_record_key(row);if(seen.get(record)<0){seen.set(record,rows.len());rows.push(row);}
+            }
+        }
+        item=json.next(item);
+    }
+    paths.release();seen.release();lsp_normalize_rows(rows);return LspSemanticIndex::from_rows(rows);
+}
+fn lsp_semantic_span(rows:LspSemanticIndex,uri:i32,first:i32,end:i32)->i32 {
+    let index=rows.positions.get(lsp_map_key(uri,0,first));
+    if(index<0||rows.get(index).end!=end){return -1;}return index;
+}
+fn lsp_semantic_at(rows:LspSemanticIndex,uri:i32,byte:i32)->i32 {
+    let source=rows.sources.get(lsp_map_key(uri));if(source<=0||byte<0||byte>=Buffers::len(source)){return -1;}
+    let c=Buffers::get(source,byte);if(!alpha(c)&&!digit(c)){return -1;}
+    var first=byte;while(first>0){let prev=Buffers::get(source,first-1);if(!alpha(prev)&&!digit(prev)){break;}first-=1;}
+    let index=rows.positions.get(lsp_map_key(uri,0,first));if(index<0||byte>=rows.get(index).end){return -1;}return index;
+}
+fn lsp_semantic_definition(rows:LspSemanticIndex,identity:i32)->i32 {
+    let def=rows.declarations.get(lsp_map_key(identity));return if(def>=0){def}else{-1};
+}
+fn lsp_location(out:i32,row:LspSemantic,index:i32=0)->void{
+    append(out,"{\"uri\":");pkg_quote(out,row.uri);append(out,",\"range\":");
+    if(index==0){lsp_range(out,row.source,row.first,row.end);}else{lsp_indexed_range(out,row.source,index,row.first,row.end);}append(out,"}");
+}
+fn lsp_cached_line_index(cache:LspMap,source:i32)->i32 {
+    // The exact immutable source handle is the key, not the path: a rename
+    // validation may have different versions of the same file in its arena.
+    let key=lsp_map_key(0,0,source);var index=cache.get(key);
+    if(index<0){index=lsp_line_index(source);cache.set(key,index);}return index;
+}
+fn lsp_release_line_cache(cache:LspMap)->void {
+    var i=0;while(i<cache.entries.len()){lsp_line_index_release(cache.entries.get(i).value);i+=1;}cache.release();
+}
+fn lsp_def_result(rows:LspSemanticIndex,index:i32)->i32{
+    if(index<0){return text_bytes("null");}
+    let def=lsp_semantic_definition(rows,rows.get(index).identity);if(def<0){return text_bytes("null");}
+    let out=Buffers::create();lsp_location(out,rows.get(def));return out;
+}
+// Reuse the production recovering lexer, not a separate compiler subprocess
+// and textual --emit=syntax serialization for every coverage proof.
+fn lsp_name_spans(source:i32,name:i32)->i32 {
+    let out=Buffers::create();var cx=lsp_header_lexer(source,0);cx.ast_lex_ends=Buffers::create();
+    tokenize(&mut cx);let tokens=cx.parser.tokens;let ends=cx.ast_lex_ends;
+    if(cx.lex_failed){tokens.rows.release();Buffers::release(ends);return 0;}
+    var i=0;while(i<tokens.end()){
+        let token=tokens.at(i);let end=Buffers::get(ends,i/4);i+=4;
+        if(token.kind!=NAME||!pkg_eq(token.value,name)){continue;}
+        let first=end-Buffers::len(name);
+        if(first<0||end>Buffers::len(source)||!pkg_eq(doc_slice(source,first,end),name)){tokens.rows.release();Buffers::release(ends);return 0;}
+        Buffers::push(out,first);Buffers::push(out,end);
+    }
+    tokens.rows.release();Buffers::release(ends);return out;
+}
+fn lsp_local_complete(rows:LspSemanticIndex,row:LspSemantic,spans:i32)->bool {
+    if(!equals(row.kind,"local")||spans==0||lsp_semantic_definition(rows,row.identity)<0){return false;}
+    // Refuse coverage-sensitive edits if *any* same-spelled identifier in
+    // this document was not observed through the real compiler resolution
+    // hooks. This deliberately declines uncommon captures, pattern bindings,
+    // generic/probe-only source, named labels and other unindexed forms.
+    if(Buffers::len(spans)==0){return false;}
+    var i=0;
+    while(i<Buffers::len(spans)){
+        let first=Buffers::get(spans,i);let end=Buffers::get(spans,i+1);i+=2;
+        if(lsp_semantic_span(rows,row.uri,first,end)<0){return false;}
+    }
+    return true;
+}
+// Stable bottom-up merge sort avoids quadratic insertion for a symbol with
+// many references; equal offsets preserve compilation/root discovery order.
+fn lsp_sort_occurrences(rows:CompilerTable<LspSemantic>)->void {
+    let count=rows.len();if(count<2){return;}
+    let scratch=CompilerTable<LspSemantic>::new();var i=0;while(i<count){scratch.push(rows.get(i));i+=1;}
+    var source=rows;var target=scratch;var width=1;
+    while(width<count){
+        var first=0;while(first<count){
+            let mid=if(width<count-first){first+width}else{count};let end=if(width<count-mid){mid+width}else{count};
+            var a=first;var b=mid;var out=first;
+            while(out<end){
+                if(a<mid&&(b>=end||source.get(a).first<=source.get(b).first)){target.set(out,source.get(a));a+=1;}
+                else{target.set(out,source.get(b));b+=1;}out+=1;
+            }first=end;
+        }
+        let previous=source;source=target;target=previous;
+        if(width>count/2){break;}width*=2;
+    }
+    if(source.storage!=rows.storage){i=0;while(i<count){rows.set(i,source.get(i));i+=1;}}
+    scratch.release();
+}
+fn lsp_identity_occurrences(rows:LspSemanticIndex,identity:i32)->CompilerTable<LspSemantic>{
+    let out=CompilerTable<LspSemantic>::new();var i=0;
+    while(i<rows.len()){
+        let row=rows.get(i);i+=1;if(!pkg_eq(row.identity,identity)){continue;}out.push(row);
+    }
+    lsp_sort_occurrences(out);return out;
+}
+fn lsp_refs_result(rows:LspSemanticIndex,row:LspSemantic,include:bool)->i32{
+    let out=Buffers::create();append(out,"[");let items=lsp_identity_occurrences(rows,row.identity);let ranges=LspMap::new();var i=0;
+    while(i<items.len()){
+        let item=items.get(i);i+=1;if(item.decl&&!include){continue;}
+        if(Buffers::len(out)>1){append(out,",");}lsp_location(out,item,lsp_cached_line_index(ranges,item.source));
+    }
+    lsp_release_line_cache(ranges);append(out,"]");return out;
+}
+fn lsp_new_identifier(name:i32)->bool {
+    if(name==0||Buffers::len(name)==0||!alpha(Buffers::get(name,0))||keyword(name)!=NAME){return false;}
+    var i=1;
+    while(i<Buffers::len(name)){let c=Buffers::get(name,i);if(!alpha(c)&&!digit(c)){return false;}i+=1;}
+    return !pkg_word("module use pub private match elif async parallel move await comptime derive static export in break continue self Self _",name);
+}
+fn lsp_rename_source(row:LspSemantic,items:CompilerTable<LspSemantic>,name:i32)->i32{
+    let output=Buffers::create();var prev=0;var i=0;
+    while(i<items.len()){
+        let item=items.get(i);i+=1;
+        if(!pkg_eq(item.uri,row.uri)||item.first<prev){return 0;}
+        if(Buffers::len(output)>LSP_DOCUMENT_LIMIT-(item.first-prev)-Buffers::len(name)){return 0;}
+        Buffers::append_range(output,row.source,prev,item.first);Buffers::append(output,name);prev=item.end;
+    }
+    if(Buffers::len(output)>LSP_DOCUMENT_LIMIT-(Buffers::len(row.source)-prev)){return 0;}
+    Buffers::append_range(output,row.source,prev,Buffers::len(row.source));return output;
+}
+fn lsp_rename_result(row:LspSemantic,items:CompilerTable<LspSemantic>,name:i32)->i32 {
+    let out=Buffers::create();append(out,"{\"changes\":{");pkg_quote(out,row.uri);append(out,":[");var i=0;
+    while(i<items.len()){
+        let item=items.get(i);i+=1;if(i>1){append(out,",");}
+        append(out,"{\"range\":");lsp_range(out,item.source,item.first,item.end);
+        append(out,",\"newText\":");pkg_quote(out,name);append(out,"}");
+    }
+    append(out,"]}}");return out;
+}
+
+// Root source parts must be positional compilation inputs. Imported modules
+// are registered by path only, preserving actual compiler module resolution.
+fn lsp_compiler_snapshot_args(args:i32,snapshots:CompilerTable<LspSnapshot>)->void {
+    if(snapshots.len()==0){return;}
+    let first=snapshots.get(0);let group=lsp_header_metadata(first.source,first.path).module_name;
+    let imports=Buffers::create();Buffers::push(args,first.path);var i=1;
+    while(i<snapshots.len()){
+        let dep=snapshots.get(i);i+=1;let name=lsp_header_metadata(dep.source,dep.path).module_name;
+        if(group!=0&&name!=0&&pkg_eq(group,name)){Buffers::push(args,dep.path);}
+        else{Buffers::push(imports,dep.path);}
+    }
+    i=0;while(i<Buffers::len(imports)){push_text(args,"--module-source");Buffers::push(args,Buffers::get(imports,i));i+=1;}
+    Buffers::release(imports);
+}
+// The native cache verifies the exact key bytes, compiler binary fingerprint,
+// bounded slot and payload integrity. The wire schema is also explicit here:
+// version, input count, ordered URI/source pairs; payload version/count, URI
+// and actual compiler temp-path pairs, then the successful compiler JSON.
+const LSP_SEMCACHE_WIRE:u32=1u32;
+const LSP_SEMCACHE_KEY_LIMIT:i64=33554432i64;
+const LSP_SEMCACHE_TOTAL_LIMIT:i64=67108800i64;
+fn lsp_semcache_key(snapshots:CompilerTable<LspSnapshot>)->Vec<u8> {
+    var size=8i64;var i=0;while(i<snapshots.len()){
+        let snap=snapshots.get(i);i+=1;size+=8i64+(Buffers::len(snap.uri) as i64)+(Buffers::len(snap.source) as i64);
+        if(size>LSP_SEMCACHE_KEY_LIMIT){return Vec<u8>::new();}
+    }
+    var key=Vec<u8>::with_capacity(size as usize);lsp_wire_u32(&mut key,LSP_SEMCACHE_WIRE);lsp_wire_u32(&mut key,snapshots.len() as u32);
+    i=0;while(i<snapshots.len()){let snap=snapshots.get(i);i+=1;lsp_pack_text(&mut key,snap.uri);lsp_pack_text(&mut key,snap.source);}return key;
+}
+fn lsp_semcache_payload(snapshots:CompilerTable<LspSnapshot>,raw:i32,key_size:usize)->Vec<u8> {
+    var size=12i64+(Buffers::len(raw) as i64);var i=0;
+    while(i<snapshots.len()){let snap=snapshots.get(i);i+=1;size+=8i64+(Buffers::len(snap.uri) as i64)+(Buffers::len(snap.path) as i64);}
+    if(size+(key_size as i64)>LSP_SEMCACHE_TOTAL_LIMIT){return Vec<u8>::new();}
+    var data=Vec<u8>::with_capacity(size as usize);lsp_wire_u32(&mut data,LSP_SEMCACHE_WIRE);lsp_wire_u32(&mut data,snapshots.len() as u32);
+    i=0;while(i<snapshots.len()){let snap=snapshots.get(i);i+=1;lsp_pack_text(&mut data,snap.uri);lsp_pack_text(&mut data,snap.path);}
+    lsp_pack_text(&mut data,raw);return data;
+}
+fn lsp_semcache_decode(raw:rawptr,length:i32,original:CompilerTable<LspSnapshot>)->LspSemanticIndex {
+    var reader=lsp_catalog_reader(raw,length);
+    if(reader.integer()!=LSP_SEMCACHE_WIRE||reader.integer()!=original.len() as u32||reader.failed){return LspSemanticIndex::new();}
+    let snapshots=CompilerTable<LspSnapshot>::new();let paths=LspMap::new();var i=0;
+    while(i<original.len()){
+        let snap=original.get(i);i+=1;let uri=reader.string();let path=reader.string();
+        if(reader.failed||uri==0||path==0||Buffers::len(path)==0||!pkg_eq(uri,snap.uri)||paths.get(lsp_map_key(path))>=0){paths.release();snapshots.release();return LspSemanticIndex::new();}
+        // These paths are lookup strings for the cached compiler output, not
+        // filesystem paths to open, write, delete, or otherwise trust.
+        paths.set(lsp_map_key(path),i);snapshots.push(LspSnapshot{path:path,uri:snap.uri,source:snap.source});
+    }
+    paths.release();let data=reader.string();
+    if(reader.failed||reader.at!=reader.bytes.len()||data==0){snapshots.release();return LspSemanticIndex::new();}
+    var rows=lsp_semantic_rows(data,snapshots);snapshots.release();if(rows.valid){rows.cached=true;}return rows;
+}
+impl LspServer {
+    fn semantic_cache_path(&self,uri:i32,cx:&mut CompilerSession)->Vec<u8>{
+        let disabled=rt_pkg_env(text_bytes("VYX_LSP_DISABLE_SEMCACHE"),cx);if(disabled!=0&&equals(disabled,"1")){return Vec<u8>::new();}
+        let path=lsp_file_path(uri);if(path==0){return Vec<u8>::new();}var root=0;var i=0usize;
+        while(i<self.roots.len()){
+            let candidate=lsp_buffer(self.roots.at(i));i+=1;
+            if(lsp_path_under(path,candidate)&&(root==0||Buffers::len(candidate)>Buffers::len(root))){root=candidate;}
+        }
+        if(root==0){return Vec<u8>::new();}let manifest=pkg_join(root,text_bytes("Vyx.toml"));
+        if(rt_source_kind(manifest)!=1){return Vec<u8>::new();}
+        let absolute=rt_pkg_canonical(manifest);if(absolute==0){return Vec<u8>::new();}let canonical=lsp_owned(absolute);var length=0;
+        if(canonical.is_empty()){return Vec<u8>::new();}
+        let raw=rt_lsp_catalog_cache_path(canonical.as_ptr(),canonical.len() as i32,self.compiler.as_ptr(),self.compiler.len() as i32,ptr_from_ref(&mut length));
+        if(ptr_is_null(raw)||length<=0){if(!ptr_is_null(raw)){rt_lsp_catalog_free(raw);}return Vec<u8>::new();}
+        var result=Vec<u8>::with_capacity(length as usize);var j=0;while(j<length){result.push(ptr_read(ptr_offset(raw as *u8,j as usize)));j+=1;}
+        rt_lsp_catalog_free(raw);return result;
+    }
+    fn compiler_snapshots(&self,uri:i32,source:i32,cx:&mut CompilerSession)->LspDependencySelection {
+        let dependencies=self.compiler_dependencies_checked(uri,source,cx);let snapshots=CompilerTable<LspSnapshot>::new();
+        snapshots.push(LspSnapshot{path:lsp_file_path(uri),uri:uri,source:source});
+        var i=0;while(i<dependencies.snapshots.len()){snapshots.push(dependencies.snapshots.get(i));i+=1;}
+        return LspDependencySelection{snapshots:snapshots,complete:dependencies.complete};
+    }
+    fn materialize_snapshots(&self,snapshots:CompilerTable<LspSnapshot>,cx:&mut CompilerSession)->void {
+        var i=0;while(i<snapshots.len()){
+            var snap=snapshots.get(i);let path=rt_temp();rt_write(path,snap.source,cx);snap.path=path;snapshots.set(i,snap);i+=1;
+        }
+    }
+    fn compiler_input(&self,uri:i32,source:i32,format:&str,cx:&mut CompilerSession)->CompilerTable<LspSnapshot> {
+        let input=self.compiler_snapshots(uri,source,cx);self.materialize_snapshots(input.snapshots,cx);return input.snapshots;
+    }
+    fn semantic(&self,uri:i32,source:i32,cx:&mut CompilerSession,cache_allowed:bool=true)->LspSemanticIndex {
+        let input=self.compiler_snapshots(uri,source,cx);let snapshots=input.snapshots;
+        let path=if(cache_allowed&&input.complete){self.semantic_cache_path(uri,cx)}else{Vec<u8>::new()};
+        let key=if(path.is_empty()){Vec<u8>::new()}else{lsp_semcache_key(snapshots)};
+        if(!key.is_empty()){
+            var length=0;let raw=rt_lsp_semcache_get(path.as_ptr(),path.len() as i32,key.as_ptr(),key.len() as i32,ptr_from_ref(&mut length));
+            if(!ptr_is_null(raw)){
+                let cached=lsp_semcache_decode(raw,length,snapshots);if(cached.cached){return cached;}
+                cached.release_indexes();cached.rows.release();
+            }
+        }
+        // No temporary source or compiler child is created for a validated
+        // cache hit. Misses always run the same native compiler as before.
+        self.materialize_snapshots(snapshots,cx);
+        let args=Buffers::create();Buffers::push(args,lsp_buffer(&self.compiler));lsp_compiler_snapshot_args(args,snapshots);
+        push_text(args,"--emit=lsp-index");push_text(args,"--color");push_text(args,"never");push_text(args,"--jobs");push_text(args,"1");
+        let output=Buffers::create();let status=rt_capture_status(args,output,0);
+        if(status!=0||Buffers::len(output)!=2){return LspSemanticIndex::new();}
+        let raw=Buffers::get(output,0);let rows=lsp_semantic_rows(raw,snapshots);
+        if(rows.valid&&!key.is_empty()){
+            let data=lsp_semcache_payload(snapshots,raw,key.len());if(!data.is_empty()){
+                rt_lsp_semcache_put(path.as_ptr(),path.len() as i32,key.as_ptr(),key.len() as i32,data.as_ptr(),data.len() as i32);
+            }
+        }
+        return rows;
+    }
+    fn syntax(&self,source:i32,cx:&mut CompilerSession)->i32 {
+        let path=rt_temp();rt_write(path,source,cx);
+        let args=Buffers::create();Buffers::push(args,lsp_buffer(&self.compiler));Buffers::push(args,path);push_text(args,"--emit=syntax");
+        let output=Buffers::create();let status=rt_capture_status(args,output,0);
+        if(status!=0||Buffers::len(output)!=2){return 0;}return Buffers::get(output,0);
+    }
+    fn semantic_request(&self,method:i32,json:&LspJson,params:i32,id:i32,uri:i32,source:i32,cx:&mut CompilerSession)->void {
+        let byte=lsp_json_offset(json,json.field(params,"position"),source);
+        if(byte<0){lsp_error(id,-32602,"Invalid position",cx);return;}
+        let rows=self.semantic(uri,source,cx);let index=lsp_semantic_at(rows,uri,byte);
+        if(equals(method,"textDocument/definition")){lsp_reply(id,lsp_def_result(rows,index),cx);return;}
+        let rename=equals(method,"textDocument/rename");
+        if(index<0){
+            if(rename){lsp_error(id,-32602,"This identifier is not safely renameable",cx);}
+            else{lsp_reply(id,text_bytes("null"),cx);}return;
+        }
+        let row=rows.get(index);
+        if(equals(row.kind,"function")){let def=lsp_semantic_definition(rows,row.identity);if(def<0){lsp_reply(id,text_bytes("null"),cx);return;}self.global_request(method,json,params,id,row,rows.get(def),cx);return;}
+        let spans=lsp_name_spans(source,row.name);
+        if(!lsp_local_complete(rows,row,spans)){
+            if(rename){lsp_error(id,-32602,"Complete local binding coverage is not proven",cx);}
+            else{lsp_reply(id,text_bytes("null"),cx);}return;
+        }
+        if(equals(method,"textDocument/references")){
+            let include=equals(json.raw(json.field(json.field(params,"context"),"includeDeclaration")),"true");
+            lsp_reply(id,lsp_refs_result(rows,row,include),cx);return;
+        }
+        if(equals(method,"textDocument/prepareRename")){
+            let result=Buffers::create();append(result,"{\"range\":");lsp_range(result,source,row.first,row.end);
+            append(result,",\"placeholder\":");pkg_quote(result,row.name);append(result,"}");lsp_reply(id,result,cx);return;
+        }
+        let name=json.text(json.field(params,"newName"));
+        if(!lsp_new_identifier(name)){lsp_error(id,-32602,"Invalid Vyx local identifier",cx);return;}
+        if(pkg_eq(name,row.name)){lsp_reply(id,self.workspace_edit(CompilerTable<LspSemantic>::new(),name),cx);return;}
+        let collisions=lsp_name_spans(source,name);if(collisions==0||Buffers::len(collisions)!=0){
+            lsp_error(id,-32602,"New name already exists in this document; refusing capture",cx);return;
+        }
+        let items=lsp_identity_occurrences(rows,row.identity);let edited=lsp_rename_source(row,items,name);
+        if(edited==0){lsp_error(id,-32602,"Rename edit exceeds document bounds",cx);return;}
+        let validated=self.semantic(uri,edited,cx,false);
+        let fresh_spans=lsp_name_spans(edited,name);if(fresh_spans==0){lsp_error(id,-32602,"Renamed source failed lexical validation",cx);return;}
+        if(Buffers::len(fresh_spans)!=items.len()*2){lsp_error(id,-32602,"Renamed source failed semantic validation",cx);return;}
+        let new_index=lsp_semantic_at(validated,uri,Buffers::get(fresh_spans,0));
+        if(new_index<0){lsp_error(id,-32602,"Renamed binding is not resolved",cx);return;}
+        let resolved=validated.get(new_index);
+        if(!lsp_local_complete(validated,resolved,fresh_spans)||lsp_identity_occurrences(validated,resolved.identity).len()!=items.len()){
+            lsp_error(id,-32602,"Rename did not preserve binding identity",cx);return;
+        }
+        lsp_reply(id,self.workspace_edit(items,name),cx);
+    }
+}
+
+fn lsp_semantic_text(rows:CompilerTable<LspAstRow>,def:LspSemantic)->i32 {
+    var i=0;
+    while(i<rows.len()){
+        let row=rows.get(i);let parent_index=i;i+=1;
+        if(row.anchor!=def.first||row.first>def.first||row.end<def.end){continue;}
+        if(!equals(row.kind,"function")&&!equals(row.kind,"binding")&&!equals(row.kind,"parameter")){continue;}
+        var end=row.end;var j=i;
+        while(j<rows.len()&&rows.get(j).first<end){
+            let child=rows.get(j);
+            if(child.parent==parent_index&&equals(child.kind,"block")){end=child.first;break;}j+=1;
+        }
+        return doc_trim(def.source,row.first,end);
+    }
+    return 0;
+}
+fn lsp_ast_bindings(rows:CompilerTable<LspAstRow>)->LspMap {
+    let result=LspMap::new();var i=0;while(i<rows.len()){
+        let item=rows.get(i);
+        if(equals(item.kind,"parameter")||equals(item.kind,"binding")){
+            let key=lsp_map_key(0,0,item.anchor);let before=result.get(key);result.set(key,if(before==-1){i}else{-2});
+        }i+=1;
+    }return result;
+}
+fn lsp_local_visible(def:LspSemantic,rows:CompilerTable<LspAstRow>,bindings:LspMap,byte:i32)->bool {
+    let index=bindings.get(lsp_map_key(0,0,def.first));if(index<0){return false;}
+    let row=rows.get(index);if(row.anchor!=def.first||row.first>def.first||row.end<def.end){return false;}
+    let param=equals(row.kind,"parameter");if(!param&&!equals(row.kind,"binding")){return false;}
+    if(!param&&byte<row.end){return false;}
+    var parent=row.parent;
+    while(parent>=0){
+        let scope=rows.get(parent);
+        if((param&&equals(scope.kind,"function"))||(!param&&equals(scope.kind,"block"))){return byte>=scope.first&&byte<scope.end;}
+        parent=scope.parent;
+    }
+    return false;
+}
+fn lsp_completion_item(out:i32,row:LspSemantic,kind:i32,count:i32)->void {
+    if(count!=0){append(out,",");}
+    append(out,"{\"label\":");pkg_quote(out,row.name);append(out,",\"kind\":");number(out,kind);
+    if(row.detail!=0){append(out,",\"detail\":");pkg_quote(out,row.detail);}
+    append(out,"}");
+}
+fn lsp_qualified_at(rows:LspSemanticIndex,uri:i32,source:i32,byte:i32)->i32{
+    var selected=lsp_semantic_at(rows,uri,byte);
+    // Completion is permitted at the end boundary of an actual identifier,
+    // unlike hover/definition, which require a source character inside it.
+    if(selected<0&&byte>0){let previous=lsp_semantic_at(rows,uri,byte-1);if(previous>=0&&rows.get(previous).end==byte){selected=previous;}}
+    if(selected<0){return -1;}
+    let row=rows.get(selected);if(row.decl||!equals(row.kind,"function")){return -1;}
+    var p=row.first;while(p>0&&doc_is_space(Buffers::get(source,p-1))){p-=1;}
+    if(p>0&&Buffers::get(source,p-1)==46){return selected;}return -1;
+}
+impl LspServer {
+    fn semantic_hover(&self,uri:i32,source:i32,byte:i32,cx:&mut CompilerSession)->i32 {
+        let rows=self.semantic(uri,source,cx);let found=lsp_semantic_at(rows,uri,byte);
+        if(found<0){let ast=self.ast(source,cx);return lsp_decl_hover(ast,source,byte);}
+        let occurrence=rows.get(found);let def_index=lsp_semantic_definition(rows,occurrence.identity);
+        if(def_index<0){return text_bytes("null");}
+        let def=rows.get(def_index);let ast=self.ast(def.source,cx);let snippet=lsp_semantic_text(ast,def);
+        let detail=Buffers::create();
+        if(def.detail!=0){Buffers::append(detail,def.name);append(detail,": ");Buffers::append(detail,def.detail);}
+        if(snippet!=0){if(Buffers::len(detail)>0){append(detail,"\n\n");}Buffers::append(detail,snippet);}
+        if(Buffers::len(detail)==0){return text_bytes("null");}
+        let out=Buffers::create();append(out,"{\"contents\":{\"kind\":\"plaintext\",\"value\":");pkg_quote(out,detail);
+        append(out,"},\"range\":");lsp_range(out,source,occurrence.first,occurrence.end);append(out,"}");return out;
+    }
+    fn completion(&self,uri:i32,source:i32,byte:i32,cx:&mut CompilerSession)->i32 {
+        let rows=self.semantic(uri,source,cx);let ast=self.ast(source,cx);
+        if(rows.len()!=0){return lsp_completion_rows(rows,ast,uri,source,byte);}
+        let prior=self.prior_completion(uri,source,byte,cx);
+        if(prior!=0&&!equals(prior,"[]")){return prior;}
+        let repaired=self.repaired_completion(uri,source,byte,cx);
+        if(repaired!=0){return repaired;}return text_bytes("[]");
+    }
+}
+// Returns [receiver-start, dot, member-end] for a simple identifier receiver.
+// A dot with a complex receiver returns [-1,dot,member-end] so lexical
+// completion cannot accidentally offer unrelated names after that dot.
+fn lsp_receiver_span(source:i32,byte:i32)->i32 {
+    let out=Buffers::create();if(byte<0||byte>Buffers::len(source)){return out;}
+    var member_start=byte;var member_end=byte;
+    while(member_start>0){let c=Buffers::get(source,member_start-1);if(!alpha(c)&&!digit(c)){break;}member_start-=1;}
+    while(member_end<Buffers::len(source)){let c=Buffers::get(source,member_end);if(!alpha(c)&&!digit(c)){break;}member_end+=1;}
+    var dot=member_start;while(dot>0&&doc_is_space(Buffers::get(source,dot-1))){dot-=1;}
+    if(dot==0||Buffers::get(source,dot-1)!=46){return out;}dot-=1;
+    var end=dot;while(end>0&&doc_is_space(Buffers::get(source,end-1))){end-=1;}
+    var first=end;
+    while(first>0){let c=Buffers::get(source,first-1);if(!alpha(c)&&!digit(c)){break;}first-=1;}
+    var simple=first<end&&alpha(Buffers::get(source,first));
+    var before=first;while(before>0&&doc_is_space(Buffers::get(source,before-1))){before-=1;}
+    if(before>0&&(Buffers::get(source,before-1)==46||Buffers::get(source,before-1)==58)){simple=false;}
+    Buffers::push(out,if(simple){first}else{-1});Buffers::push(out,dot);Buffers::push(out,member_end);return out;
+}
+fn lsp_receiver_result(rows:LspSemanticIndex,uri:i32,receiver:i32)->i32{
+    if(receiver<0){return text_bytes("[]");}
+    let found=lsp_semantic_at(rows,uri,receiver);
+    if(found<0){return text_bytes("[]");}
+    let occurrence=rows.get(found);if(!equals(occurrence.kind,"local")){return text_bytes("[]");}
+    let def=lsp_semantic_definition(rows,occurrence.identity);if(def<0){return text_bytes("[]");}
+    let info=rows.get(def);return if(info.members!=0){info.members}else{text_bytes("[]")};
+}
+
+const LSP_COMPLETION_LIMIT:i32=2048;
+fn lsp_completion_result(out:i32,incomplete:bool)->i32 {
+    append(out,"]");if(!incomplete){return out;}
+    let list=Buffers::create();append(list,"{\"isIncomplete\":true,\"items\":");Buffers::append(list,out);append(list,"}");return list;
+}
+fn lsp_completion_rows(rows:LspSemanticIndex,ast:CompilerTable<LspAstRow>,uri:i32,source:i32,byte:i32,prefix_override:i32=-1)->i32 {
+    let prefix=if(prefix_override<0){lsp_prefix_at(source,byte)}else{prefix_override};
+    let out=Buffers::create();append(out,"[");var count=0;let seen=LspMap::new();
+    let qualified=lsp_qualified_at(rows,uri,source,byte);
+    if(qualified>=0){
+        let def_index=lsp_semantic_definition(rows,rows.get(qualified).identity);
+        if(def_index<0){seen.release();return lsp_completion_result(out,false);}
+        let def=rows.get(def_index);var i=0;
+        // Keep the actually resolved member visible even when thousands of
+        // same-prefix symbols precede it. Then filter BEFORE applying the cap.
+        if(def.decl&&def.world&&lsp_prefix_match(def.name,prefix)){
+            lsp_completion_item(out,def,3,count);count+=1;seen.set(lsp_map_key(def.name),1);
+        }
+        while(i<rows.len()){
+            let row=rows.get(i);i+=1;
+            if(!row.decl||!row.world||!equals(row.kind,"function")||row.module_name==0||!pkg_eq(row.module_name,def.module_name)||!lsp_prefix_match(row.name,prefix)||seen.get(lsp_map_key(row.name))>=0){continue;}
+            if(count>=LSP_COMPLETION_LIMIT){seen.release();return lsp_completion_result(out,true);}
+            lsp_completion_item(out,row,3,count);count+=1;seen.set(lsp_map_key(row.name),1);
+        }
+        seen.release();return lsp_completion_result(out,false);
+    }
+    let receiver=lsp_receiver_span(source,byte);
+    if(Buffers::len(receiver)==3){seen.release();return lsp_filter_completion(lsp_receiver_result(rows,uri,Buffers::get(receiver,0)),prefix);}
+    let bindings=lsp_ast_bindings(ast);var i=rows.len();
+    // Innermost/latest visible local shadows earlier bindings with the
+    // same spelling; index the actual AST anchors once for this query.
+    while(i>0){
+        i-=1;let row=rows.get(i);
+        if(!row.decl||!equals(row.kind,"local")||!pkg_eq(row.uri,uri)||!lsp_prefix_match(row.name,prefix)||seen.get(lsp_map_key(row.name))>=0||!lsp_local_visible(row,ast,bindings,byte)){continue;}
+        if(count>=LSP_COMPLETION_LIMIT){seen.release();bindings.release();return lsp_completion_result(out,true);}
+        lsp_completion_item(out,row,6,count);count+=1;seen.set(lsp_map_key(row.name),1);
+    }
+    bindings.release();i=0;
+    while(i<rows.len()){
+        let row=rows.get(i);i+=1;
+        if(!row.decl||!equals(row.kind,"function")||!pkg_eq(row.uri,uri)||!lsp_prefix_match(row.name,prefix)||seen.get(lsp_map_key(row.name))>=0){continue;}
+        if(count>=LSP_COMPLETION_LIMIT){seen.release();return lsp_completion_result(out,true);}
+        lsp_completion_item(out,row,3,count);count+=1;seen.set(lsp_map_key(row.name),1);
+    }
+    seen.release();return lsp_completion_result(out,false);
+}

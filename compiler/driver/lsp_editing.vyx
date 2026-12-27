@@ -1,0 +1,444 @@
+module vyxc.core;
+use vyxc.buffers;
+use std.collections;
+
+// A prior checked document is owned separately from a transient compiler arena.
+// It can be serialized into an isolated language-service worker.
+struct LspHistory { uri:Vec<u8>, source:Vec<u8> }
+impl LspHistory {
+    fn uri_buffer(&self)->i32{return lsp_buffer(&self.uri);}
+    fn source_buffer(&self)->i32{return lsp_buffer(&self.source);}
+    fn matches_uri(&self,uri:i32)->bool{return lsp_matches(&self.uri,uri);}
+    fn size(&self)->usize{return self.source.len();}
+}
+
+impl LspServer {
+    fn configure_editing(&mut self,json:&LspJson,params:i32)->void {
+        let edit=json.field(json.field(json.field(params,"capabilities"),"workspace"),"workspaceEdit");
+        self.versioned_edits=equals(json.raw(json.field(edit,"documentChanges")),"true");
+    }
+    fn forget_checked(&mut self,uri:i32)->void {
+        var i=0usize;while(i<self.history.len()){
+            if(self.history.at(i).matches_uri(uri)){self.history.remove(i);return;}i+=1;
+        }
+    }
+    fn remember_checked(&mut self,uri:i32,source:i32)->void {
+        let doc=self.find(uri);
+        if(doc<0||!pkg_eq(self.docs.at(doc as usize).content(),source)){return;}
+        self.forget_checked(uri);
+        var total=0usize;var i=0usize;
+        while(i<self.history.len()){total+=self.history.at(i).size();i+=1;}
+        // Bound the persistent cache independently of the request arena.
+        // Evict oldest checked text first, without touching live editor text.
+        while(self.history.len()>0&&(self.history.len()>=32usize||total+Buffers::len(source) as usize>16777216usize)){
+            total-=self.history.at(0).size();self.history.remove(0);
+        }
+        self.history.push(LspHistory{uri:lsp_owned(uri),source:lsp_owned(source)});
+    }
+    fn prior_checked(&self,uri:i32)->i32 {
+        var i=0usize;while(i<self.history.len()){
+            let row=self.history.at(i);i+=1;if(row.matches_uri(uri)){return row.source_buffer();}
+        }return 0;
+    }
+}
+
+// Only a localized lexical edit may reuse a previously checked scope. Any
+// changed declaration, quote, comment, block delimiter or statement boundary
+// requires a fresh compile, preventing stale suggestions across scope changes.
+derive(Copy)
+struct LspEditMap { first:i32, old_end:i32, new_end:i32, valid:bool }
+
+fn lsp_completion_edit_byte(c:i32)->bool {
+    return alpha(c)||digit(c)||c==46||c==40||c==41||c==32||c==9;
+}
+fn lsp_localized_edit(old:i32,current:i32,byte:i32)->LspEditMap {
+    let none=LspEditMap{first:0,old_end:0,new_end:0,valid:false};
+    if(old==0||byte<0||byte>Buffers::len(current)){return none;}
+    let an=Buffers::len(old);let bn=Buffers::len(current);var first=0;
+    while(first<an&&first<bn&&Buffers::get(old,first)==Buffers::get(current,first)){first+=1;}
+    if(first==an&&first==bn){return none;}
+    var a=an;var b=bn;
+    while(a>first&&b>first&&Buffers::get(old,a-1)==Buffers::get(current,b-1)){a-=1;b-=1;}
+    if(byte<first||byte>b||a-first>128||b-first>128){return none;}
+    var i=first;while(i<a){if(!lsp_completion_edit_byte(Buffers::get(old,i))){return none;}i+=1;}
+    i=first;while(i<b){if(!lsp_completion_edit_byte(Buffers::get(current,i))){return none;}i+=1;}
+    return LspEditMap{first:first,old_end:a,new_end:b,valid:true};
+}
+fn lsp_edit_changes_declaration(map:LspEditMap,ast:CompilerTable<LspAstRow>,old:i32)->bool{
+    var i=0;while(i<ast.len()){
+        let row=ast.get(i);i+=1;
+        if(!equals(row.kind,"function")&&!equals(row.kind,"binding")&&!equals(row.kind,"parameter")&&!equals(row.kind,"record")&&
+           !equals(row.kind,"trait")&&!equals(row.kind,"type")&&!equals(row.kind,"module")&&!equals(row.kind,"use")){continue;}
+        if(equals(row.kind,"use")||equals(row.kind,"module")){
+            if(map.first<row.end&&map.old_end>=row.first){return true;}
+            continue;
+        }
+        var name_end=row.anchor;while(name_end<row.end&&(alpha(Buffers::get(old,name_end))||digit(Buffers::get(old,name_end)))){name_end+=1;}
+        if(map.first<name_end&&map.old_end>=row.anchor){return true;}
+        // Do not reuse a checked signature after changing its type annotations.
+        if(equals(row.kind,"parameter")&&map.first<row.end&&map.old_end>=row.first){return true;}
+    }
+    return false;
+}
+fn lsp_prefix_at(source:i32,byte:i32)->i32 {
+    if(byte<0||byte>Buffers::len(source)){return 0;}
+    var first=byte;
+    while(first>0){let c=Buffers::get(source,first-1);if(!alpha(c)&&!digit(c)){break;}first-=1;}
+    return doc_slice(source,first,byte);
+}
+fn lsp_prefix_match(name:i32,prefix:i32)->bool {
+    if(prefix==0||Buffers::len(prefix)==0){return true;}
+    return lsp_prefix_bytes(name,prefix);
+}
+fn lsp_identifier_span(source:i32,byte:i32)->i32 {
+    let out=Buffers::create();if(byte<0||byte>Buffers::len(source)){return out;}
+    var first=byte;var end=byte;
+    while(first>0){let c=Buffers::get(source,first-1);if(!alpha(c)&&!digit(c)){break;}first-=1;}
+    while(end<Buffers::len(source)){
+        let c=Buffers::get(source,end);if(!alpha(c)&&!digit(c)){break;}end+=1;
+    }
+    if(first==end){return out;}if(!alpha(Buffers::get(source,first))){return out;}
+    Buffers::push(out,first);Buffers::push(out,end);return out;
+}
+fn lsp_filter_completion(raw:i32,prefix:i32)->i32 {
+    let result=Buffers::create();append(result,"[");let json=LspJson::parse(raw);
+    if(!json.failed&&json.kind(0)==LSP_JSON_ARRAY){
+        var item=json.child(0);
+        while(item>=0){
+            let name=json.text(json.field(item,"label"));
+            if(name!=0&&lsp_prefix_match(name,prefix)){
+                if(Buffers::len(result)>1){append(result,",");}Buffers::append(result,json.raw(item));
+            }
+            item=json.next(item);
+        }
+    }
+    append(result,"]");return result;
+}
+impl LspServer {
+    // Return candidates only from a successfully compiled prior snapshot whose
+    // changed bytes cannot affect lexical scope, declaration identities or
+    // module imports. The stored snapshot is recompiled against live overlays.
+    fn prior_completion(&self,uri:i32,current:i32,byte:i32,cx:&mut CompilerSession)->i32 {
+        let old=self.prior_checked(uri);if(old==0){return 0;}
+        let map=lsp_localized_edit(old,current,byte);if(!map.valid){return 0;}
+        let ast=self.ast(old,cx);if(ast.len()==0||lsp_edit_changes_declaration(map,ast,old)){return 0;}
+        // The prior code point at the edit start identifies its original
+        // checked token (including a real qualified member when applicable).
+        var old_byte=map.first;
+        if(old_byte>0&&old_byte>=Buffers::len(old)){old_byte=Buffers::len(old);}
+        // The new completion context must have the same untouched qualifier.
+        // Changing `a` to `b.` or `a.member` to `b.member` cannot reuse the
+        // old receiver/module candidates even when both edits share a scope.
+        let old_receiver=lsp_receiver_span(old,old_byte);let new_receiver=lsp_receiver_span(current,byte);
+        let old_member=Buffers::len(old_receiver)==3;let new_member=Buffers::len(new_receiver)==3;
+        if(old_member!=new_member){return 0;}
+        if(new_member){
+            let first=Buffers::get(new_receiver,0);let dot=Buffers::get(new_receiver,1);
+            if(first<0||first!=Buffers::get(old_receiver,0)||dot!=Buffers::get(old_receiver,1)||dot>=map.first){return 0;}
+        }
+        let rows=self.semantic(uri,old,cx);if(rows.len()==0){return 0;}
+        return lsp_completion_rows(rows,ast,uri,old,old_byte,lsp_prefix_at(current,byte));
+    }
+
+    // For a newly opened incomplete expression with no usable prior snapshot,
+    // bounded neutral-expression probes provide only compiler-checked scope.
+    // Do not fabricate receiver/module candidates (a dot or colon adjacent
+    // to the identifier requires a resolved prior member instead).
+    fn repaired_completion(&self,uri:i32,source:i32,byte:i32,cx:&mut CompilerSession)->i32 {
+        let receiver=lsp_receiver_span(source,byte);
+        if(Buffers::len(receiver)==3){
+            let first=Buffers::get(receiver,0);if(first<0){return 0;}
+            let edited=lsp_edit(source,Buffers::get(receiver,1),Buffers::get(receiver,2),text_bytes(""));if(edited==0){return 0;}
+            let rows=self.semantic(uri,edited,cx,false);if(rows.len()==0){return 0;}
+            return lsp_filter_completion(lsp_receiver_result(rows,uri,first),lsp_prefix_at(source,byte));
+        }
+        let token=lsp_identifier_span(source,byte);if(Buffers::len(token)!=2){return 0;}
+        let first=Buffers::get(token,0);let end=Buffers::get(token,1);
+        var before=first;while(before>0&&(Buffers::get(source,before-1)==32||Buffers::get(source,before-1)==9)){before-=1;}
+        if(before>0){let c=Buffers::get(source,before-1);if(c==46||c==58){return 0;}}
+        var j=0;
+        while(j<3){
+            let replacement=text_bytes(if(j==0){"0"}elif(j==1){"false"}else{"\"\""});j+=1;
+            let repaired=lsp_edit(source,first,end,replacement);if(repaired==0){continue;}
+            let ast=self.ast(repaired,cx);if(ast.len()==0){continue;}
+            let fake=LspEditMap{first:first,old_end:first+Buffers::len(replacement),new_end:end,valid:true};
+            if(lsp_edit_changes_declaration(fake,ast,repaired)){continue;}
+            let rows=self.semantic(uri,repaired,cx,false);if(rows.len()==0){continue;}
+            return lsp_completion_rows(rows,ast,uri,repaired,first,lsp_prefix_at(source,byte));
+        }
+        return 0;
+    }
+}
+
+// A workspace scan uses immutable source snapshots once, then compiles each
+// source module (including all same-module parts) as the root to obtain
+// references in consumers, not just dependencies of the active document.
+derive(Copy)
+struct LspScanSource { snapshot:LspSnapshot, module_name:i32 }
+struct LspScanInputs { rows:CompilerTable<LspScanSource>, complete:bool, workspace_proven:bool }
+struct LspScanResult { rows:LspSemanticIndex, snapshots:CompilerTable<LspSnapshot>, complete:bool }
+
+fn lsp_path_under(path:i32,root:i32)->bool {
+    if(path==0||root==0||Buffers::len(path)<Buffers::len(root)){return false;}
+    let n=Buffers::len(root);var i=0;
+    while(i<n){
+        var a=Buffers::get(path,i);var b=Buffers::get(root,i);
+        if(a==92){a=47;}if(b==92){b=47;}
+        if(rt_windows()!=0){if(a>=65&&a<=90){a+=32;}if(b>=65&&b<=90){b+=32;}}
+        if(a!=b){return false;}i+=1;
+    }
+    if(n==Buffers::len(path)){return true;}
+    let last=Buffers::get(root,n-1);let next=Buffers::get(path,n);
+    return last==47||last==92||next==47||next==92;
+}
+fn lsp_same_uri(a:i32,b:i32)->bool {
+    if(pkg_eq(a,b)){return true;}
+    let first=lsp_file_path(a);let second=lsp_file_path(b);
+    return first!=0&&second!=0&&rt_same_path(first,second)!=0;
+}
+fn lsp_module_name(ast:CompilerTable<LspAstRow>,source:i32)->i32 {
+    var i=0;while(i<ast.len()){
+        let row=ast.get(i);i+=1;
+        if(!equals(row.kind,"module")){continue;}
+        let out=Buffers::create();var p=row.first+6;
+        while(p<row.end){let c=Buffers::get(source,p);p+=1;if(c==59){break;}
+            if(!doc_is_space(c)){Buffers::push(out,c);}
+        }
+        if(Buffers::len(out)>0){return out;}return 0;
+    }
+    return 0;
+}
+fn lsp_scan_contains(inputs:CompilerTable<LspScanSource>,uri:i32)->bool {
+    var i=0;while(i<inputs.len()){
+        if(lsp_same_uri(inputs.get(i).snapshot.uri,uri)){return true;}i+=1;
+    }return false;
+}
+fn lsp_append_unique(target:CompilerTable<LspSemantic>,seen:LspMap,source:LspSemanticIndex)->void {
+    var i=0;while(i<source.len()){
+        let row=source.get(i);i+=1;let key=lsp_record_key(row);
+        if(seen.get(key)<0){seen.set(key,target.len());target.push(row);}
+    }
+    source.release_indexes();source.rows.release();
+}
+fn lsp_items_for_uri(items:CompilerTable<LspSemantic>,uri:i32)->CompilerTable<LspSemantic>{
+    let out=CompilerTable<LspSemantic>::new();var i=0;
+    while(i<items.len()){
+        let row=items.get(i);i+=1;if(!pkg_eq(row.uri,uri)){continue;}
+        out.push(row);
+    }return out;
+}
+fn lsp_checked_name_coverage(rows:LspSemanticIndex,uri:i32,source:i32,name:i32)->bool {
+    let spans=lsp_name_spans(source,name);if(spans==0){return false;}var i=0;
+    while(i<Buffers::len(spans)){
+        let first=Buffers::get(spans,i);let end=Buffers::get(spans,i+1);i+=2;
+        if(lsp_semantic_span(rows,uri,first,end)<0){return false;}
+    }return true;
+}
+fn lsp_shift_byte(items:CompilerTable<LspSemantic>,uri:i32,byte:i32,new_size:i32)->i32{
+    var shift=0;var i=0;
+    while(i<items.len()){
+        let item=items.get(i);i+=1;if(!pkg_eq(item.uri,uri)){continue;}
+        if(item.first<byte&&byte<item.end){return -1;}
+        if(item.end<=byte){shift+=new_size-(item.end-item.first);}
+    }
+    return byte+shift;
+}
+fn lsp_edited_identity(rows:LspSemanticIndex,after:LspSemanticIndex,items:CompilerTable<LspSemantic>,
+                       old_identity:i32,new_size:i32)->i32 {
+    let def=lsp_semantic_definition(rows,old_identity);if(def<0){return 0;}
+    let row=rows.get(def);let byte=lsp_shift_byte(items,row.uri,row.first,new_size);if(byte<0){return 0;}
+    let index=lsp_semantic_at(after,row.uri,byte);if(index<0){return 0;}
+    let new=after.get(index);if(!new.decl||new.first!=byte){return 0;}return new.identity;
+}
+
+impl LspServer {
+    fn in_workspace(&self,uri:i32)->bool{
+        let path=lsp_file_path(uri);if(path==0){return false;}
+        var i=0usize;while(i<self.roots.len()){
+            if(lsp_path_under(path,lsp_buffer(self.roots.at(i)))){return true;}i+=1;
+        }return false;
+    }
+    fn scan_input(&self,uri:i32,source:i32,cx:&mut CompilerSession)->LspScanSource{
+        let path=rt_temp();rt_write(path,source,cx);
+        return LspScanSource{snapshot:LspSnapshot{path:path,uri:uri,source:source},module_name:lsp_header_metadata(source,path).module_name};
+    }
+    fn scan_inputs(&self,uri:i32,declaration:LspSemantic,cx:&mut CompilerSession)->LspScanInputs{
+        let inside=self.in_workspace(uri);let proven=inside&&self.in_workspace(declaration.uri)&&self.workspace_complete;
+        let rows=CompilerTable<LspScanSource>::new();let seen=LspMap::new();var complete=!inside||proven;var i=0usize;var total=0i64;
+        // Use the resolved declaration's reverse graph, not the selected
+        // consumer's graph. Every open overlay is conservatively included.
+        while(i<self.docs.len()){
+            let doc=self.docs.at(i);i+=1;let open_uri=doc.uri_buffer();if(self.in_workspace(open_uri)!=inside){continue;}
+            let contents=doc.content();total+=Buffers::len(contents) as i64;
+            seen.set(lsp_map_key(open_uri),rows.len());rows.push(self.scan_input(open_uri,contents,cx));
+        }
+        if(seen.get(lsp_map_key(declaration.uri))<0){
+            total+=Buffers::len(declaration.source) as i64;seen.set(lsp_map_key(declaration.uri),rows.len());rows.push(self.scan_input(declaration.uri,declaration.source,cx));
+        }
+        if(inside){
+            let candidates=self.reference_paths(declaration.uri,declaration.source,cx);if(!candidates.complete){complete=false;}
+            var at=0;while(at<Buffers::len(candidates.paths)){
+                let path=Buffers::get(candidates.paths,at);at+=1;let file_uri=lsp_file_uri(path);
+                if(seen.get(lsp_map_key(file_uri))>=0||self.find(file_uri)>=0){continue;}
+                let contents=lsp_try_read(path);if(contents==0){complete=false;continue;}
+                total+=Buffers::len(contents) as i64;
+                // Bound a single coverage proof by source bytes, rather than
+                // silently truncating a large workspace by number of files.
+                if(total>33554432i64||rows.len()>=4096){complete=false;break;}
+                seen.set(lsp_map_key(file_uri),rows.len());rows.push(self.scan_input(file_uri,contents,cx));
+            }
+        }
+        if(total>33554432i64){complete=false;}
+        seen.release();return LspScanInputs{rows:rows,complete:complete,workspace_proven:proven};
+    }
+    fn scan_roots(&self,inputs:CompilerTable<LspScanSource>,cx:&mut CompilerSession)->LspScanResult{
+        let all=CompilerTable<LspSemantic>::new();let seen=LspMap::new();let all_snapshots=CompilerTable<LspSnapshot>::new();let paths=LspMap::new();let done=Buffers::create();
+        var i=0;while(i<inputs.len()){
+            let snap=inputs.get(i).snapshot;paths.set(lsp_map_key(snap.uri),all_snapshots.len());all_snapshots.push(snap);Buffers::push(done,0);i+=1;
+        }
+        var complete=true;i=0;
+        while(i<inputs.len()){
+            if(Buffers::get(done,i)!=0){i+=1;continue;}
+            let root=inputs.get(i);let group=root.module_name;let snapshots=CompilerTable<LspSnapshot>::new();let included=LspMap::new();
+            snapshots.push(root.snapshot);included.set(lsp_map_key(root.snapshot.uri),0);Buffers::set(done,i,1);
+            var j=0;while(j<inputs.len()){
+                let part=inputs.get(j);if(j!=i&&group!=0&&part.module_name!=0&&pkg_eq(group,part.module_name)){
+                    included.set(lsp_map_key(part.snapshot.uri),snapshots.len());snapshots.push(part.snapshot);Buffers::set(done,j,1);
+                }j+=1;
+            }
+            // Forward closure contains every imported module and all same
+            // module parts. Reuse temporary paths and substitute candidate
+            // edited sources by exact URI before validating a rename.
+            let dependencies=self.compiler_dependencies(root.snapshot.uri,root.snapshot.source,cx);j=0;
+            while(j<dependencies.len()){
+                let dep=dependencies.get(j);j+=1;let key=lsp_map_key(dep.uri);if(included.get(key)>=0){continue;}
+                var path_index=paths.get(key);
+                if(path_index<0){let temp=rt_temp();rt_write(temp,dep.source,cx);path_index=all_snapshots.len();paths.set(key,path_index);all_snapshots.push(LspSnapshot{path:temp,uri:dep.uri,source:dep.source});}
+                included.set(key,snapshots.len());snapshots.push(all_snapshots.get(path_index));
+            }
+            let args=Buffers::create();Buffers::push(args,lsp_buffer(&self.compiler));lsp_compiler_snapshot_args(args,snapshots);
+            push_text(args,"--emit=lsp-index");push_text(args,"--color");push_text(args,"never");push_text(args,"--jobs");push_text(args,"1");
+            let output=Buffers::create();let status=rt_capture_status(args,output,0);
+            if(status!=0||Buffers::len(output)!=2){complete=false;}
+            else {
+                let decoded=lsp_semantic_rows(Buffers::get(output,0),snapshots);
+                if(!decoded.valid){complete=false;decoded.release_indexes();decoded.rows.release();}
+                else{lsp_append_unique(all,seen,decoded);}
+            }
+            included.release();snapshots.release();i+=1;
+        }
+        paths.release();seen.release();return LspScanResult{rows:LspSemanticIndex::from_rows(all),snapshots:all_snapshots,complete:complete};
+    }
+    fn workspace_edit(&self,items:CompilerTable<LspSemantic>,name:i32)->i32 {
+        let out=Buffers::create();let uris=Buffers::create();let ranges=LspMap::new();
+        append(out,if(self.versioned_edits){"{\"documentChanges\":["}else{"{\"changes\":{"});
+        var i=0;while(i<items.len()){
+            let row=items.get(i);i+=1;if(Buffers::contains_text(uris,row.uri)){continue;}
+            if(Buffers::len(uris)!=0){append(out,",");}Buffers::push(uris,row.uri);
+            let edits=lsp_items_for_uri(items,row.uri);
+            if(self.versioned_edits){
+                append(out,"{\"textDocument\":{\"uri\":");pkg_quote(out,row.uri);append(out,",\"version\":");
+                let open=self.find(row.uri);if(open<0){append(out,"null");}else{signed_decimal(out,self.docs.at(open as usize).version);}
+                append(out,"},\"edits\":[");
+            }else{pkg_quote(out,row.uri);append(out,":[");}
+            var j=0;while(j<edits.len()){
+                let edit=edits.get(j);j+=1;if(j>1){append(out,",");}
+                append(out,"{\"range\":");lsp_indexed_range(out,edit.source,lsp_cached_line_index(ranges,edit.source),edit.first,edit.end);
+                append(out,",\"newText\":");pkg_quote(out,name);append(out,"}");
+            }append(out,if(self.versioned_edits){"]}"}else{"]"});
+        }
+        lsp_release_line_cache(ranges);append(out,if(self.versioned_edits){"]}"}else{"}}"});return out;
+    }
+    fn global_request(&self,method:i32,json:&LspJson,params:i32,id:i32,row:LspSemantic,target:LspSemantic,cx:&mut CompilerSession)->void {
+        let rename=equals(method,"textDocument/rename");
+        let references=equals(method,"textDocument/references");
+        if(!starts(row.identity,"function-uri:")){
+            if(rename){lsp_error(id,-32602,"No exact source declaration identity",cx);}
+            else{lsp_reply(id,text_bytes("null"),cx);}return;
+        }
+        let inputs=self.scan_inputs(row.uri,target,cx);
+        if(!inputs.complete||(!references&&!inputs.workspace_proven)){
+            if(rename){lsp_error(id,-32602,"Complete manifest reference coverage is not proven or exceeds the per-query source budget",cx);}
+            elif(references){lsp_error(id,-32803,"Workspace reference inventory is incomplete or exceeds the per-query source budget",cx);}
+            else{lsp_reply(id,text_bytes("null"),cx);}return;
+        }
+        let scan=self.scan_roots(inputs.rows,cx);
+        if(!scan.complete){
+            if(references){lsp_error(id,-32803,"Some workspace modules could not be checked; references may be incomplete",cx);}
+            elif(rename){lsp_error(id,-32602,"Some workspace modules could not be checked",cx);}
+            else{lsp_reply(id,text_bytes("null"),cx);}return;
+        }
+        let index=lsp_semantic_at(scan.rows,row.uri,row.first);
+        if(index<0||!pkg_eq(scan.rows.get(index).identity,row.identity)){
+            if(rename){lsp_error(id,-32602,"Selected function identity changed across compilation roots",cx);}
+            else{lsp_reply(id,text_bytes("null"),cx);}return;
+        }
+        let def=lsp_semantic_definition(scan.rows,row.identity);
+        if(def<0){lsp_reply(id,text_bytes("null"),cx);return;}
+        let declaration=scan.rows.get(def);
+        if(references){
+            var coverage=0;while(coverage<inputs.rows.len()){let snap=inputs.rows.get(coverage).snapshot;coverage+=1;
+                if(!lsp_checked_name_coverage(scan.rows,snap.uri,snap.source,declaration.name)){lsp_error(id,-32803,"Workspace reference coverage is incomplete for this spelling",cx);return;}
+            }
+            let include=equals(json.raw(json.field(json.field(params,"context"),"includeDeclaration")),"true");
+            lsp_reply(id,lsp_refs_result(scan.rows,declaration,include),cx);return;
+        }
+        let items=lsp_identity_occurrences(scan.rows,declaration.identity);
+        // Alias spelling is not a renameable occurrence of the declaration
+        // spelling. Decline if any alias/function-value/overload context
+        // wasn't recorded with exact coverage.
+        var i=0;while(i<items.len()){
+            if(!pkg_eq(items.get(i).name,declaration.name)){
+                if(rename){lsp_error(id,-32602,"Alias-based function rename is not proven",cx);}else{lsp_reply(id,text_bytes("null"),cx);}return;
+            }i+=1;
+        }
+        i=0;while(i<inputs.rows.len()){
+            let snap=inputs.rows.get(i).snapshot;i+=1;
+            if(!lsp_checked_name_coverage(scan.rows,snap.uri,snap.source,declaration.name)){
+                if(rename){lsp_error(id,-32602,"Not every same-spelled workspace identifier is semantically indexed",cx);}else{lsp_reply(id,text_bytes("null"),cx);}return;
+            }
+        }
+        if(!rename){
+            let result=Buffers::create();append(result,"{\"range\":");lsp_range(result,row.source,row.first,row.end);
+            append(result,",\"placeholder\":");pkg_quote(result,row.name);append(result,"}");lsp_reply(id,result,cx);return;
+        }
+        let name=json.text(json.field(params,"newName"));
+        if(!lsp_new_identifier(name)){lsp_error(id,-32602,"Invalid Vyx function identifier",cx);return;}
+        if(pkg_eq(name,declaration.name)){lsp_reply(id,self.workspace_edit(CompilerTable<LspSemantic>::new(),name),cx);return;}
+        // A consumer's other imported modules can capture the new spelling.
+        // Check the entire proven reverse/forward closure, not merely edited
+        // roots, before recompiling its immutable renamed snapshots.
+        i=0;while(i<scan.snapshots.len()){
+            let snap=scan.snapshots.get(i);i+=1;let collisions=lsp_name_spans(snap.source,name);
+            if(collisions==0||Buffers::len(collisions)!=0){lsp_error(id,-32602,"New name already occurs in affected workspace closure; refusing potential capture",cx);return;}
+        }
+        let edited=CompilerTable<LspScanSource>::new();
+        i=0;while(i<inputs.rows.len()){
+            var item=inputs.rows.get(i);i+=1;let snap=item.snapshot;
+            let edits=lsp_items_for_uri(items,snap.uri);
+            if(edits.len()!=0){
+                let contents=lsp_rename_source(edits.get(0),edits,name);
+                if(contents==0){lsp_error(id,-32602,"Rename edit exceeds document bounds",cx);return;}
+                item=self.scan_input(snap.uri,contents,cx);
+            }edited.push(item);
+        }
+        let validated=self.scan_roots(edited,cx);
+        if(!validated.complete){lsp_error(id,-32602,"Renamed workspace did not type-check",cx);return;}
+        let new_id=lsp_edited_identity(scan.rows,validated.rows,items,declaration.identity,Buffers::len(name));
+        if(new_id==0||lsp_identity_occurrences(validated.rows,new_id).len()!=items.len()){
+            lsp_error(id,-32602,"Renamed workspace did not preserve function binding identity",cx);return;
+        }
+        // Verify every indexed old-spelling occurrence, not just edited calls,
+        // still resolves to its mapped declaration after source offsets shift.
+        i=0;while(i<scan.rows.len()){
+            let old=scan.rows.get(i);i+=1;if(!pkg_eq(old.name,declaration.name)){continue;}
+            let byte=lsp_shift_byte(items,old.uri,old.first,Buffers::len(name));
+            let mapped=lsp_edited_identity(scan.rows,validated.rows,items,old.identity,Buffers::len(name));
+            let at=lsp_semantic_at(validated.rows,old.uri,byte);
+            if(mapped==0||at<0||!pkg_eq(validated.rows.get(at).identity,mapped)){
+                lsp_error(id,-32602,"Rename changed an unrelated binding",cx);return;
+            }
+        }
+        lsp_reply(id,self.workspace_edit(items,name),cx);
+    }
+}

@@ -1,7 +1,13 @@
 module vyxc.core;
 use vyxc.buffers;
 
-extern "C" { fn rt_remove_temporary(path: i32, directory: i32) -> i32; }
+extern "C" {
+    fn rt_remove_temporary(path: i32, directory: i32) -> i32;
+    fn rt_debug_reserve_output(destination:i32)->i32;
+    fn rt_debug_bundle_valid(path:i32,base:i32)->i32;
+    fn rt_debug_publish_pair(reserved:i32,native:i32,source:i32,binary:i32,destination:i32,base:i32)->i32;
+    fn rt_debug_cleanup_output(path:i32)->i32;
+}
 
 derive(Eq)
 enum LinkKind { Executable, Shared, Archive, Wasm }
@@ -77,12 +83,26 @@ fn link_directory(reservation: i32, cx: &mut CompilerSession) -> i32 {
     return 0;
 }
 
+fn link_dsymutil(cx:&mut CompilerSession)->i32 {
+    let configured=rt_pkg_env(text_bytes("VYX_DSYMUTIL"),cx);if(configured!=0){return configured;}
+    let host=rt_host_llvm_profile(0);
+    let name=text_bytes(if(platform_target_matches(host,text_bytes("windows"))){"dsymutil.exe"}else{"dsymutil"});
+    let candidate=pkg_join(pkg_root(rt_tool(2)),name);
+    if(rt_pkg_exists(candidate)==1){return candidate;}return name;
+}
+fn link_generate_dsym(binary:i32,bundle:i32,base:i32,cx:&mut CompilerSession)->i32 {
+    let command=sdk_one(link_dsymutil(cx));Buffers::push(command,binary);push_text(command,"-o");Buffers::push(command,bundle);
+    let status=rt_try_run_status(command);if(status!=0){return status;}
+    if(rt_debug_bundle_valid(bundle,base)!=1){return -1;}
+    return 0;
+}
+
 impl LinkJob {
     fn run(&self, cx: &mut CompilerSession) -> i32 {
         self.inputs.check_output(self.output, cx);
         let triple = if (self.triplet == 0) { rt_host_llvm_profile(0) } else { self.triplet };
         let windows = platform_target_matches(triple, text_bytes("windows"));
-        let msvc = platform_target_matches(triple, text_bytes("msvc"));
+        let msvc = target_codeview(triple);
         if (self.runtime != 0 && rt_same_path(self.runtime, self.output) != 0) {
             return rt_fatal(text_bytes("link: output would overwrite the runtime"), cx);
         }
@@ -96,6 +116,20 @@ impl LinkJob {
         // Keep the destination basename for DLL import records and Mach-O install names.
         let directory = link_directory(rt_temp(), cx);
         let stage = overload_copy(directory); append(stage, "/"); Buffers::append(stage, link_basename(self.output, cx));
+        let debug_dsym=target_macho(triple)&&(self.kind==LinkKind::Executable||self.kind==LinkKind::Shared)&&Buffers::contains_text(self.flags,text_bytes("-g"));
+        let debug_pdb=msvc&&(self.kind==LinkKind::Executable||self.kind==LinkKind::Shared)&&Buffers::contains_text(self.flags,text_bytes("-gcodeview"));
+        let pdb=overload_copy(self.output);append(pdb,".pdb");let pdb_stage=overload_copy(stage);append(pdb_stage,".pdb");
+        if(debug_pdb){self.inputs.check_output(pdb,cx);if(self.import_library!=0&&rt_same_path(pdb,self.import_library)!=0){return rt_fatal(text_bytes("link: PDB and import library must differ"),cx);}}
+        let dsym=overload_copy(self.output);append(dsym,".dSYM");
+        if(debug_dsym){
+            self.inputs.check_output(dsym,cx);
+            let output_kind=rt_source_kind(self.output);
+            if(output_kind!=0&&output_kind!=1){return rt_fatal(text_bytes("link: debug executable output must be a regular file or absent"),cx);}
+            let dsym_kind=rt_source_kind(dsym);
+            if(dsym_kind!=0&&(dsym_kind!=2||rt_debug_bundle_valid(dsym,link_basename(self.output,cx))!=1)){
+                return rt_fatal(text_bytes("link: existing dSYM output must be a valid debug bundle"),cx);
+            }
+        }
         let import_base = overload_copy(stage); append(import_base, ".implib");
         let import_stage = overload_copy(import_base); append(import_stage, ".lib");
         let command = Buffers::create(); Buffers::push(command, self.tool);
@@ -111,12 +145,18 @@ impl LinkJob {
                     push_text(command, "-Xlinker");
                     if (msvc) { Buffers::push(command, link_argument("/implib:", import_stage)); }
                     else { push_text(command, "--out-implib"); push_text(command, "-Xlinker"); Buffers::push(command, import_stage); }
-                } elif (platform_target_matches(triple, text_bytes("darwin")) || platform_target_matches(triple, text_bytes("macosx"))) {
+                } elif (target_macho(triple)) {
                     push_text(command, "-Xlinker"); push_text(command, "-install_name"); push_text(command, "-Xlinker");
                     Buffers::push(command, link_argument("@rpath/", link_basename(self.output, cx)));
                 }
             }
-            Buffers::append(command, self.flags);
+            // dSYM is generated explicitly below. Do not let Clang run a
+            // second implicit dsymutil against its disposable link basename.
+            var fi=0;while(fi<Buffers::len(self.flags)){
+                let flag=Buffers::get(self.flags,fi);fi+=1;
+                if(!debug_dsym||!equals(flag,"-g")){Buffers::push(command,flag);}
+            }
+            if(debug_pdb){push_text(command,"-Xlinker");push_text(command,"/DEBUG:FULL");push_text(command,"-Xlinker");Buffers::push(command,link_argument("/PDB:",pdb_stage));push_text(command,"-Xlinker");push_text(command,"/PDBALTPATH:%_PDB%");}
         }
         Buffers::append(command, self.inputs.arguments);
         if (self.runtime != 0) {
@@ -124,12 +164,33 @@ impl LinkJob {
             if (!windows && (self.kind == LinkKind::Executable || self.kind == LinkKind::Shared)) { push_text(command, "-lm"); }
         }
         if (self.kind != LinkKind::Archive) { push_text(command, "-o"); Buffers::push(command, stage); }
-        let status = rt_run_status(command);
+        var status = rt_run_status(command);
+        if(status==0&&debug_dsym){
+            let reserved=rt_debug_reserve_output(dsym);
+            if(reserved==0){status=1;rt_stderr(text_bytes("link: cannot reserve dSYM publication directory\n"));}
+            else {
+                let base=link_basename(self.output,cx);let bundle=pkg_join(reserved,text_bytes("new.dSYM"));
+                status=link_generate_dsym(stage,bundle,base,cx);
+                if(status==0){
+                    let published=rt_debug_publish_pair(reserved,stage,bundle,self.output,dsym,base);
+                    if(published==0){status=1;rt_stderr(text_bytes("link: cannot publish dSYM (existing output must be a valid debug bundle)\n"));}
+                    elif(published==2){
+                        let message=Buffers::create();append(message,"link: prior dSYM backup retained at ");Buffers::append(message,reserved);append(message,"\n");rt_stderr(message);
+                    }
+                    if(published!=2){rt_debug_cleanup_output(reserved);}
+                } else {
+                    rt_stderr(text_bytes("link: dsymutil failed or emitted invalid dSYM; set VYX_DSYMUTIL\n"));
+                    rt_debug_cleanup_output(reserved);if(status<0){status=1;}
+                }
+            }
+        }
         if (status == 0) {
+            if(debug_pdb){if(rt_pkg_exists(pdb_stage)!=1){return rt_fatal(text_bytes("link: missing native debug PDB"),cx);}rt_atomic_copy(pdb_stage,pdb);}
             if (self.import_library != 0) { rt_atomic_copy(import_stage, self.import_library); }
-            rt_atomic_copy(stage, self.output);
+            if(!debug_dsym){rt_atomic_copy(stage, self.output);}
         }
         rt_remove_temporary(stage, 0);
+        if(debug_pdb){rt_remove_temporary(pdb_stage,0);}
         rt_remove_temporary(import_stage, 0);
         if (msvc && self.kind == LinkKind::Shared) {
             append(import_base, ".exp"); rt_remove_temporary(import_base, 0);
@@ -152,6 +213,11 @@ fn run_link_command(args: &DriverArgs, cx: &mut CompilerSession) -> i32 {
     var job = LinkJob { kind: kind, tool: args.text(DriverKey::Driver), flags: args.all(DriverKey::Flag),
         inputs: LinkInputs::new(), output: args.text(DriverKey::Output), triplet: args.text(DriverKey::Triple),
         runtime: args.text(DriverKey::Runtime), import_library: args.text(DriverKey::ImportLib) };
+    if(args.cli.has(DriverKey::Debug)){
+        if(kind!=LinkKind::Executable&&kind!=LinkKind::Shared){return rt_fatal(text_bytes("link: debug linking requires native exe/shared"),cx);}
+        push_text(job.flags,"-g");let target=if(job.triplet==0){rt_host_llvm_profile(0)}else{job.triplet};
+        if(target_codeview(target)){push_text(job.flags,"-gcodeview");}
+    }
     let cpu = args.text(DriverKey::Cpu);
     let sysroot = args.text(DriverKey::Sysroot);
     if (sysroot != 0) { Buffers::push(job.flags, link_argument("--sysroot=", sysroot)); }

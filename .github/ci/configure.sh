@@ -17,6 +17,14 @@ case "$1" in
             rustc -vV | grep '^LLVM version: 19\.'
             cargo --version
             args+=(-DVYX_TEST_RUST_CLANG=/usr/lib/llvm-19/bin/clang)
+            # Use the installed debugger's actual standard Python DAP backend.
+            # Do not advertise/run a debugger test for a build without that API.
+            if command -v gdb >/dev/null && gdb -q --nx --batch \
+                  -ex 'python import gdb.dap; print("VYX_DAP_AVAILABLE")' 2>&1 | grep -q '^VYX_DAP_AVAILABLE$'; then
+                args+=(-DVYX_DAP_BACKEND=gdb "-DVYX_DAP_ADAPTER=$(command -v gdb)")
+            else
+                echo "GDB DAP is unavailable; language/debug-info tests still run."
+            fi
         fi
         cmake -S . -B build "${args[@]}" \
             "-DVYX_SEED_COMPILER=$(native_path "$seed/bin/vyxc$exe")" \

@@ -24,7 +24,7 @@ set(VYX_MLIR_LIBRARY "${bin}/${CMAKE_SHARED_LIBRARY_PREFIX}vyx_mlir${CMAKE_SHARE
 
 function(vyx_build_mlir target compiler runtime)
     cmake_parse_arguments(PARSE_ARGV 3 stage "" "BOOTSTRAP_SDK" "DEPENDS")
-    set(sources runtime/mlir/api.vyx runtime/mlir/builder.vyx runtime/mlir/sdk.vyx
+    set(sources runtime/mlir/api.vyx runtime/mlir/builder.vyx runtime/mlir/debug.vyx runtime/mlir/sdk.vyx
         runtime/mlir/llvm_opt.vyx runtime/mlir/opt_file.vyx runtime/mlir/call_abi.vyx runtime/mlir/unwind.vyx runtime/mlir/coroutine.vyx)
     list(TRANSFORM sources PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
     set(ir "${bin}/${target}.ll")
@@ -38,7 +38,7 @@ function(vyx_build_mlir target compiler runtime)
         COMMAND "${CMAKE_COMMAND}" -E env ${environment} "${compiler}" ${sources} --emit=llvm -o "${ir}"
         COMMAND "${VYX_CLANG}" ${app_flags} -Wno-override-module -O2 -c "${ir}" -o "${object}"
         DEPENDS "${compiler}" "${VYX_CLANG}" ${stage_DEPENDS} ${sources} VERBATIM)
-    add_library("${target}" SHARED "${object}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mlir/concurrency.cpp")
+    add_library("${target}" SHARED "${object}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mlir/concurrency.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mlir/debug.cpp")
     target_compile_features("${target}" PRIVATE cxx_std_17)
     if(NOT LLVM_ENABLE_RTTI)
         if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")

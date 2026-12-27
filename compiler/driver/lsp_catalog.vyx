@@ -1,0 +1,205 @@
+module vyxc.core;
+use vyxc.buffers;
+use vyxc.tokens;
+use std.collections;
+
+extern "C" {
+    fn rt_lsp_self_path(outlen:*i32)->rawptr;
+    fn rt_lsp_catalog_cache_path(manifest:*u8,manifestlen:i32,compiler:*u8,compilerlen:i32,outlen:*i32)->rawptr;
+    fn rt_lsp_catalog_open(path:*u8,len:i32)->rawptr;
+    fn rt_lsp_catalog_close(catalog:rawptr)->void;
+    fn rt_lsp_catalog_free(data:rawptr)->void;
+    fn rt_lsp_catalog_status(catalog:rawptr)->i32;
+    fn rt_lsp_catalog_begin(catalog:rawptr)->i32;
+    fn rt_lsp_catalog_touch(catalog:rawptr,path:*u8,pathlen:i32,fingerprint:u64)->i32;
+    fn rt_lsp_catalog_replace(catalog:rawptr,path:*u8,pathlen:i32,fingerprint:u64,mod_name:*u8,modulelen:i32,imports:*u8,importbytes:i32,rows:*u8,rowbytes:i32)->i32;
+    fn rt_lsp_catalog_finish(catalog:rawptr)->i32;
+    fn rt_lsp_catalog_save(catalog:rawptr,path:*u8,pathlen:i32)->i32;
+    fn rt_lsp_catalog_dirty(catalog:rawptr)->i32;
+    fn rt_lsp_catalog_fingerprint(data:*u8,len:i32)->u64;
+    fn rt_lsp_catalog_count(catalog:rawptr)->u64;
+    fn rt_lsp_catalog_kind_count(catalog:rawptr,kind:i32)->u64;
+    fn rt_lsp_catalog_files(catalog:rawptr)->i32;
+    fn rt_lsp_catalog_query(catalog:rawptr,query:*u8,querylen:i32,offset:i32,limit:i32,exclude:*u8,excludelen:i32,total_matches:*u64,outlen:*i32)->rawptr;
+    fn rt_lsp_catalog_sources(catalog:rawptr,mod_name:*u8,modulelen:i32,outlen:*i32)->rawptr;
+    fn rt_lsp_catalog_module(catalog:rawptr,path:*u8,pathlen:i32,outlen:*i32)->rawptr;
+    fn rt_lsp_catalog_imports(catalog:rawptr,path:*u8,pathlen:i32,outlen:*i32)->rawptr;
+}
+
+// argv[0] may be only "vyxc" when an editor launches it through PATH.
+// Resolve the running image rather than hashing an arbitrary relative name.
+fn lsp_program_path(fallback:i32)->i32{
+    var n=0;let raw=rt_lsp_self_path(ptr_from_ref(&mut n));
+    if(ptr_is_null(raw)||n<=0){if(!ptr_is_null(raw)){rt_lsp_catalog_free(raw);}return fallback;}
+    let out=Buffers::create();Buffers::append_bytes(out,raw as *u8,n as usize);rt_lsp_catalog_free(raw);return out;
+}
+struct LspCatalog { handle:rawptr, path:Vec<u8> }
+impl LspCatalog {
+    fn close(&mut self)->void{if(!ptr_is_null(self.handle)){rt_lsp_catalog_close(self.handle);self.handle=null;}}
+    fn drop(&mut self)->void{self.close();}
+}
+fn lsp_catalog_open(root:i32,compiler:&Vec<u8>)->LspCatalog{
+    let manifest=pkg_join(root,text_bytes("Vyx.toml"));
+    if(rt_source_kind(manifest)!=1){return LspCatalog{handle:null,path:Vec<u8>::new()};}
+    let canonical=rt_pkg_canonical(manifest);if(canonical==0){return LspCatalog{handle:null,path:Vec<u8>::new()};}let p=lsp_owned(canonical);var len=0;
+    let raw=rt_lsp_catalog_cache_path(p.as_ptr(),p.len() as i32,compiler.as_ptr(),compiler.len() as i32,ptr_from_ref(&mut len));
+    if(ptr_is_null(raw)||len<=0){if(!ptr_is_null(raw)){rt_lsp_catalog_free(raw);}return LspCatalog{handle:null,path:Vec<u8>::new()};}
+    var path=Vec<u8>::with_capacity(len as usize);var i=0;while(i<len){path.push(ptr_read(ptr_offset(raw as *u8,i as usize)));i+=1;}rt_lsp_catalog_free(raw);
+    return LspCatalog{handle:rt_lsp_catalog_open(path.as_ptr(),path.len() as i32),path:path};
+}
+
+// Shared manifest discovery: no compilation, build hooks or registry I/O.
+fn lsp_manifest_paths(manifest:i32,cx:&mut CompilerSession)->i32{
+    let file=pkg_manifest_path(manifest);let root=pkg_root(file);let doc=rt_pkg_manifest(file,cx);pkg_validate(doc,cx);let paths=Buffers::create();
+    let targets=pkg_field(doc,"targets",cx);let rows=pkg_value(targets,TomlKind::Table,cx);var i=0;
+    while(i<Buffers::len(rows)){tool_manifest_sources(paths,root,toml_entry(Buffers::get(rows,i)).value,cx);i+=1;}
+    let scripts=pkg_field(doc,"scripts",cx);
+    if(scripts!=0){let entries=pkg_value(scripts,TomlKind::Table,cx);i=0;while(i<Buffers::len(entries)){tool_manifest_sources(paths,root,toml_entry(Buffers::get(entries,i)).value,cx);i+=1;}}
+    let hooks=pkg_field(doc,"hooks",cx);
+    if(hooks!=0){let entries=pkg_value(hooks,TomlKind::Table,cx);i=0;while(i<Buffers::len(entries)){
+        let commands=pkg_value(toml_entry(Buffers::get(entries,i)).value,TomlKind::Array,cx);i+=1;var j=0;
+        while(j<Buffers::len(commands)){let name=pkg_value(Buffers::get(commands,j),TomlKind::Text,cx);j+=1;if(tool_source_extension(name)&&pkg_get(scripts,name,cx)==0){tool_pattern(paths,root,name,cx);}}
+    }}
+    tool_sort_paths(paths);return paths;
+}
+
+// Header-only lexing uses the production lexer, not a declaration regex. A
+// plain module/use prefix needs no function-body lexing. For attributes or
+// unsupported spellings we conservatively visit the tolerant full AST.
+struct LspHeaderMetadata { module_name:i32, imports:i32, complete:bool }
+fn lsp_header_next(cx:&mut CompilerSession)->SourceToken{
+    let before=cx.parser.tokens.end();
+    while(ahead(0,cx)>=0&&!cx.lex_failed&&cx.parser.tokens.end()==before){lex_one(cx);}
+    if(cx.parser.tokens.end()>before){return cx.parser.tokens.at(before);}
+    return SourceToken{kind:0,value:0,line:cx.parser.line,column:cx.parser.column};
+}
+fn lsp_header_lexer(source:i32,path:i32)->CompilerSession{
+    var cx=CompilerSession::new();cx.lex_recover=true;cx.parser.path=path;cx.parser.source=source;cx.parser.tokens=TokenStream::new();
+    cx.parser.position=0;cx.parser.line=1;cx.parser.column=1;seek_syntax(0,&mut cx);return cx;
+}
+fn lsp_header_word(t:SourceToken,word:&str)->bool{return t.kind==NAME&&equals(t.value,word);}
+fn lsp_header_path(cx:&mut CompilerSession,first:SourceToken,out:i32)->SourceToken{
+    var token=first;
+    while(token.kind==NAME){Buffers::append(out,token.value);token=lsp_header_next(cx);if(token.kind!=46){break;}append(out,".");token=lsp_header_next(cx);}
+    return token;
+}
+fn lsp_header_import_piece(source:i32,path:i32,imports:i32)->bool{
+    var cx=lsp_header_lexer(source,path);var t=lsp_header_next(&mut cx);
+    if(lsp_header_word(t,"pub")){t=lsp_header_next(&mut cx);}if(!lsp_header_word(t,"use")){return false;}
+    t=lsp_header_next(&mut cx);let name=Buffers::create();t=lsp_header_path(&mut cx,t,name);
+    if(t.kind==ASSIGN){t=lsp_header_next(&mut cx);Buffers::truncate(name,0);t=lsp_header_path(&mut cx,t,name);var end=Buffers::len(name);while(end>0&&Buffers::get(name,end-1)!=46){end-=1;}if(end==0){return false;}Buffers::truncate(name,end-1);}
+    if(Buffers::len(name)==0||cx.lex_failed){return false;}
+    // A versioned module is conservatively represented by its base name; all
+    // matching version fragments are candidate inputs for the real compiler.
+    if(!Buffers::contains_text(imports,name)){Buffers::push(imports,name);}return true;
+}
+fn lsp_header_metadata(source:i32,path:i32)->LspHeaderMetadata{
+    var cx=lsp_header_lexer(source,path);let imports=Buffers::create();var module_name=0;var t=lsp_header_next(&mut cx);var complex=t.kind==64;
+    if(lsp_header_word(t,"module")){
+        let name=Buffers::create();t=lsp_header_next(&mut cx);t=lsp_header_path(&mut cx,t,name);
+        if(t.kind!=SEMI||Buffers::len(name)==0){complex=true;}else{module_name=name;t=lsp_header_next(&mut cx);}
+    }
+    while(!complex&&!cx.lex_failed){
+        if(lsp_header_word(t,"pub")){t=lsp_header_next(&mut cx);if(!lsp_header_word(t,"use")){break;}}
+        if(t.kind==64){complex=true;break;}if(!lsp_header_word(t,"use")){break;}
+        t=lsp_header_next(&mut cx);let name=Buffers::create();t=lsp_header_path(&mut cx,t,name);
+        if(t.kind==ASSIGN){t=lsp_header_next(&mut cx);Buffers::truncate(name,0);t=lsp_header_path(&mut cx,t,name);var end=Buffers::len(name);while(end>0&&Buffers::get(name,end-1)!=46){end-=1;}if(end==0){complex=true;break;}Buffers::truncate(name,end-1);}
+        if(Buffers::len(name)==0){complex=true;break;}
+        if(!Buffers::contains_text(imports,name)){Buffers::push(imports,name);}
+        while(t.kind!=SEMI&&t.kind!=0&&!cx.lex_failed){t=lsp_header_next(&mut cx);}
+        if(t.kind!=SEMI){complex=true;break;}t=lsp_header_next(&mut cx);
+    }
+    if(!complex&&!cx.lex_failed){return LspHeaderMetadata{module_name:module_name,imports:imports,complete:true};}
+    // Attributes may select different declarations/imports by target. The AST
+    // captures their exact declaration boundaries and we conservatively include
+    // all visible module/import occurrences; no dependency is guessed from text.
+    let rows=lsp_direct_ast(source,path);if(rows.len()==0){return LspHeaderMetadata{module_name:module_name,imports:imports,complete:false};}
+    var i=0;var complete=true;
+    while(i<rows.len()){let row=rows.get(i);i+=1;
+        if(equals(row.kind,"module")){let range=lsp_name_range(row,source);if(Buffers::len(range)==2){let name=doc_slice(source,Buffers::get(range,0),Buffers::get(range,1));if(module_name==0){module_name=name;}elif(!pkg_eq(module_name,name)){complete=false;}}else{complete=false;}}
+        elif(equals(row.kind,"use")){if(!lsp_header_import_piece(doc_slice(source,row.first,row.end),path,imports)){complete=false;}}
+    }
+    return LspHeaderMetadata{module_name:module_name,imports:imports,complete:complete};
+}
+
+fn lsp_pack_text(out:&mut Vec<u8>,bytes:i32)->void{
+    lsp_wire_u32(out,Buffers::len(bytes) as u32);var i=0;while(i<Buffers::len(bytes)){out.push(Buffers::get(bytes,i) as u8);i+=1;}
+}
+fn lsp_pack_imports(imports:i32)->Vec<u8>{
+    var out=Vec<u8>::new();var i=0;while(i<Buffers::len(imports)){lsp_pack_text(&mut out,Buffers::get(imports,i));i+=1;}return out;
+}
+struct LspCatalogRows { data:Vec<u8>, valid:bool }
+fn lsp_catalog_rows(source:i32,path:i32)->LspCatalogRows{
+    let rows=lsp_direct_ast(source,path);var out=Vec<u8>::new();if(rows.len()==0){return LspCatalogRows{data:out,valid:false};}let lines=lsp_line_index(source);var i=0;
+    while(i<rows.len()){
+        let row=rows.get(i);i+=1;let kind=lsp_symbol_kind(row,rows,source);if(kind==0){continue;}
+        let range=lsp_name_range(row,source);if(Buffers::len(range)!=2){continue;}let first=Buffers::get(range,0);let stop=Buffers::get(range,1);
+        let name=doc_slice(source,first,stop);let a=lsp_indexed_position(source,lines,first);let b=lsp_indexed_position(source,lines,stop);
+        lsp_pack_text(&mut out,name);lsp_wire_u32(&mut out,kind as u32);lsp_wire_u32(&mut out,a.line as u32);lsp_wire_u32(&mut out,a.character as u32);lsp_wire_u32(&mut out,b.line as u32);lsp_wire_u32(&mut out,b.character as u32);
+    }
+    return LspCatalogRows{data:out,valid:true};
+}
+
+// Each source owns a fresh compiler arena. Neither tokens nor ASTs of previous
+// shards survive, and only the immutable compact native row bytes are retained.
+fn lsp_catalog_refresh_file(catalog:rawptr,path:&Vec<u8>)->bool{
+    let storage=StorageScope::enter();let name=lsp_buffer(path);let source=lsp_try_read(name);if(source==0){return false;}
+    let data=lsp_owned(source);let hash=rt_lsp_catalog_fingerprint(data.as_ptr(),data.len() as i32);
+    let touched=rt_lsp_catalog_touch(catalog,path.as_ptr(),path.len() as i32,hash);
+    if(touched==1){return true;}if(touched<0){return false;}
+    let meta=lsp_header_metadata(source,name);if(!meta.complete){return false;}
+    let mod_name=if(meta.module_name==0){Vec<u8>::new()}else{lsp_owned(meta.module_name)};let imports=lsp_pack_imports(meta.imports);
+    let rows=lsp_catalog_rows(source,name);if(!rows.valid){return false;}
+    return rt_lsp_catalog_replace(catalog,path.as_ptr(),path.len() as i32,hash,mod_name.as_ptr(),mod_name.len() as i32,imports.as_ptr(),imports.len() as i32,rows.data.as_ptr(),rows.data.len() as i32)==0;
+}
+
+impl LspServer {
+    fn build_catalog(&self,cx:&mut CompilerSession)->bool{
+        var r=0usize;
+        while(r<self.roots.len()){
+            let root=lsp_buffer(self.roots.at(r));r+=1;let manifest=pkg_join(root,text_bytes("Vyx.toml"));if(rt_source_kind(manifest)!=1){continue;}
+            let catalog=lsp_catalog_open(root,&self.compiler);if(ptr_is_null(catalog.handle)){return false;}
+            if(rt_lsp_catalog_begin(catalog.handle)!=0){return false;}
+            let paths=lsp_manifest_paths(manifest,cx);var owned=Vec<Vec<u8>>::new();var i=0;
+            while(i<Buffers::len(paths)){let path=Buffers::get(paths,i);i+=1;if(tool_source_extension(path)){owned.push(lsp_owned(path));}}
+            var j=0usize;while(j<owned.len()){if(!lsp_catalog_refresh_file(catalog.handle,owned.at(j))){return false;}j+=1usize;}
+            if(rt_lsp_catalog_finish(catalog.handle)!=0){return false;}
+            if((rt_lsp_catalog_dirty(catalog.handle)!=0||rt_lsp_catalog_status(catalog.handle)!=1)&&rt_lsp_catalog_save(catalog.handle,catalog.path.as_ptr(),catalog.path.len() as i32)!=0){return false;}
+        }
+        return true;
+    }
+}
+
+// Packed native results are copied into the request arena and the foreign
+// allocation released exactly once. Result count is independent of page size.
+struct LspCatalogReader { bytes:Vec<u8>, at:usize, failed:bool }
+fn lsp_catalog_reader(raw:rawptr,len:i32)->LspCatalogReader{
+    var bytes=Vec<u8>::new();if(ptr_is_null(raw)||len<0){if(!ptr_is_null(raw)){rt_lsp_catalog_free(raw);}return LspCatalogReader{bytes:bytes,at:0usize,failed:true};}
+    bytes=Vec<u8>::with_capacity(len as usize);var i=0;while(i<len){bytes.push(ptr_read(ptr_offset(raw as *u8,i as usize)));i+=1;}rt_lsp_catalog_free(raw);
+    return LspCatalogReader{bytes:bytes,at:0usize,failed:false};
+}
+impl LspCatalogReader {
+    fn integer(&mut self)->u32{
+        if(self.failed||self.at>self.bytes.len()||self.bytes.len()-self.at<4usize){self.failed=true;return 0u32;}
+        let p=self.at;self.at+=4usize;return (*self.bytes.at(p) as u32)|((*self.bytes.at(p+1usize) as u32)<<8u32)|((*self.bytes.at(p+2usize) as u32)<<16u32)|((*self.bytes.at(p+3usize) as u32)<<24u32);
+    }
+    fn string(&mut self)->i32{
+        let n=self.integer() as usize;if(self.failed||self.at>self.bytes.len()||n>self.bytes.len()-self.at){self.failed=true;return 0;}
+        let out=Buffers::create();if(n!=0usize){Buffers::append_bytes(out,ptr_offset(self.bytes.as_ptr(),self.at),n);}self.at+=n;return out;
+    }
+    fn strings(&mut self)->i32{
+        let count=self.integer();let out=Buffers::create();var i=0u32;while(i<count&&!self.failed){Buffers::push(out,self.string());i+=1u32;}if(self.failed||self.at!=self.bytes.len()){return 0;}return out;
+    }
+}
+fn lsp_catalog_sources(catalog:rawptr,mod_name:i32)->i32{
+    let name=if(mod_name==0){Vec<u8>::new()}else{lsp_owned(mod_name)};var n=0;let raw=rt_lsp_catalog_sources(catalog,name.as_ptr(),name.len() as i32,ptr_from_ref(&mut n));var reader=lsp_catalog_reader(raw,n);return reader.strings();
+}
+fn lsp_catalog_imports(catalog:rawptr,path:i32)->i32{
+    let name=lsp_owned(path);var n=0;let raw=rt_lsp_catalog_imports(catalog,name.as_ptr(),name.len() as i32,ptr_from_ref(&mut n));var reader=lsp_catalog_reader(raw,n);return reader.strings();
+}
+
+fn lsp_catalog_module(catalog:rawptr,path:i32)->i32{
+    let name=lsp_owned(path);var n=0;let raw=rt_lsp_catalog_module(catalog,name.as_ptr(),name.len() as i32,ptr_from_ref(&mut n));
+    if(n<0||ptr_is_null(raw)){if(!ptr_is_null(raw)){rt_lsp_catalog_free(raw);}return -1;}
+    let out=if(n==0){0}else{Buffers::create()};if(n>0){Buffers::append_bytes(out,raw as *u8,n as usize);}rt_lsp_catalog_free(raw);return out;
+}

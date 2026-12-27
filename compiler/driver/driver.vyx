@@ -6,7 +6,7 @@ use vyxc.modules;
 use vyxc.buffers;
 
 derive(Eq)
-enum EmitFormat { Syntax, Ast, Mir, Mlir, OptimizedMlir, LoweredMlir, Llvm, Bitcode, Assembly, Cpp, Object, Executable, Interface, Dependencies, Effects, DciContract, DciRequests, Unknown }
+enum EmitFormat { Syntax, Ast, Check, LspIndex, Mir, Mlir, OptimizedMlir, LoweredMlir, Llvm, Bitcode, Assembly, Cpp, Object, Executable, Interface, Dependencies, Effects, DciContract, DciRequests, Unknown }
 
 struct CompileRequest {
     files: i32,
@@ -20,9 +20,10 @@ struct CompileRequest {
     link_inputs: LinkInputs,
 }
 
-fn compile_command(args: &DriverArgs, cx: &mut CompilerSession) -> i32 {
+fn compile_command(args: &DriverArgs, cx: &mut CompilerSession, checking: bool = false) -> i32 {
     var request = CompileRequest::new(cx);
     request.output = args.text(DriverKey::Output); request.secondary=args.text(DriverKey::InterfaceFile);
+    cx.debug_info=args.cli.has(DriverKey::Debug);
     let workers=args.integer(DriverKey::Jobs,0);cx.mlir_workers=workers;
     cx.frontend_workers=rt_compiler_workers(workers);
     if(cx.frontend_workers<1){return rt_fatal(text_bytes("VYX_FRONTEND_JOBS expects 1..64"),cx);}
@@ -36,6 +37,7 @@ fn compile_command(args: &DriverArgs, cx: &mut CompilerSession) -> i32 {
         case DriverOutput::UnoptimizedMir => EmitFormat::Mir,
         default => EmitFormat::Mlir,
     };
+    if (checking) { request.format = EmitFormat::Check; }
     let unoptimized = match format { case DriverOutput::UnoptimizedMir => true, default => false, };
     if (unoptimized && args.index(DriverKey::Emit) > args.index(DriverKey::MirLevel)) { request.mir_level = 0; }
     let color = args.text(DriverKey::Color);
@@ -181,6 +183,7 @@ impl CompileRequest {
         }
         let cc: i32 = Buffers::create(); Buffers::push(cc, rt_tool(2)); push_text(cc, "-Wno-override-module");
         Buffers::append(cc, native_target_flags(cx));
+        if(cx.debug_info){push_text(cc,"-g");if(target_codeview(native_target_triple(cx))){push_text(cc,"-gcodeview");}}
         if (optimized) { push_text(cc, "-Xclang"); push_text(cc, "-disable-llvm-passes"); }
         if (rt_windows() != 0) { push_text(cc, "-mno-incremental-linker-compatible"); }
         let opt = Buffers::create(); append(opt, "-O"); number(opt, level); Buffers::push(cc, opt);
@@ -193,6 +196,7 @@ impl CompileRequest {
         rt_run(cc, cx);
         if (executable) {
             let flags = native_target_flags(cx);
+            if(cx.debug_info){push_text(flags,"-g");if(target_codeview(native_target_triple(cx))){push_text(flags,"-gcodeview");}}
             if (cx.dci.unwind_abi != 0 || cx.dci_using_member_code) { push_text(flags, "--driver-mode=g++"); }
             let inputs = LinkInputs::new(); inputs.add_path(native);
             Buffers::append(inputs.arguments, self.link_inputs.arguments);
@@ -301,7 +305,10 @@ impl CompileRequest {
         if (self.format == EmitFormat::DciRequests) { cx.dci_requests = Buffers::create(); }
         if (self.format == EmitFormat::Effects) { cx.instance_fact_bindings = Buffers::create(); }
         cx.mlir_large_cfg = false;
+        if(self.format==EmitFormat::LspIndex){cx.lsp_index=Buffers::create();}
         let mir = self.prepare_mir(cx);
+        if(self.format==EmitFormat::LspIndex){return self.write_text(lsp_index_finish(cx),cx);}
+        if (self.format == EmitFormat::Check) { return 0; }
         if (self.output != 0) {
             let units = cx.modules.units.rows;
             var i = 0;
@@ -395,9 +402,10 @@ fn run_project_command(catalog: &DriverCatalog, parsed: &DriverArgs, cx: &mut Co
     Buffers::push(args, rt_arg(parsed.argv, 0, cx)); Buffers::push(args, rt_tool(2));
     Buffers::push(args, rt_tool(3)); Buffers::push(args, rt_tool(0)); Buffers::push(args, rt_tool(1));
     Buffers::push(args, cli_request_file(catalog, parsed, cx));
-    let run = *catalog.actions.at(parsed.cli.command) == DriverAction::Run;
+    let action = *catalog.actions.at(parsed.cli.command);
     let status = rt_run_status(args);
-    if (status != 0 || !run) { return status; }
+    if (status != 0 || (action != DriverAction::Run && action != DriverAction::Test)) { return status; }
+    if(action==DriverAction::Test){return run_test_receipt(rt_read(receipt,cx),parsed,cx);}
     // The build returns paths only. Forward the original arguments directly,
     // including empty strings, semicolons and words like COMMAND or TIMEOUT.
     let bytes = rt_read(receipt, cx);
@@ -416,6 +424,37 @@ fn run_project_command(catalog: &DriverCatalog, parsed: &DriverArgs, cx: &mut Co
     Buffers::append_range(directory, bytes, j + 1, j + 1 + length);
     Buffers::append_range(program, bytes, j + 1 + length, size);
     return rt_run_project(directory, program, parsed.cli.tail_start as i32, parsed.argc, parsed.argv);
+}
+
+struct TestReceipt { data:i32, offset:i32 }
+impl TestReceipt {
+    fn next(&mut self,cx:&mut CompilerSession)->i32 {
+        let size=Buffers::len(self.data);var count=0;var digits=0;
+        while(self.offset<size&&digit(Buffers::get(self.data,self.offset))){
+            let d=Buffers::get(self.data,self.offset)-48;
+            if(count>(2147483647-d)/10){return rt_fatal(text_bytes("test: invalid launch receipt length"),cx);}
+            count=count*10+d;self.offset+=1;digits+=1;
+        }
+        if(digits==0||count<=0||self.offset>=size||Buffers::get(self.data,self.offset)!=58||count>size-self.offset-1){return rt_fatal(text_bytes("test: invalid launch receipt"),cx);}
+        self.offset+=1;let value=pkg_part(self.data,self.offset,self.offset+count);self.offset+=count;return value;
+    }
+}
+fn run_test_receipt(data:i32,args:&DriverArgs,cx:&mut CompilerSession)->i32 {
+    var receipt=TestReceipt{data:data,offset:0};let directory=receipt.next(cx);
+    let entries=Buffers::create();
+    while(receipt.offset<Buffers::len(data)){Buffers::push(entries,receipt.next(cx));Buffers::push(entries,receipt.next(cx));}
+    if(Buffers::len(entries)==0){return rt_fatal(text_bytes("test: no test targets in build receipt"),cx);}
+    var passed=0;var failed=0;var i=0;
+    while(i<Buffers::len(entries)){let name=Buffers::get(entries,i);let program=Buffers::get(entries,i+1);i+=2;
+        let start=Buffers::create();append(start,"test ");Buffers::append(start,name);append(start," ...\n");rt_stderr(start);
+        let status=rt_run_project(directory,program,args.cli.tail_start as i32,args.argc,args.argv);
+        let line=Buffers::create();append(line,if(status==0){"PASS "}else{"FAIL "});Buffers::append(line,name);
+        if(status==0){passed+=1;}else{failed+=1;append(line," (exit ");signed_decimal(line,status);append(line,")");}
+        append(line,"\n");rt_stderr(line);
+        if(status!=0&&args.cli.has(DriverKey::FailFast)){break;}
+    }
+    let summary=Buffers::create();append(summary,"test result: ");number(summary,passed);append(summary," passed, ");number(summary,failed);append(summary," failed, ");number(summary,(Buffers::len(entries)-i)/2);append(summary," not run\n");rt_stderr(summary);
+    return if(failed==0){0}else{1};
 }
 
 fn drive(argc: i32, argv: rawptr, cx: &mut CompilerSession) -> Result<i32, String> {
@@ -444,6 +483,21 @@ fn drive(argc: i32, argv: rawptr, cx: &mut CompilerSession) -> Result<i32, Strin
     let output = catalog.selected_output(&parsed);
     let args = DriverArgs { cli: parsed, output: output, argc: argc, argv: argv };
     if (action == DriverAction::Compile) { return Ok(compile_command(&args, cx)); }
+    if (action == DriverAction::CheckSource) {
+        if(args.cli.operands.len()==0){
+            if(args.cli.has(DriverKey::Attribute)||args.cli.has(DriverKey::Interface)||args.cli.has(DriverKey::InterfaceRoot)||args.cli.has(DriverKey::ModuleSource)||args.cli.has(DriverKey::Color)){return Err(String::from("check: source-only frontend options require source operands"));}
+            return Ok(run_project_command(&catalog,&args,cx));
+        }
+        if(args.cli.has(DriverKey::Manifest)||args.cli.has(DriverKey::Registry)||args.cli.has(DriverKey::Locked)||args.cli.has(DriverKey::Target)||args.cli.has(DriverKey::BuildDir)||args.cli.has(DriverKey::Triple)||args.cli.has(DriverKey::Cpu)||args.cli.has(DriverKey::Sysroot)){return Err(String::from("check: project options cannot be combined with source operands"));}
+        return Ok(compile_command(&args, cx, true));
+    }
+    if (action == DriverAction::Fmt) { return Ok(run_fmt_command(&args, cx)); }
+    if(action==DriverAction::Dap){return Ok(debugger_adapter(&args,cx));}
+    if(action==DriverAction::Lsp){let program=rt_arg(args.argv,0,cx);return Ok(if(args.cli.has(DriverKey::LspWorker)){run_lsp_worker(program,cx)}else{run_lsp_command(program,cx)});}
+    if (action == DriverAction::Doc) {
+        let paths=tool_paths(&args,cx);
+        return Ok(driver_doc(paths,args.text(DriverKey::Output),args.text(DriverKey::DocFormat),args.cli.has(DriverKey::PrivateDocs),cx));
+    }
     if (action == DriverAction::Link) { return Ok(run_link_command(&args, cx)); }
     if (action == DriverAction::Optimize) { cx.mlir_workers=args.integer(DriverKey::Jobs,0); return Ok(run_opt_command(&args, cx)); }
     if (action == DriverAction::Jit) { return Ok(jit_command(&args, cx)); }

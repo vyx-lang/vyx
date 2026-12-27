@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(Vyxc LANGUAGES NONE)
 
+set(VYX_DAP_ADAPTER "" CACHE FILEPATH "Optional installed native DAP adapter executable for real process tests")
+set(VYX_DAP_BACKEND "lldb" CACHE STRING "Native DAP test backend: lldb or gdb")
 option(VYX_RUN_CUDA_HARDWARE_TESTS "Execute CUDA tests on a real GPU (otherwise compile/assemble only)" OFF)
 set(cuda_hardware_args)
 set(VYX_CUDA_HARDWARE_ARCH "" CACHE STRING "Exact installed CUDA architecture for optional architecture-specific hardware tests")
@@ -95,6 +97,14 @@ add_custom_command(OUTPUT "${bin}/compiler_threads${obj}"
     COMMAND "${VYX_CLANG}" -O2 -std=c11 ${repro}
             -c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/compiler_threads.c" -o "${bin}/compiler_threads${obj}"
     DEPENDS runtime/host/compiler_threads.c VERBATIM)
+add_custom_command(OUTPUT "${bin}/editor_process${obj}"
+    COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro}
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/editor_process.c" -o "${bin}/editor_process${obj}"
+    DEPENDS runtime/host/editor_process.c VERBATIM)
+add_custom_command(OUTPUT "${bin}/lsp_catalog${obj}"
+    COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro}
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/lsp_catalog.c" -o "${bin}/lsp_catalog${obj}"
+    DEPENDS runtime/host/lsp_catalog.c VERBATIM)
 add_custom_command(OUTPUT "${bin}/memory${obj}"
     COMMAND "${VYX_MLIR_OPT}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/memory.mlir"
             --convert-arith-to-llvm --convert-func-to-llvm --reconcile-unrealized-casts -o memory.lowered.mlir
@@ -107,7 +117,7 @@ function(vyx_archive output)
         COMMAND "${VYX_AR}" rcs "${output}" ${ARGN}
         DEPENDS ${ARGN} VERBATIM)
 endfunction()
-set(compiler_runtime "${bin}/memory${obj}" "${bin}/tomlc99${obj}" "${bin}/compiler_threads${obj}")
+set(compiler_runtime "${bin}/memory${obj}" "${bin}/tomlc99${obj}" "${bin}/compiler_threads${obj}" "${bin}/editor_process${obj}" "${bin}/lsp_catalog${obj}")
 
 set(VYX_SEED_COMPILER "" CACHE FILEPATH "Existing Vyx compiler for the first generation")
 option(VYX_BOOTSTRAP_FROM_CPP "Build the initial seed from frozen C++ and Vyx sources" OFF)
@@ -229,8 +239,8 @@ vyx_host_objects(boot_objects "${boot_dir}")
 add_custom_command(OUTPUT "${boot_runtime}"
     COMMAND "${CMAKE_COMMAND}" -E copy "${seed_archive}" "${boot_runtime}"
     # Keep the seed's memory object with its matching text implementation.
-    COMMAND "${VYX_AR}" rcs "${boot_runtime}" "${bin}/tomlc99${obj}" "${bin}/compiler_threads${obj}" ${boot_objects}
-    DEPENDS ${seed_inputs} ${seed_archive_deps} "${bin}/tomlc99${obj}" "${bin}/compiler_threads${obj}" ${boot_objects} VERBATIM)
+    COMMAND "${VYX_AR}" rcs "${boot_runtime}" "${bin}/tomlc99${obj}" "${bin}/compiler_threads${obj}" "${bin}/editor_process${obj}" "${bin}/lsp_catalog${obj}" ${boot_objects}
+    DEPENDS ${seed_inputs} ${seed_archive_deps} "${bin}/tomlc99${obj}" "${bin}/compiler_threads${obj}" "${bin}/editor_process${obj}" "${bin}/lsp_catalog${obj}" ${boot_objects} VERBATIM)
 add_custom_target(vyx_boot_runtime DEPENDS "${boot_runtime}")
 add_custom_command(OUTPUT "${compiler}"
     COMMAND "${CMAKE_COMMAND}" -E env ${seed_environment} "VYX_RUNTIME=${boot_runtime}"
@@ -393,7 +403,54 @@ if(BUILD_TESTING)
             PROPERTIES FIXTURES_REQUIRED bootstrapped)
         add_test(NAME driver.options COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/driver_options.py" --compiler "${stage2}")
-        set_tests_properties(driver.options PROPERTIES FIXTURES_REQUIRED bootstrapped)
+        add_test(NAME driver.tools COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_tools.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        add_test(NAME driver.doc COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_doc.py" "${stage2}")
+        add_test(NAME driver.fmt_corpus COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fmt_corpus.py" --compiler "${stage2}" --root "${CMAKE_CURRENT_SOURCE_DIR}")
+        add_test(NAME driver.lsp COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        add_test(NAME driver.lsp_polish COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_polish.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        add_test(NAME driver.lsp_concurrency COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_concurrency.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        add_test(NAME driver.lsp_catalog COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_catalog_scale.py" --compiler "${stage2}")
+        add_test(NAME driver.lsp_positions COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_positions_scale.py" "${stage2}")
+        add_test(NAME driver.lsp_semantic_scale COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_semantic_scale.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        add_test(NAME driver.lsp_semcache COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_semcache.py" --compiler "${stage2}")
+        set_tests_properties(driver.lsp_polish driver.lsp_concurrency driver.lsp_catalog driver.lsp_positions driver.lsp_semantic_scale driver.lsp_semcache PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 180)
+        add_test(NAME driver.debug_info COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/debug_info.py" --compiler "${stage2}")
+        set_tests_properties(driver.options driver.tools driver.doc driver.fmt_corpus driver.lsp driver.debug_info
+            PROPERTIES FIXTURES_REQUIRED bootstrapped)
+        # The cross-debug test performs a real freestanding ARM64 Mach-O link
+        # and validates its dSYM on a Linux host, without an Apple SDK or device.
+        if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+            get_filename_component(vyx_debug_tools "${VYX_CLANG}" DIRECTORY)
+            find_program(VYX_TEST_DSYMUTIL NAMES dsymutil dsymutil-18 HINTS "${vyx_debug_tools}")
+            find_program(VYX_TEST_DWARFDUMP NAMES llvm-dwarfdump llvm-dwarfdump-18 HINTS "${vyx_debug_tools}")
+            find_program(VYX_TEST_MACHO_LINKER NAMES ld64.lld ld64.lld-18 HINTS "${vyx_debug_tools}")
+            if(VYX_TEST_DSYMUTIL AND VYX_TEST_DWARFDUMP AND VYX_TEST_MACHO_LINKER)
+                add_test(NAME driver.debug_cross COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/debug_cross.py" --compiler "${stage2}"
+                    --clang "${VYX_CLANG}" --dsymutil "${VYX_TEST_DSYMUTIL}" --dwarfdump "${VYX_TEST_DWARFDUMP}")
+                set_tests_properties(driver.debug_cross PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 180)
+                add_test(NAME build.project_dsym COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_dsym.py" --compiler "${stage2}"
+                    --clang "${VYX_CLANG}" --cmake "${CMAKE_COMMAND}" --ninja "${CMAKE_MAKE_PROGRAM}"
+                    --ar "${VYX_AR}" --dsymutil "${VYX_TEST_DSYMUTIL}" --dwarfdump "${VYX_TEST_DWARFDUMP}")
+                set_tests_properties(build.project_dsym PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 240)
+            endif()
+        endif()
+        if(VYX_DAP_ADAPTER)
+            if(NOT VYX_DAP_BACKEND MATCHES "^(lldb|gdb)$")
+                message(FATAL_ERROR "VYX_DAP_BACKEND must be lldb or gdb")
+            endif()
+            add_test(NAME driver.dap COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/dap.py" --compiler "${stage2}"
+                --backend "${VYX_DAP_BACKEND}" --adapter "${VYX_DAP_ADAPTER}")
+            set_tests_properties(driver.dap PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 180)
+        endif()
         add_test(NAME language.diagnostics COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/diagnostics.py" "${compiler}" "${stage2}")
         set_tests_properties(language.diagnostics PROPERTIES FIXTURES_REQUIRED bootstrapped)

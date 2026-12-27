@@ -1,0 +1,64 @@
+module vyxc.core;
+use vyxc.buffers;
+
+extern "C" {
+    fn rt_dap_run(args:i32)->i32;
+    fn rt_dap_probe_start(program:*u8,gdb:i32)->rawptr;
+    fn rt_dap_probe_send(probe:rawptr,data:*u8,size:i32)->i32;
+    fn rt_dap_probe_read(probe:rawptr,data:*u8,capacity:i32,timeout:i32)->i32;
+    fn rt_dap_probe_finish(probe:rawptr)->i32;
+}
+fn dap_probe_send(probe:rawptr,body:&str)->bool {
+    let packet=Buffers::create();append(packet,"Content-Length: ");number(packet,str_len(body));append(packet,"\r\n\r\n");append(packet,body);
+    let bytes=lsp_owned(packet);return rt_dap_probe_send(probe,bytes.as_ptr(),bytes.len() as i32)==0;
+}
+fn dap_probe_response(probe:rawptr,input:&mut LspTransport,seq:i32)->i32 {
+    let deadline=rt_compiler_clock_ns()+5000000000u64;
+    while(rt_compiler_clock_ns()<deadline){
+        let frame=input.next();if(frame.code<0||frame.code==2){return 0;}
+        if(frame.code==1){let json=LspJson::parse(frame.body);let ty=json.text(json.field(0,"type"));if(!json.failed&&ty!=0&&equals(ty,"response")&&json.integer(json.field(0,"request_seq"))==seq){return frame.body;}continue;}
+        input.compact();let n=rt_dap_probe_read(probe,input.scratch.as_mut_ptr(),LSP_READ_CHUNK as i32,25);if(n<0){return 0;}
+        if(input.available()+n as usize>LSP_MESSAGE_LIMIT as usize+8192usize+LSP_READ_CHUNK){return 0;}
+        var i=0usize;while(i<n as usize){input.bytes.push(*input.scratch.at(i));i+=1usize;}
+    }
+    return 0;
+}
+fn dap_probe(program:i32,gdb:bool,cx:&mut CompilerSession)->i32{
+    let path=Buffers::c_string(program);let probe=rt_dap_probe_start(path.data,if(gdb){1}else{0});
+    if(ptr_is_null(probe)){return pkg_error("cannot launch native DAP debugger; set --adapter or the backend environment variable: ",program,cx);}
+    defer [probe]() -> void {rt_editor_job_destroy(probe);};
+    var input=LspTransport::new();
+    if(!dap_probe_send(probe,"{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{\"adapterID\":\"vyx\",\"clientID\":\"vyxc-probe\",\"linesStartAt1\":true,\"columnsStartAt1\":true,\"pathFormat\":\"path\"}}")){return pkg_error("native DAP initialize send failed: ",program,cx);}
+    let init=dap_probe_response(probe,&mut input,1);if(init==0){return pkg_error("native DAP initialize response missing (check debugger version and Python runtime): ",program,cx);}
+    let js=LspJson::parse(init);if(!equals(js.raw(js.field(0,"success")),"true")){return pkg_error("native DAP initialize rejected: ",program,cx);}
+    let capabilities=js.raw(js.field(0,"body"));
+    let sent=dap_probe_send(probe,"{\"seq\":2,\"type\":\"request\",\"command\":\"disconnect\",\"arguments\":{\"terminateDebuggee\":false}}");
+    let disconnect=if(sent){dap_probe_response(probe,&mut input,2)}else{0};
+    let status=rt_dap_probe_finish(probe);let available=disconnect!=0;
+    let out=Buffers::create();append(out,"{\"backend\":");pkg_quote(out,text_bytes(if(gdb){"gdb"}else{"lldb"}));append(out,",\"adapter\":");pkg_quote(out,program);
+    append(out,",\"available\":");append(out,if(available){"true"}else{"false"});append(out,",\"capabilities\":");Buffers::append(out,capabilities);
+    append(out,",\"disconnectResponse\":");append(out,if(disconnect!=0){"true"}else{"false"});append(out,",\"cleanExit\":");append(out,if(status==0){"true"}else{"false"});append(out,",\"exitStatus\":");signed_decimal(out,status);if(available&&status!=0){append(out,",\"warning\":\"Adapter advertised real capabilities but exited abnormally after a no-debuggee probe; validate a real launch or attach session.\"");}append(out,"}\n");
+    rt_stdout(out,cx);fflush(rt_stdout_stream());return if(available){0}else{1};
+}
+// LLDB owns process control, breakpoints, variables and the native DAP state
+// machine. The compiler passes the client's binary stdio transport through.
+fn debugger_adapter(args:&DriverArgs,cx:&mut CompilerSession)->i32 {
+    let backend=args.text(DriverKey::Debugger);let gdb=backend!=0&&equals(backend,"gdb");
+    var program=args.text(DriverKey::Adapter);
+    if(gdb&&program==0){program=rt_pkg_env(text_bytes("VYX_GDB"),cx);if(program==0){program=text_bytes("gdb");}}
+    if(program==0){program=rt_pkg_env(text_bytes("VYX_LLDB_DAP"),cx);}
+    if(program==0){
+        let clang=rt_tool(2);let directory=pkg_root(clang);
+        if(!equals(directory,".")){
+            let name=if(rt_windows()!=0){text_bytes("lldb-dap.exe")}else{text_bytes("lldb-dap")};
+            let candidate=pkg_join(directory,name);
+            if(rt_pkg_exists(candidate)==1){program=candidate;}
+        }
+    }
+    if(program==0){program=text_bytes("lldb-dap");}
+    if(args.cli.has(DriverKey::DapProbe)){return dap_probe(program,gdb,cx);}
+    let command=sdk_one(program);if(gdb){push_text(command,"-q");push_text(command,"--nx");push_text(command,"--interpreter=dap");}args.forward(command,cx);
+    let status=rt_dap_run(command);
+    if(status== -1){return pkg_error("cannot launch native DAP debugger; set --adapter or the backend environment variable: ",program,cx);}
+    return status;
+}

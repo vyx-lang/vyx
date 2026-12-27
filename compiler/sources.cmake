@@ -99,6 +99,7 @@ set(vyx_compiler_sources
     ir/instructions.vyx
     ir/operations.vyx
     ir/constant_propagation.vyx
+    codegen/debug.vyx
     codegen/lower.vyx
     codegen/emitter.vyx
     codegen/mlir_sdk.vyx
@@ -125,6 +126,19 @@ set(vyx_compiler_sources
     dci/contracts.vyx
     driver/cli/schema.vyx
     driver/cli/request.vyx
+    driver/dap.vyx
+    driver/lsp_json.vyx
+    driver/lsp.vyx
+    driver/lsp_positions.vyx
+    driver/lsp_catalog.vyx
+    driver/lsp_index.vyx
+    driver/lsp_semantic.vyx
+    driver/lsp_workspace.vyx
+    driver/lsp_editing.vyx
+    driver/lsp_scheduler.vyx
+    driver/source_tools.vyx
+    driver/fmt.vyx
+    driver/doc.vyx
     driver/driver.vyx
     driver/main.vyx
     driver/opt.vyx

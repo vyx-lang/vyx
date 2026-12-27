@@ -1,0 +1,154 @@
+module vyxc.core;
+use vyxc.buffers;
+use vyxc.tokens;
+use std.collections;
+
+// A small immutable per-source UTF-16 index. The first three words are the
+// source length, first invalid UTF-8 byte (or -1), and the checkpoint buffer.
+// The remaining words are physical line starts, including the empty final
+// line after a trailing newline. Sparse checkpoints are (byte, UTF-16 units
+// since line start) pairs, strictly ordered by byte. No checkpoint is needed
+// for short lines, so a file with many newlines still uses one word per line.
+const LSP_INDEX_HEADER:i32=3;
+const LSP_CHECKPOINT_INTERVAL:i32=128;
+fn lsp_line_index(source:i32)->i32 {
+    let size=Buffers::len(source);let index=Buffers::create();let points=Buffers::create();
+    Buffers::push(index,size);Buffers::push(index,-1);Buffers::push(index,points);Buffers::push(index,0);
+    var p=0;var units=0;var checkpoint=0;var valid=true;
+    while(p<size){
+        let c=Buffers::get(source,p);
+        if(c==13||c==10){
+            p+=1;if(c==13&&p<size&&Buffers::get(source,p)==10){p+=1;}
+            Buffers::push(index,p);units=0;checkpoint=p;valid=true;
+        }elif(valid){
+            let width=lsp_utf8_width(source,p);
+            if(width==0){
+                if(Buffers::get(index,1)<0){Buffers::set(index,1,p);}
+                valid=false;p+=1;
+            }else{
+                p+=width;units+=if(width==4){2}else{1};
+                if(p-checkpoint>=LSP_CHECKPOINT_INTERVAL){
+                    Buffers::push(points,p);Buffers::push(points,units);checkpoint=p;
+                }
+            }
+        }else{p+=1;}
+    }
+    return index;
+}
+fn lsp_index_line_count(index:i32)->i32{return Buffers::len(index)-LSP_INDEX_HEADER;}
+fn lsp_index_start(index:i32,line:i32)->i32{return Buffers::get(index,LSP_INDEX_HEADER+line);}
+fn lsp_index_end(source:i32,index:i32,line:i32)->i32 {
+    // The line terminator is not part of the LSP character coordinate.
+    if(line+1>=lsp_index_line_count(index)){return Buffers::get(index,0);}
+    let start=lsp_index_start(index,line);var stop=lsp_index_start(index,line+1)-1;
+    if(stop>start&&Buffers::get(source,stop)==10&&Buffers::get(source,stop-1)==13){stop-=1;}
+    return stop;
+}
+fn lsp_index_checkpoint_bound(points:i32,byte:i32,after_equal:bool)->i32{
+    var lo=0;var hi=Buffers::len(points)/2;
+    while(lo<hi){
+        let mid=lo+(hi-lo)/2;let at=Buffers::get(points,2*mid);
+        if(at<byte||(after_equal&&at==byte)){lo=mid+1;}else{hi=mid;}
+    }
+    return lo;
+}
+fn lsp_indexed_position(source:i32,index:i32,offset:i32)->LspPosition {
+    let size=Buffers::get(index,0);let invalid=Buffers::get(index,1);
+    var end=if(offset<0){0}elif(offset>size){size}else{offset};
+    // Preserve lsp_position's behaviour even for damaged UTF-8: it stops
+    // before the first invalid code point, including one on an earlier line.
+    if(invalid>=0&&end>invalid){end=invalid;}
+    var lo=0;var hi=lsp_index_line_count(index);
+    while(lo<hi){let mid=lo+(hi-lo)/2;if(lsp_index_start(index,mid)<=end){lo=mid+1;}else{hi=mid;}}
+    let line=lo-1;let start=lsp_index_start(index,line);let line_end=lsp_index_end(source,index,line);
+    // A byte offset between CR and LF has already advanced one line in the
+    // original position scan. The inverse mapping still starts after LF.
+    if(end>line_end){return LspPosition{line:line+1,character:0};}
+    let points=Buffers::get(index,2);let cp=lsp_index_checkpoint_bound(points,end,true)-1;
+    var p=start;var units=0;
+    if(cp>=0&&Buffers::get(points,cp*2)>=start){p=Buffers::get(points,cp*2);units=Buffers::get(points,cp*2+1);}
+    while(p<end){
+        let width=lsp_utf8_width(source,p);if(width==0||width>end-p){break;}
+        p+=width;units+=if(width==4){2}else{1};
+    }
+    return LspPosition{line:line,character:units};
+}
+fn lsp_indexed_absolute(source:i32,index:i32,line:i32,column:i32)->i32 {
+    if(line<0||column<0||line>=lsp_index_line_count(index)){return -1;}
+    let start=lsp_index_start(index,line);let stop=lsp_index_end(source,index,line);
+    let points=Buffers::get(index,2);let first=lsp_index_checkpoint_bound(points,start,false);
+    var lo=first;var hi=lsp_index_checkpoint_bound(points,stop,true);
+    while(lo<hi){let mid=lo+(hi-lo)/2;if(Buffers::get(points,mid*2+1)<=column){lo=mid+1;}else{hi=mid;}}
+    var p=start;var units=0;
+    if(lo>first){let cp=lo-1;p=Buffers::get(points,cp*2);units=Buffers::get(points,cp*2+1);}
+    while(p<stop&&units<column){
+        let width=lsp_utf8_width(source,p);if(width==0){return -1;}
+        let add=if(width==4){2}else{1};if(add>column-units){return -1;}
+        units+=add;p+=width;
+    }
+    // The LSP specification clamps a character past the line's end.
+    return p;
+}
+fn lsp_indexed_range(out:i32,source:i32,index:i32,first:i32,end:i32)->void {
+    append(out,"{\"start\":");lsp_pos_json(out,lsp_indexed_position(source,index,first));
+    append(out,",\"end\":");lsp_pos_json(out,lsp_indexed_position(source,index,end));append(out,"}");
+}
+fn lsp_line_index_release(index:i32)->void {
+    Buffers::release(Buffers::get(index,2));Buffers::release(index);
+}
+
+// Use the same tolerant, unpreprocessed compiler AST as --emit=ast. Rows
+// preserve its exact preorder numbering, type-kind names and byte spans,
+// but travel directly from the native AST into an arena-owned table, not a
+// child process, TSV output file, and repeated textual parsing.
+fn lsp_ast_label(cache:i32,label:&str)->i32 {
+    // The bounded compiler AST/type-kind vocabulary fits in 128 buckets.
+    // Hashes only select a bucket; collisions compare the actual spelling.
+    var hash=2166136261u32;var i=0;
+    while(i<str_len(label)){hash=(hash^(str_byte(label,i) as u32))*16777619u32;i+=1;}
+    let cap=Buffers::len(cache);var slot=(hash%(cap as u32)) as i32;
+    i=0;while(i<cap){
+        let key=Buffers::get(cache,slot);
+        if(key==0){let name=text_bytes(label);Buffers::set(cache,slot,name);return name;}
+        if(equals(key,label)){return key;}
+        slot+=1;if(slot==cap){slot=0;}i+=1;
+    }
+    return text_bytes(label);
+}
+fn lsp_direct_ast(source:i32,path:i32)->CompilerTable<LspAstRow> {
+    let rows=CompilerTable<LspAstRow>::new();var local=CompilerSession::new();
+    local.lex_recover=true;local.parser.source=source;local.parser.path=path;
+    local.parser.tokens=TokenStream::new();local.parser.position=0;local.ast_lex_ends=Buffers::create();
+    tokenize(&mut local);if(local.lex_failed){return rows;}
+    let ends=local.ast_lex_ends;local.ast_lex_ends=0;
+    let lines=platform_line_offsets(source);let ast=AstTree::parse(local.parser.tokens,true);
+    let size=Buffers::len(source);let head=ast.root;var current=head;var enclosing=-1;
+    var ancestors=Vec<i32>::new();let cache=Buffers::create();var i=0;
+    while(i<128){Buffers::push(cache,0);i+=1;}
+    while(!ptr_is_null(current)){
+        let node=ptr_read(current);let root=node.kind==AstKind::File;
+        let first=if(root){0}else{ast_source_start(ast.tokens,lines,node.first)};
+        let end=if(root){size}elif(node.end>node.first){Buffers::get(ends,node.end/4-1)}else{first};
+        let anchor=ast_source_start(ast.tokens,lines,node.anchor);
+        let label=if(node.kind==AstKind::TypeSyntax){type_node_name(node.type_node[0].kind)}else{ast_node_name(node.kind)};
+        let id=rows.len();
+        // Same defensive validation as the former TSV reader, so a malformed
+        // lexer/AST result cannot produce an invalid document range.
+        if(enclosing>=id||first<0||end<first||end>size||anchor<0||anchor>size){rows.truncate(0);break;}
+        rows.push(LspAstRow{parent:enclosing,kind:lsp_ast_label(cache,label),first:first,end:end,anchor:anchor});
+        if(!ptr_is_null(node.first_child)){
+            ancestors.push(enclosing);enclosing=id;current=node.first_child;continue;
+        }
+        var done=false;
+        while(ptr_is_null(current[0].next_sibling)){
+            if(current==head){done=true;break;}
+            current=current[0].parent;
+            enclosing=match ancestors.pop(){case Some(parent)=>parent,default=>-1};
+        }
+        if(done){break;}
+        current=current[0].next_sibling;
+    }
+    Buffers::release(cache);Buffers::release(ends);Buffers::release(lines);
+    ast.groups.release();ast.leaves.release();ast.blocks.release();
+    return rows;
+}
