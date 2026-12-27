@@ -384,6 +384,11 @@ if(BUILD_TESTING)
         "-DHARDWARE=${VYX_RUN_CUDA_HARDWARE_TESTS}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_cuda_bundle.cmake")
     set_tests_properties(driver.cuda_bundle PROPERTIES FIXTURES_REQUIRED bootstrapped)
+    add_test(NAME build.compiler_threads_native COMMAND "${CMAKE_COMMAND}"
+        "-DCLANG=${VYX_CLANG}" "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DWORK=${bin}/test-output/compiler-threads-native" "-DEXE=${exe}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_compiler_threads.cmake")
+    set_tests_properties(build.compiler_threads_native PROPERTIES TIMEOUT 90)
     find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")

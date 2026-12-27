@@ -4,6 +4,11 @@
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
+/* Darwin hides O_NOFOLLOW and flock in strict C/POSIX mode. The cache
+   requires these real no-follow/locking APIs, not insecure fallbacks. */
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
 #endif
 #include <stdint.h>
 #include <stddef.h>

@@ -30,19 +30,34 @@ typedef struct {
     uint32_t count;
 } VyxCompilerRegion;
 
-static void drain(VyxCompilerRegion *r) {
-    int worked=0;
+typedef struct {
+    VyxCompilerRegion *region;
+    uint32_t first;
+} VyxCompilerWorker;
+
+/* Each successfully started worker owns one initial job. The remaining jobs
+   are dynamically claimed as before. In particular, a fast caller cannot
+   exhaust the whole region while an OS-created worker is still being
+   scheduled. Participation counts actual callbacks, not thread creation. */
+static void drain(VyxCompilerRegion *r,uint32_t first,uint32_t spare_begin,uint32_t spare_end) {
+    atomic_fetch_add_explicit(&r->participating,1u,memory_order_relaxed);
+    r->task(r->context,(int32_t)first);
+    /* Only the caller receives any reserved jobs for a failed launch. */
+    for(uint32_t i=spare_begin;i<spare_end;++i)r->task(r->context,(int32_t)i);
     for (;;) {
         uint32_t i=atomic_fetch_add_explicit(&r->next,1u,memory_order_relaxed);
         if(i>=r->count) return;
-        if(!worked){atomic_fetch_add_explicit(&r->participating,1u,memory_order_relaxed);worked=1;}
         r->task(r->context,(int32_t)i);
     }
 }
 #ifdef _WIN32
-static unsigned __stdcall worker(void *r) {drain((VyxCompilerRegion *)r);return 0;}
+static unsigned __stdcall worker(void *p) {
+    VyxCompilerWorker *w=(VyxCompilerWorker *)p;drain(w->region,w->first,0,0);return 0;
+}
 #else
-static void *worker(void *r) {drain((VyxCompilerRegion *)r);return NULL;}
+static void *worker(void *p) {
+    VyxCompilerWorker *w=(VyxCompilerWorker *)p;drain(w->region,w->first,0,0);return NULL;
+}
 #endif
 
 /* Environment fallback is valid for the project runner's per-child budget.
@@ -77,24 +92,29 @@ int32_t rt_compiler_parallel_for(void *context,VyxCompilerTask task,int32_t coun
     if(!task||count<0||workers<1||workers>64)return -1;
     if(!count)return 0;
     if(workers>count)workers=count;
-    VyxCompilerRegion r={context,task,ATOMIC_VAR_INIT(0u),ATOMIC_VAR_INIT(0u),(uint32_t)count};
+    /* Reserve [0, workers) for initial callbacks. A failed start leaves
+       reservations [started+1, workers) to the caller, never to the tail. */
+    VyxCompilerRegion r={context,task,ATOMIC_VAR_INIT((uint32_t)workers),ATOMIC_VAR_INIT(0u),(uint32_t)count};
+    VyxCompilerWorker jobs[63];
     int started=0;
 #ifdef _WIN32
     HANDLE threads[63];
     for(int i=1;i<workers;++i) {
-        uintptr_t h=_beginthreadex(NULL,0,worker,&r,0,NULL);
+        jobs[started]=(VyxCompilerWorker){&r,(uint32_t)i};
+        uintptr_t h=_beginthreadex(NULL,0,worker,&jobs[started],0,NULL);
         if(!h)break;
         threads[started++]=(HANDLE)h;
     }
-    drain(&r);
+    drain(&r,0,(uint32_t)started+1,(uint32_t)workers);
     for(int i=0;i<started;++i) {if(WaitForSingleObject(threads[i],INFINITE)!=WAIT_OBJECT_0)abort();CloseHandle(threads[i]);}
 #else
     pthread_t threads[63];
     for(int i=1;i<workers;++i) {
-        if(pthread_create(&threads[started],NULL,worker,&r)!=0)break;
+        jobs[started]=(VyxCompilerWorker){&r,(uint32_t)i};
+        if(pthread_create(&threads[started],NULL,worker,&jobs[started])!=0)break;
         ++started;
     }
-    drain(&r);
+    drain(&r,0,(uint32_t)started+1,(uint32_t)workers);
     for(int i=0;i<started;++i)if(pthread_join(threads[i],NULL)!=0)abort();
 #endif
     return (int32_t)atomic_load_explicit(&r.participating,memory_order_relaxed);
