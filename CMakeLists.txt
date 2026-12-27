@@ -423,6 +423,9 @@ if(BUILD_TESTING)
         add_test(NAME driver.lsp_positions COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_positions_scale.py" "${stage2}")
         add_test(NAME driver.lsp_semantic_scale COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_semantic_scale.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
         add_test(NAME driver.lsp_semcache COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_semcache.py" --compiler "${stage2}")
+        add_test(NAME driver.lsp_workspace_alias COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_workspace_alias.py" --compiler "${stage2}")
+        set_tests_properties(driver.lsp_workspace_alias PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 180)
         set_tests_properties(driver.lsp_polish driver.lsp_concurrency driver.lsp_catalog driver.lsp_positions driver.lsp_semantic_scale driver.lsp_semcache PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 180)
         add_test(NAME driver.debug_info COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/debug_info.py" --compiler "${stage2}")

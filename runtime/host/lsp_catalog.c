@@ -277,7 +277,7 @@ static int compiler_hash(const uint8_t *p,size_t n,uint64_t *out){
     CloseHandle(h);*out=v;return ok;
 }
 static int canonical(const uint8_t *p,size_t n,Str *s){
-    wchar_t *w=wide(p,n);if(!w)return 0;HANDLE h=CreateFileW(w,0,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+    wchar_t *w=wide(p,n);if(!w)return 0;HANDLE h=CreateFileW(w,0,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,NULL);
     DWORD need=h!=INVALID_HANDLE_VALUE?GetFinalPathNameByHandleW(h,NULL,0,FILE_NAME_NORMALIZED|VOLUME_NAME_DOS):0;wchar_t *result=NULL;
     if(need&&need<32768){result=malloc(((size_t)need+1)*sizeof(wchar_t));if(result){DWORD got=GetFinalPathNameByHandleW(h,result,need+1,FILE_NAME_NORMALIZED|VOLUME_NAME_DOS);if(!got||got>need){free(result);result=NULL;}}}
     if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);free(w);if(!result)return 0;int ok=fromwide(s,result);free(result);return ok;
@@ -385,6 +385,25 @@ static int writeshard(Catalog *c,File *f,const uint8_t *rows){
     char name[96];shard_name(f,name,sizeof(name));Buf h={0};put(&h,SH,8);u32(&h,SCHEMA);u32(&h,0);
     u64(&h,f->ph);u64(&h,f->source);u64(&h,f->sum);u64(&h,f->bytes);u64(&h,f->rows);str(&h,f->path.p,f->path.n);
     int ok=!h.bad&&writefile(c,name,h.p,h.n,rows,(size_t)f->bytes);free(h.p);return ok;
+}
+/* The storage identity follows the native file/directory, but editor URIs
+   are produced independently from the client's workspace spelling. */
+void *rt_lsp_canonical_path(const uint8_t *name,int32_t n,int32_t *outlen){
+    if(outlen)*outlen=0;if(!outlen||n<=0||!valid(name,(size_t)n,0))return NULL;
+    Str out={0};if(!canonical(name,(size_t)n,&out))return NULL;
+#ifdef _WIN32
+    /* GetFinalPathNameByHandleW uses Win32 extended-length volume spelling.
+       The compiler's ordinary path APIs and file URIs use DOS/UNC spelling. */
+    if(out.n>=8&&out.p[0]==92&&out.p[1]==92&&out.p[2]=='?'&&out.p[3]==92){
+        if(out.p[5]==':'){
+            memmove(out.p,out.p+4,out.n-4+1);out.n-=4;
+        }else if(out.p[4]=='U'&&out.p[5]=='N'&&out.p[6]=='C'&&out.p[7]==92){
+            memmove(out.p+2,out.p+8,out.n-8+1);out.p[0]=out.p[1]=92;out.n-=6;
+        }else{dropstr(&out);return NULL;}
+    }
+#endif
+    if(!out.n||out.n>INT32_MAX||!valid(out.p,out.n,0)){dropstr(&out);return NULL;}
+    *outlen=(int32_t)out.n;return out.p;
 }
 uint64_t rt_lsp_catalog_fingerprint(const uint8_t *p,int32_t n){if(n<0||(!p&&n))return 0;return hash(p,(size_t)n);}
 void *rt_lsp_catalog_cache_path(const uint8_t *manifest,int32_t mn,const uint8_t *compiler,int32_t cn,int32_t *outlen){
