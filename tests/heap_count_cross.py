@@ -8,6 +8,7 @@ import re
 import struct
 import subprocess
 import tempfile
+from artifact_report_paths import artifact_relative_path, verify_artifact_report_paths
 
 C_SOURCE=r"""
 /* Synchronous raw ABI contract: no retained pointer, all indices in bounds. */
@@ -90,12 +91,13 @@ def verify(compiler,clang,root):
         vx=Path(receipt.read_text(encoding="utf-8").strip());assert vx.is_absolute() and vx.is_file(),(triple,vx)
         co=root/(triple+"-c.o");run(clang,"--target="+triple,"-ffreestanding","-O2","-c",csrc,"-o",co)
         for obj in (vx,co):
+            relative=artifact_relative_path(obj,root)
             blob=obj.read_bytes()
             if machine is None:
                 assert blob.startswith(b"\x00asm\x01\x00\x00\x00") and b"linking" in blob,(triple,obj,blob[:24])
             else:
                 assert blob[:6]==b"\x7fELF"+bytes([elf_class,1]) and struct.unpack_from("<HH",blob,16)==(1,machine),(triple,obj,blob[:24])
-            report["cross"].append({"triple":triple,"object":str(obj.relative_to(root)),"size":len(blob),
+            report["cross"].append({"triple":triple,"object":str(relative),"size":len(blob),
                                     "machine":machine,"elf_class":elf_class,"first24":blob[:24].hex(),"sha256":hashlib.sha256(blob).hexdigest()})
 
     # Actual 32-bit target checking, not host-width constants. A good object
@@ -120,6 +122,7 @@ if __name__=="__main__":
     parser.add_argument("--clang",required=True,type=Path)
     parser.add_argument("--work",type=Path)
     args=parser.parse_args()
+    verify_artifact_report_paths()
     if args.work:
         root=args.work.resolve();root.mkdir(parents=True,exist_ok=False)
         verify(args.compiler.resolve(),args.clang.resolve(),root)

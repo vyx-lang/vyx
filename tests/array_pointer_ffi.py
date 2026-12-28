@@ -8,6 +8,7 @@ import re
 import struct
 import subprocess
 import tempfile
+from artifact_report_paths import artifact_relative_path, verify_artifact_report_paths
 
 C_SOURCE = r"""
 /* The caller owns all three elements for the synchronous call. No C
@@ -121,12 +122,13 @@ def verify(compiler, clang, root):
         assert vxobj.is_absolute() and vxobj.is_file(), (triple,vxobj)
         run(clang,"--target="+triple,"-ffreestanding","-O2","-c",csource,"-o",cobj)
         for obj in (vxobj,cobj):
+            relative=artifact_relative_path(obj,root)
             data=obj.read_bytes()
             if machine is None:
                 assert data.startswith(b"\x00asm\x01\x00\x00\x00") and b"linking" in data,(triple,obj,data[:24])
             else:
                 assert data[:6]==b"\x7fELF\x02\x01" and struct.unpack_from("<HH",data,16)==(1,machine),(triple,obj,data[:24])
-            records.append({"triple":triple,"object":str(obj.relative_to(root)),"size":len(data),"sha256":hashlib.sha256(data).hexdigest(),"first24":data[:24].hex(),"machine":machine})
+            records.append({"triple":triple,"object":str(relative),"size":len(data),"sha256":hashlib.sha256(data).hexdigest(),"first24":data[:24].hex(),"machine":machine})
     (root/"acceptance.json").write_text(json.dumps({"records":records,"safety_rejections":list(NEGATIVE)},indent=2),encoding="utf-8")
     print(f"Array pointer FFI: 2 host executions, {len(NEGATIVE)} source safety rejections, {len(cross)*2} real cross-ABI objects PASS")
 
@@ -137,6 +139,7 @@ if __name__=="__main__":
     parser.add_argument("--clang",required=True,type=Path)
     parser.add_argument("--work",type=Path)
     args=parser.parse_args()
+    verify_artifact_report_paths()
     if args.work:
         root=args.work.resolve();root.mkdir(parents=True,exist_ok=False)
         verify(args.compiler.resolve(),args.clang.resolve(),root)
