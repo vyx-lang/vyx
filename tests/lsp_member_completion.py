@@ -343,7 +343,7 @@ def verify_autoimport_members(compiler, root, env):
         ed.finish()
     finally:
         ed.close()
-    print("single LSP session: initially missing SDK dep → explicit import workspace edit → concrete instance/static completion → native matrix run PASS",flush=True)
+    print("single LSP session: initially missing SDK dep -> explicit import workspace edit -> concrete instance/static completion -> native matrix run PASS",flush=True)
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)

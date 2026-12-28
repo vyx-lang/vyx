@@ -9,11 +9,11 @@ import tempfile
 
 
 def verify(compiler, root):
-    def run(*args, status=0):
+    def run(*args, status=0, streams=False):
         proc = subprocess.run([compiler, *args], cwd=root, text=True, capture_output=True)
         if proc.returncode != status:
             raise AssertionError(f"{args}: {proc.returncode}\n{proc.stdout}\n{proc.stderr}")
-        return proc.stdout if not status else proc.stderr
+        return proc if streams else (proc.stdout if not status else proc.stderr)
 
     def write(name, data):
         path = root / name
@@ -115,8 +115,11 @@ args = ["exec"]
     assert revision.encode() in lock
     # Both builds below must work from the pinned checkout without its origin.
     (root / "common").rename(root / "offline")
-    log = run("build", "--locked", "-j2", "--artifact-file", "app.txt")
-    assert "X" in log.splitlines()
+    result = run("build", "--locked", "-j2", "--artifact-file", "app.txt", streams=True)
+    # Build hook diagnostics intentionally go to stderr: only the requested
+    # executable may write program stdout during vyxc run. Check the exact
+    # output and channel, rather than silently allowing the hook to disappear.
+    assert "X" in result.stderr.splitlines() and "X" not in result.stdout.splitlines(), (result.stdout, result.stderr)
     assert (root / "phases.txt").read_text().splitlines() == phases
     assert subprocess.run([Path((root / "app.txt").read_text().strip())]).returncode == 42
     run("build", "--locked", "--target", "cross", "--triplet", "aarch64-unknown-linux-gnu", "--artifact-file", "cross.txt")

@@ -42,6 +42,89 @@ def uri_path(uri):
     return Path(url2pathname(parts.path)).resolve()
 
 
+def authorized_manifest_path(uri, manifest, workspace):
+    """Normalize directory aliases, but only authorize the expected document.
+
+    Resolve the parent's path rather than following a possibly symlinked
+    manifest. Resolving both entire paths (or using samefile) would authorize
+    an edit through another project's hardlink or manifest symlink.
+    """
+    path = uri_path(uri)
+    expected = manifest.parent.resolve(strict=True) / manifest.name
+    assert expected.is_relative_to(workspace), ("manifest outside workspace", expected, workspace)
+    assert path == expected, ("unexpected or escaping edit path", path, expected)
+    return path
+
+
+def verify_manifest_path_aliases(root):
+    """Exercise the client guard with actual filesystem identity/aliases."""
+    workspace = root / "Long Workspace Name For Path Alias"
+    nested = workspace / "nested"
+    nested.mkdir(parents=True)
+    manifest = workspace / "Vyx.toml"
+    manifest.write_text("[project]\nname='alias'\n", encoding="utf-8")
+    canonical = workspace.resolve(strict=True)
+    # The old lexical absolute-path check rejected this equivalent spelling.
+    alias = nested / ".." / "Vyx.toml"
+    assert authorized_manifest_path(manifest.as_uri(), alias, canonical) == manifest.resolve()
+    assert authorized_manifest_path(alias.as_uri(), manifest, canonical) == manifest.resolve()
+
+    if os.name == "nt":
+        import ctypes
+        short_path = ctypes.windll.kernel32.GetShortPathNameW
+        short_path.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint)
+        short_path.restype = ctypes.c_uint
+        needed = short_path(str(workspace), None, 0)
+        if needed:
+            buffer = ctypes.create_unicode_buffer(needed)
+            written = short_path(str(workspace), buffer, needed)
+            if written and written < needed:
+                short = Path(buffer.value) / "Vyx.toml"
+                assert short.samefile(manifest)
+                assert authorized_manifest_path(manifest.as_uri(), short, canonical) == manifest.resolve()
+                assert authorized_manifest_path(short.as_uri(), manifest, canonical) == manifest.resolve()
+                if short.parent != workspace:
+                    print("Windows short-name manifest path identity: PASS", flush=True)
+                else:
+                    print("Windows 8.3 spelling unavailable on this volume; directory alias guard verified", flush=True)
+            else:
+                print("Windows short-name fixture unavailable; directory alias guard verified", flush=True)
+        else:
+            print("Windows short-name fixture unavailable; directory alias guard verified", flush=True)
+
+    def refused(uri, expected):
+        try:
+            authorized_manifest_path(uri, expected, canonical)
+        except AssertionError:
+            return
+        raise AssertionError(("accepted unexpected manifest", uri, expected))
+
+    outside = root / "Vyx.toml"
+    outside.write_text(manifest.read_text(encoding="utf-8"), encoding="utf-8")
+    refused(outside.as_uri(), manifest)
+    other = nested / "Vyx.toml"
+    other.write_text(manifest.read_text(encoding="utf-8"), encoding="utf-8")
+    refused(other.as_uri(), manifest)
+    # Same bytes, and even the same inode/file ID, is not permission to edit a
+    # different project path. Do not loosen the guard to samefile alone.
+    hardlink = root / "hardlink.toml"
+    try:
+        os.link(manifest, hardlink)
+    except OSError:
+        pass
+    else:
+        assert hardlink.samefile(manifest)
+        refused(hardlink.as_uri(), manifest)
+    manifest.unlink()
+    try:
+        manifest.symlink_to(outside)
+    except OSError:
+        pass
+    else:
+        refused(manifest.as_uri(), manifest)
+    print("manifest directory aliases and distinct/escaping destinations: PASS", flush=True)
+
+
 def text_at(text, pos):
     """LSP offsets are UTF-16 units, including non-BMP before an edit."""
     lines = text.splitlines(keepends=True)
@@ -89,6 +172,7 @@ def caps(apply_edit=True, versioned=True):
 class Editor(Client):
     def __init__(self, compiler, root, env, *, apply_edit=True, versioned=True):
         super().__init__(compiler, root, env)
+        self.workspace = root.resolve(strict=True)
         self.manifest = (root / "Vyx.toml").absolute()
         self.docs = {}  # actual unsaved text, version, URI by canonical path
         self.applied = []
@@ -168,8 +252,7 @@ class Editor(Client):
         for change in edit["documentChanges"]:
             assert "textDocument" in change and "edits" in change, change
             ident = change["textDocument"]
-            path = uri_path(ident["uri"])
-            assert path == self.manifest, ("unexpected or escaping edit path", path, self.manifest)
+            path = authorized_manifest_path(ident["uri"], self.manifest, self.workspace)
             assert path not in originals, ("duplicate TextDocumentEdit", edit)
             if path in self.docs:
                 text, version, _ = self.docs[path]
@@ -347,7 +430,7 @@ def verify_completion_and_compile(compiler, root, env):
         ed.finish()
     finally:
         ed.close()
-    print("completion acceptance → closed manifest edit → diagnostics → native matrix run: PASS", flush=True)
+    print("completion acceptance -> closed manifest edit -> diagnostics -> native matrix run: PASS", flush=True)
 
 
 def verify_unsaved_shared(compiler, root, env):
@@ -518,7 +601,7 @@ def verify_refusals(compiler, root, env):
     try:
         manifest.symlink_to(outside)
     except OSError as exc:
-        print("symlink escape fixture skipped (OS permissions):", exc, flush=True)
+        print("symlink escape fixture skipped (OS permissions):", ascii(str(exc)), flush=True)
     else:
         ed = Editor(compiler, project, env)
         try:
@@ -680,6 +763,8 @@ def main():
         "symbol": verify_symbol_completion,
         "systems": verify_system_variant_owners,
     }
+    with tempfile.TemporaryDirectory(prefix="vyx-manifest-path-alias-") as tmp:
+        verify_manifest_path_aliases(Path(tmp))
     with tempfile.TemporaryDirectory(prefix="vyx-lsp-autoimport-") as tmp:
         for name, func in cases.items():
             if args.case and args.case != name:

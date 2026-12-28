@@ -24,7 +24,7 @@ sync = { sdk = "std:sync", target = "serial_jobs" }
 kind = "wasm"
 sources = ["app.vyx", "allocator.c"]
 deps = ["sync"]
-exports = ["exercise", "allocator_probe"]
+exports = ["exercise", "allocator_probe", "heap_overflow"]
 ]=])
     execute_process(COMMAND "${CMAKE_COMMAND}" -E env "VYX_CMAKE=${CMAKE_COMMAND}" "VYX_NINJA=${NINJA}"
         "VYX_CLANG=${CLANG}" "VYX_WASM_LD=${WASM_LD}" "VYX_STDLIB=${SOURCE}/../../stdlib"

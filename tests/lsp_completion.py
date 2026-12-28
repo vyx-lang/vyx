@@ -223,4 +223,4 @@ if __name__ == "__main__":
     for declared in (False,True):
         with tempfile.TemporaryDirectory(prefix="vyx-sdk-matrix-") as tmp:
             verify_sdk_matrix(a.compiler.resolve(),Path(tmp),env,declared)
-    print("LSP completion: SDK Matrix and re-exports, exact no-whitespace M→My, structs, constructor snippets, call snippets and overload signature selection, real stdlib import, percent URI passed")
+    print("LSP completion: SDK Matrix and re-exports, exact no-whitespace M->My, structs, constructor snippets, call snippets and overload signature selection, real stdlib import, percent URI passed")

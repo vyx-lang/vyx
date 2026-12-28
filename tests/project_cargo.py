@@ -176,7 +176,8 @@ offline = true
     assert "Building Cargo dependency other" in log and "Building Cargo dependency rs" not in log, log
     build("warm two archives", 88, cargo=False)
     manifest.write_text(manifest.read_text().replace("[dependencies.other]", "[build-dependencies.other]"))
-    assert "other is a build dependency" in run(compiler, "build", success=False)
+    denied = run(compiler, "build", success=False)
+    assert "target cannot use build dependency other" in denied, denied
 
 
 if __name__ == "__main__":

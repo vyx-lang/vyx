@@ -169,7 +169,7 @@ vyxc tests/native.vyx -c -o native.o
 | 语法、源码区间、类型和控制流 | `syntax`、`ast`、`mir`、`hir`（未优化 MIR 的兼容名） |
 | MLIR 和 LLVM 阶段 | `mlir`（默认）、`opt-mlir`、`lowered-mlir`、`llvm`、`bc` |
 | 原生产物 | `asm`、`obj`、`exe`、`cpp`（含目标汇编的 C++ 翻译单元） |
-| 模块、属性和跨语言事实 | `deps`、`vyi`、`effects`、`dcib`、`dci-requests`、`lsp-index`（语言服务语义索引内部诊断） |
+| 模块、属性和跨语言事实 | `deps`、`vyi`、`effects`、`dcib`、`dci-requests`、`lsp-index`（语言服务语义索引内部诊断）、`lsp-members`（类型成员与关联方法语义索引内部诊断） |
 
 `-O0` 至 `-O3` 设置整体优化级别。`--mir-opt` 和 `--llvm-opt` 可以分别覆盖。`--module-source` 注册模块源码，`--interface` 加载指定接口，`--interface-root` 指定接口搜索目录。消费接口时仍要链接实现。参见 [Effect 的源码和接口对照](../Effect.md#22-对比源码与接口)和 [DCI 双端示例](../DCI.md#2-用-vyx-导出并调用两个函数)。
 
