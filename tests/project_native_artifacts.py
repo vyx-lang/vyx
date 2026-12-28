@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 
@@ -133,6 +134,51 @@ sync = "std:sync"
     if linked:
         message = build("--target", "app", "--artifact-manifest", report, "--output-dir", linked, ok=False)
         assert "link" in message.lower() and not list(outside.iterdir()) and report.read_bytes() == report_bytes, message
+        # The same guard must be used for the subsequently written receipt.
+        message = build("--target", "app", "--artifact-file", linked / "product.txt", ok=False)
+        assert "link" in message.lower() and not list(outside.iterdir()), message
+        message = build("--target", "app", "--artifact-manifest", linked / "report.json", ok=False)
+        assert "link" in message.lower() and not list(outside.iterdir()), message
+
+    # A real Darwin system-root alias is not a user-created export link.
+    # The original /var spelling is what Python tempfile returns on CI.
+    # Exercise that spelling and /tmp explicitly; all descendants still
+    # use the original no-link and no-overwrite protections.
+    if sys.platform == "darwin":
+        def system_alias_roundtrip(physical, logical):
+            assert physical.resolve() == logical.resolve() and physical != logical
+            alias_report = logical / "alias-report.json"
+            alias_receipt = logical / "alias-product.txt"
+            alias_output = logical / "alias-output"
+            build("--target", "app", "--artifact-manifest", alias_report,
+                  "--artifact-file", alias_receipt, "--output-dir", alias_output)
+            alias_rows = receipt(alias_report, ["app"], alias_output)
+            primary = Path(alias_rows["app", host]["primary"])
+            assert primary == physical / "alias-output" / host / "app" / primary.name
+            assert Path(alias_receipt.read_text(encoding="utf-8").strip()) == primary
+            assert subprocess.run([primary], cwd=primary.parent, env=env).returncode == 42
+            old_report = alias_report.read_bytes()
+            target = physical / "untrusted-destination"
+            target.mkdir()
+            (physical / "untrusted-link").symlink_to(target, target_is_directory=True)
+            message = build("--target", "app", "--artifact-manifest", alias_report,
+                            "--output-dir", logical / "untrusted-link", ok=False)
+            assert "link" in message.lower() and not list(target.iterdir())
+            message = build("--target", "app", "--artifact-file", logical / "untrusted-link" / "x", ok=False)
+            assert "link" in message.lower() and not list(target.iterdir())
+            assert alias_report.read_bytes() == old_report
+
+        private_var = Path("/private/var")
+        if root.is_relative_to(private_var):
+            alias_root = Path("/var") / root.relative_to(private_var)
+            system_alias_roundtrip(root, alias_root)
+            message = build("--target", "app", "--artifact-file", alias_root / "app.vyx", ok=False)
+            assert "overwrite" in message.lower() and source.read_bytes() == old_source
+        with tempfile.TemporaryDirectory(prefix="vyx-darwin-alias-", dir="/tmp") as tmp:
+            logical = Path(tmp)
+            physical = logical.resolve()
+            assert logical.is_relative_to("/tmp") and physical.is_relative_to("/private/tmp")
+            system_alias_roundtrip(physical, logical)
 
     debug = root / "debug.json"
     debug_export = root / "debug"

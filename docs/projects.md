@@ -120,7 +120,7 @@ cpu = "sm_75"
 
 跨原生可执行文件/动态库构建时，如果没有指定目标 `runtime`，Windows、Linux、Android 和 macOS 按目标头文件、布局和 ABI 编译应用运行库，不使用宿主 archive。需要 `sdk:parallel` 的跨平台目标可指定预编译 `parallel_runtime`，没有指定且 SDK 中没有该 ABI 的 provider 时，用目标 C++ 工具链构建它。真实的系统库、SDK、启动对象及目标 C++ 标准库必须可用；没有目标 sysroot 时，支持的 CPU 仍可生成不依赖 libc 的对象/静态库，而不是伪造可执行文件。Apple 动态库/可执行文件需要相应的合法 SDK。PTX 生成不要求运行 GPU。
 
-产物导出使用 `--output-dir`，布局为 `dist/<triplet>/<target>/<filename>`。JSON 清单通过 `--artifact-manifest` 指定，未指定时多后端构建默认写入构建目录下的 `artifacts.json`。每条记录包含目标名、请求 ABI、工具链规范化 ABI、系统、产物类型、主产物路径和所有枚举产物的大小与 SHA-256；PTX 头文件（含 CUDA host 公共接口和 TMA TensorMap 编码头）、项目动态库依赖、Windows 导入库和部署的 SDK provider 也随对应目标导出。系统安装库及未声明的第三方动态依赖不自动打包。失败的构建不会写出本次成功清单。单个目标/ABI 的旧 `--artifact-file` 仍记录一个路径。
+产物导出使用 `--output-dir`，布局为 `dist/<triplet>/<target>/<filename>`。JSON 清单通过 `--artifact-manifest` 指定，未指定时多后端构建默认写入构建目录下的 `artifacts.json`。每条记录包含目标名、请求 ABI、工具链规范化 ABI、系统、产物类型、主产物路径和所有枚举产物的大小与 SHA-256；PTX 头文件（含 CUDA host 公共接口和 TMA TensorMap 编码头）、项目动态库依赖、Windows 导入库和部署的 SDK provider 也随对应目标导出。系统安装库及未声明的第三方动态依赖不自动打包。失败的构建不会写出本次成功清单。单个目标/ABI 的旧 `--artifact-file` 仍记录一个路径。产物、清单与收据路径拒绝用户创建的符号链接及 Windows 重解析点；macOS 仅在系统根别名 `/var`、`/tmp`、`/etc` 的真实目录身份及规范路径分别匹配 `/private/var`、`/private/tmp`、`/private/etc` 时统一为该物理路径，其下的其他链接仍拒绝。
 
 实际回归见 [多后端矩阵](../tests/project_matrix.py)，其 PTX 检查只编译、不运行 GPU。
 
