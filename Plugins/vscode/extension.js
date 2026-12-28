@@ -69,8 +69,9 @@ function taskFor(folder, definition) {
   const manifest=core.manifestPath(definition.manifest || path.join(uri.fsPath,'Vyx.toml'),uri.fsPath);
   const args=core.taskArguments(definition,manifest,config(uri).get('jobs',2));
   const kind=definition.command;
+  const visibleBuild=kind==='build'&&!Object.keys(process.env).some(key=>key.toUpperCase()==='VYX_BUILD_OUTPUT');
   const task=new vscode.Task({...definition,manifest,type:'vyx'},folder,'Vyx: '+kind+' ('+path.basename(path.dirname(manifest))+')','vyx',
-    new vscode.ProcessExecution(command,args,{ cwd:path.dirname(manifest) }),['$vyx']);
+    new vscode.ProcessExecution(command,args,{ cwd:path.dirname(manifest),...(visibleBuild?{env:{VYX_BUILD_OUTPUT:'summary'}}:{}) }),['$vyx']);
   if(kind==='build') task.group=vscode.TaskGroup.Build;
   if(kind==='test') task.group=vscode.TaskGroup.Test;
   return task;

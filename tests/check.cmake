@@ -407,6 +407,8 @@ reject("fn f() -> fn() -> i32 { var x = 1; let g = [&mut x]() -> i32 { return *x
 reject("fn f() -> i32 { let n = 1; let g = [n]() -> i32 { return n; }; let h = g; return g(); }" "moved")
 
 run_example(layout)
+run_example(rtti)
+reject([[fn f()->void {var info=typeof::<i32>();info.typeSize=100;}]] "type metadata is read-only")
 run_example(pointers)
 run_example(pointers second-slot)
 run_example(pointer_loans)

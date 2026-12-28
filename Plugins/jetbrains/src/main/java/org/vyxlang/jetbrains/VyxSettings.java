@@ -11,6 +11,7 @@ public final class VyxSettings implements PersistentStateComponent<VyxSettings.V
    public boolean useLsp4ij=false;
    public String debugger="lldb";
    public String adapterPath="";
+   public String debuggerPythonHome="";
  }
  private Values state=new Values();
  private Boolean activeLsp4ij;

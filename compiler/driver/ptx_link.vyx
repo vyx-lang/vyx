@@ -72,6 +72,116 @@ fn ptx_mark_kernels(ir: i32, kernels: SymbolTable<PtxKernel>, cx: &mut CompilerS
     return out;
 }
 
+// The Clang driver may be newer than the compiler's LLVM18 SDK. Close
+// the final, explicit device entry graph directly in Clang's canonical
+// textual linked IR, rather than reparsing new IR attributes in old LLVM.
+// Preserve any definition referenced from module-level globals/aliases/
+// metadata, and every transitive function reference from listed kernels.
+// Only wholly unreachable function definitions are removed; reachable
+// external declarations, device globals and ABI/linkage remain intact.
+derive(Copy)
+struct PtxDefinition {start:i32,end:i32,live:bool}
+fn ptx_llvm_name_end(ir:i32,start:i32,limit:i32)->i32 {
+    if(start>=limit){return start;}
+    if(Buffers::get(ir,start)==34){
+        var k=start+1;while(k<limit&&Buffers::get(ir,k)!=34){k+=1;}
+        return if(k<limit){k+1}else{start};
+    }
+    var k=start;while(k<limit){
+        let c=Buffers::get(ir,k);
+        if(!ptx_ident(c)&&!ptx_digit(c)&&c!=36&&c!=45&&c!=46){break;}k+=1;
+    }
+    return k;
+}
+fn ptx_mark_live(row:SymbolId<PtxDefinition>,queue:i32)->void{
+    if(!row.present()){return;}let ptr=row.address();
+    var address=ptr;let entry=ptr_borrow_mut(address,&mut address);
+    if(!entry.live){entry.live=true;Buffers::push(queue,row.raw());}
+}
+fn ptx_live_references(ir:i32,start:i32,end:i32,definitions:SymbolTable<PtxDefinition>,queue:i32)->void {
+    var i=start;
+    while(i<end){
+        if(Buffers::get(ir,i)==64){
+            let begin=i+1;let finish=ptx_llvm_name_end(ir,begin,end);
+            if(finish>begin){
+                let symbol=Buffers::create();annotation_copy(ir,begin,finish,symbol);
+                ptx_mark_live(definitions.named(symbol),queue);i=finish;continue;
+            }
+        }
+        i+=1;
+    }
+}
+fn ptx_unresolved_libdevice(ir:i32,start:i32,end:i32,declared:i32,cx:&mut CompilerSession)->void{
+    var i=start;while(i<end){
+        if(Buffers::get(ir,i)==64){
+            let begin=i+1;let finish=ptx_llvm_name_end(ir,begin,end);
+            if(finish>begin){
+                let name=Buffers::create();annotation_copy(ir,begin,finish,name);
+                if(Buffers::contains_text(declared,name)){
+                    let message=overload_copy(text_bytes("CUDA libdevice symbol not resolved: "));
+                    Buffers::append(message,name);append(message,"; set VYX_CUDA_LIBDEVICE or CUDA_PATH to a CUDA toolkit");
+                    rt_fatal(message,cx);
+                }
+                i=finish;continue;
+            }
+        }
+        i+=1;
+    }
+}fn ptx_close_device(ir:i32,kernels:SymbolTable<PtxKernel>,cx:&mut CompilerSession)->i32{
+    let defs=SymbolTable<PtxDefinition>::new();let declared=Buffers::create();let size=Buffers::len(ir);var line=0;
+    while(line<size){
+        var end=line;while(end<size&&Buffers::get(ir,end)!=10){end+=1;}
+        let text=Buffers::create();annotation_copy(ir,line,end,text);
+        // Module-level assembler may reference non-LLVM symbols by name.
+        // Do not infer a closed graph for that exceptional input.
+        if(starts(text,"module asm")){return ir;}
+        if(starts(text,"declare ")){
+            var at=line;while(at<end&&Buffers::get(ir,at)!=64){at+=1;}
+            let finish=ptx_llvm_name_end(ir,at+1,end);
+            if(at<end&&finish>at+1){
+                let name=Buffers::create();annotation_copy(ir,at+1,finish,name);
+                if(starts(name,"__nv_")){Buffers::push(declared,name);}
+            }
+        }
+        if(starts(text,"define ")){
+            var at=line;while(at<end&&Buffers::get(ir,at)!=64){at+=1;}
+            let finish=ptx_llvm_name_end(ir,at+1,end);
+            if(at>=end||finish<=at+1){return rt_fatal(text_bytes("cannot parse a PTX linked function name"),cx);}
+            let name=Buffers::create();annotation_copy(ir,at+1,finish,name);
+            var body=if(end<size){end+1}else{end};var closed=false;
+            while(body<size){
+                var tail=body;while(tail<size&&Buffers::get(ir,tail)!=10){tail+=1;}
+                if(Buffers::get(ir,body)==125){
+                    end=tail;closed=true;break;
+                }
+                body=if(tail<size){tail+1}else{tail};
+            }
+            if(!closed||defs.contains(name)){return rt_fatal(text_bytes("cannot bound a unique PTX linked function"),cx);}
+            let stop=if(end<size){end+1}else{end};
+            defs.insert(SymbolId<PtxDefinition>::create(PtxDefinition{start:line,end:stop,live:false},CompilerRecordKind::PtxDefinition,name));
+        }
+        line=if(end<size){end+1}else{end};
+    }
+    let queue=Buffers::create();var previous=0;var n=0;
+    while(n<defs.len()){
+        let row=defs.get(n);let item=row.value();
+        ptx_live_references(ir,previous,item.start,defs,queue);
+        if(kernels.contains(Buffers::name(row.raw()))){ptx_mark_live(row,queue);}
+        previous=item.end;n+=1;
+    }
+    ptx_live_references(ir,previous,size,defs,queue);
+    var visit=0;while(visit<Buffers::len(queue)){
+        let row=SymbolId<PtxDefinition>::from_record(Buffers::get(queue,visit),CompilerRecordKind::PtxDefinition);
+        let item=row.value();ptx_live_references(ir,item.start,item.end,defs,queue);visit+=1;
+    }
+    let out=Buffers::create();previous=0;n=0;
+    while(n<defs.len()){
+        let item=defs.get(n).value();annotation_copy(ir,previous,item.start,out);
+        if(item.live){if(Buffers::len(declared)>0){ptx_unresolved_libdevice(ir,item.start,item.end,declared,cx);}annotation_copy(ir,item.start,item.end,out);}
+        previous=item.end;n+=1;
+    }
+    annotation_copy(ir,previous,size,out);return out;
+}
 fn ptx_link(args: &DriverArgs, cx: &mut CompilerSession) -> i32 {
     let flags = args.all(DriverKey::Flag); let options = args.all(DriverKey::LinkArg);
     let clang = args.text(DriverKey::Clang, rt_tool(2));
@@ -100,7 +210,10 @@ fn ptx_link(args: &DriverArgs, cx: &mut CompilerSession) -> i32 {
         ptx_link_input(cmd, archiver, path, cx); i = i + 1;
     }
     let linked = rt_temp(); push_text(cmd, "-o"); Buffers::push(cmd, linked); rt_run(cmd, cx);
-    if (kernels.len() > 0) { rt_write(linked, ptx_mark_kernels(rt_read(linked, cx), kernels, cx), cx); }
+    if(kernels.len()>0){
+        let marked=ptx_mark_kernels(rt_read(linked,cx),kernels,cx);
+        rt_write(linked,ptx_close_device(marked,kernels,cx),cx);
+    }
     if (saved_ir != 0) { rt_atomic_write(saved_ir, rt_read(linked, cx)); }
     let lower = Buffers::create(); Buffers::push(lower, clang); Buffers::append(lower, flags); Buffers::append(lower, options);
     push_text(lower, "-Wno-override-module"); push_text(lower, "-S"); push_text(lower, "-x"); push_text(lower, "ir");

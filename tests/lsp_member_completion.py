@@ -152,11 +152,12 @@ def verify(probe, baseline=False):
         assert not {"data","rows","at","matmul"}<=set(instance) or not {"from","zeros"}<=set(static)
         print("legacy missing Matrix instance/static completion reproduced",flush=True)
         return
-    common=("unrelated_global","mat","Grid","Matrix","print","foo","g","sin")
+    common=("unrelated_global","mat","Grid","Matrix","print","foo","g")
     names(instance,["data","rows","cols","at","transpose","matmul","len","index","norm"],
           (*common,"from","zeros","as_raw_mut","at_mut","index_mut","row_mut"))
-    names(static,["from","zeros"],(*common,"rows","data","at","matmul","transpose","norm"))
+    names(static,["from","zeros"],(*common,"rows","data","at","matmul","transpose","norm","sin","sin_into"))
     assert instance["data"]["kind"] in (5,10),instance["data"]
+    names(instance,["sin","sin_into","exp","log"])
     assert "matrix<f32,3,3>" in detail(instance["data"]),instance["data"]
     assert "&f32" in detail(instance["at"]),instance["at"]
     assert "Matrix<f32,3,K>" in detail(instance["matmul"]),instance["matmul"]
@@ -234,24 +235,24 @@ def verify(probe, baseline=False):
     # User types need the same generic/const machinery; private members remain
     # inaccessible across modules, and mutable methods require a mutable value.
     user=probe.complete("let x=g.;","let x=g.")
-    names(user,["values","first","extent","put"],(*common,"hidden","secret","from","rows"))
+    names(user,["values","first","extent","put"],(*common,"sin","sin_into","hidden","secret","from","rows"))
     assert "[i32;3]" in detail(user["values"]),user["values"]
     assert "&i32" in detail(user["first"]),user["first"]
     assert "i32" in detail(user["put"]),user["put"]
     immutable=probe.complete("let x=g.;","let x=g.",source=BASE.replace("var g=","let g="))
-    names(immutable,["values","first","extent"],(*common,"put","hidden","secret","from"))
+    names(immutable,["values","first","extent"],(*common,"sin","sin_into","put","hidden","secret","from"))
     stat=probe.complete("let x=Grid<i32,3>::;","let x=Grid<i32,3>::",trigger=":")
-    names(stat,["from"],(*common,"first","extent","put","secret","hidden","values"))
+    names(stat,["from"],(*common,"sin","sin_into","first","extent","put","secret","hidden","values"))
     assert "[i32;3]" in detail(stat["from"]),stat["from"]
     # Non-generic structs are served through the same true type probe.
     plain=probe.complete("let plain=Plain::new(42); let x=plain.;","let x=plain.")
-    names(plain,["value","read"],(*common,"new","from","put","rows","hidden"))
+    names(plain,["value","read"],(*common,"sin","sin_into","new","from","put","rows","hidden"))
     assert "i32" in detail(plain["value"]),plain["value"]
     plain_static=probe.complete("let x=Plain::;","let x=Plain::",trigger=":")
-    names(plain_static,["new"],(*common,"read","value","from","rows"))
+    names(plain_static,["new"],(*common,"sin","sin_into","read","value","from","rows"))
     wrapped=probe.complete("let wrapper=Wrapper<i32,3>::from(Grid<i32,3>::from([1,2,3],9)); let x=wrapper.grid.;",
         "let x=wrapper.grid.")
-    names(wrapped,["values","first","extent"],(*common,"hidden","secret","from","put","grid"))
+    names(wrapped,["values","first","extent"],(*common,"sin","sin_into","hidden","secret","from","put","grid"))
     assert "[i32;3]" in detail(wrapped["values"]),wrapped["values"]
     assert "&i32" in detail(wrapped["first"]),wrapped["first"]
     # Existing explicit method arguments must be preserved on acceptance.

@@ -20,7 +20,10 @@ public final class VyxProgressProbe extends com.intellij.codeInspection.GlobalIn
    var matcher=Pattern.compile("(?m)^\\[(\\d+)/(\\d+)\\] (.+)$").matcher(text);int last=0,total=0,count=0;
    while(matcher.find()){int n=Integer.parseInt(matcher.group(1)),t=Integer.parseInt(matcher.group(2));if(n<=last||t<1||(total!=0&&total!=t)||n>t)throw new AssertionError("Bad monotonic progress: "+text);last=n;total=t;count++;}
    if(count==0||last!=total)throw new AssertionError("No complete progress: "+text);
-   if(cached&&!text.contains("Up to date"))throw new AssertionError("Warm run no cache summary: "+text);
+   if(cached&&!text.contains("Cache "))throw new AssertionError("Warm run no timed cache tasks: "+text);
+   if(!Pattern.compile("(?m)^Target app\\noutput: .+\\nDuration: \\d+\\.\\d{3} ms\\nTotal: \\d+\\.\\d{3} ms$").matcher(text).find())throw new AssertionError("Unified target report missing: "+text);
+   if(text.contains("work sum")||text.contains("0 executed"))throw new AssertionError("Verbose statistics leaked into default output: "+text);
+   if(!Pattern.compile("\\[\\d+\\.\\d{3} ms\\]").matcher(text).find())throw new AssertionError("No measured task time: "+text);
  }
  static void runProject(Project project)throws Exception{
    if(!ONCE.compareAndSet(false,true))return;
@@ -33,13 +36,19 @@ public final class VyxProgressProbe extends com.intellij.codeInspection.GlobalIn
      var output=new AtomicReference<ExecutionResult>();var failure=new AtomicReference<Throwable>();
      edt(()->{try{var state=cfg.getState(executor,env);var result=state.execute(executor,env.getRunner());if(result.getExecutionConsole()==null)throw new AssertionError("Missing actual IDE ConsoleView");result.getExecutionConsole().getComponent();output.set(result);}catch(Throwable ex){failure.set(ex);}});
      if(failure.get()!=null)throw new AssertionError(failure.get());var result=output.get();if(!(result.getExecutionConsole() instanceof ConsoleView console))throw new AssertionError("Not ConsoleView");
-     var handler=result.getProcessHandler();var stdout=new StringBuffer();var stderr=new StringBuffer();
-     handler.addProcessListener(new ProcessAdapter(){@Override public void onTextAvailable(ProcessEvent event,Key type){if(type==ProcessOutputTypes.STDOUT)stdout.append(event.getText());if(type==ProcessOutputTypes.STDERR)stderr.append(event.getText());}});
+     var handler=result.getProcessHandler();var stdout=new StringBuffer();var stderr=new StringBuffer();var colored=new java.util.concurrent.atomic.AtomicInteger();
+     handler.addProcessListener(new ProcessAdapter(){@Override public void onTextAvailable(ProcessEvent event,Key type){if(ProcessOutputType.isStdout(type))stdout.append(event.getText());if(ProcessOutputType.isStderr(type)){stderr.append(event.getText());if(type!=ProcessOutputTypes.STDERR)colored.incrementAndGet();}}});
      edt(handler::startNotify);if(!handler.waitFor(45000)||handler.getExitCode()==null||handler.getExitCode()!=0)throw new AssertionError("Actual RunProfile failed "+stdout+"\n"+stderr);
      var actualText=new AtomicReference<String>();edt(()->{try{console.getClass().getMethod("flushDeferredText").invoke(console);actualText.set((String)console.getClass().getMethod("getText").invoke(console));}catch(Exception e){throw new AssertionError(e);}});
      String err=stderr.toString().replace("\r\n","\n"),out=stdout.toString().replace("\r\n","\n"),view=actualText.get().replace("\r\n","\n");
      verifyProgress(err,mode.equals("run"));if(!view.contains("["))throw new AssertionError("IDE ConsoleView missing rendering: "+view);
+     if(System.getenv("NO_COLOR")==null&&System.getenv("VYX_COLOR")==null&&colored.get()==0)throw new AssertionError("IDE did not receive ANSI-decoded stderr colors: "+view);
      if(mode.equals("run")&&(!out.contains("VYX_PROGRESS_PROBE")||!view.contains("VYX_PROGRESS_PROBE")))throw new AssertionError("Program stdout not shown in IDE console");
+     if(mode.equals("build")&&System.getenv("VYX_BUILD_OUTPUT")==null){
+       if(!out.isBlank())throw new AssertionError("Visible IDE build has duplicate raw stdout path: "+out);
+       var target=Pattern.compile("(?m)^output: (.+)$").matcher(err);if(!target.find())throw new AssertionError("Missing output path");
+       String file=target.group(1);if(view.indexOf(file)<0||view.indexOf(file)!=view.lastIndexOf(file))throw new AssertionError("Expected one rendered target path: "+view);
+     }
      if(err.contains("[1/")&&!view.contains("[1/"))throw new AssertionError("Cold progress missing from ConsoleView");
      Files.writeString(root.resolve(mode+".stdout"),out);Files.writeString(root.resolve(mode+".stderr"),err);Files.writeString(root.resolve(mode+".console.txt"),view);
      System.out.println("VYX_PROGRESS_CONSOLE PASS "+mode+" exit0\nSTDERR:\n"+err+"STDOUT:\n"+out+"CONSOLE:\n"+view);

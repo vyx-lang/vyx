@@ -86,6 +86,65 @@ print("${*mat.at(0,0)} ${*mat.at(0,1)} ${*mat.at(0,2)}\n");
 ```
 
 在 IDE 中输入 `mat.` 或 `Matrix<f32,3,3>::` 可获具体类型的成员列表；支持 snippet 的客户端可以直接填完 `matmul` 或 `reshape` 调用参数。已有的括号或显式泛型后缀不会重复插入。
+### 矩阵、向量与 CUDA 算子
+
+主机值方法保留原形状；Math 矩阵底层仍为行优先连续 `matrix<T,R,C>`，
+Vector 底层为 `vector<T,N>`。`*` 和 `mul` 仍是逐元素乘，
+`matmul` 是真正矩阵乘，`matmul_add(&b,&c)` 是普通主机 A×B+C，
+绝不自动替换为降精度 Tensor Core。
+
+| 功能 | Matrix | Vector |
+| --- | --- | --- |
+| 逐元素 | add/sub/mul/div/rem、abs、sqrt、fma | 同左 |
+| 激活 | relu、sigmoid、silu、gelu_tanh、softmax | 同左 |
+| 归约 | sum_last/min_last/max_last/mean_last/dot_last/norm_last | sum/min/max/mean/dot/norm_value（原 norm() 仍返回 f64） |
+| 归一化 | normalize 逐行 L2，零行输出 0 | normalize 整个向量 |
+| 线性代数 | transpose、matmul、matvec、matmul_add | transpose、outer |
+| 标量数学 | sin/cos/tan、asin/acos/atan、sinh/cosh/tanh/asinh/acosh/atanh、exp/exp2/expm1、log/log2/log10/log1p、cbrt、floor/ceil/trunc/round、atan2/pow/fmod/copysign | 同左 |
+
+浮点数学、均值、L2 归一化使用 f32 或 f64；L2 缩放避免先平方的
+溢出/下溢，零行明确定义为 0。整数绝对值遇到本类型最小值（正幅度
+无法表示）触发错误，不能返回负的“绝对值”。标准库值方法通常在
+主机分配结果；设备端使用显式输出的 `*_into` 接口（逐元素每线程一个
+单元，规约/归一化每线程一行，warp 算子每完整 Warp 一行）。
+`atan2` 的第一个输入是 y，第二个是 x，`pow` 等二元方法逐元素接收
+同形状右操作数。原 `std.numerics` 的可选 SIMD/BLAS 路径继续有效。
+
+### 明确的 CUDA MMA：D=A×B+C
+
+```vyx
+module gpu_ops;
+use std.math;
+
+export "C" {
+    fn gemm(out:*Matrix<f32,17,13>, a:*Matrix<f32,17,35>,
+            b:*Matrix<f32,35,13>, c:*Matrix<f32,17,13>) -> void {
+        (&a[0]).mma_fp16_into(&b[0], &c[0], &mut out[0]);
+    }
+}
+```
+
+显式 `mma_tf32_into`、`mma_fp16_into`、`mma_bf16_into` 和四种
+FP8 组合实际使用硬件的初始 C 累加寄存器，不是 matmul 后再启动加法。
+对应 `matmul_*_into` 使用零累加初值；u8 原始 FP8 编码额外支持
+`*_packed_into`，C/D 都仍为 f32。所有输入输出由形状泛型约束；
+SM80+/PTX7.0+ 与 FP8 SM89+/PTX8.4+ 规则见 [GPU 指南](../../docs/gpu.md)。
+普通 CPU 工作不能调用这些明确的 Tensor Core API，也不默默回退低精度。
+
+使用 `*_into` CUDA 方法的核函数必须以足够线程覆盖输入，并保留
+所有全局显存缓冲区；存在跨全局依赖的操作应分开 Kernel 发射。
+MMA 需要完整 Warp，128 线程每块时一个 Warp 计算 16×8 tile。
+`softmax_warp_into`、`layer_norm_warp_into`、`rms_norm_warp_into`
+同样需要完整 Warp。借用方法避免同时可变/共享别名；原生底层
+MMA 指针接口允许同一形状的 C/D 精确原地累加，但不允许部分重叠或
+A/B 与输出不安全重叠。
+
+CUDA 标量三角、指数、对数等 28 组 f32/f64 数学函数来自 NVIDIA
+实际 libdevice，主机仍使用系统 libm。原生构建从 `CUDA_PATH`、
+`CUDA_HOME` 或显式 `VYX_CUDA_LIBDEVICE` 读取本机
+`nvvm/libdevice/libdevice.10.bc`；不随 Vyx 重分发 NVIDIA 的二进制。
+普通 MMA、激活等不依赖 libdevice 的设备程序仍可在没有 CUDA SDK
+的环境下输出 PTX。缺少实际被调用的 libdevice 符号明确诊断。
 ### UFCS、整数范围与固定精度格式化
 
 Vyx 的 UFCS 可将自由函数第一参数写为接收者：`fn to_string(m: Matrix<f32,3,3>) -> String` 定义后，可用 `mat.to_string()`；真实同名方法优先。`&mat.to_string()` 借用的是调用返回的临时 String，而不是把 `mat` 自动改成引用；编译器仍检查返回借用不能逃出临时生命周期。

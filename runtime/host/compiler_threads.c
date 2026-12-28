@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <stdatomic.h>
-#include <time.h>
+#include "../../stdlib/time/monotonic.h"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -121,14 +121,6 @@ int32_t rt_compiler_parallel_for(void *context,VyxCompilerTask task,int32_t coun
 }
 
 uint64_t rt_compiler_clock_ns(void) {
-#ifdef _WIN32
-    LARGE_INTEGER t,f;
-    if(!QueryPerformanceCounter(&t)||!QueryPerformanceFrequency(&f)||f.QuadPart<=0)return 0;
-    uint64_t ticks=(uint64_t)t.QuadPart, hz=(uint64_t)f.QuadPart;
-    return (ticks/hz)*UINT64_C(1000000000)+(ticks%hz)*UINT64_C(1000000000)/hz;
-#else
-    struct timespec t;
-    if(clock_gettime(CLOCK_MONOTONIC,&t)!=0)return 0;
-    return (uint64_t)t.tv_sec*UINT64_C(1000000000)+(uint64_t)t.tv_nsec;
-#endif
+    const uint64_t value=vyx_time_monotonic_nanos();
+    return value==UINT64_MAX?0:value;
 }

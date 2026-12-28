@@ -6,7 +6,8 @@ async function run(){
  for(const verb of ['build','run']){
   await runTask(verb,manifest);const root=process.env.VYX_PROGRESS_CAPTURE,stdout=fs.readFileSync(path.join(root,verb+'.stdout'),'utf8'),stderr=fs.readFileSync(path.join(root,verb+'.stderr'),'utf8');
   const rows=[...stderr.matchAll(/^\[(\d+)\/(\d+)\] (.+)$/gm)];assert.ok(rows.length>0,stderr);let last=0,total=Number(rows[0][2]);for(const m of rows){assert.equal(Number(m[2]),total);assert.ok(Number(m[1])>last);last=Number(m[1]);}assert.equal(last,total);
-  if(verb==='run'){assert.match(stderr,/Up to date/);assert.match(stdout,/VYX_PROGRESS_PROBE/);}else{assert.match(stderr,/Compile|Compiling|Link/);}
+  assert.match(stderr,/^Target app\r?\noutput: .+\r?\nDuration: \d+\.\d{3} ms\r?\nTotal: \d+\.\d{3} ms$/m);
+  if(verb==='run'){assert.match(stderr,/Cache .+ to .+ \[\d+\.\d{3} ms\]/);assert.match(stdout,/VYX_PROGRESS_PROBE/);}else{assert.match(stderr,/Compile|Compiling|Link/);if(!process.env.VYX_BUILD_OUTPUT)assert.equal(stdout.trim(),'');}
   console.log('VYX_PROGRESS_TASK PASS '+verb+' task exit0, stdout/stderr teed unmodified to real VSCode task terminal\n'+stderr+'\n'+stdout);
  }
  console.log('VYX_REAL_PROGRESS PASS actual VSCode build/run tasks');

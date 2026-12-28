@@ -155,8 +155,68 @@ fn data_activation(op: i32, x: i32, gpu: bool, cx: &mut CompilerSession) -> i32 
     // evaluates exp on a positive exponent, even for very large inputs.
     return vx_binary(STAR, x, data_sigmoid(vx_binary(STAR, t, data_float_literal(ty, 2.0, cx), cx), gpu, cx), cx);
 }
-fn advanced_data_cell(op: i32, shape: DataShape, out: i32, input: i32, index: i32, gpu: bool, cx: &mut CompilerSession) -> void {
+fn data_abs_value(value:i32,element:i32,cx:&mut CompilerSession)->i32 {
+    if(type_id(element).is_unsigned()){return value;}
+    if(type_id(element).is_float()){
+        let bits=if(element==F32){U32}else{U64};
+        let mask=if(element==F32){cast_value(vx_literal(U32,2147483647,cx),bits,cx)}
+            else{emit_constant(words(U64,9223372036854775807u64),cx)};
+        let raw=mir_instruction(MirOpcode::Bitcast,bits,sdk_one(value),cx);
+        return mir_instruction(MirOpcode::Bitcast,element,sdk_one(vx_binary(AMP,raw,mask,cx)),cx);
+    }
+    let zero=vx_literal(element,0,cx);
+    let negative=vx_binary(LT,value,zero,cx);let magnitude=vx_binary(MINUS,zero,value,cx);
+    // The most-negative signed value has no positive representation.
+    // Do not quietly return a negative result from an absolute-value API.
+    let invalid=mir_instruction(MirOpcode::BitAnd,BOOL,pair(negative,vx_binary(EQ,magnitude,value,cx)),cx);
+    let bad=next_label(cx);let good=next_label(cx);choose(invalid,bad,good,cx);label(bad,cx);
+    mir_trap(cx);mir_unreachable(cx);label(good,cx);
+    return scalar_select(negative,magnitude,value,cx);
+}
+fn data_minimum(a:i32,b:i32,cx:&mut CompilerSession)->i32 {
+    let ty=value_type(a,cx);let less=vx_binary(LT,a,b,cx);
+    if(!type_id(ty).is_float()){return scalar_select(less,a,b,cx);}
+    return scalar_select(mir_instruction(MirOpcode::BitOr,BOOL,pair(less,vx_binary(NE,a,a,cx)),cx),a,b,cx);
+}
+// A scaled two-pass norm avoids premature squaring overflow/underflow.
+// Normalize uses x/scale/sqrt(sum), rather than forming a potentially
+// overflowing norm. Each GPU thread owns one complete row.
+fn data_scaled_norm(shape:DataShape,out:i32,input:i32,row:i32,normalize:bool,cx:&mut CompilerSession)->void {
+    let e=shape.element;let cols=Buffers::last(shape.dimensions);let offset=gpu_stride(row,cols,cx);let zero=vx_literal(e,0,cx);
+    let scale_slot=allocate_slot(e,cx);store_slot(scale_slot,zero,cx);
+    let scan=DataLoop::open(cols,cx);
+    let x=data_item(input,e,vx_binary(PLUS,offset,scan.index,cx),cx);
+    store_slot(scale_slot,nvptx_maximum(load_place(scale_slot,cx),data_abs_value(x,e,cx),cx),cx);scan.close(cx);
+    let scale=load_place(scale_slot,cx);
+    vx_if_test(vx_binary(EQ,scale,zero,cx),cx);
+    if(normalize){
+        let fill=DataLoop::open(cols,cx);store_slot(data_cell(out,e,vx_binary(PLUS,offset,fill.index,cx),cx),zero,cx);fill.close(cx);
+    }else{store_slot(data_cell(out,e,row,cx),zero,cx);}
+    vx_else_start(cx);
+    let squares=allocate_slot(e,cx);store_slot(squares,zero,cx);
+    let sum=DataLoop::open(cols,cx);let item=data_abs_value(data_item(input,e,vx_binary(PLUS,offset,sum.index,cx),cx),e,cx);
+    let ratio=scalar_select(vx_binary(EQ,item,scale,cx),data_float_literal(e,1.0,cx),vx_binary(SLASH,item,scale,cx),cx);
+    store_slot(squares,fused_multiply_add(ratio,ratio,load_place(squares,cx),e,cx),cx);sum.close(cx);
+    cx.sdk_data_operations=true;
+    let root=mir_instruction(MirOpcode::Sqrt,e,sdk_one(load_place(squares,cx)),cx);
+    if(normalize){
+        let write=DataLoop::open(cols,cx);let at=vx_binary(PLUS,offset,write.index,cx);
+        let value=vx_binary(SLASH,vx_binary(SLASH,data_item(input,e,at,cx),scale,cx),root,cx);
+        store_slot(data_cell(out,e,at,cx),value,cx);write.close(cx);
+    }else{store_slot(data_cell(out,e,row,cx),vx_binary(STAR,scale,root,cx),cx);}
+    vx_if_end(cx);
+}
+fn advanced_data_cell(op: i32, shape: DataShape, out: i32, input: i32, index: i32, gpu: bool, cx: &mut CompilerSession, right:i32=0) -> void {
     let columns = Buffers::last(shape.dimensions); let element = shape.element;
+    if(op==DATA_NORM_LAST||op==DATA_NORMALIZE_LAST){
+        data_scaled_norm(shape,out,input,index,op==DATA_NORMALIZE_LAST,cx);return;
+    }
+    if(op==DATA_ABS_EACH||op==DATA_SQRT_EACH){
+        let x=data_item(input,element,index,cx);var value=0;
+        if(op==DATA_ABS_EACH){value=data_abs_value(x,element,cx);}
+        else{cx.sdk_data_operations=true;value=mir_instruction(MirOpcode::Sqrt,element,sdk_one(x),cx);}
+        store_slot(data_cell(out,element,index,cx),value,cx);return;
+    }
     if (activation_data_operation(op)) {
         store_slot(data_cell(out, element, index, cx), data_activation(op, data_item(input, element, index, cx), gpu, cx), cx);
         return;
@@ -172,21 +232,26 @@ fn advanced_data_cell(op: i32, shape: DataShape, out: i32, input: i32, index: i3
     }
     let offset = gpu_stride(index, columns, cx);
     let slot = allocate_slot(element, cx);
-    let first = if (op == DATA_SUM_LAST) { vx_literal(element, 0, cx) } else { data_item(input, element, offset, cx) };
+    let first=if(op==DATA_SUM_LAST||op==DATA_DOT_LAST||op==DATA_MEAN_LAST){vx_literal(element,0,cx)}else{data_item(input,element,offset,cx)};
     store_slot(slot, first, cx);
     let scan = DataLoop::open(columns, cx);
-    let value = data_item(input, element, vx_binary(PLUS, offset, scan.index, cx), cx);
-    let next = if (op == DATA_SUM_LAST) { vx_binary(PLUS, load_place(slot, cx), value, cx) } else { nvptx_maximum(load_place(slot, cx), value, cx) };
-    store_slot(slot, next, cx); scan.close(cx);
-    store_slot(data_cell(out, element, index, cx), load_place(slot, cx), cx);
+    let at=vx_binary(PLUS,offset,scan.index,cx);
+    var value=data_item(input,element,at,cx);
+    if(op==DATA_DOT_LAST){value=vx_binary(STAR,value,data_item(right,element,at,cx),cx);}
+    let prior=load_place(slot,cx);
+    let next=if(op==DATA_MAX_LAST){nvptx_maximum(prior,value,cx)}elif(op==DATA_MIN_LAST){data_minimum(prior,value,cx)}else{vx_binary(PLUS,prior,value,cx)};
+    store_slot(slot,next,cx);scan.close(cx);
+    var result=load_place(slot,cx);
+    if(op==DATA_MEAN_LAST){result=vx_binary(SLASH,result,data_float_literal(element,columns as f64,cx),cx);}
+    store_slot(data_cell(out,element,index,cx),result,cx);
 }
-fn emit_advanced_data(op: i32, shape: DataShape, out: i32, input: i32, gpu: bool, cx: &mut CompilerSession) -> void {
-    let count = if (op == DATA_TRANSPOSE || activation_data_operation(op)) { shape.count } else { shape.count / Buffers::last(shape.dimensions) };
+fn emit_advanced_data(op:i32,shape:DataShape,out:i32,input:i32,gpu:bool,cx:&mut CompilerSession,right:i32=0)->void {
+    let count = if (op == DATA_TRANSPOSE || data_elementwise_advanced(op)) { shape.count } else { shape.count / Buffers::last(shape.dimensions) };
     if (gpu) {
         let index = nvptx_x_index(cx); vx_if_test(vx_binary(LT, index, vx_literal(USIZE, count, cx), cx), cx);
-        advanced_data_cell(op, shape, out, input, index, gpu, cx); vx_else_start(cx); vx_if_end(cx);
+        advanced_data_cell(op,shape,out,input,index,gpu,cx,right); vx_else_start(cx); vx_if_end(cx);
     } else {
-        let scan = DataLoop::open(count, cx); advanced_data_cell(op, shape, out, input, scan.index, gpu, cx); scan.close(cx);
+        let scan = DataLoop::open(count, cx); advanced_data_cell(op,shape,out,input,scan.index,gpu,cx,right); scan.close(cx);
     }
 }
 

@@ -24,6 +24,8 @@
 | 包与用法 | 模块 | 能力和外部依赖 | 清单 | 示例 |
 | --- | --- | --- | --- | --- |
 | [`std:core`](core/README.md) | `std.core` | Box、Rc、Weak、时间、随机数、UUID、URL | [配置](core/Vyx.toml) | [代码](../tests/stdlib_core_values.vyx) |
+| [`std:any`](any/README.md) | `std.any` | 安全拥有型类型擦除、原始类型互转与精确类型检查 | [配置](any/Vyx.toml) | [代码](../tests/stdlib_any.vyx) |
+| [`std:time`](time/README.md) | `std.time` | 原生高精度单调时钟、区间计时；编译器与标准库共用 | [配置](time/Vyx.toml) | [代码](time/README.md) |
 | [`std:std`](std/README.md) | `std.alloc`、`std.bits`、`std.semver`、`std.reflect` | 分配器、整数位运算、版本约束、反射 | [配置](std/Vyx.toml) | [代码](../tests/stdlib_reflect.vyx) |
 | [`std:args`](args/README.md) | `std.args` | 进程参数、类型化命令行、帮助、补全、man 页 | [配置](args/Vyx.toml) | [代码](../tests/stdlib_cli.vyx) |
 | [`std:io`](io/README.md) | `std.io` | 文件、目录、路径、环境、进程、异步文件 | [配置](io/Vyx.toml) | [代码](../tests/stdlib_io.vyx) |

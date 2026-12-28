@@ -62,7 +62,10 @@ public final class Smoke {
      }
      System.out.println("Real Vyx LSP + lexer + official Windows SDK command ownership PASS");
      if(args.length>=2){
-       var dap=VyxCommands.commandLine(compiler,VyxCommands.dapArguments("lldb",args[1],true),root,System.getenv());
+       Path bundled=VyxCommands.privateLldbDap(compiler);
+       String selected=bundled==null?args[1]:"";
+       var dap=VyxCommands.commandLine(compiler,VyxCommands.dapArguments("lldb",selected,true),root,System.getenv());
+       if(bundled!=null)require(bundled.toString().equals(dap.getEnvironment().get("VYX_LLDB_DAP")),"must discover the SDK private DAP adapter without manual settings");
        Process p=dap.createProcess();String output=new String(p.getInputStream().readAllBytes(),StandardCharsets.UTF_8);String err=new String(p.getErrorStream().readAllBytes(),StandardCharsets.UTF_8);
        require(p.waitFor(30,TimeUnit.SECONDS)&&p.exitValue()==0,"native LLDB DAP probe "+err);
        require(output.contains("supportsConfigurationDoneRequest"),"real native DAP capability handshake "+output);
@@ -73,7 +76,7 @@ public final class Smoke {
        var compile=VyxCommands.commandLine(compiler,List.of(debugSrc.toString(),"-g","--emit=exe","-o",target.toString()),root,System.getenv());
        Process built=compile.createProcess();var stdout=built.getInputStream().readAllBytes();var stderr=built.getErrorStream().readAllBytes();
        require(built.waitFor(60,TimeUnit.SECONDS)&&built.exitValue()==0,"debug fixture compile "+new String(stderr,StandardCharsets.UTF_8));
-       var launchCmd=VyxCommands.commandLine(compiler,VyxCommands.dapArguments("lldb",args[1],false),root,System.getenv());
+       var launchCmd=VyxCommands.commandLine(compiler,VyxCommands.dapArguments("lldb",selected,false),root,System.getenv());
        try(var peer=new Peer(launchCmd)){
          var caps=peer.dapRequest("initialize",obj("adapterID","vyx","clientID","vyx-jetbrains-test","linesStartAt1",true,"columnsStartAt1",true,"pathFormat","path","supportsRunInTerminalRequest",false));
          require(caps.get("supportsConfigurationDoneRequest").getAsBoolean(),"configurationDone supported");
@@ -95,6 +98,8 @@ public final class Smoke {
          require(event.get("exitCode").getAsInt()==42,"real exit 42 "+event);
          peer.dapRequest("disconnect",obj("terminateDebuggee",false));
          require(peer.process.waitFor(10,TimeUnit.SECONDS),"adapter shutdown");
+          int status=peer.process.exitValue();System.out.printf("Native DAP actual shutdown exit %d (0x%08X)%n",status,status);
+          if("1".equals(System.getenv("VYX_DAP_REQUIRE_CLEAN_EXIT")))require(status==0,"adapter abnormal exit "+status);
        }
        System.out.println("Real Vyx DAP command: native source breakpoint, stack, scope/evaluation, step, continue, exit 42 PASS");
      }

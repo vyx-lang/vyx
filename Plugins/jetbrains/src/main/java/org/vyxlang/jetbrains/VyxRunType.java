@@ -70,7 +70,7 @@ public final class VyxRunType extends ConfigurationTypeBase {
             Path executable=buildExecutable(false,com.intellij.openapi.progress.ProgressManager.getInstance().getProgressIndicator());
             return new KillableProcessHandler(new GeneralCommandLine(executable.toString()).withParameters(programArgs()).withWorkDirectory(workingPath().toFile()).withEnvironment(environmentVariables()));
          }
-         return new KillableProcessHandler(command());}};
+         return new KillableColoredProcessHandler(VyxCommands.coloredConsole(command()));}};
    }
    @Override public boolean excludeCompileBeforeLaunchOption(){return true;}
    @Override public SettingsEditor<Config> getConfigurationEditor(){return new Editor(getProject());}

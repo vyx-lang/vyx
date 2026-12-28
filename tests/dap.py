@@ -10,13 +10,22 @@ import threading
 import time
 
 
+def dap_command(compiler, backend, adapter=None, probe=False):
+    args = [compiler, 'dap', '--debugger', backend]
+    if adapter:
+        args.extend(('--adapter', adapter))
+    if probe:
+        args.append('--probe')
+    return args
+
+
 class Dap:
     def __init__(self, compiler, backend, adapter, folder):
         self.backend = backend
         self.stderr = (folder / (backend + '-dap.stderr')).open('w+b')
-        self.p = subprocess.Popen([compiler, 'dap', '--debugger', backend, '--adapter', adapter],
+        self.p = subprocess.Popen(dap_command(compiler, backend, adapter),
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr, cwd=folder)
-        self.queue = queue.Queue(); self.pending = []; self.history = []; self.seq = 0
+        self.queue = queue.Queue(); self.pending = []; self.history = []; self.seq = 0; self.exit_reported = False
         self.reader = threading.Thread(target=self.read, daemon=True); self.reader.start()
 
     def read(self):
@@ -81,6 +90,13 @@ class Dap:
                 if self.p.poll() is None: raise
         try: self.p.wait(timeout=10)
         except subprocess.TimeoutExpired: self.p.terminate(); self.p.wait(timeout=10)
+        status = self.p.returncode
+        if status != 0:
+            if not self.exit_reported:
+                print(f"{self.backend} adapter process exited abnormally after disconnect: {status} (0x{status & 0xffffffff:08X})", flush=True)
+                self.exit_reported = True
+            if os.environ.get("VYX_DAP_REQUIRE_CLEAN_EXIT") == "1":
+                raise AssertionError(f"adapter shutdown returned {status}")
 
     def cleanup(self):
         if self.p.poll() is None:
@@ -330,14 +346,17 @@ fn main()->i32 {
 
 
 if __name__=='__main__':
-    parser=argparse.ArgumentParser();parser.add_argument('--compiler',type=Path,required=True);parser.add_argument('--backend',choices=('lldb','gdb'),required=True);parser.add_argument('--adapter',required=True)
+    parser=argparse.ArgumentParser();parser.add_argument('--compiler',type=Path,required=True);parser.add_argument('--backend',choices=('lldb','gdb'),required=True);parser.add_argument('--adapter',default='')
     args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='vyx-dap-') as directory:
         root=Path(directory)
         compiler=args.compiler.resolve()
-        probe=subprocess.run([compiler,'dap','--debugger',args.backend,'--adapter',args.adapter,'--probe'],capture_output=True,timeout=20)
+        probe=subprocess.run(dap_command(compiler,args.backend,args.adapter,probe=True),capture_output=True,timeout=20)
         assert probe.returncode==0,(probe.stdout,probe.stderr,probe.returncode)
         report=json.loads(probe.stdout);assert report['available'] and report['capabilities']['supportsConfigurationDoneRequest'],report
+        if not report.get("cleanExit", False):
+            print(f"{args.backend} probe adapter process exited abnormally: {report.get('exitStatus')}", flush=True)
+            assert os.environ.get("VYX_DAP_REQUIRE_CLEAN_EXIT") != "1", report
         missing=root/'nonexistent-native-adapter'
         result=subprocess.run([compiler,'dap','--debugger',args.backend,'--adapter',missing],capture_output=True,timeout=15)
         assert result.returncode!=0 and not result.stdout and b'cannot launch native DAP debugger' in result.stderr, result

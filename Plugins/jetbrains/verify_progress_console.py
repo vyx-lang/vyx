@@ -2,7 +2,7 @@ import argparse,os,shutil,subprocess,tempfile,zipfile
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
 p=argparse.ArgumentParser()
-p.add_argument('--ide',type=Path,required=True);p.add_argument('--compiler',type=Path,required=True);p.add_argument('--optional',action='store_true');p.add_argument('--lsp4ij',type=Path);p.add_argument('--zip',type=Path,default=HERE/'build/vyx-jetbrains-0.4.78.zip')
+p.add_argument('--ide',type=Path,required=True);p.add_argument('--compiler',type=Path,required=True);p.add_argument('--optional',action='store_true');p.add_argument('--lsp4ij',type=Path);p.add_argument('--zip',type=Path,default=HERE/'build/vyx-jetbrains-0.4.81.zip')
 a=p.parse_args()
 root=Path(tempfile.mkdtemp(prefix='progress-console-',dir=HERE/'build'))
 for n in ('config','system','plugins','logs','appdata','localappdata','temp','project','classes'):(root/n).mkdir()

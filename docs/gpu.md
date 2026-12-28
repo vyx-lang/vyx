@@ -89,6 +89,18 @@ export "C" {
 
 归一化的 gamma/beta 为最后一轴长度对应的 `vector<f32,C>`，epsilon 是统一的正有限 f32。Warp 算子要求每 Block 线程总数是 32 的倍数，错误几何会在 device 端 trap，不能悄悄遗漏部分 lane。Softmax 与归一化使用行内分段的 Warp shuffle reduction，宽度不要求是 32 的倍数。它们不是跨整个 grid 的隐式 barrier；多个存在依赖关系的算子应分别启动 Kernel 或明确实现融合。
 
+也可直接导入 `std.math` 的 `Matrix<T,R,C>` / `Vector<T,N>` 类型，
+使用带显式目标借用的标准方法；它们在设备全局缓冲区上调用同一套真实
+算子，主机值方法不被伪装为设备执行。新增原生 `dot_last_into`、
+`min_last_into`、`mean_last_into`、`norm_last_into`、
+`normalize_last_into`、`abs_each_into`、`sqrt_each_into` 与
+`rem_into`，带形状/精度验证。标准库还提供 matvec、outer 和
+实际 CUDA libdevice 的三角、指数、对数等 28 组 f32/f64 逐元素数学。
+原生 linker 从 CUDA_PATH/CUDA_HOME 或显式 VYX_CUDA_LIBDEVICE
+发现用户已安装的 libdevice 并将其真实内容纳入链接缓存，缺失的实际
+可达 __nv_* 符号会给出明确错误。显式 kernel 列表构成最终设备调用图：
+保留实际可达函数、全局和元数据引用，剔除无关的宿主库函数（包括 O0），
+不会遮蔽真实可达的未定义设备符号。详见 [std.math](../stdlib/math/README.md)。
 ## Tensor Core：显式混合精度矩阵乘
 
 ```vyx
@@ -116,6 +128,14 @@ export "C" {
 上述碎片布局依据 [NVIDIA PTX ISA 8.7](https://docs.nvidia.com/cuda/archive/12.8.0/parallel-thread-execution/index.html) 的 m16n8k8、m16n8k16 矩阵分片说明。实现生成真实 MMA 和离线 SASS HMMA，并不将架构标志或标量乘法误称为 Tensor Core。为避免 LLVM 各版本对 MMA intrinsic 默认属性的差异，Vyx 在优化前明确标注收敛调用及其直接调用链，在链接时也保留 call-site `convergent` 属性；这不替代用户对自定义 Warp 分支与参与 mask 的约束。尚不承诺自动 cuBLAS 调度及全架构最优性能。下面介绍显式 FP8、架构专属硬件接口与注意力流水。
 
 
+### Fused MMA：D = A×B + C
+
+`mma_tf32_into(out,a,b,c)`、`mma_fp16_into`、`mma_bf16_into`
+以及与所有 FP8 matmul 格式一一对应的 `mma_fp8_..._into`（包括 packed）
+以实际 C 的分布式 f32 碎片作为第一条硬件 MMA 的累加输入，经过逐 K tile
+累加后写 D。非整 M/N/K、批维度和边界零加载与原 matmul 路径相同。
+C 的 dtype 和维数必须与 D 完全一致；不采用标量后加或额外 Kernel。
+原 matmul 各显式精度版本仍用零累加初值，不受影响。
 ## FP8 Tensor Core 与实际显存编码
 
 SM89+、PTX8.4+ 的 FP8 MMA 使用真实 `mma.sync.aligned.m16n8k32.row.col.f32.<A>.<B>.f32`。四种格式组合均支持 f32 输入在硬件中 RN-even 饱和量化，以及每元素占一字节的 u8 FP8 原始编码输入：

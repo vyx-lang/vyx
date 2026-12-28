@@ -79,3 +79,14 @@ On the local Windows test machine, use a working native Clang/MSVC toolchain and
     python verify_headless.py --ide "<idea-home>" --lsp4ij "<lsp4ij>" --compiler "<SDK>/bin/vyxc.exe"
 
 References: [JetBrains LSP API](https://plugins.jetbrains.com/docs/intellij/language-server-protocol.html), [plugin compatibility](https://plugins.jetbrains.com/docs/intellij/plugin-compatibility.html), [execution API](https://plugins.jetbrains.com/docs/intellij/execution.html), [LSP4IJ DAP developer guide](https://github.com/redhat-developer/lsp4ij/blob/main/docs/dap/DeveloperGuide.md), [user guide](https://github.com/redhat-developer/lsp4ij/blob/main/docs/dap/UserGuide.md).
+
+
+## Windows DAP 依赖与 SDK 内调试器（JetBrains 0.4.79）
+
+在 Settings → Vyx 中选择 SDK 的 `bin/vyxc.exe`，DAP backend 保持 `lldb`；若 SDK 附带经验证的 `tools/debugger/lldb/bin/lldb-dap.exe`，无需手动设置 adapter 或系统 PATH。插件只会把标准 LLDB-DAP 可执行文件作为 IDE 候选，不会把 CLion 的私有 `LLDBFrontend.exe` 当成 DAP。显式 adapter 与 `VYX_LLDB_DAP` 优先；可选的 LLDB Python home 文件夹仅传给调试器命令（也可设 `VYX_LLDB_PYTHON_HOME`）。官方 LLVM 22.1.0–22.1.4 有 Windows DAP 启动缺陷，22.1.5 起修复；缺少匹配 Python DLL 与该缺陷不同，必须使用被实际 probe/launch 验证的调试器。私有 bundle 不覆盖现有 LLVM、Python、CLion 或用户项目配置。
+
+### Native build colors and timings
+
+Build/Run/Check/Test visual consoles use IntelliJ's ANSI-decoding process handler. They opt into build color only when neither `NO_COLOR` nor an explicit `VYX_COLOR` is set. Captured build receipts and LSP/DAP protocol pipes are not force-colored. The compiler reports real Compile/Cache/Link/Archive task durations and separate wall/work/cache validation totals; standard output remains the artifact path or program output.
+
+Visible Build consoles use `VYX_BUILD_OUTPUT=summary` by default on SDKs supporting the final Target/output/Duration report, so a successful primary path appears exactly once. User-selected `VYX_BUILD_OUTPUT` is respected; capture, metadata, LSP/DAP and debug artifact-file paths preserve their machine contracts.

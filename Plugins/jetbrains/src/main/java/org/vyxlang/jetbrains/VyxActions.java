@@ -9,7 +9,7 @@ import com.intellij.execution.ExecutionException;
 import com.intellij.execution.configurations.GeneralCommandLine;
 import com.intellij.execution.executors.DefaultRunExecutor;
 import com.intellij.execution.filters.TextConsoleBuilderFactory;
-import com.intellij.execution.process.OSProcessHandler;
+import com.intellij.execution.process.ColoredProcessHandler;
 import com.intellij.execution.ui.*;
 import com.intellij.ide.impl.TrustedProjects;
 import java.nio.file.Path;
@@ -32,7 +32,7 @@ public final class VyxActions {
    }
  }
  private static void showProcess(Project p,GeneralCommandLine cmd,String title) throws ExecutionException {
-   var handler=new OSProcessHandler(cmd);var console=TextConsoleBuilderFactory.getInstance().createBuilder(p).getConsole();
+   var handler=new ColoredProcessHandler(VyxCommands.coloredConsole(cmd));var console=TextConsoleBuilderFactory.getInstance().createBuilder(p).getConsole();
    console.attachToProcess(handler);
    var descriptor=new RunContentDescriptor(console,handler,console.getComponent(),title);
    RunContentManager.getInstance(p).showRunContent(DefaultRunExecutor.getRunExecutorInstance(),descriptor);

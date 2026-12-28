@@ -48,6 +48,10 @@ foreach(part IN LISTS vyx_import_sources)
     list(APPEND compiler_inputs "${path}")
 endforeach()
 
+set(time_source "${CMAKE_CURRENT_SOURCE_DIR}/stdlib/time/clock.vyx")
+list(APPEND source --module-source "${time_source}")
+list(APPEND compiler_inputs "${time_source}")
+
 if(CMAKE_HOST_WIN32)
     set(exe .exe)
     set(obj .obj)
@@ -96,11 +100,11 @@ add_custom_command(OUTPUT "${bin}/tomlc99${obj}"
 add_custom_command(OUTPUT "${bin}/compiler_threads${obj}"
     COMMAND "${VYX_CLANG}" -O2 -std=c11 ${repro}
             -c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/compiler_threads.c" -o "${bin}/compiler_threads${obj}"
-    DEPENDS runtime/host/compiler_threads.c VERBATIM)
+    DEPENDS runtime/host/compiler_threads.c stdlib/time/monotonic.h VERBATIM)
 add_custom_command(OUTPUT "${bin}/editor_process${obj}"
     COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro}
             -c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/editor_process.c" -o "${bin}/editor_process${obj}"
-    DEPENDS runtime/host/editor_process.c VERBATIM)
+    DEPENDS runtime/host/editor_process.c runtime/host/dap_windows.h VERBATIM)
 add_custom_command(OUTPUT "${bin}/lsp_catalog${obj}"
     COMMAND "${VYX_CLANG}" -O2 -std=c11 -D_CRT_SECURE_NO_WARNINGS ${repro}
             -c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/lsp_catalog.c" -o "${bin}/lsp_catalog${obj}"
@@ -117,7 +121,11 @@ function(vyx_archive output)
         COMMAND "${VYX_AR}" rcs "${output}" ${ARGN}
         DEPENDS ${ARGN} VERBATIM)
 endfunction()
-set(compiler_runtime "${bin}/memory${obj}" "${bin}/tomlc99${obj}" "${bin}/compiler_threads${obj}" "${bin}/editor_process${obj}" "${bin}/lsp_catalog${obj}")
+add_custom_command(OUTPUT "${bin}/standard_time${obj}"
+    COMMAND "${VYX_CLANG}" -O2 -std=c11 ${repro}
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/stdlib/time/monotonic.c" -o "${bin}/standard_time${obj}"
+    DEPENDS stdlib/time/monotonic.c stdlib/time/monotonic.h VERBATIM)
+set(compiler_runtime "${bin}/standard_time${obj}" "${bin}/memory${obj}" "${bin}/tomlc99${obj}" "${bin}/compiler_threads${obj}" "${bin}/editor_process${obj}" "${bin}/lsp_catalog${obj}")
 
 set(VYX_SEED_COMPILER "" CACHE FILEPATH "Existing Vyx compiler for the first generation")
 option(VYX_BOOTSTRAP_FROM_CPP "Build the initial seed from frozen C++ and Vyx sources" OFF)
@@ -239,8 +247,8 @@ vyx_host_objects(boot_objects "${boot_dir}")
 add_custom_command(OUTPUT "${boot_runtime}"
     COMMAND "${CMAKE_COMMAND}" -E copy "${seed_archive}" "${boot_runtime}"
     # Keep the seed's memory object with its matching text implementation.
-    COMMAND "${VYX_AR}" rcs "${boot_runtime}" "${bin}/tomlc99${obj}" "${bin}/compiler_threads${obj}" "${bin}/editor_process${obj}" "${bin}/lsp_catalog${obj}" ${boot_objects}
-    DEPENDS ${seed_inputs} ${seed_archive_deps} "${bin}/tomlc99${obj}" "${bin}/compiler_threads${obj}" "${bin}/editor_process${obj}" "${bin}/lsp_catalog${obj}" ${boot_objects} VERBATIM)
+    COMMAND "${VYX_AR}" rcs "${boot_runtime}" "${bin}/tomlc99${obj}" "${bin}/compiler_threads${obj}" "${bin}/editor_process${obj}" "${bin}/lsp_catalog${obj}" "${bin}/standard_time${obj}" ${boot_objects}
+    DEPENDS ${seed_inputs} ${seed_archive_deps} "${bin}/tomlc99${obj}" "${bin}/compiler_threads${obj}" "${bin}/editor_process${obj}" "${bin}/lsp_catalog${obj}" "${bin}/standard_time${obj}" ${boot_objects} VERBATIM)
 add_custom_target(vyx_boot_runtime DEPENDS "${boot_runtime}")
 add_custom_command(OUTPUT "${compiler}"
     COMMAND "${CMAKE_COMMAND}" -E env ${seed_environment} "VYX_RUNTIME=${boot_runtime}"
@@ -299,7 +307,8 @@ add_custom_target(bootstrap
 # programs link their target runtime independently of this host library.
 include(CTest)
 add_subdirectory(runtime/parallel)
-add_executable(vyx-jobs cmake/project/jobs.cpp)
+set_source_files_properties("${bin}/standard_time${obj}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+add_executable(vyx-jobs cmake/project/jobs.cpp "${bin}/standard_time${obj}")
 target_link_libraries(vyx-jobs PRIVATE vyx_parallel)
 target_compile_features(vyx-jobs PRIVATE cxx_std_17)
 set_target_properties(vyx-jobs PROPERTIES BUILD_RPATH_USE_ORIGIN TRUE BUILD_RPATH "$ORIGIN/../lib" INSTALL_RPATH "$ORIGIN/../lib")
@@ -426,6 +435,10 @@ if(BUILD_TESTING)
         add_test(NAME driver.lsp_highlight COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_highlight.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
         add_test(NAME driver.lsp_completion COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_completion.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
         add_test(NAME driver.lsp_autoimport COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_autoimport.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        add_test(NAME driver.lsp_math_cuda COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_math_cuda.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        set_tests_properties(driver.lsp_math_cuda PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 180)
+        add_test(NAME driver.lsp_rtti COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_rtti.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        set_tests_properties(driver.lsp_rtti PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 180)
         add_test(NAME driver.lsp_member_completion COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_member_completion.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
         add_test(NAME driver.lsp_ufcs COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_ufcs.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
         add_test(NAME driver.lsp_ufcs_scale COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_ufcs_scale.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
@@ -653,6 +666,9 @@ if(BUILD_TESTING)
             set_tests_properties(build.gpu_data PROPERTIES FIXTURES_REQUIRED bootstrapped)
             # Headless GPU infrastructure checks: only CPU execution and offline
             # PTX/CUBIN/SASS inspection. An explicit manual --hardware run is separate.
+            add_test(NAME build.math_cuda_ops COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/math_cuda_ops.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+            set_tests_properties(build.math_cuda_ops PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 360)
             add_test(NAME build.gpu_foundation COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu_foundation.py" --compiler "${stage2}"
                 --clang "${VYX_CLANG}" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}" ${cuda_hardware_args})
@@ -718,6 +734,9 @@ if(BUILD_TESTING)
                 add_test(NAME build.project_native_progress COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_native_progress.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
                 set_tests_properties(build.project_native_progress PROPERTIES FIXTURES_REQUIRED bootstrapped)
+                add_test(NAME build.rtti_any COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/rtti_any.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+                set_tests_properties(build.rtti_any PROPERTIES FIXTURES_REQUIRED bootstrapped)
                 add_test(NAME build.project_native_modules COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_native_modules.py" --compiler "${stage2}"
                     --runner $<TARGET_FILE:vyx-jobs> --clang "${VYX_CLANG}")

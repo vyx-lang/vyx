@@ -14,6 +14,12 @@ clang=$(native_path "$(command -v clang)")
 if [[ $host_id == linux-* ]]; then clang=$(command -v clang-18); fi
 cd "$root"
 "$cc" new hello
+# An optional private Windows debugger must be actually usable when present;
+# test the same automatic selection as an IDE, with no external overrides.
+if [[ -x "$root/tools/debugger/lldb/bin/lldb-dap$exe" ]]; then
+    env -u VYX_LLDB_DAP -u VYX_LLDB_PYTHON_HOME "$cc" dap --debugger lldb --probe
+    env -u VYX_LLDB_DAP -u VYX_LLDB_PYTHON_HOME VYX_DAP_REQUIRE_CLEAN_EXIT=1 python "$repo/tests/dap.py" --compiler "$cc" --backend lldb
+fi
 # A native installed-SDK project must not need a WebAssembly linker.
 VYX_WASM_LD="$(native_path "$root/missing-wasm-ld")" "$cc" run --manifest hello/Vyx.toml -j2
 # A real Wasm link from the relocated SDK must discover the host LLVM

@@ -16,6 +16,7 @@
 #include <io.h>
 #include <fcntl.h>
 #include <wchar.h>
+#include "dap_windows.h"
 #else
 #include <unistd.h>
 #include <poll.h>
@@ -128,7 +129,7 @@ static wchar_t *worker_command(const char *program, int mode) {
     free(wide);
     return cmd;
 }
-static int start_windows_command(EditorJob *job, wchar_t *command) {
+static int start_windows_command(EditorJob *job, wchar_t *command, const wchar_t *application, wchar_t *environment) {
     HANDLE own = GetCurrentProcess(), io[3] = {NULL, NULL, NULL};
     FILE *files[3] = {job->input, job->output, job->error};
     STARTUPINFOEXW start; PROCESS_INFORMATION child;
@@ -151,8 +152,8 @@ static int start_windows_command(EditorJob *job, wchar_t *command) {
     ZeroMemory(&limits, sizeof(limits));
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if (!SetInformationJobObject(job->group, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) goto done;
-    if (!CreateProcessW(NULL, command, NULL, NULL, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
-                        NULL, NULL, &start.StartupInfo, &child)) goto done;
+    if (!CreateProcessW(application, command, NULL, NULL, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | (environment ? CREATE_UNICODE_ENVIRONMENT : 0),
+                        environment, NULL, &start.StartupInfo, &child)) goto done;
     /* Assign while suspended: even the first descendant belongs to this job. */
     if (!AssignProcessToJobObject(job->group, child.hProcess) || ResumeThread(child.hThread) == (DWORD)-1) {
         TerminateProcess(child.hProcess, 125); WaitForSingleObject(child.hProcess, INFINITE); goto done;
@@ -167,7 +168,11 @@ done:
     if (!ok && job->group) { CloseHandle(job->group); job->group = NULL; }
     return ok;
 }
-static int start_native(EditorJob *job,const char *program,int mode){return start_windows_command(job,worker_command(program,mode));}
+static int start_native(EditorJob *job,const char *program,int mode){
+    if(mode==0)return start_windows_command(job,worker_command(program,mode),NULL,NULL);
+    wchar_t *application=NULL,*environment=NULL;if(!dap_prepare_windows(program,&application,&environment))return 0;
+    int ok=start_windows_command(job,worker_command(program,mode),application,environment);free(application);free(environment);return ok;
+}
 #else
 static int start_native(EditorJob *job, const char *program, int mode) {
     FILE *files[3] = {job->input, job->output, job->error};
@@ -390,7 +395,11 @@ int32_t rt_dap_probe_finish(void *opaque){
         struct timespec duration={0,10000000L};nanosleep(&duration,NULL);}
     return -1;
 #endif
-    int32_t status;return rt_editor_job_poll(job,&status)==1?status:-1;
+    int32_t status;if(rt_editor_job_poll(job,&status)!=1)return -1;
+#ifdef _WIN32
+    dap_windows_exit((uint32_t)status);
+#endif
+    return status;
 }
 
 /* DAP live adapter supervision. On a normal protocol exit, detached targets
@@ -414,7 +423,8 @@ static wchar_t *adapter_command(const char *const *argv){
 int32_t rt_dap_live(const char *const *argv){
     if(!argv||!argv[0])return -1;
     EditorJob job;ZeroMemory(&job,sizeof(job));job.input=stdin;job.output=stdout;job.error=stderr;
-    if(!start_windows_command(&job,adapter_command(argv)))return -1;
+    wchar_t *application=NULL,*environment=NULL;if(!dap_prepare_windows(argv[0],&application,&environment))return -1;
+    int ok=start_windows_command(&job,adapter_command(argv),application,environment);free(application);free(environment);if(!ok)return -1;
     DWORD result=WaitForSingleObject(job.process,INFINITE),code;
     if(result!=WAIT_OBJECT_0||!GetExitCodeProcess(job.process,&code)){TerminateJobObject(job.group,125);code=(DWORD)-1;}
     if(code==0){
@@ -423,7 +433,7 @@ int32_t rt_dap_live(const char *const *argv){
            impose kill semantics on a debugger which exited normally. */
         if(!SetInformationJobObject(job.group,JobObjectExtendedLimitInformation,&limits,sizeof(limits))){CloseHandle(job.process);CloseHandle(job.group);return -1;}
     }
-    CloseHandle(job.process);CloseHandle(job.group);return (int32_t)code;
+    dap_windows_exit(code);CloseHandle(job.process);CloseHandle(job.group);return (int32_t)code;
 }
 #else
 static volatile sig_atomic_t dap_live_pid;

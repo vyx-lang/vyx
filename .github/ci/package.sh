@@ -55,6 +55,15 @@ pack() {
     if [[ $name == "$sdk_asset" ]]; then
         git archive "$sha" -- cmake runtime tools/dci | tar -xf - -C "$dir"
         install -m755 "$bin/vyx-jobs$exe" "$dir/bin/"
+        # Optional, reproducibly verified private debugger. The build host
+        # explicitly supplies it; packaging never downloads or installs tools.
+        if [[ $host_id == windows-* && -n ${VYX_DAP_BUNDLE:-} ]]; then
+            local debugger_bundle
+            debugger_bundle=$(realpath "$VYX_DAP_BUNDLE")
+            python tools/dap/windows_bundle.py verify "$debugger_bundle"
+            mkdir -p "$dir/tools/debugger/lldb"
+            cp -R "$debugger_bundle/." "$dir/tools/debugger/lldb/"
+        fi
         case "$host_id" in
             windows-*)
                 cp "$bin/vyx_parallel.dll" "$dir/bin/"

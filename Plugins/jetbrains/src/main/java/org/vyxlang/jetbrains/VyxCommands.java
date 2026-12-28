@@ -64,6 +64,10 @@ public final class VyxCommands {
      }catch(java.io.IOException ignored){}
    }
    cmd.withEnvironment(extra);
+   if(!args.isEmpty()&&args.get(0).equals("dap")&&!hasEnvironment(extra,"VYX_LLDB_PYTHON_HOME")){
+     String home=VyxSettings.get(p).getState().debuggerPythonHome;
+     if(home!=null&&!home.isBlank())cmd.withEnvironment("VYX_LLDB_PYTHON_HOME",home.trim());
+   }
    return cmd;
  }
  // For installed Windows SDKs, avoid the _wspawnv wrapper for protocol
@@ -84,8 +88,42 @@ public final class VyxCommands {
        tools.forEach((key,value)->{if(!hasEnvironment(parent,key))additions.put(key,value);});
      }
    }
+   if(WINDOWS&&!args.isEmpty()&&args.get(0).equals("dap")&&!args.contains("--adapter")&&!hasEnvironment(parent,"VYX_LLDB_DAP")){
+     int backend=args.indexOf("--debugger");
+     if(backend<0||backend+1<args.size()&&args.get(backend+1).equals("lldb")){
+       Path chosen=privateLldbDap(compiler);
+       if(chosen==null)try{chosen=ideLldbDap(Path.of(com.intellij.openapi.application.PathManager.getHomePath()));}catch(RuntimeException ignored){}
+       if(chosen!=null)additions.put("VYX_LLDB_DAP",chosen.toString());
+     }
+   }
    return new GeneralCommandLine(executable.toString()).withParameters(args).withCharset(StandardCharsets.UTF_8)
        .withEnvironment(additions).withWorkDirectory(cwd.toFile());
+ }
+ // Opt a visible ANSI-decoding console into color, never a protocol/capture pipe.
+ static GeneralCommandLine coloredConsole(GeneralCommandLine command){
+   Map<String,String> parent=new HashMap<>(System.getenv());parent.putAll(command.getEnvironment());
+   var args=command.getParametersList().getList();
+   if(!args.isEmpty()&&List.of("build","run","check","test").contains(args.get(0))
+       &&!hasEnvironment(parent,"NO_COLOR")&&!hasEnvironment(parent,"VYX_COLOR"))command.withEnvironment("VYX_COLOR","always");
+   // Visible build consoles opt into the single human target summary. The
+   // environment hint is ignored by older SDKs; protocol/capture and receipt
+   // callers do not enter this method.
+   if(!args.isEmpty()&&args.get(0).equals("build")&&!hasEnvironment(parent,"VYX_BUILD_OUTPUT"))command.withEnvironment("VYX_BUILD_OUTPUT","summary");
+   return command;
+ }
+ static Path privateLldbDap(Path compiler){
+   Path bin=compiler.getParent(),root=bin==null?null:bin.getParent();if(root==null)return null;
+   Path adapter=root.resolve("tools/debugger/lldb/bin/lldb-dap.exe");
+   return Files.isRegularFile(adapter)?adapter.normalize():null;
+ }
+ static Path ideLldbDap(Path ideHome){
+   String host=System.getProperty("os.arch","").toLowerCase(Locale.ROOT);
+   String arch=host.contains("arm64")||host.contains("aarch64")?"arm64":"x64";
+   for(String relative:List.of("bin/lldb/win/"+arch+"/bin/lldb-dap.exe","bin/lldb/bin/lldb-dap.exe","bin/lldb-dap.exe")){
+     Path adapter=ideHome.resolve(relative);if(Files.isRegularFile(adapter))return adapter.normalize();
+   }
+   // CLion's LLDBFrontend.exe is not a standard DAP adapter. Never use it.
+   return null;
  }
  private static boolean hasEnvironment(Map<String,String> environment,String key){
    return environment.entrySet().stream().anyMatch(e->e.getKey().equalsIgnoreCase(key)&&e.getValue()!=null&&!e.getValue().isEmpty());

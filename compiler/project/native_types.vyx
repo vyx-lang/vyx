@@ -1,5 +1,6 @@
 module vyxc.core;
 use vyxc.buffers;
+use std.time;
 
 // All handles refer to immutable compiler arena buffers. The target table
 // is in dependency-first topological order. deps holds direct target
@@ -21,28 +22,83 @@ struct NativeBuildConfig {
 derive(Copy)
 struct NativeModuleResult { status:i32, objects:i32, progress:NativeBuildProgress }
 derive(Copy)
-struct NativeBuildProgress { mode:i32, total:i32, completed:i32, executed:i32, reused:i32, last:i32 }
+struct NativeTargetTiming { started:u64, finished:u64 }
+derive(Copy)
+struct NativeBuildProgress { mode:i32, total:i32, completed:i32, executed:i32, reused:i32, last:i32,
+    wall_started:u64, executed_ns:u64, reused_ns:u64, target_times:CompilerTable<NativeTargetTiming> }
 
-// User-visible project work is the resolved module/object DAG plus each
-// non-prebuilt target publication. Dependency discovery is prerequisite work;
-// host hooks/runtime provisioning have their own explicitly scoped counters.
+fn native_progress_now()->u64 {return monotonic_nanos();}
+fn native_progress_elapsed(started:u64)->u64 {return elapsed_nanos(started);}
 fn native_progress_start(mode:i32,total:i32)->NativeBuildProgress {
-    return NativeBuildProgress{mode:mode,total:total,completed:0,executed:0,reused:0,last:0};
+    return NativeBuildProgress{mode:mode,total:total,completed:0,executed:0,reused:0,last:0,
+        wall_started:native_progress_now(),executed_ns:0u64,reused_ns:0u64,target_times:CompilerTable<NativeTargetTiming>::empty()};
 }
-fn native_progress_line(progress:&NativeBuildProgress,label:i32)->void {
+fn native_progress_u64(out:i32,value:u64)->void {
+    if(value==0u64){append(out,"0");return;}
+    let digits=Buffers::create();var n=value;while(n>0u64){Buffers::push(digits,48+(n%10u64) as i32);n/=10u64;}
+    var i=Buffers::len(digits);while(i>0){i-=1;Buffers::push(out,Buffers::get(digits,i));}
+}
+fn native_progress_ms(out:i32,ns:u64)->void {
+    native_progress_u64(out,ns/1000000u64);append(out,".");let frac=(ns/1000u64%1000u64) as i32;
+    Buffers::push(out,48+frac/100);Buffers::push(out,48+frac/10%10);Buffers::push(out,48+frac%10);append(out," ms");
+}
+fn native_progress_parse_ns(row:i32)->u64 {
+    if(Buffers::len(row)==0){return 0xffffffffffffffffu64;}
+    var n=0u64;var i=0;
+    while(i<Buffers::len(row)){let c=Buffers::get(row,i);i+=1;if(c<48||c>57){return 0xffffffffffffffffu64;}
+        let digit=(c-48) as u64;if(n>(0xffffffffffffffffu64-digit)/10u64){return 0xffffffffffffffffu64;}n=n*10u64+digit;}
+    return n;
+}
+fn native_progress_color_mode(cx:&mut CompilerSession)->i32 {
+    if(rt_pkg_env(text_bytes("NO_COLOR"),cx)!=0){return 2;}
+    return if(cx.diagnostic_color==DiagnosticColor::Always){1}elif(cx.diagnostic_color==DiagnosticColor::Never){2}else{0};
+}
+fn native_progress_color_word(mode:i32)->&str {return if(mode==1){"always"}elif(mode==2){"never"}else{"auto"};}
+fn native_progress_cache_label(label:i32)->i32 {
+    let n=if(starts(label,"Link WebAssembly ")){17}elif(starts(label,"Link NVPTX ")){11}elif(starts(label,"Compile ")){8}elif(starts(label,"Interface ")){10}elif(starts(label,"Archive ")){8}elif(starts(label,"Publish ")){8}elif(starts(label,"Check ")){6}elif(starts(label,"Link ")){5}else{0};
+    return prefixed_bytes("Cache ",pkg_part(label,n,Buffers::len(label)));
+}
+fn native_progress_line(progress:&NativeBuildProgress,label:i32,elapsed:u64,reused:bool,cx:&mut CompilerSession)->void {
     if(progress.mode==2){return;}
-    let out=Buffers::create();append(out,"[");number(out,progress.completed);append(out,"/");number(out,progress.total);append(out,"] ");Buffers::append(out,label);append(out,"\n");rt_stderr(out);
+    let mode=native_progress_color_mode(cx);let terminal=if(mode==2){0}else{diagnostic_terminal(cx)};let color=terminal!=0||mode==1;
+    let out=Buffers::create();diagnostic_style(out,color,"[2m");append(out,"[");number(out,progress.completed);append(out,"/");number(out,progress.total);append(out,"] ");diagnostic_style(out,color,"[0m");
+    let shown=if(reused){native_progress_cache_label(label)}else{label};
+    diagnostic_style(out,color,if(reused){"[1;33m"}elif(starts(shown,"Archive ")){"[1;35m"}elif(starts(shown,"Link ")){"[1;32m"}else{"[1;36m"});
+    var i=0;var verb=true;while(i<Buffers::len(shown)){let c=Buffers::get(shown,i);if(verb&&c==32){diagnostic_style(out,color,"[0m");verb=false;}Buffers::push(out,if(c<32||c==127){32}else{c});i+=1;}
+    diagnostic_style(out,color,"[0m");diagnostic_style(out,color,"[2m");append(out," [");native_progress_ms(out,elapsed);append(out,"]");diagnostic_style(out,color,"[0m");append(out,"\n");rt_stderr(out);
+    if(terminal!=0){rt_end_diagnostic_color(terminal);}
 }
-fn native_progress_complete(progress:&mut NativeBuildProgress,label:i32,did_work:bool)->void {
-    progress.completed+=1;
-    if(did_work){progress.executed+=1;native_progress_line(progress,label);progress.last=progress.completed;}
-    else{progress.reused+=1;}
+fn native_progress_complete(progress:&mut NativeBuildProgress,label:i32,did_work:bool,started:u64,cx:&mut CompilerSession)->void {
+    let elapsed=native_progress_elapsed(started);progress.completed+=1;
+    if(did_work){if(elapsed>0xffffffffffffffffu64-progress.executed_ns){rt_fatal(text_bytes("native project: duration overflow"),cx);}progress.executed+=1;progress.executed_ns+=elapsed;}
+    else{if(elapsed>0xffffffffffffffffu64-progress.reused_ns){rt_fatal(text_bytes("native project: duration overflow"),cx);}progress.reused+=1;progress.reused_ns+=elapsed;}
+    if(progress.mode!=2){native_progress_line(progress,label,elapsed,!did_work,cx);progress.last=progress.completed;}
+}
+// Track the first real source-plan work of each owner, then the actual
+// successful product publication. A selected target's latency spans its own
+// transitive closure, including shared dependencies and real scheduling waits.
+// No per-ABI elapsed value is copied onto individual target summaries.
+fn native_target_finished(progress:&NativeBuildProgress,index:i32)->void {
+    if(progress.target_times.len()==0){return;}
+    let timing=progress.target_times.get(index);
+    progress.target_times.set(index,NativeTargetTiming{started:timing.started,finished:native_progress_now()});
+}
+fn native_target_duration(progress:&NativeBuildProgress,target:NativeTarget,index:i32,cx:&mut CompilerSession)->u64 {
+    let own=progress.target_times.get(index);var started=own.started;var i=0;
+    while(i<Buffers::len(target.closure)){
+        let dep=progress.target_times.get(Buffers::get(target.closure,i));i+=1;
+        if(dep.finished==0u64||dep.finished<dep.started||dep.finished>own.finished){rt_fatal(text_bytes("native project: incomplete target timing"),cx);}
+        if(dep.started<started){started=dep.started;}
+    }
+    if(own.finished==0u64||own.finished<started){rt_fatal(text_bytes("native project: invalid target duration"),cx);}
+    return own.finished-started;
 }
 fn native_progress_finish(progress:&NativeBuildProgress,cx:&mut CompilerSession)->void {
     if(progress.completed!=progress.total||progress.executed+progress.reused!=progress.completed){rt_fatal(text_bytes("native project: incomplete build progress plan"),cx);}
-    if(progress.mode==2||progress.total==0){return;}
-    if(progress.executed==0){if(progress.last<progress.total){native_progress_line(progress,text_bytes("Up to date"));}}
-    elif(progress.last<progress.total){native_progress_line(progress,text_bytes("Complete (cached tasks reused)"));}
+    if(progress.mode!=1||progress.total==0){return;}
+    let elapsed=native_progress_elapsed(progress.wall_started);let out=Buffers::create();
+    append(out,"ABI tasks: ");number(out,progress.completed);append(out," tasks (");number(out,progress.executed);append(out," executed, ");number(out,progress.reused);append(out," cached) | wall ");native_progress_ms(out,elapsed);
+    append(out," | work sum ");native_progress_ms(out,progress.executed_ns);append(out," | cache validation ");native_progress_ms(out,progress.reused_ns);append(out,"\n");rt_stderr(out);
 }
 fn native_progress_link_count(targets:CompilerTable<NativeTarget>,cfg:NativeBuildConfig)->i32 {
     if(cfg.check_only){return 0;}
@@ -66,7 +122,7 @@ fn native_progress_relative(path:i32,root:i32,prefix:i32)->i32 {
 }
 // Keep real paths legible: project-relative sources, sdk-relative standard
 // library, and actual work-relative object/IR/target files. Only the final
-// primary artifact is printed as a full path on stdout.
+// primary artifact is published with a full path in the final summary.
 fn native_progress_path(path:i32,cfg:NativeBuildConfig)->i32 {
     if(path==0){return 0;}
     let work=native_progress_relative(path,cfg.work,tool_path_name(cfg.work));if(work!=0){return work;}
