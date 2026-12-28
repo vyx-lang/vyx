@@ -83,7 +83,7 @@ References: [JetBrains LSP API](https://plugins.jetbrains.com/docs/intellij/lang
 
 ## Windows DAP 依赖与 SDK 内调试器（JetBrains 0.4.79）
 
-在 Settings → Vyx 中选择 SDK 的 `bin/vyxc.exe`，DAP backend 保持 `lldb`；若 SDK 附带经验证的 `tools/debugger/lldb/bin/lldb-dap.exe`，无需手动设置 adapter 或系统 PATH。插件只会把标准 LLDB-DAP 可执行文件作为 IDE 候选，不会把 CLion 的私有 `LLDBFrontend.exe` 当成 DAP。显式 adapter 与 `VYX_LLDB_DAP` 优先；可选的 LLDB Python home 文件夹仅传给调试器命令（也可设 `VYX_LLDB_PYTHON_HOME`）。官方 LLVM 22.1.0–22.1.4 有 Windows DAP 启动缺陷，22.1.5 起修复；缺少匹配 Python DLL 与该缺陷不同，必须使用被实际 probe/launch 验证的调试器。私有 bundle 不覆盖现有 LLVM、Python、CLion 或用户项目配置。
+在 Settings → Vyx 中选择 SDK 的 `bin/vyxc.exe`，DAP backend 保持 `lldb`；若 SDK 附带经验证的 `<SDK>/tools/debugger/lldb/bin/lldb-dap.exe`，无需手动设置 adapter 或系统 PATH。插件只会把标准 LLDB-DAP 可执行文件作为 IDE 候选，不会把 CLion 的私有 `LLDBFrontend.exe` 当成 DAP。显式 adapter 与 `VYX_LLDB_DAP` 优先；可选的 LLDB Python home 文件夹仅传给调试器命令（也可设 `VYX_LLDB_PYTHON_HOME`）。官方 LLVM 22.1.0–22.1.4 有 Windows DAP 启动缺陷，22.1.5 起修复；缺少匹配 Python DLL 与该缺陷不同，必须使用被实际 probe/launch 验证的调试器。私有 bundle 不覆盖现有 LLVM、Python、CLion 或用户项目配置。
 
 ### Native build colors and timings
 

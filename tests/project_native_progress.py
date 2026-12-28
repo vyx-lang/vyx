@@ -295,7 +295,7 @@ test = true
     export=root/"exports"
     interleaved=cli("build","--backend",f"probe@{triples[0]}","--backend",f"probe@{triples[1]}","--backend",f"probe2@{triples[0]}","--output-dir",export,"--build-output","summary","-j2")
     mixed,_=reports(interleaved.stderr,[f"probe ({triples[0]})",f"probe ({triples[1]})",f"probe2 ({triples[0]})"])
-    assert not interleaved.stdout and all(export in path.parents for _,path,_ in mixed),interleaved
+    assert not interleaved.stdout and all(export.resolve() in path.resolve().parents for _,path,_ in mixed),interleaved
     for triple, machine in zip(triples, (b"\x3e\x00", b"\xb7\x00")):
         assert actual[triple].startswith(b"\x7fELF\x02") and actual[triple][18:20] == machine
     # Hook stdout belongs to build diagnostics, not the launched application.

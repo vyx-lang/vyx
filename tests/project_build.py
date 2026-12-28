@@ -2,11 +2,16 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
+
+def executed_log(log):
+    """Exclude explicit Cache rows without hiding actual work diagnostics."""
+    return "\n".join(line for line in log.splitlines() if not re.match(r"^\[\d+/\d+\] Cache\b", line))
 
 def verify(compiler, root):
     def run(*args, code=0):
@@ -88,13 +93,15 @@ post-build = ["post.vyx"]
     edited = root / "parts/b.vyx"
     edited.write_text(edited.read_text().replace("38", "39"))
     log = run("build")
-    assert "Compiling Vyx module util" in log and "Compiling Vyx module app" not in log, log
+    assert "Compiling Vyx module util" in executed_log(log) and "Compiling Vyx module app" not in executed_log(log), log
     assert subprocess.run([exe, "argument"]).returncode == 43
     log = run("build")
-    assert "Publishing" not in log and "Compiling" not in log and "Configuring" not in log, log
+    executed = executed_log(log)
+    assert "Publishing" not in executed and "Compiling" not in executed and "Configuring" not in executed, log
+    assert re.search(r"(?m)^\[\d+/\d+\] Cache\b", log), log
     edited.write_text(edited.read_text() + "\npub fn extra_value()->i32 {return 0;}")
     log = run("build")
-    assert "Compiling Vyx module app" in log, log
+    assert "Compiling Vyx module app" in executed_log(log), log
     assert subprocess.run([exe, "argument"]).returncode == 43
     manifest.write_text(config.replace('kind = "static"', 'kind = "shared"'))
     run("run", "--", "argument", code=43)

@@ -109,7 +109,7 @@ testing_sdk = "std:testing"
     graph = json.loads(run("metadata"))
     assert {edge["sdk"] for edge in graph["edges"]} == {
         "std:algorithm", "std:args", "std:collections", "std:core", "std:delegate", "std:io", "std:regex", "std:stb_image",
-        "std:math", "std:serde", "std:std", "std:sync", "std:tasks", "std:testing", "std:wasm_runtime"}
+        "std:math", "std:serde", "std:std", "std:sync", "std:tasks", "std:testing", "std:time", "std:wasm_runtime"}
     lock = (root / "Vyx.lock").read_bytes()
     assert str(tests.parent).encode() not in lock
     # A moved SDK can consume the same lockfile.

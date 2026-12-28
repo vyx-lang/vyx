@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import struct
 import subprocess
 import tempfile
@@ -94,7 +95,13 @@ def verify(args, root):
         build("app",triple)
         hot,log=build("app",triple)
         assert hot==app and archive.stat().st_mtime_ns==archive_time and app.stat().st_mtime_ns==app_time,log
-        assert "Compiling target runtime" not in log and "Archiving native target runtime" not in log,log
+        # Verbose cache rows contain their original action labels; they
+        # must not be mistaken for newly executed build jobs.
+        cached = [line for line in log.splitlines() if re.match(r"^\[\d+/\d+\] Cache\b", line)]
+        executed = "\n".join(line for line in log.splitlines() if line not in cached)
+        assert "Compiling target runtime" not in executed and "Archiving native target runtime" not in executed,log
+        assert any("Compiling target runtime" in line for line in cached),log
+        assert any("Archiving native target runtime" in line for line in cached),log
         shared,log=build("provider",triple)
         elf(shared,machine,klass,3,False)
         symbols=subprocess.check_output([str(nm),"-D","--defined-only",str(shared)],text=True)

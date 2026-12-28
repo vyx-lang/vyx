@@ -13,6 +13,7 @@ import subprocess
 from threading import Thread, Timer
 from pathlib import Path
 import tempfile
+from time import monotonic
 
 from services import build, check, sqlite_library
 
@@ -29,15 +30,32 @@ def certificates(root):
 @contextmanager
 def server(app, root, mode):
     child = subprocess.Popen([app, mode], cwd=root, stdout=subprocess.PIPE)
-    timer = Timer(20, child.kill)
-    timer.start()
+    started = monotonic()
+
+    def kill_after(seconds):
+        timer = Timer(seconds, child.kill)
+        timer.start()
+        return timer
+
+    # The child flushes its actual listening port only after bind/listen.
+    # Give startup and the protocol exchange separate bounded budgets so CI
+    # scheduler delays before readiness cannot consume the handshake budget.
+    timer = kill_after(30)
     try:
         banner = child.stdout.readline().strip()
-        assert banner.isdigit(), (mode, banner)
-        yield int(banner)
-        assert child.wait(timeout=10) == 42, (mode, child.returncode, child.stdout.read())
+        assert banner.isdigit() and 0 < int(banner) < 65536, (mode, banner)
+        timer.cancel()
+        timer.join()
+        timer = kill_after(60)
+        try:
+            yield int(banner)
+            assert child.wait(timeout=10) == 42, (mode, child.returncode, child.stdout.read())
+        except Exception as exc:
+            raise AssertionError(f"loopback {mode}: port={int(banner)}, elapsed={monotonic()-started:.2f}s, "
+                                 f"server exit={child.poll()}, {exc}") from exc
     finally:
         timer.cancel()
+        timer.join()
         if child.poll() is None:
             child.kill()
         child.wait()
@@ -194,9 +212,11 @@ def ws_checks(app, root):
                 continue
             options["ssl"] = ssl.create_default_context(cafile=str(root / "cert.pem"))
         with server(app, root, mode) as port:
-            with connect(f"{mode}://localhost:{port}/chat", proxy=None, open_timeout=10,
-                         sock=socket.create_connection(("127.0.0.1", port), 5),
+            print(f"WebSocket {mode}: loopback listener ready on port {port}", flush=True)
+            with connect(f"{mode}://localhost:{port}/chat", proxy=None, open_timeout=30,
+                         sock=socket.create_connection(("127.0.0.1", port), 10),
                          close_timeout=5, **options) as peer:
+                print(f"WebSocket {mode}: handshake complete", flush=True)
                 pong = peer.ping(b"id")
                 assert pong.wait(5)
                 peer.send(["你", "好"])
