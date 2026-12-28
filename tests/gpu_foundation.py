@@ -215,7 +215,7 @@ def verify(args, root):
                    "vote.sync.ballot.b32", "redux.sync.add.s32", ".shared", ".extern .shared", "trap;",
                    "cvt.rna.tf32.f32", "cvt.rn.f16.f32", "cvt.rn.bf16.f32", "ld.shared", "st.shared"):
             assert op in text, op
-        ir_paths = list((work / ".vyx/build").rglob("gpu_foundation.o.ll"))
+        ir_paths = list((work / ".vyx/build").rglob("gpu_foundation.bc.ll"))
         assert len(ir_paths) == 1, ir_paths
         ir = ir_paths[0].read_text(encoding="utf-8")
         attrs = dict(re.findall(r"^attributes #(\d+) = \{([^}]+)\}", ir, re.MULTILINE))

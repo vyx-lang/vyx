@@ -31,6 +31,7 @@ fn lsp_map_hash(key:LspMapKey)->u64 {
     return hash^(hash>>32u64);
 }
 impl LspMap {
+    fn empty()->Self {return Self{buckets:0,entries:CompilerTable<LspMapEntry>::empty()};}
     fn new()->Self {
         let buckets=Buffers::create();var i=0;while(i<32){Buffers::push(buckets,-1);i+=1;}
         return Self{buckets:buckets,entries:CompilerTable<LspMapEntry>::new()};
@@ -100,26 +101,37 @@ impl LspSemanticIndex {
 }
 fn lsp_semantic_rows(raw:i32,snapshots:CompilerTable<LspSnapshot>)->LspSemanticIndex {
     let rows=CompilerTable<LspSemantic>::new();let json=LspJson::parse(raw);
-    if(json.failed||json.kind(json.field(0,"occurrences"))!=LSP_JSON_ARRAY){var invalid=LspSemanticIndex::from_rows(rows);invalid.valid=false;return invalid;}
-    let paths=LspMap::new();let seen=LspMap::new();var i=0;
+    let records=json.field(0,"occurrences");let path_table=json.field(0,"paths");
+    if(json.failed||json.integer(json.field(0,"schema"))!=2||json.kind(records)!=LSP_JSON_ARRAY||json.kind(path_table)!=LSP_JSON_ARRAY){
+        var invalid=LspSemanticIndex::from_rows(rows);invalid.valid=false;return invalid;
+    }
+    let paths=LspMap::new();var i=0;
     while(i<snapshots.len()){paths.set(lsp_map_key(snapshots.get(i).path),i);i+=1;}
-    var item=json.child(json.field(0,"occurrences"));
+    let resolved_paths=Buffers::create();var entry=json.child(path_table);
+    while(entry>=0){let path=json.text(entry);Buffers::push(resolved_paths,paths.get(lsp_map_key(path)));entry=json.next(entry);}
+    paths.release();let seen=LspMap::new();var item=json.child(records);
     while(item>=0){
-        let path=json.text(json.field(item,"path"));let n=paths.get(lsp_map_key(path));
+        if(json.kind(item)!=LSP_JSON_ARRAY){item=json.next(item);continue;}
+        var col=json.child(item);let kind=json.text(col);col=json.next(col);
+        let path_id=json.integer(col);col=json.next(col);
+        let first=json.integer(col);col=json.next(col);let end=json.integer(col);col=json.next(col);
+        let key=json.text(col);col=json.next(col);let name=json.text(col);col=json.next(col);
+        let declared=json.integer(col);col=json.next(col);
+        let detail=json.text(col);col=json.next(col);let module_name=json.text(col);col=json.next(col);
+        let world=json.integer(col,0)==1;col=json.next(col);
+        let n=if(path_id>=0&&path_id<Buffers::len(resolved_paths)){Buffers::get(resolved_paths,path_id)}else{-1};
         if(n>=0){
             let snap=snapshots.get(n);
-            let first=json.integer(json.field(item,"first"));let end=json.integer(json.field(item,"end"));
-            let name=json.text(json.field(item,"name"));let key=json.text(json.field(item,"id"));let kind=json.text(json.field(item,"kind"));
-            if(first>=0&&end>first&&end<=Buffers::len(snap.source)&&name!=0&&key!=0&&kind!=0&&pkg_eq(doc_slice(snap.source,first,end),name)){
+            if(first>=0&&end>first&&end<=Buffers::len(snap.source)&&name!=0&&key!=0&&kind!=0&&(declared==0||declared==1)&&pkg_eq(doc_slice(snap.source,first,end),name)){
                 let row=LspSemantic{uri:snap.uri,source:snap.source,kind:kind,identity:key,name:name,first:first,end:end,
-                    decl:equals(json.raw(json.field(item,"declaration")),"true"),detail:json.text(json.field(item,"detail")),
-                    module_name:json.text(json.field(item,"module")),world:equals(json.raw(json.field(item,"world")),"true"),members:if(json.kind(json.field(item,"members"))==LSP_JSON_ARRAY){json.raw(json.field(item,"members"))}else{0}};
+                    decl:declared==1,detail:detail,module_name:module_name,world:world,
+                    members:if(json.kind(col)==LSP_JSON_ARRAY){json.raw(col)}else{0}};
                 let record=lsp_record_key(row);if(seen.get(record)<0){seen.set(record,rows.len());rows.push(row);}
             }
         }
         item=json.next(item);
     }
-    paths.release();seen.release();lsp_normalize_rows(rows);return LspSemanticIndex::from_rows(rows);
+    seen.release();Buffers::release(resolved_paths);lsp_normalize_rows(rows);return LspSemanticIndex::from_rows(rows);
 }
 fn lsp_semantic_span(rows:LspSemanticIndex,uri:i32,first:i32,end:i32)->i32 {
     let index=rows.positions.get(lsp_map_key(uri,0,first));
@@ -314,6 +326,7 @@ impl LspServer {
         let dependencies=self.compiler_dependencies_checked(uri,source,cx);let snapshots=CompilerTable<LspSnapshot>::new();
         snapshots.push(LspSnapshot{path:lsp_file_path(uri),uri:uri,source:source});
         var i=0;while(i<dependencies.snapshots.len()){snapshots.push(dependencies.snapshots.get(i));i+=1;}
+        self.sdk_snapshots(uri,source,snapshots,cx);
         return LspDependencySelection{snapshots:snapshots,complete:dependencies.complete};
     }
     fn materialize_snapshots(&self,snapshots:CompilerTable<LspSnapshot>,cx:&mut CompilerSession)->void {
@@ -438,11 +451,160 @@ fn lsp_local_visible(def:LspSemantic,rows:CompilerTable<LspAstRow>,bindings:LspM
     }
     return false;
 }
-fn lsp_completion_item(out:i32,row:LspSemantic,kind:i32,count:i32)->void {
+// AST declaration shapes enrich checked completion without reparsing every
+// candidate from a million-symbol workspace. Only matched declarations are read.
+fn lsp_completion_shape(ast:CompilerTable<LspAstRow>,source:i32,anchor:i32,name:i32,kind:i32,snippets:bool,constructor:bool)->i32 {
+    let out=Buffers::create();Buffers::append(out,name);var i=0;
+    while(i<ast.len()){
+        let declaration=ast.get(i);let index=i;i+=1;
+        if(declaration.anchor!=anchor){continue;}
+        if(kind==3&&equals(declaration.kind,"function")){
+            append(out,"(");var j=i;var count=0;
+            while(j<ast.len()&&ast.get(j).first<declaration.end){let child=ast.get(j);j+=1;
+                if(!equals(child.kind,"parameter")){continue;}
+                let parent=child.parent;if(parent<0||ast.get(parent).parent!=index){continue;}
+                let names=lsp_name_range(child,source);if(Buffers::len(names)!=2){continue;}
+                if(snippets){if(count>0){append(out,", ");}append(out,"$");append(out,"{");number(out,count+1);append(out,":");Buffers::append_range(out,source,Buffers::get(names,0),Buffers::get(names,1));append(out,"}");}count+=1;
+            }
+            append(out,")");return out;
+        }
+        if(kind==22&&constructor&&equals(declaration.kind,"record")&&snippets){
+            append(out," { ");var j=i;var count=0;
+            while(j<ast.len()&&ast.get(j).first<declaration.end){let child=ast.get(j);j+=1;
+                if(!equals(child.kind,"member")||child.parent<0||ast.get(child.parent).parent!=index){continue;}
+                let names=lsp_name_range(child,source);if(Buffers::len(names)!=2){continue;}
+                if(count>0){append(out,", ");}let field=doc_slice(source,Buffers::get(names,0),Buffers::get(names,1));Buffers::append(out,field);append(out,": $");append(out,"{");number(out,count+1);append(out,":");Buffers::append(out,field);append(out,"}");count+=1;
+            }
+            append(out," }");return out;
+        }
+    }return out;
+}
+fn lsp_completion_constructor(source:i32,byte:i32)->bool {
+    let span=lsp_identifier_span(source,byte);var first=byte;if(Buffers::len(span)==2){first=Buffers::get(span,0);}
+    while(first>0&&doc_is_space(Buffers::get(source,first-1))){first-=1;}
+    return first>0&&Buffers::get(source,first-1)==61;
+}
+fn lsp_completion_has_suffix(source:i32,byte:i32)->bool {
+    let span=lsp_identifier_span(source,byte);var end=byte;if(Buffers::len(span)==2){end=Buffers::get(span,1);}
+    while(end<Buffers::len(source)&&doc_is_space(Buffers::get(source,end))){end+=1;}
+    return end<Buffers::len(source)&&(Buffers::get(source,end)==40||Buffers::get(source,end)==123||(end+2<Buffers::len(source)&&Buffers::get(source,end)==58&&Buffers::get(source,end+1)==58&&Buffers::get(source,end+2)==60));
+}
+// A checked imported function starts at its exact declaration name. Scan at
+// most 4 KiB of signature text; no whole-file AST per completion candidate.
+fn lsp_function_header(source:i32,anchor:i32,end:i32)->i32 {
+    var p=end;var depth=0;var started=false;var limit=end+4096;if(limit>Buffers::len(source)){limit=Buffers::len(source);}
+    while(p<limit){let c=Buffers::get(source,p);if(c==40){depth+=1;started=true;}elif(c==41&&depth>0){depth-=1;}
+        elif(depth==0&&started&&(c==123||c==59)){return doc_trim(source,anchor,p);}p+=1;}
+    return 0;
+}
+fn lsp_imported_call(row:LspSemantic,snippets:bool)->i32 {
+    let out=Buffers::create();Buffers::append(out,row.name);append(out,"(");var p=row.end;var limit=p+4096;if(limit>Buffers::len(row.source)){limit=Buffers::len(row.source);}
+    while(p<limit&&Buffers::get(row.source,p)!=40&&Buffers::get(row.source,p)!=123&&Buffers::get(row.source,p)!=59){p+=1;}
+    if(p<limit&&Buffers::get(row.source,p)==40&&snippets){p+=1;var count=0;var paren=0;var square=0;var brace=0;var angle=0;var quote=0;var first=p;
+        while(p<limit){let c=Buffers::get(row.source,p);
+            if(quote!=0){if(c==92){p+=2;continue;}if(c==quote){quote=0;}p+=1;continue;}
+            if(c==34||c==39){quote=c;p+=1;continue;}
+            if(paren==0&&square==0&&brace==0&&angle==0&&(c==44||c==41)){
+            var a=first;while(a<p&&doc_is_space(Buffers::get(row.source,a))){a+=1;}var b=a;while(b<p&&(alpha(Buffers::get(row.source,b))||digit(Buffers::get(row.source,b)))){b+=1;}
+            if(a<b&&alpha(Buffers::get(row.source,a))){if(count>0){append(out,", ");}append(out,"$");append(out,"{");number(out,count+1);append(out,":");Buffers::append_range(out,row.source,a,b);append(out,"}");count+=1;}
+            if(c==41){break;}first=p+1;
+        }elif(c==40){paren+=1;}elif(c==41&&paren>0){paren-=1;}elif(c==91){square+=1;}elif(c==93&&square>0){square-=1;}elif(c==123){brace+=1;}elif(c==125&&brace>0){brace-=1;}elif(c==60){angle+=1;}elif(c==62&&angle>0){angle-=1;}p+=1;}
+    }append(out,")");return out;
+}
+fn lsp_completion_edit_range(source:i32,byte:i32)->i32 {
+    let span=lsp_identifier_span(source,byte);var first=byte;var end=byte;
+    if(Buffers::len(span)==2){first=Buffers::get(span,0);end=Buffers::get(span,1);}
+    let out=Buffers::create();lsp_range(out,source,first,end);return out;
+}
+fn lsp_completion_metadata(out:i32,name:i32,kind:i32,detail:i32,edit_range:i32,insertion:i32)->void {
+    append(out,",\"filterText\":");pkg_quote(out,name);
+    let rank=Buffers::create();append(rank,if(kind==2||kind==5||kind==6){"0:"}elif(kind==3){"2:"}else{"1:"});Buffers::append(rank,name);
+    append(out,",\"sortText\":");pkg_quote(out,rank);
+    if(detail!=0){
+        // Signature detail adjacent to the visible identifier, without
+        // replacing the full detail shown by less featureful LSP clients.
+        var label=detail;
+        if(kind==22){label=text_bytes("struct");}elif(kind==13){label=text_bytes("enum");}elif(kind==8){label=text_bytes("trait");}elif(kind==7){label=text_bytes("type");}
+        if(kind==2||kind==3){
+            var p=0;while(p<Buffers::len(detail)&&Buffers::get(detail,p)!=40){p+=1;}
+            if(p<Buffers::len(detail)){label=doc_slice(detail,p,Buffers::len(detail));}
+        }
+        append(out,",\"labelDetails\":{");
+        if(kind==2||kind==3){append(out,"\"detail\":");}else{append(out,"\"description\":");}
+        pkg_quote(out,label);append(out,"}");
+    }
+    append(out,",\"textEdit\":{\"range\":");Buffers::append(out,edit_range);append(out,",\"newText\":");pkg_quote(out,insertion);append(out,"}");
+}
+fn lsp_completion_item(out:i32,row:LspSemantic,kind:i32,count:i32,ast:CompilerTable<LspAstRow>,source:i32,byte:i32,snippets:bool,edit_range:i32)->void {
     if(count!=0){append(out,",");}
     append(out,"{\"label\":");pkg_quote(out,row.name);append(out,",\"kind\":");number(out,kind);
-    if(row.detail!=0){append(out,",\"detail\":");pkg_quote(out,row.detail);}
-    append(out,"}");
+    var detail=row.detail;var insertion=row.name;
+    if(kind==3){if(detail==0){detail=lsp_function_header(row.source,row.first,row.end);}if(!lsp_completion_has_suffix(source,byte)){
+        insertion=lsp_imported_call(row,snippets);append(out,",\"insertText\":");pkg_quote(out,insertion);append(out,",\"insertTextFormat\":");number(out,if(snippets){2}else{1});
+    }}
+    if(detail!=0){append(out,",\"detail\":");pkg_quote(out,detail);}
+    lsp_completion_metadata(out,row.name,kind,detail,edit_range,insertion);append(out,"}");
+}
+// The compiler has a real prelude console intrinsic, not a module named
+// std.print. Only offer this candidate inside executable source and do not
+// hide an actual user declaration or a potentially shadowing local.
+fn lsp_builtin_print_visible(ast:CompilerTable<LspAstRow>,source:i32,byte:i32)->bool {
+    var in_function=false;var i=0;
+    while(i<ast.len()){
+        let row=ast.get(i);i+=1;
+        if(equals(row.kind,"function")&&row.first<=byte&&byte<=row.end){in_function=true;}
+        if(!equals(row.kind,"binding")&&!equals(row.kind,"parameter")&&!equals(row.kind,"function")){continue;}
+        let span=lsp_name_range(row,source);
+        if(Buffers::len(span)!=2||!equals(doc_slice(source,Buffers::get(span,0),Buffers::get(span,1)),"print")){continue;}
+        if(equals(row.kind,"function")){return false;}
+        if(equals(row.kind,"binding")&&row.end>byte){continue;}
+        var parent=row.parent;
+        while(parent>=0){
+            let scope=ast.get(parent);
+            if(equals(scope.kind,"block")||equals(scope.kind,"function")||equals(scope.kind,"lambda")){
+                if(scope.first<=byte&&byte<=scope.end){return false;}break;
+            }
+            parent=scope.parent;
+        }
+    }
+    return in_function;
+}
+fn lsp_completion_ast_items(out:i32,ast:CompilerTable<LspAstRow>,source:i32,byte:i32,prefix:i32,seen:LspMap,count:i32,snippets:bool,insert_source:i32=0,insert_byte:i32=-1)->i32 {
+    let context=if(insert_source==0){source}else{insert_source};let cursor=if(insert_byte<0){byte}else{insert_byte};let edit_range=lsp_completion_edit_range(context,cursor);var total=count;var i=0;
+    while(i<ast.len()){
+        let row=ast.get(i);i+=1;
+        if(row.parent!=0){continue;}
+        let form=lsp_symbol_kind(row,ast,source);let record_kind=if(form==10){13}elif(form==5){7}else{22};
+        let kind=if(equals(row.kind,"function")){3}elif(equals(row.kind,"record")){record_kind}elif(equals(row.kind,"trait")){8}elif(equals(row.kind,"type")){7}else{0};if(kind==0){continue;}
+        let span=lsp_name_range(row,source);if(Buffers::len(span)!=2){continue;}
+        let name=doc_slice(source,Buffers::get(span,0),Buffers::get(span,1));if(!lsp_prefix_match(name,prefix)||seen.get(lsp_map_key(name))>=0){continue;}
+        if(total>=LSP_COMPLETION_LIMIT){return -1;}
+        if(total>0){append(out,",");}append(out,"{\"label\":");pkg_quote(out,name);append(out,",\"kind\":");number(out,kind);
+        var end=row.end;var k=i;while(k<ast.len()&&ast.get(k).first<end){let child=ast.get(k);k+=1;if(child.parent==i-1&&equals(child.kind,"block")){end=child.first;break;}}
+        let detail=doc_trim(source,row.first,end);append(out,",\"detail\":");pkg_quote(out,detail);var insertion=name;
+        if((kind==3||kind==22)&&!lsp_completion_has_suffix(context,cursor)){
+            insertion=lsp_completion_shape(ast,source,row.anchor,name,kind,snippets,lsp_completion_constructor(context,cursor));append(out,",\"insertText\":");pkg_quote(out,insertion);append(out,",\"insertTextFormat\":");number(out,if(snippets){2}else{1});
+        }
+        lsp_completion_metadata(out,name,kind,detail,edit_range,insertion);append(out,"}");seen.set(lsp_map_key(name),1);total+=1;
+    }
+    let builtin=text_bytes("print");
+    if(lsp_prefix_match(builtin,prefix)&&seen.get(lsp_map_key(builtin))<0&&lsp_builtin_print_visible(ast,source,byte)){
+        if(total>=LSP_COMPLETION_LIMIT){return -1;}
+        if(total>0){append(out,",");}
+        append(out,"{\"label\":\"print\",\"kind\":3,\"detail\":\"builtin print(value: &str)\",\"documentation\":\"Write UTF-8 text to the console. String owners may be borrowed.\",");
+        var insertion=builtin;
+        if(!lsp_completion_has_suffix(context,cursor)){
+            let value=Buffers::create();append(value,"print(");
+            if(snippets){append(value,"$");append(value,"{1:value}");}append(value,")");insertion=value;
+            append(out,"\"insertText\":");pkg_quote(out,insertion);append(out,",\"insertTextFormat\":");number(out,if(snippets){2}else{1});append(out,",");
+        }
+        // The metadata helper appends its own leading comma.
+        Buffers::truncate(out,Buffers::len(out)-1);
+        lsp_completion_metadata(out,builtin,3,text_bytes("print(value: &str)"),edit_range,insertion);append(out,"}");total+=1;
+    }return total;
+}
+fn lsp_completion_kind(kind:i32)->i32 {
+    if(equals(kind,"function")){return 3;}if(equals(kind,"struct")){return 22;}if(equals(kind,"class")||equals(kind,"type")){return 7;}if(equals(kind,"enum")){return 13;}if(equals(kind,"trait")){return 8;}return 0;
 }
 fn lsp_qualified_at(rows:LspSemanticIndex,uri:i32,source:i32,byte:i32)->i32{
     var selected=lsp_semantic_at(rows,uri,byte);
@@ -450,12 +612,50 @@ fn lsp_qualified_at(rows:LspSemanticIndex,uri:i32,source:i32,byte:i32)->i32{
     // unlike hover/definition, which require a source character inside it.
     if(selected<0&&byte>0){let previous=lsp_semantic_at(rows,uri,byte-1);if(previous>=0&&rows.get(previous).end==byte){selected=previous;}}
     if(selected<0){return -1;}
-    let row=rows.get(selected);if(row.decl||!equals(row.kind,"function")){return -1;}
+    let row=rows.get(selected);if(row.decl||lsp_completion_kind(row.kind)==0){return -1;}
     var p=row.first;while(p>0&&doc_is_space(Buffers::get(source,p-1))){p-=1;}
     if(p>0&&Buffers::get(source,p-1)==46){return selected;}return -1;
 }
+// Integer is a compiler-defined constraint, not a physical source symbol.
+// Only an actual WhereClause/Constraint AST admits this candidate.
+fn lsp_integer_bound_span(ast:CompilerTable<LspAstRow>,source:i32,byte:i32)->i32 {
+    let span=lsp_identifier_span(source,byte);if(Buffers::len(span)!=2){return 0;}
+    let first=Buffers::get(span,0);let end=Buffers::get(span,1);var i=0;
+    while(i<ast.len()){
+        let row=ast.get(i);i+=1;
+        if(row.parent>=0&&equals(row.kind,"type_name")&&row.first==first&&row.end==end&&equals(ast.get(row.parent).kind,"constraint")){return span;}
+    }
+    return 0;
+}
+fn lsp_integer_constraint_description()->i32 {
+    return text_bytes("Integer — sealed builtin constraint: i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize");
+}
+fn lsp_integer_constraint_items(source:i32,byte:i32,original:i32,ast:CompilerTable<LspAstRow>)->i32 {
+    let prefix=lsp_prefix_at(source,byte);let builtin=text_bytes("Integer");
+    if(Buffers::len(prefix)==0||!lsp_prefix_match(builtin,prefix)||lsp_integer_bound_span(ast,source,byte)==0){return original;}
+    let out=Buffers::create();append(out,"[{\"label\":\"Integer\",\"kind\":8,\"detail\":");let detail=lsp_integer_constraint_description();pkg_quote(out,detail);
+    lsp_completion_metadata(out,builtin,8,detail,lsp_completion_edit_range(source,byte),builtin);append(out,"}");
+    let old=LspJson::parse(original);let root=if(old.kind(0)==LSP_JSON_ARRAY){0}else{old.field(0,"items")};
+    var item=old.child(root);var count=1;var incomplete=equals(old.raw(old.field(0,"isIncomplete")),"true");
+    while(item>=0){
+        let label=old.text(old.field(item,"label"));
+        if(!equals(label,"Integer")){
+            if(count>=LSP_COMPLETION_LIMIT){incomplete=true;break;}
+            append(out,",");Buffers::append(out,old.raw(item));count+=1;
+        }
+        item=old.next(item);
+    }
+    return lsp_completion_result(out,incomplete);
+}
 impl LspServer {
     fn semantic_hover(&self,uri:i32,source:i32,byte:i32,cx:&mut CompilerSession)->i32 {
+        let word=lsp_identifier_span(source,byte);
+        if(Buffers::len(word)==2&&equals(doc_slice(source,Buffers::get(word,0),Buffers::get(word,1)),"Integer")){
+            let bound=lsp_integer_bound_span(self.ast(source,cx),source,byte);
+            if(bound!=0&&byte<Buffers::get(bound,1)){
+                let out=Buffers::create();append(out,"{\"contents\":{\"kind\":\"plaintext\",\"value\":");pkg_quote(out,lsp_integer_constraint_description());append(out,"},\"range\":");lsp_range(out,source,Buffers::get(bound,0),Buffers::get(bound,1));append(out,"}");return out;
+            }
+        }
         let rows=self.semantic(uri,source,cx);let found=lsp_semantic_at(rows,uri,byte);
         if(found<0){let ast=self.ast(source,cx);return lsp_decl_hover(ast,source,byte);}
         let occurrence=rows.get(found);let def_index=lsp_semantic_definition(rows,occurrence.identity);
@@ -469,12 +669,23 @@ impl LspServer {
         append(out,"},\"range\":");lsp_range(out,source,occurrence.first,occurrence.end);append(out,"}");return out;
     }
     fn completion(&self,uri:i32,source:i32,byte:i32,cx:&mut CompilerSession)->i32 {
+        let imports=self.use_completion(uri,source,byte,cx);if(imports!=0){return imports;}
+        let member=lsp_member_context(source,byte);if(Buffers::len(member)==4){if(Buffers::get(member,3)==0){let module_items=self.module_member_completion(uri,source,byte,cx);if(module_items!=0){return module_items;}}let raw=self.member_raw(uri,source,byte,cx);if(raw!=0){return lsp_filter_completion(raw,lsp_prefix_at(source,byte),source,byte,self.snippet_support);}if(Buffers::get(member,3)==1){return text_bytes("[]");}return self.local_completion(uri,source,byte,cx);}
+        let local=self.local_completion(uri,source,byte,cx);let sdk=self.sdk_completion(uri,source,byte,local,cx);
+        let prefix=lsp_prefix_at(source,byte);
+        if(Buffers::len(prefix)!=0&&lsp_prefix_match(text_bytes("Integer"),prefix)){return lsp_integer_constraint_items(source,byte,sdk,self.ast(source,cx));}
+        return sdk;
+    }
+    fn local_completion(&self,uri:i32,source:i32,byte:i32,cx:&mut CompilerSession)->i32 {
         let rows=self.semantic(uri,source,cx);let ast=self.ast(source,cx);
-        if(rows.len()!=0){return lsp_completion_rows(rows,ast,uri,source,byte);}
+        if(rows.len()!=0){let checked=lsp_completion_rows(rows,ast,uri,source,byte,-1,self.snippet_support);if(!equals(checked,"[]")){return checked;}}
         let prior=self.prior_completion(uri,source,byte,cx);
         if(prior!=0&&!equals(prior,"[]")){return prior;}
         let repaired=self.repaired_completion(uri,source,byte,cx);
-        if(repaired!=0){return repaired;}return text_bytes("[]");
+        if(repaired!=0&&!equals(repaired,"[]")){return repaired;}
+        let module_items=self.module_member_completion(uri,source,byte,cx);if(module_items!=0){return module_items;}
+        if(Buffers::len(lsp_receiver_span(source,byte))!=0){return text_bytes("[]");}
+        let out=Buffers::create();append(out,"[");let seen=LspMap::new();let count=lsp_completion_ast_items(out,ast,source,byte,lsp_prefix_at(source,byte),seen,0,self.snippet_support);seen.release();return lsp_completion_result(out,count<0);
     }
 }
 // Returns [receiver-start, dot, member-end] for a simple identifier receiver.
@@ -509,9 +720,10 @@ fn lsp_completion_result(out:i32,incomplete:bool)->i32 {
     append(out,"]");if(!incomplete){return out;}
     let list=Buffers::create();append(list,"{\"isIncomplete\":true,\"items\":");Buffers::append(list,out);append(list,"}");return list;
 }
-fn lsp_completion_rows(rows:LspSemanticIndex,ast:CompilerTable<LspAstRow>,uri:i32,source:i32,byte:i32,prefix_override:i32=-1)->i32 {
+fn lsp_completion_rows(rows:LspSemanticIndex,ast:CompilerTable<LspAstRow>,uri:i32,source:i32,byte:i32,prefix_override:i32=-1,snippets:bool=false,insert_source:i32=0,insert_byte:i32=-1)->i32 {
+    let context=if(insert_source==0){source}else{insert_source};let cursor=if(insert_byte<0){byte}else{insert_byte};
     let prefix=if(prefix_override<0){lsp_prefix_at(source,byte)}else{prefix_override};
-    let out=Buffers::create();append(out,"[");var count=0;let seen=LspMap::new();
+    let out=Buffers::create();append(out,"[");var count=0;let seen=LspMap::new();let edit_range=lsp_completion_edit_range(context,cursor);
     let qualified=lsp_qualified_at(rows,uri,source,byte);
     if(qualified>=0){
         let def_index=lsp_semantic_definition(rows,rows.get(qualified).identity);
@@ -520,18 +732,18 @@ fn lsp_completion_rows(rows:LspSemanticIndex,ast:CompilerTable<LspAstRow>,uri:i3
         // Keep the actually resolved member visible even when thousands of
         // same-prefix symbols precede it. Then filter BEFORE applying the cap.
         if(def.decl&&def.world&&lsp_prefix_match(def.name,prefix)){
-            lsp_completion_item(out,def,3,count);count+=1;seen.set(lsp_map_key(def.name),1);
+            lsp_completion_item(out,def,lsp_completion_kind(def.kind),count,ast,context,cursor,snippets,edit_range);count+=1;seen.set(lsp_map_key(def.name),1);
         }
         while(i<rows.len()){
             let row=rows.get(i);i+=1;
-            if(!row.decl||!row.world||!equals(row.kind,"function")||row.module_name==0||!pkg_eq(row.module_name,def.module_name)||!lsp_prefix_match(row.name,prefix)||seen.get(lsp_map_key(row.name))>=0){continue;}
+            if(!row.decl||!row.world||lsp_completion_kind(row.kind)==0||row.module_name==0||!pkg_eq(row.module_name,def.module_name)||!lsp_prefix_match(row.name,prefix)||seen.get(lsp_map_key(row.name))>=0){continue;}
             if(count>=LSP_COMPLETION_LIMIT){seen.release();return lsp_completion_result(out,true);}
-            lsp_completion_item(out,row,3,count);count+=1;seen.set(lsp_map_key(row.name),1);
+            lsp_completion_item(out,row,lsp_completion_kind(row.kind),count,ast,context,cursor,snippets,edit_range);count+=1;seen.set(lsp_map_key(row.name),1);
         }
         seen.release();return lsp_completion_result(out,false);
     }
     let receiver=lsp_receiver_span(source,byte);
-    if(Buffers::len(receiver)==3){seen.release();return lsp_filter_completion(lsp_receiver_result(rows,uri,Buffers::get(receiver,0)),prefix);}
+    if(Buffers::len(receiver)==3){seen.release();return lsp_filter_completion(lsp_receiver_result(rows,uri,Buffers::get(receiver,0)),prefix,context,cursor,snippets);}
     let bindings=lsp_ast_bindings(ast);var i=rows.len();
     // Innermost/latest visible local shadows earlier bindings with the
     // same spelling; index the actual AST anchors once for this query.
@@ -539,14 +751,71 @@ fn lsp_completion_rows(rows:LspSemanticIndex,ast:CompilerTable<LspAstRow>,uri:i3
         i-=1;let row=rows.get(i);
         if(!row.decl||!equals(row.kind,"local")||!pkg_eq(row.uri,uri)||!lsp_prefix_match(row.name,prefix)||seen.get(lsp_map_key(row.name))>=0||!lsp_local_visible(row,ast,bindings,byte)){continue;}
         if(count>=LSP_COMPLETION_LIMIT){seen.release();bindings.release();return lsp_completion_result(out,true);}
-        lsp_completion_item(out,row,6,count);count+=1;seen.set(lsp_map_key(row.name),1);
+        lsp_completion_item(out,row,6,count,ast,context,cursor,snippets,edit_range);count+=1;seen.set(lsp_map_key(row.name),1);
     }
     bindings.release();i=0;
     while(i<rows.len()){
         let row=rows.get(i);i+=1;
         if(!row.decl||!equals(row.kind,"function")||!pkg_eq(row.uri,uri)||!lsp_prefix_match(row.name,prefix)||seen.get(lsp_map_key(row.name))>=0){continue;}
         if(count>=LSP_COMPLETION_LIMIT){seen.release();return lsp_completion_result(out,true);}
-        lsp_completion_item(out,row,3,count);count+=1;seen.set(lsp_map_key(row.name),1);
+        lsp_completion_item(out,row,3,count,ast,context,cursor,snippets,edit_range);count+=1;seen.set(lsp_map_key(row.name),1);
     }
-    seen.release();return lsp_completion_result(out,false);
+    let added=lsp_completion_ast_items(out,ast,source,byte,prefix,seen,count,snippets,context,cursor);seen.release();return lsp_completion_result(out,added<0);
+}
+
+// Signature help uses real checked function identities first; a locally parsed
+// top-level declaration is the only fallback when the call is incomplete.
+impl LspServer {
+    fn signature_help(&self,uri:i32,source:i32,byte:i32,cx:&mut CompilerSession)->i32 {
+        var p=byte;var depth=0;var argument=0;var open=-1;let floor=if(byte>16384){byte-16384}else{0};
+        while(p>floor){p-=1;let c=Buffers::get(source,p);
+            if(c==34||c==39){var q=p;var matched=false;while(q>floor){q-=1;if(Buffers::get(source,q)!=c){continue;}var slashes=0;var a=q;while(a>floor&&Buffers::get(source,a-1)==92){a-=1;slashes+=1;}if(slashes%2==0){p=q;matched=true;break;}}if(!matched){return text_bytes("null");}continue;}
+            if(c==41||c==93||c==125){depth+=1;continue;}
+            if(c==40||c==91||c==123){if(depth>0){depth-=1;continue;}if(c==40){open=p;}break;}
+            if(depth==0&&c==44){argument+=1;}
+            if(depth==0&&(c==59||c==34||c==39)){return text_bytes("null");}
+        }
+        if(open<0){return text_bytes("null");}var end=open;while(end>0&&doc_is_space(Buffers::get(source,end-1))){end-=1;}
+        let member=self.member_signature(uri,source,end,argument,cx);if(member!=0){return member;}
+        var first=end;while(first>0&&(alpha(Buffers::get(source,first-1))||digit(Buffers::get(source,first-1)))){first-=1;}
+        if(first==end){return text_bytes("null");}let name=doc_slice(source,first,end);
+        let rows=self.semantic(uri,source,cx);let occurrence=lsp_semantic_at(rows,uri,first);var decl_source=source;var anchor=-1;
+        if(occurrence>=0){let occurrence_row=rows.get(occurrence);let definition=lsp_semantic_definition(rows,occurrence_row.identity);if(definition>=0){let def=rows.get(definition);if(equals(def.kind,"function")){decl_source=def.source;anchor=def.first;}}}
+        let ast=self.ast(decl_source,cx);var i=0;var scope=0;
+        if(anchor>=0){
+            while(i<ast.len()){let row=ast.get(i);i+=1;if(equals(row.kind,"function")&&row.anchor==anchor){scope=row.parent;break;}}
+        }else{
+            // Without a checked receiver/import identity, do not suggest an
+            // unrelated local overload for a partially typed qualified call.
+            var q=first;while(q>0&&doc_is_space(Buffers::get(source,q-1))){q-=1;}
+            if(q>0&&(Buffers::get(source,q-1)==46||Buffers::get(source,q-1)==58)){return text_bytes("null");}
+        }
+        let out=Buffers::create();append(out,"{\"signatures\":[");
+        var signatures=0;var active=0;var active_count=0;var selected=false;var candidate_count=-1;i=0;
+        while(i<ast.len()){
+            let row=ast.get(i);let idx=i;i+=1;if(!equals(row.kind,"function")||row.parent!=scope){continue;}
+            let span=lsp_name_range(row,decl_source);if(Buffers::len(span)!=2||!pkg_eq(doc_slice(decl_source,Buffers::get(span,0),Buffers::get(span,1)),name)){continue;}
+            var stop=row.end;var j=i;while(j<ast.len()&&ast.get(j).first<stop){let child=ast.get(j);j+=1;if(child.parent==idx&&equals(child.kind,"block")){stop=child.first;break;}}
+            if(signatures>0){append(out,",");}append(out,"{\"label\":");pkg_quote(out,doc_trim(decl_source,row.first,stop));append(out,",\"parameters\":[");j=i;var count=0;
+            while(j<ast.len()&&ast.get(j).first<stop){let child=ast.get(j);j+=1;if(!equals(child.kind,"parameter")||child.parent<0||ast.get(child.parent).parent!=idx){continue;}
+                if(count>0){append(out,",");}append(out,"{\"label\":");pkg_quote(out,doc_trim(decl_source,child.first,child.end));append(out,"}");count+=1;
+            }
+            append(out,"]}");
+            if(row.anchor==anchor){active=signatures;active_count=count;selected=true;}
+            if(!selected){
+                if(signatures==0){active_count=count;}
+                if(count>argument&&(candidate_count<0||count<candidate_count)){candidate_count=count;active=signatures;active_count=count;}
+            }
+            signatures+=1;
+        }
+        if(signatures>0){
+            append(out,"],\"activeSignature\":");number(out,active);
+            if(active_count>0){append(out,",\"activeParameter\":");number(out,if(argument<active_count){argument}else{active_count-1});}
+            append(out,"}");return out;
+        }
+        if(occurrence<0&&equals(name,"print")&&lsp_builtin_print_visible(ast,decl_source,byte)){
+            return text_bytes("{\"signatures\":[{\"label\":\"print(value: &str)\",\"documentation\":\"Write UTF-8 text to the console.\",\"parameters\":[{\"label\":\"value: &str\"}]}],\"activeSignature\":0,\"activeParameter\":0}");
+        }
+        return text_bytes("null");
+    }
 }

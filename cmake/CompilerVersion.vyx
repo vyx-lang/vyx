@@ -2,21 +2,202 @@ module build_compiler_version;
 use std.io;
 use std.collections;
 
-fn generate() -> Result<i32, IoError> {
-    let config = get_env("VYX_CMAKE")?;
-    let cmake = match config { case Some(path) => path, default => String::from("cmake") };
-    let argument = arg(1)?;
-    let script = match argument { case Some(path) => path, default => String::new() };
-    if (script.len() == 0) { return Ok(1); }
-    var options = Vec<String>::new();
-    options.push(String::from("-P"));
-    options.push(script);
-    var child = Process::spawn(cmake.as_str(), &options)?;
-    let status = child.wait()?;
-    if (!status.success()) { return Ok(1); }
+// A hook is a single-purpose process, so temporarily redirecting its own
+// child standard streams is isolated. No shell, command string, or CMake.
+extern "C" {
+    fn tmpfile()->rawptr; fn exit(code:i32)->void;
+    fn fclose(stream:rawptr)->i32;
+    fn fflush(stream:rawptr)->i32;
+    fn rewind(stream:rawptr)->void;
+    fn fgetc(stream:rawptr)->i32;
+    fn ferror(stream:rawptr)->i32;
+    fn rt_stdout_stream()->rawptr;
+    fn rt_stderr_stream()->rawptr;
+}
+@[platform(windows)]
+extern "C" { fn _fileno(stream:rawptr)->i32; fn _get_osfhandle(fd:i32)->rawptr; }
+@[platform(windows)]
+extern "system" {
+    fn GetStdHandle(which:u32)->rawptr;
+    fn SetStdHandle(which:u32,handle:rawptr)->i32;
+    fn SetHandleInformation(handle:rawptr,mask:u32,flags:u32)->i32;
+}
+@[platform(linux, macos, darwin, android, freebsd)]
+extern "C" {
+    fn fileno(stream:rawptr)->i32;
+    fn dup(fd:i32)->i32;
+    fn dup2(source:i32,destination:i32)->i32;
+    fn close(fd:i32)->i32;
+}
+fn wait_child(child:Process)->bool {
+    var process=child;
+    return match process.wait() { case Ok(status) => status.success(), default => false };
+}
+fn child_status(program:&str,args:&Vec<String>)->bool {
+    return match Process::spawn(program,args) { case Ok(child) => wait_child(child), default => false };
+}
+@[platform(windows)]
+fn run_capture(program:&str,args:&Vec<String>,output:rawptr,errors:rawptr)->bool {
+    // std.io uses CreateProcessW, so set actual Win32 std handles, not only
+    // CRT descriptors. The temp files are private and inherited only during
+    // this immediate synchronous child spawn.
+    let stdout=0u32-11u32;let stderr=0u32-12u32;
+    let old_out=GetStdHandle(stdout);let old_err=GetStdHandle(stderr);
+    let out_handle=_get_osfhandle(_fileno(output));
+    let err_handle=_get_osfhandle(_fileno(errors));
+    if(SetHandleInformation(out_handle,1,1)==0||SetHandleInformation(err_handle,1,1)==0){return false;}
+    fflush(rt_stdout_stream());fflush(rt_stderr_stream());
+    let redirect_out=SetStdHandle(stdout,out_handle);
+    let redirect_err=SetStdHandle(stderr,err_handle);
+    var status=false;
+    if(redirect_out!=0&&redirect_err!=0){status=child_status(program,args);}
+    let restore_out=SetStdHandle(stdout,old_out);let restore_err=SetStdHandle(stderr,old_err);
+    SetHandleInformation(out_handle,1,0);SetHandleInformation(err_handle,1,0);
+    if(restore_out==0||restore_err==0){exit(1);}
+    return status;
+}
+@[platform(linux,macos,darwin,android,freebsd)]
+fn run_capture(program:&str,args:&Vec<String>,output:rawptr,errors:rawptr)->bool {
+    let out_fd=fileno(rt_stdout_stream());let err_fd=fileno(rt_stderr_stream());
+    fflush(rt_stdout_stream());fflush(rt_stderr_stream());
+    let save_out=dup(out_fd);let save_err=dup(err_fd);
+    if(save_out<0||save_err<0){
+        if(save_out>=0){close(save_out);}if(save_err>=0){close(save_err);}return false;
+    }
+    let redirected_out=dup2(fileno(output),out_fd);let redirected_err=dup2(fileno(errors),err_fd);
+    var status=false;if(redirected_out>=0&&redirected_err>=0){status=child_status(program,args);}
+    let restore_out=dup2(save_out,out_fd);let restore_err=dup2(save_err,err_fd);
+    close(save_out);close(save_err);
+    if(restore_out<0||restore_err<0){exit(1);}
+    return status;
+}
+fn capture(program:&str,args:&Vec<String>)->String {
+    if(str_len(program)==0){return String::new();}
+    let output=tmpfile();let errors=tmpfile();
+    if(ptr_is_null(output)||ptr_is_null(errors)){
+        if(!ptr_is_null(output)){fclose(output);}if(!ptr_is_null(errors)){fclose(errors);}return String::new();
+    }
+    let success=run_capture(program,args,output,errors);
+    fclose(errors);
+    var bytes=Vec<u8>::new();
+    if(success){
+        rewind(output);var byte=fgetc(output);
+        while(byte>=0&&bytes.len()<1048576usize){bytes.push(byte as u8);byte=fgetc(output);}
+        if(byte>=0||ferror(output)!=0){fclose(output);return String::new();}
+    }
+    fclose(output);
+    return match String::from_utf8(bytes) { case Ok(s) => s, default => String::new() };
+}
+fn matches_at(text:&str,at:i32,part:&str)->bool {
+    let n=str_len(part);if(at<0||at+n>str_len(text)){return false;}
+    var i=0;while(i<n){if(str_byte(text,at+i)!=str_byte(part,i)){return false;}i+=1;}return true;
+}
+fn digit(c:i32)->bool{return c>=48&&c<=57;}
+fn hex(c:i32)->bool{return digit(c)||(c>=97&&c<=102);}
+fn space(c:i32)->bool{return c==32||(c>=9&&c<=13);}
+fn digits_end(text:&str,start:i32,limit:i32)->i32 {
+    var p=start;while(p<limit&&digit(str_byte(text,p))){p+=1;}return p;
+}
+fn hex_end(text:&str,start:i32,limit:i32)->i32 {
+    var p=start;while(p<limit&&hex(str_byte(text,p))){p+=1;}return p;
+}
+struct Provenance { version:String, base:String, commit:String }
+fn git_info(root:&Path)->Provenance {
+    var result=Provenance{version:String::from("0.0.0"),base:String::from("unknown"),commit:String::from("unknown")};
+    let git_dir=root.join(".git");
+    let repository=match metadata(git_dir.as_str()){case Ok(_)=>true,default=>false};if(!repository){return result;}
+    var args=Vec<String>::new();
+    args.push(String::from("-C"));args.push(String::from(root.as_str()));
+    args.push(String::from("describe"));args.push(String::from("--tags"));args.push(String::from("--long"));
+    args.push(String::from("--abbrev=64"));args.push(String::from("--always"));
+    args.push(String::from("--match"));args.push(String::from("transition/v[0-9]*"));
+    args.push(String::from("--match"));args.push(String::from("V[0-9]*"));
+    args.push(String::from("--match"));args.push(String::from("v[0-9]*"));
+    args.push(String::from("--exclude"));args.push(String::from("*[0-9][!0-9]*"));
+    args.push(String::from("HEAD"));
+    let description=capture("git",&args);let d=description.as_str();var end=str_len(d);
+    while(end>0&&space(str_byte(d,end-1))){end-=1;}
+    if(end==0){return result;}
+    if(hex_end(d,0,end)==end){result.commit=String::from(description.slice(0,end as usize));return result;}
+    var first=0;
+    if(matches_at(d,0,"transition/v")){first=12;}
+    elif(matches_at(d,0,"v")||matches_at(d,0,"V")){first=1;}
+    if(first==0){return result;}
+    let base_end=digits_end(d,first,end);
+    if(base_end==first||base_end>=end||str_byte(d,base_end)!=45){return result;}
+    let distance=base_end+1;let distance_end=digits_end(d,distance,end);
+    if(distance_end==distance||distance_end+2>=end||!matches_at(d,distance_end,"-g")){return result;}
+    let commit=distance_end+2;if(hex_end(d,commit,end)!=end){return result;}
+    result.base=String::from(description.slice(0,base_end as usize));
+    result.version=String::from("0.");result.version.push_str(description.slice(first as usize,base_end as usize));
+    result.version.push_str(".");result.version.push_str(description.slice(distance as usize,distance_end as usize));
+    result.commit=String::from(description.slice(commit as usize,end as usize));
+    return result;
+}
+fn env_text(key:&str)->Result<String,IoError> {
+    return Ok(match get_env(key)? { case Some(value) => value, default => String::new() });
+}
+fn tool_version(tool:&str)->String {
+    var args=Vec<String>::new();args.push(String::from("--version"));
+    let banner=capture(tool,&args);let text=banner.as_str();let end=str_len(text);var i=0;
+    while(i<end){
+        if(matches_at(text,i,"version ")){
+            let start=i+8;let major=digits_end(text,start,end);
+            if(major>start&&major<end&&str_byte(text,major)==46){
+                let minor=digits_end(text,major+1,end);
+                if(minor>major+1){
+                    var stop=minor;
+                    if(minor<end&&str_byte(text,minor)==46){
+                        let patch=digits_end(text,minor+1,end);if(patch>minor+1){stop=patch;}
+                    }
+                    return String::from(banner.slice(start as usize,stop as usize));
+                }
+            }
+        }
+        i+=1;
+    }
+    return String::from("unknown");
+}
+fn substitute(template:&String,info:&Provenance,clang:&String,llvm:&String)->String {
+    let text=template.as_str();let end=str_len(text);var i=0;var from=0;var result=String::new();
+    while(i<end){
+        var n=0;var replacement="";
+        if(matches_at(text,i,"@version@")){n=9;replacement=info.version.as_str();}
+        elif(matches_at(text,i,"@commit@")){n=8;replacement=info.commit.as_str();}
+        elif(matches_at(text,i,"@base@")){n=6;replacement=info.base.as_str();}
+        elif(matches_at(text,i,"@LLVM_VERSION@")){n=14;replacement=llvm.as_str();}
+        elif(matches_at(text,i,"@CLANG_VERSION@")){n=15;replacement=clang.as_str();}
+        elif(matches_at(text,i,"@CMAKE_VERSION@")){n=15;replacement="not invoked (native Vyx hook)";}
+        if(n!=0){
+            result.push_str(template.slice(from as usize,i as usize));result.push_str(replacement);i+=n;from=i;
+        }elif(str_byte(text,i)==13&&i+1<end&&str_byte(text,i+1)==10){
+            // Match configure_file's NEWLINE_STYLE LF.
+            result.push_str(template.slice(from as usize,i as usize));i+=1;from=i;
+        }else{i+=1;}
+    }
+    result.push_str(template.slice(from as usize,end as usize));return result;
+}
+fn generate()->Result<i32,IoError> {
+    let argument=arg(1)?;let script=match argument{case Some(path)=>path,default=>String::new()};
+    let work=env_text("VYX_BUILD_DIR")?;
+    if(script.len()==0||work.len()==0){return Ok(1);}
+    // The historical argument is only a repository locator, not executed.
+    let cwd=current_dir()?;let path=Path::new(cwd.as_str()).join(script.as_str());
+    let cmake_dir=match path.parent(){case Some(value)=>value,default=>Path::new("")};
+    if(str_len(cmake_dir.as_str())==0){return Ok(1);}
+    let root=match cmake_dir.parent(){case Some(value)=>value,default=>Path::new("")};
+    if(str_len(root.as_str())==0){return Ok(1);}
+    let template_path=root.join("compiler/driver/version.vyx.in");
+    let template=read_text(template_path.as_str())?;
+    let info=git_info(&root);let clang_tool=env_text("VYX_BUILD_CLANG")?;let llvm_tool=env_text("VYX_BUILD_MLIR_OPT")?;
+    let clang=tool_version(clang_tool.as_str());let llvm=tool_version(llvm_tool.as_str());
+    let generated=substitute(&template,&info,&clang,&llvm);
+    let destination=Path::new(work.as_str()).join("compiler-version.vyx");
+    // Do not change the generated module timestamp for an unchanged version.
+    let unchanged=match read_text(destination.as_str()){case Ok(old)=>old.eq(generated.as_str()),default=>false};
+    if(!unchanged){write_text(destination.as_str(),generated.as_str())?;}
     return Ok(0);
 }
-
-fn main() -> i32 {
-    return match generate() { case Ok(code) => code, default => 1 };
+fn main()->i32 {
+    return match generate(){case Ok(status)=>status,default=>1};
 }

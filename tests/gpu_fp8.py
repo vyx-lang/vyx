@@ -35,8 +35,8 @@ def verify(args,root):
             assert f"mma.sync.aligned.m16n8k32.row.col.f32.{a}.{b}.f32" in text,(a,b)
         for op in ("cvt.rn.satfinite.e4m3x2.f32","cvt.rn.satfinite.e5m2x2.f32","cvt.rn.f16x2.e4m3x2","cvt.rn.f16x2.e5m2x2"):
             assert op in text,op
-        ir_paths=list((work/".vyx/build").rglob("gpu_foundation.o.ll"))
-        if not ir_paths: ir_paths=list((work/".vyx/build").rglob("*.o.ll"))
+        ir_paths=list((work/".vyx/build").rglob("gpu_foundation.bc.ll"))
+        if not ir_paths: ir_paths=list((work/".vyx/build").rglob("*.bc.ll"))
         assert ir_paths
         found=False
         for path in ir_paths:

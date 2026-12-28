@@ -1,0 +1,132 @@
+module vyxc.core;
+use vyxc.buffers;
+use vyxc.borrow;
+use vyxc.types;
+
+// Observed operations on symbolic raw parameters in sealed semantic bodies.
+// Edges transfer effects from the callee to the caller, including recursive
+// SCCs. Unknown bodies are never assumed read-only or nonescaping.
+const DECAY_WRITE:i32=1;
+const DECAY_ESCAPE:i32=2;
+struct DecayEffectEdge {caller:i32,source:i32,callee:i32,target:i32}
+struct DecayCallCheck {callee:i32,param:i32,shared:bool,site:DiagnosticSite}
+struct DecayEffects {
+    params:LspMap,edge_index:LspMap,edges:CompilerTable<DecayEffectEdge>,checks:CompilerTable<DecayCallCheck>,
+}
+impl DecayEffects {
+    fn empty()->Self {return Self{params:LspMap::empty(),edge_index:LspMap::empty(),edges:CompilerTable<DecayEffectEdge>::empty(),checks:CompilerTable<DecayCallCheck>::empty()};}
+    fn init(&mut self)->void {
+        if(self.params.buckets==0){
+            self.params=LspMap::new();self.edge_index=LspMap::new();self.edges=CompilerTable<DecayEffectEdge>::new();self.checks=CompilerTable<DecayCallCheck>::new();
+        }
+    }
+}
+fn decay_effect_param(atom:i32)->i32 {
+    let root=loan_root(atom);if(root<=0){return 0;}
+    return origin_binding(root).value().pointer_parameter;
+}
+fn decay_effect_sources(value:i32,cx:&mut CompilerSession)->i32 {
+    return union_origins(pointer_origin(value,cx),origin(value,cx),cx);
+}
+fn decay_effect_bits(symbol:i32,param:i32,cx:&CompilerSession)->i32 {
+    if(cx.decay_effects.params.buckets==0){return 0;}
+    let bits=cx.decay_effects.params.get(lsp_map_key(symbol,0,param));return if(bits<0){0}else{bits};
+}
+fn decay_effect_add(symbol:i32,param:i32,bits:i32,cx:&mut CompilerSession)->bool {
+    if(symbol==0||param==0||bits==0){return false;}
+    cx.decay_effects.init();let prior=decay_effect_bits(symbol,param,cx);let combined=prior|bits;
+    if(combined==prior){return false;}
+    cx.decay_effects.params.set(lsp_map_key(symbol,0,param),combined);return true;
+}
+fn decay_effect_edge(caller:i32,source:i32,callee:i32,target:i32,cx:&mut CompilerSession)->void {
+    cx.decay_effects.init();let key=lsp_map_key(caller,callee,source,target);
+    if(cx.decay_effects.edge_index.get(key)>=0){return;}
+    cx.decay_effects.edge_index.set(key,cx.decay_effects.edges.len());
+    cx.decay_effects.edges.push(DecayEffectEdge{caller:caller,source:source,callee:callee,target:target});
+}
+fn decay_effect_mark(sources:i32,bits:i32,cx:&mut CompilerSession)->void {
+    if(sources==0){return;}
+    var i=0;while(i<Buffers::len(sources)){
+        let param=decay_effect_param(Buffers::get(sources,i));i+=1;
+        if(param!=0){decay_effect_add(cx.emission.mir.symbol,param,bits,cx);}
+    }
+}
+fn decay_effect_access(sources:i32,write:i32,cx:&mut CompilerSession)->void {
+    if(!mir_active(cx)||write==0){return;}decay_effect_mark(sources,DECAY_WRITE,cx);
+}
+fn decay_effect_escape(value:i32,cx:&mut CompilerSession)->void {
+    if(!mir_active(cx)){return;}
+    let sources=decay_effect_sources(value,cx);decay_effect_mark(sources,DECAY_ESCAPE,cx);
+    if(bounded_pointer_sources(sources,cx)!=0){fail_with_help(DiagnosticCode::EscapingBorrow,"array pointer escapes its local storage", "keep the decayed array pointer in its lexical owner scope",cx);}
+}
+fn decay_effect_call(f:SymbolId<FunctionInfo>,args:i32,cx:&mut CompilerSession)->void {
+    if(!mir_active(cx)){return;}
+    let info=f.value();var i=0;
+    while(i<Buffers::len(args)){
+        let value=Buffers::get(args,i);i+=1;
+        let sources=decay_effect_sources(value,cx);if(sources==0){continue;}
+        let bounded=bounded_pointer_sources(sources,cx);
+        // Aggregate and implicit ABI conversions lack a single modeled raw
+        // parameter identity; do not grant a noescape proof for them.
+        var modeled=false;
+        if(i<=info.params.len()&&type_id(value_type(value,cx)).is_address()){
+            modeled=type_id(info.params.get(i-1).value().ty).is_address();
+        }
+        let direct=info.native==0&&modeled;
+        if(!direct){decay_effect_mark(sources,DECAY_WRITE|DECAY_ESCAPE,cx);}
+        else {
+            var j=0;while(j<Buffers::len(sources)){
+                let param=decay_effect_param(Buffers::get(sources,j));j+=1;
+                if(param!=0){let caller=cx.emission.mir.symbol;decay_effect_edge(caller,param,info.symbol,i,cx);}
+            }
+        }
+        if(bounded==0){continue;}
+        var shared=false;var j=0;while(j<Buffers::len(bounded)){
+            if(pointer_access(Buffers::get(bounded,j))!=PointerAccess::Mutable){shared=true;}j+=1;
+        }
+        // Actual invocation follows argument evaluation: validate the owner
+        // and presently live loans before the pointer crosses the call. A
+        // mutable argument conservatively reserves write access; shared
+        // arguments additionally require the sealed callee's readonly proof.
+        check_pointer_access(bounded,if(shared){0}else{1},cx);
+        if(info.native==1&&modeled&&!shared){continue;}
+        if(!modeled){fail_with_help(DiagnosticCode::EscapingBorrow,"array pointer cannot escape through an aggregate or unmodeled argument", "pass the typed pointer directly to a proven local nonescaping function",cx);}
+        elif(!direct){fail_with_help(DiagnosticCode::EscapingBorrow,"array pointer cannot escape through an opaque or shared native argument", "use a proven local nonescaping function or explicit raw-pointer ABI",cx);}
+        else{cx.decay_effects.init();cx.decay_effects.checks.push(DecayCallCheck{callee:info.symbol,param:i,shared:shared,site:DiagnosticSite::token(cx.parser.here()-4,cx)});}
+    }
+}
+fn decay_effect_indirect(args:i32,cx:&mut CompilerSession)->void {
+    if(!mir_active(cx)){return;}
+    var i=0;while(i<Buffers::len(args)){
+        let value=Buffers::get(args,i);i+=1;
+        let sources=decay_effect_sources(value,cx);decay_effect_mark(sources,DECAY_WRITE|DECAY_ESCAPE,cx);
+        if(bounded_pointer_sources(sources,cx)!=0){fail_with_help(DiagnosticCode::EscapingBorrow,"array pointer cannot escape through an indirect call", "call a proven local nonescaping function",cx);}
+    }
+}
+fn decay_effect_sealed(cx:&CompilerSession)->LspMap {
+    let known=LspMap::new();
+    let bodies=cx.emission.mir_functions;var i=0;while(i<bodies.len()){
+        let body=bodies.get(i);if(body.symbol!=0){known.set(lsp_map_key(body.symbol),1);}i+=1;
+    }return known;
+}
+fn decay_effect_callee(symbol:i32,param:i32,known:LspMap,cx:&CompilerSession)->i32 {
+    if(symbol==0||known.get(lsp_map_key(symbol))<0){return DECAY_WRITE|DECAY_ESCAPE;}
+    return decay_effect_bits(symbol,param,cx);
+}
+fn decay_effect_finish(cx:&mut CompilerSession)->void {
+    let checks=cx.decay_effects.checks;
+    // No bounded calls means there is no user proof to discharge.
+    if(checks.len()==0){return;}
+    let known=decay_effect_sealed(cx);
+    let edges=cx.decay_effects.edges;var changed=true;
+    while(changed){changed=false;var i=0;while(i<edges.len()){
+        let edge=edges.get(i);i+=1;let bits=decay_effect_callee(edge.callee,edge.target,known,cx);
+        if(decay_effect_add(edge.caller,edge.source,bits,cx)){changed=true;}
+    }}
+    var i=0;while(i<checks.len()){
+        let check=checks.get(i);i+=1;let bits=decay_effect_callee(check.callee,check.param,known,cx);
+        if((bits&DECAY_ESCAPE)!=0){report_diagnostic(DiagnosticLevel::Error,DiagnosticCode::EscapingBorrow,text_bytes("array pointer may escape through call parameter"),check.site,cx,text_bytes("use a proven local nonescaping function"));}
+        if(check.shared&&(bits&DECAY_WRITE)!=0){report_diagnostic(DiagnosticLevel::Error,DiagnosticCode::BorrowConflict,text_bytes("shared array pointer passed to a call that may write"),check.site,cx,text_bytes("use mutable array storage or a read-only function"));}
+    }
+    known.release();
+}

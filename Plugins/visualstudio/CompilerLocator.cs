@@ -2,14 +2,15 @@ using System;
 using System.IO;
 namespace Vyx.VisualStudio {
  internal static class CompilerLocator {
-  internal static string Find() {
+  internal static string Find()=>Find(VyxSdkInstaller.ConfigRoot);
+  internal static string Find(string root,bool ignoreManaged=false) {
    string managed=null;
-   try { managed=VyxSdkInstaller.ReadSelected(VyxSdkInstaller.ConfigRoot); } catch(System.Xml.XmlException) {}
+   try { if(!ignoreManaged)managed=VyxSdkInstaller.ReadSelected(root); } catch(System.Xml.XmlException) {}
    if(!string.IsNullOrWhiteSpace(managed)) {
     try { return RequirePath(managed,"Tools > Options > Vyx > SDK"); } catch(FileNotFoundException) {}
    }
    string path=Environment.GetEnvironmentVariable("VYX_COMPILER");
-   if(!string.IsNullOrWhiteSpace(path)) return RequirePath(path,"VYX_COMPILER");
+   if(!string.IsNullOrWhiteSpace(path)&&(!ignoreManaged||!string.Equals(path,exportedPath,StringComparison.OrdinalIgnoreCase))) return RequirePath(path,"VYX_COMPILER");
    string home=Environment.GetEnvironmentVariable("VYX_HOME");
    if(!string.IsNullOrWhiteSpace(home)) return RequirePath(Path.Combine(home,"bin","vyxc.exe"),"VYX_HOME");
    foreach(var raw in (Environment.GetEnvironmentVariable("PATH")??"").Split(Path.PathSeparator)) {

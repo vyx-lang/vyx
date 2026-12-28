@@ -183,7 +183,7 @@ add_custom_command(OUTPUT "${buffer_interface}"
     DEPENDS ${seed_inputs} "${buffer_source}" "${collection_interface}" VERBATIM)
 list(APPEND source ${buffer_interfaces})
 list(APPEND compiler_inputs "${buffer_interface}" "${collection_interface}")
-set(host_sources runtime/host/process.vyx runtime/host/files.vyx runtime/host/settings.vyx runtime/host/mlir.vyx
+set(host_sources runtime/host/process.vyx runtime/host/project_process.vyx runtime/host/debug_repair.vyx runtime/host/files.vyx runtime/host/settings.vyx runtime/host/mlir.vyx
     "runtime/host/process_${host_platform}.vyx" "runtime/host/files_${host_platform}.vyx")
 list(TRANSFORM host_sources PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 list(APPEND host_sources "${bin}/host-config.vyx" "${bin}/host-layout.vyx")
@@ -423,6 +423,44 @@ if(BUILD_TESTING)
         add_test(NAME driver.lsp_positions COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_positions_scale.py" "${stage2}")
         add_test(NAME driver.lsp_semantic_scale COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_semantic_scale.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
         add_test(NAME driver.lsp_semcache COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_semcache.py" --compiler "${stage2}")
+        add_test(NAME driver.lsp_highlight COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_highlight.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        add_test(NAME driver.lsp_completion COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_completion.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        add_test(NAME driver.lsp_autoimport COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_autoimport.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        add_test(NAME driver.lsp_member_completion COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_member_completion.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        add_test(NAME driver.lsp_ufcs COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_ufcs.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        add_test(NAME driver.lsp_ufcs_scale COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_ufcs_scale.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        add_test(NAME build.format_macro COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/format_macro.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        add_test(NAME build.range_borrow COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/range_borrow.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        add_test(NAME build.array_pointer_decay COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/array_pointer_decay.py" --compiler "${stage2}")
+        add_test(NAME build.array_pointer_overload COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/array_pointer_overload.py" --compiler "${stage2}")
+        add_test(NAME driver.lsp_array_pointer COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_array_pointer.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        set_tests_properties(build.array_pointer_decay build.array_pointer_overload PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 300)
+        set_tests_properties(driver.lsp_array_pointer PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 180)
+        add_test(NAME driver.lsp_integer_constraint COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/integer_constraint.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        set_tests_properties(driver.lsp_integer_constraint PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 180)
+        add_test(NAME build.heap_array_initialization COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/heap_array_initialization.py" --compiler "${stage2}")
+        add_test(NAME driver.lsp_array_initializer COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_array_initializer.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+        set_tests_properties(build.heap_array_initialization PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 360)
+        set_tests_properties(driver.lsp_array_initializer PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 180)
+        if(VYX_CLANG)
+            add_test(NAME build.array_pointer_ffi COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/array_pointer_ffi.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+            set_tests_properties(build.array_pointer_ffi PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 300)
+            add_test(NAME build.numeric_mixed COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/numeric_mixed.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+            set_tests_properties(build.numeric_mixed PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 360)
+            add_test(NAME build.heap_count_cross COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/heap_count_cross.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+            set_tests_properties(build.heap_count_cross PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 300)
+        endif()
+        set_tests_properties(driver.lsp_highlight driver.lsp_completion PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 180)
+        set_tests_properties(driver.lsp_autoimport driver.lsp_member_completion driver.lsp_ufcs driver.lsp_ufcs_scale build.format_macro build.range_borrow PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 240)
         add_test(NAME driver.lsp_workspace_alias COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_workspace_alias.py" --compiler "${stage2}")
         set_tests_properties(driver.lsp_workspace_alias PROPERTIES FIXTURES_REQUIRED bootstrapped TIMEOUT 180)
@@ -674,6 +712,43 @@ if(BUILD_TESTING)
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_fused_frontend.py" --compiler "${stage2}"
                     --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}" --runner $<TARGET_FILE:vyx-jobs>)
                 set_tests_properties(build.compiler_project_dag build.project_fused_frontend PROPERTIES FIXTURES_REQUIRED bootstrapped)
+                add_test(NAME build.native_job_progress COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_job_progress.py" --runner $<TARGET_FILE:vyx-jobs>)
+                set_tests_properties(build.native_job_progress PROPERTIES FIXTURES_REQUIRED bootstrapped)
+                add_test(NAME build.project_native_progress COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_native_progress.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+                set_tests_properties(build.project_native_progress PROPERTIES FIXTURES_REQUIRED bootstrapped)
+                add_test(NAME build.project_native_modules COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_native_modules.py" --compiler "${stage2}"
+                    --runner $<TARGET_FILE:vyx-jobs> --clang "${VYX_CLANG}")
+                add_test(NAME build.project_native_link COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_native_link.py" --compiler "${stage2}")
+                add_test(NAME build.project_native_cross COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_native_cross.py" --compiler "${stage2}")
+                add_test(NAME build.project_native_artifacts COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_native_artifacts.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+                add_test(NAME build.project_native_hooks COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_native_hooks.py" --compiler "${stage2}" --runner $<TARGET_FILE:vyx-jobs>)
+                add_test(NAME build.project_native_flags COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_native_flags.py" --compiler "${stage2}")
+                add_test(NAME build.project_native_generated COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_native_generated.py" --compiler "${stage2}" --clang "${VYX_CLANG}" --ar "${VYX_AR}")
+                set_tests_properties(build.project_native_modules build.project_native_link build.project_native_cross build.project_native_artifacts build.project_native_hooks build.project_native_flags build.project_native_generated PROPERTIES FIXTURES_REQUIRED bootstrapped)
+                execute_process(COMMAND "${VYX_CLANG}" --print-targets OUTPUT_VARIABLE native_targets ERROR_QUIET)
+                if(native_targets MATCHES "nvptx" AND native_targets MATCHES "wasm")
+                    add_test(NAME build.project_native_device COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_native_device.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+                    set_tests_properties(build.project_native_device PROPERTIES FIXTURES_REQUIRED bootstrapped)
+                endif()
+                if(EXISTS "${VYX_ANDROID_NDK}/source.properties")
+                    add_test(NAME build.project_native_runtime COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_native_runtime.py" --compiler "${stage2}" --ndk "${VYX_ANDROID_NDK}" --runner $<TARGET_FILE:vyx-jobs>)
+                    set_tests_properties(build.project_native_runtime PROPERTIES FIXTURES_REQUIRED bootstrapped)
+                endif()
+                add_test(NAME build.project_sdk_switch COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_sdk_switch.py" --compiler "${stage2}"
+                    --clang "${VYX_CLANG}" --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}")
+                set_tests_properties(build.project_sdk_switch PROPERTIES FIXTURES_REQUIRED bootstrapped ENVIRONMENT "VYX_PROJECT_ENGINE=legacy")
                 add_test(NAME build.project COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_build.py" --compiler "${stage2}"
                     --cmake "${CMAKE_COMMAND}" --ninja "${VYX_TEST_NINJA}")
@@ -682,6 +757,9 @@ if(BUILD_TESTING)
                 if(VYX_TEST_RUSTC AND VYX_TEST_CARGO)
                     add_test(NAME build.cargo COMMAND "${Python3_EXECUTABLE}"
                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_cargo.py" --compiler "${stage2}")
+                    add_test(NAME build.project_native_cargo COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_native_cargo.py" --compiler "${stage2}")
+                    set_tests_properties(build.project_native_cargo PROPERTIES FIXTURES_REQUIRED bootstrapped ENVIRONMENT "${rust_env}")
                     set_tests_properties(build.cargo PROPERTIES FIXTURES_REQUIRED bootstrapped
                         ENVIRONMENT "VYX_CMAKE=${CMAKE_COMMAND};VYX_NINJA=${VYX_TEST_NINJA};${rust_env}")
                 endif()

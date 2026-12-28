@@ -18,10 +18,10 @@ def verify(args, root):
     receipt = root / "artifact.txt"
 
     def run(*flags, status=0):
-        command = [args.compiler, *flags]
+        command = [args.compiler,*flags[:1],*(["--verbose"] if flags[0] in ("build","check","run","test") else []),*flags[1:]]
         result = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True)
         assert result.returncode == status, (command, result.returncode, result.stdout, result.stderr)
-        return result.stdout if status in (0, 42, 43) else result.stdout + result.stderr
+        return result.stdout if flags[0] == "metadata" and status == 0 else result.stdout + result.stderr
 
     def archive(path, symbol, result, target=host):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -103,7 +103,7 @@ libs = ["./exact.a"]
     assert main["targets"]["app"]["systems"][system]["deps"] == ["link_provider", "vendor"]
     run("run", "-j2", status=42)
     warm = run("build", "-j2")
-    assert "no work to do" in warm, warm
+    assert "jobs executed 0" in warm and "Linking app" not in warm, warm
     archive(exact, "exact_answer", 4)
     run("run", "-j2", status=43)
 

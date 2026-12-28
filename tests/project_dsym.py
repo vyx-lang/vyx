@@ -51,7 +51,7 @@ toolchain_args = ["-fuse-ld=lld", "-nostdlib"]
         "    var value=40;\n    value+=1;\n    return value;\n}\n", encoding="utf-8")
 
     def build(*options, debug=True, ok=True, config=env):
-        return run([args.compiler, "build", "-j2", *(('-g',) if debug else ()),
+        return run([args.compiler, "build", "--verbose", "-j2", *(('-g',) if debug else ()),
                     "--triplet", TRIPLE, *options], ok=ok, config=config)
 
     options = ("--target", "app", "--artifact-manifest", "manifest.json", "--output-dir", "export")
@@ -92,7 +92,7 @@ toolchain_args = ["-fuse-ld=lld", "-nostdlib"]
     assert "Generating out/app.dSYM" in first and "Generating out/libprovider.dylib.dSYM" in first, first
     entries = receipt()
     warm = build(*options)
-    assert "no work to do" in warm and "Generating out/" not in warm, warm
+    assert "jobs executed 0" in warm and "Generating out/" not in warm, warm
     receipt()
 
     # Missing generated debug outputs must regenerate their symbol edge,
@@ -100,13 +100,13 @@ toolchain_args = ["-fuse-ld=lld", "-nostdlib"]
     required = next(f for f in entries if f.get("relative_path") == "app.dSYM/Contents/Resources/DWARF/app")
     Path(required["build_path"]).unlink()
     repaired = build(*options)
-    assert "Generating out/app.dSYM" in repaired and "Linking C executable" not in repaired, repaired
+    assert "Generating out/app.dSYM" in repaired and "Linking app" not in repaired, repaired
     entries = receipt()
     relocation = next((f for f in entries if f.get("relative_path", "").endswith("/app.yml")), None)
     if relocation:
         Path(relocation["build_path"]).unlink()
         repaired = build(*options)
-        assert "Generating out/app.dSYM" in repaired and "Linking C executable" not in repaired, repaired
+        assert "Generating out/app.dSYM" in repaired and "Linking app" not in repaired, repaired
         receipt()
 
     # A nested receipt may not overwrite a debug member; a destination link

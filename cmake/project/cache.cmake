@@ -46,10 +46,18 @@ function(project_plan_key out)
     set(${out} "${digest}" PARENT_SCOPE)
 endfunction()
 
+# CMake caches the graph source directory permanently. Use the same
+# canonical path both for the work-directory identity and the configure call.
+function(project_graph_dir out)
+    get_filename_component(path "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/graph" REALPATH)
+    set(${out} "${path}" PARENT_SCOPE)
+endfunction()
+
 function(project_configure)
-    set(graph_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/graph")
+    project_graph_dir(graph_dir)
     set(key "${config}|${ninja}|${CMAKE_VERSION}|$ENV{VYX_CLANGXX}|$ENV{VYX_STDLIB}|$ENV{VYX_PROJECT}|$ENV{VYX_WASM_LD}|$ENV{VYX_MLIR_LIBRARY}|$ENV{CFLAGS}|$ENV{CXXFLAGS}|$ENV{LDFLAGS}|$ENV{VYX_PROJECT_FUSED_FRONTEND}")
-    project_tool_id(tools "${compiler}" "${clang}" "${clangxx}" "${archiver}" "${nm}" "${wasm_ld}" "${ptxas}" "${ninja}" "${arena}")
+    project_tool_id(tools "${compiler}" "${clang}" "${clangxx}" "${archiver}" "${nm}" "${wasm_ld}" "${ptxas}" "${ninja}" "${arena}" "${opt}" "${translate}"
+        "${runtime}" "${parallel_runtime}" "$ENV{VYX_MLIR_LIBRARY}")
     string(APPEND key "|${tools}")
     file(GLOB inputs "${graph_dir}/../*.cmake")
     file(GLOB_RECURSE depfiles "${work}/native/*.d")

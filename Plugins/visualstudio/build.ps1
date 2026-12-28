@@ -3,6 +3,18 @@ $ErrorActionPreference="Stop"
 $msbuild=Join-Path $VsRoot "MSBuild\Current\Bin\MSBuild.exe"
 $targets=Join-Path $VsRoot "MSBuild\Microsoft\VisualStudio\v$VsVersion\VSSDK\Microsoft.VsSDK.targets"
 if(!(Test-Path $msbuild) -or !(Test-Path $targets)){throw "Visual Studio SDK or MSBuild missing"}
+# The VSSDK may retain a stale generated manifest on incremental builds.
+# Invalidate only this build configuration's generated manifest when its version differs.
+$sourceName=if($VsVersion -eq "18.0"){"source.2026.vsixmanifest"}else{"source.extension.vsixmanifest"}
+$sourceManifest=Join-Path $PSScriptRoot $sourceName
+$generatedManifest=Join-Path $PSScriptRoot "obj\\VS$VsVersion\\Release\\extension.vsixmanifest"
+if(Test-Path -LiteralPath $generatedManifest){
+  [xml]$sourceXml=Get-Content -LiteralPath $sourceManifest -Raw
+  [xml]$generatedXml=Get-Content -LiteralPath $generatedManifest -Raw
+  $sourceVersion=$sourceXml.SelectSingleNode("//*[local-name()='Identity']").GetAttribute("Version")
+  $generatedVersion=$generatedXml.SelectSingleNode("//*[local-name()='Identity']").GetAttribute("Version")
+  if($sourceVersion -ne $generatedVersion){Remove-Item -LiteralPath $generatedManifest -ErrorAction Stop}
+}
 # VS 18.9's installed CreatePkgDef may lack System.Numerics.Vectors in its own lib.
 # Use an isolated copy of the actual SDK tooling and its matching signed host dependency;
 # never modify the Visual Studio installation.

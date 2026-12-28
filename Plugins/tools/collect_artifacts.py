@@ -64,6 +64,11 @@ def vscode_info(z, names):
     assert {"vyx.newProject","vyx.run","vyx.debugProject","vyx.installSdk","vyx.selectCompiler","vyx.selectAdapter"} <= commands
     assert "extension/sdk.js" in names
     assert any("command:vyx.newProject" in x["contents"] for x in doc["contributes"]["viewsWelcome"])
+    if tuple(map(int,doc["version"].split("."))) >= (0,4,74):
+        scopes = next(x["scopes"] for x in doc["contributes"]["semanticTokenScopes"] if x["language"]=="vyx")
+        assert {"function","function.functionCall","struct","parameter","property","variable","variable.mutable","typeParameter"} <= scopes.keys()
+        snippets = next(x["path"] for x in doc["contributes"]["snippets"] if x["language"]=="vyx")
+        assert "extension/"+snippets.removeprefix("./") in names
     grammar = next(x["path"] for x in doc["contributes"]["grammars"] if x["language"]=="vyx")
     assert "extension/"+grammar.removeprefix("./") in names
     return {"id":doc["publisher"]+"."+doc["name"],"version":doc["version"],
@@ -150,6 +155,11 @@ def jetbrains_info(z,names):
     assert any(x.get("id")=="Vyx.NewProject" for x in root.iter("action"))
     for class_name in generators+modern+configs:
         assert class_name.replace(".","/")+".class" in entries, class_name
+    if tuple(map(int,root.findtext("version").split("."))) >= (0,4,74):
+        assert any(x.get("implementation")=="org.vyxlang.jetbrains.VyxEditorSupport$Typed" for x in root.iter("typedHandler"))
+        assert any(x.get("file")=="liveTemplates/Vyx.xml" for x in root.iter("defaultLiveTemplates"))
+        assert {x.get("scheme") for x in root.iter("additionalTextAttributes")} >= {"Default","Darcula"}
+        assert {"org/vyxlang/jetbrains/VyxSemanticColors.class","org/vyxlang/jetbrains/VyxHighlightLexer.class","liveTemplates/Vyx.xml","colors/VyxLight.xml","colors/VyxDark.xml"} <= set(entries)
     if any(x["id"]=="com.redhat.devtools.lsp4ij" for x in dependencies):
         assert "org/vyxlang/jetbrains/VyxDapFactory.class" in entries
         assert "org/vyxlang/jetbrains/VyxDebugRunner.class" in entries
@@ -157,7 +167,7 @@ def jetbrains_info(z,names):
             "ideBuild":version.attrib,"dependencies":dependencies,"platformModules":[x.attrib for x in root.findall("dependencies/module")],"format":"IntelliJ Platform ZIP"}
 
 
-def collect(entries,out):
+def collect(entries,out,allow_mixed=False):
     # Inspect every input before publishing any central package/manifest.
     planned=[]
     for family,source,read in entries:
@@ -170,7 +180,7 @@ def collect(entries,out):
         if target.exists():
             assert hashlib.sha256(target.read_bytes()).hexdigest()==checksum, target
         planned.append((family,source,target,info,checksum))
-    assert len({x[3]["version"] for x in planned})==1,"Package version mismatch"
+    assert allow_mixed or len({x[3]["version"] for x in planned})==1,"Package version mismatch; provide an explicit bundle label for a host-specific hotfix set"
     out.mkdir(parents=True,exist_ok=True)
     report=[]
     for family,source,target,info,checksum in planned:
@@ -190,9 +200,9 @@ def collect(entries,out):
     return report
 
 
-def bundle(report,out):
+def bundle(report,out,label=None):
     root=Path(__file__).resolve().parents[1]
-    version=report[0]["origin"]["version"]
+    version=label or report[0]["origin"]["version"]
     name=f"Vyx-Editor-Extensions-{version}.zip"
     target=out/name
     docs=["README.md","vscode/README.md","vscode/TESTING.md",
@@ -202,6 +212,9 @@ def bundle(report,out):
           "examples/hello-vyx/src/math_test.vyx","tools/verify_fixture.py","tools/sdk-distribution.md"]
     items=[(item,(root/item).read_bytes()) for item in docs]
     items.append(("artifacts/manifest.json",(out/"manifest.json").read_bytes()))
+    if label:
+        matrix={"bundleLabel":label,"packageVersions":{entry["family"]:entry["origin"]["version"] for entry in report}}
+        items.append(("artifacts/bundle-version.json",(json.dumps(matrix,indent=2)+"\n").encode("utf-8")))
     for entry in report:
         filename=entry["file"]
         assert PurePosixPath(filename).name==filename, filename
@@ -237,10 +250,12 @@ if __name__=="__main__":
     p.add_argument("--visualstudio2026",type=Path,help="Optional independently built Visual Studio 2026 VSIX")
     p.add_argument("--jetbrains",type=Path,required=True)
     p.add_argument("--output",type=Path,default=Path(__file__).resolve().parents[1]/"artifacts")
+    p.add_argument("--bundle-label",help="Explicit local bundle label for independently versioned host hotfixes; each package retains its real manifest version.")
     a=p.parse_args()
+    if a.bundle_label is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}",a.bundle_label):p.error("invalid bundle label")
     packages=[("vscode",a.vscode,vscode_info)]
     packages.append(("visualstudio-2022" if a.visualstudio2026 else "visualstudio",a.visualstudio,visualstudio_info))
     if a.visualstudio2026:packages.append(("visualstudio-2026",a.visualstudio2026,visualstudio_info))
     packages.append(("jetbrains",a.jetbrains,jetbrains_info))
-    report=collect(packages,a.output)
-    bundle(report,a.output)
+    report=collect(packages,a.output,allow_mixed=a.bundle_label is not None)
+    bundle(report,a.output,a.bundle_label)

@@ -325,9 +325,14 @@ namespace Vyx.VisualStudio {
     return x.Root?.Element(ns+"PropertyGroup")?.Element(ns+"VyxInstalledCompiler")?.Value;
    }
   }
+  internal static string ValidateSelected(string selected){
+   if(string.IsNullOrWhiteSpace(selected))return "";
+   selected=CompilerLocator.RequirePath(selected,"Compiler");
+   if(selected.Contains("$(")||selected.Contains("@(")||selected.Contains("%")||selected.Contains("!")||selected.Contains("'"))throw new InvalidDataException("Compiler path contains MSBuild/shell expansion characters. Select a safe literal path.");
+   return selected;
+  }
   internal static void SaveSelected(string root,string selected){
-   if(string.IsNullOrWhiteSpace(selected))selected="";
-   else {selected=CompilerLocator.RequirePath(selected,"Compiler"); if(selected.Contains("$(")||selected.Contains("@(")||selected.Contains("%")||selected.Contains("!")||selected.Contains("'"))throw new InvalidDataException("Compiler path contains MSBuild/shell expansion characters. Select a safe literal path.");}
+   selected=ValidateSelected(selected);
    Directory.CreateDirectory(root);
    var ns=(XNamespace)"http://schemas.microsoft.com/developer/msbuild/2003";
    var doc=new XDocument(new XElement(ns+"Project",new XElement(ns+"PropertyGroup",new XElement(ns+"VyxInstalledCompiler",selected))));

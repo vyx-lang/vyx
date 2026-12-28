@@ -1,0 +1,323 @@
+module vyxc.core;
+use vyxc.buffers;
+use std.collections;
+
+// The language server never writes manifests. The client applies a standard
+// WorkspaceEdit, using the current unsaved buffer and its version when open.
+struct LspImportIntent { uri:Vec<u8>, id:Vec<u8> }
+struct LspManifestPlan { path:i32, uri:i32, before:i32, after:i32, version:i32, opened:bool, valid:bool }
+fn lsp_import_empty()->LspManifestPlan{return LspManifestPlan{path:0,uri:0,before:0,after:0,version:0,opened:false,valid:false};}
+fn lsp_manifest_path(path:i32)->bool{return path!=0&&equals(tool_path_name(path),"Vyx.toml");}
+fn lsp_manifest_uri(uri:i32)->bool{return lsp_manifest_path(lsp_file_path(uri));}
+fn lsp_toml_scalar_valid(raw:*u8,output:rawptr)->bool{
+    let ptr=output as **u8;if(toml_rtos(raw,ptr)==0){let decoded=HostBuffer{data:ptr_read(ptr)};return true;}return toml_rtoi(raw,output as *i64)==0||toml_rtob(raw,output as *i32)==0;
+}
+fn lsp_toml_array_valid(array:rawptr,output:rawptr,depth:i32)->bool{
+    if(depth>64){return false;}var i=0;while(i<toml_array_nelem(array)){
+        let child=toml_table_at(array,i);let nested=toml_array_at(array,i);
+        if(!host_is_null(child)){if(!lsp_toml_table_valid(child,output,depth+1)){return false;}}
+        elif(!host_is_null(nested)){if(!lsp_toml_array_valid(nested,output,depth+1)){return false;}}
+        elif(!lsp_toml_scalar_valid(toml_raw_at(array,i),output)){return false;}i+=1;
+    }return true;
+}
+fn lsp_toml_table_valid(table:rawptr,output:rawptr,depth:i32)->bool{
+    if(depth>64){return false;}var i=0;var key=toml_key_in(table,i);while(!host_is_null(key as rawptr)){
+        let child=toml_table_in(table,key);let nested=toml_array_in(table,key);
+        if(!host_is_null(child)){if(!lsp_toml_table_valid(child,output,depth+1)){return false;}}
+        elif(!host_is_null(nested)){if(!lsp_toml_array_valid(nested,output,depth+1)){return false;}}
+        elif(!lsp_toml_scalar_valid(toml_raw_in(table,key),output)){return false;}i+=1;key=toml_key_in(table,i);
+    }return true;
+}
+fn lsp_manifest_parse(source:i32,cx:&mut CompilerSession)->i32{
+    if(source==0||Buffers::len(source)>LSP_DOCUMENT_LIMIT){return 0;}var z=0;while(z<Buffers::len(source)){if(Buffers::get(source,z)==0){return 0;}z+=1;}
+    let text=Buffers::c_string(source);let error=HostBuffer::allocate(256);ptr_write(error.data,0u8);
+    let table=toml_parse(text.data,error.data,256);if(host_is_null(table)){return 0;}
+    let output=HostBuffer::allocate(sizeof::<u64>());
+    if(!lsp_toml_table_valid(table,output.data as rawptr,0)){toml_free(table);return 0;}
+    let node=toml_table(table,output.data as rawptr,cx);toml_free(table);return node;
+}
+fn lsp_toml_get(node:i32,key:i32,cx:&mut CompilerSession)->i32{return if(node!=0&&pkg_type(node)==TomlKind::Table){pkg_get(node,key,cx)}else{0};}
+fn lsp_toml_field(node:i32,key:&str,cx:&mut CompilerSession)->i32{return lsp_toml_get(node,text_bytes(key),cx);}
+fn lsp_toml_same(a:i32,b:i32,cx:&mut CompilerSession)->bool{
+    let x=toml_node(a);let y=toml_node(b);if(x.kind!=y.kind){return false;}
+    if(x.kind==TomlKind::Missing){return true;}
+    if(x.kind==TomlKind::Text||x.kind==TomlKind::Literal){return pkg_eq(x.data,y.data);}
+    if(Buffers::len(x.data)!=Buffers::len(y.data)){return false;}var i=0;while(i<Buffers::len(x.data)){
+        if(x.kind==TomlKind::Array){if(!lsp_toml_same(Buffers::get(x.data,i),Buffers::get(y.data,i),cx)){return false;}}
+        else{let row=toml_entry(Buffers::get(x.data,i));if(!lsp_toml_same(row.value,lsp_toml_get(b,row.name,cx),cx)){return false;}}i+=1;
+    }return true;
+}
+fn lsp_manifest_append_field(table:i32,key:i32,value:i32,cx:&mut CompilerSession)->void{
+    Buffers::push(pkg_value(table,TomlKind::Table,cx),new_toml_entry(key,value));
+}
+fn lsp_manifest_eol(source:i32)->i32{
+    var i=0;while(i<Buffers::len(source)){if(Buffers::get(source,i)==10){return text_bytes(if(i>0&&Buffers::get(source,i-1)==13){"\r\n"}else{"\n"});}i+=1;}return text_bytes("\n");
+}
+fn lsp_manifest_line_end(source:i32,first:i32)->i32{var p=first;while(p<Buffers::len(source)&&Buffers::get(source,p)!=10){p+=1;}return p;}
+fn lsp_manifest_line_start(source:i32,p:i32)->i32{var at=p;while(at>0&&Buffers::get(source,at-1)!=10){at-=1;}return at;}
+fn lsp_manifest_skip_ws(source:i32,p:i32,end:i32)->i32{var x=p;while(x<end&&doc_is_space(Buffers::get(source,x))){x+=1;}return x;}
+fn lsp_manifest_section_probe(line:i32,cx:&mut CompilerSession)->i32{
+    if(Buffers::len(line)<3||Buffers::get(line,0)!=91||Buffers::get(line,1)==91){return 0;}
+    let sample=overload_copy(line);append(sample,"\n__vyx_manifest_edit_marker__ = \"yes\"\n");return lsp_manifest_parse(sample,cx);
+}
+fn lsp_manifest_section(source:i32,target:i32,cx:&mut CompilerSession,system:i32=0)->i32{
+    // Find the exact section using the actual TOML parser (including quoted
+    // names, whitespace and trailing comments). The post-edit structural
+    // proof below rejects any accidental match in a multiline quoted value.
+    var p=0;var start=-1;var end=Buffers::len(source);
+    while(p<Buffers::len(source)){
+        let line_end=lsp_manifest_line_end(source,p);let next=if(line_end<Buffers::len(source)){line_end+1}else{line_end};let line=doc_trim(source,p,line_end);
+        let probe=lsp_manifest_section_probe(line,cx);if(probe!=0){
+            if(start>=0){end=p;break;}
+            var section=if(target==0){lsp_toml_field(probe,"dependencies",cx)}else{lsp_toml_get(lsp_toml_field(probe,"targets",cx),target,cx)};if(system!=0){section=lsp_toml_get(lsp_toml_field(section,"systems",cx),system,cx);}
+            if(lsp_toml_field(section,"__vyx_manifest_edit_marker__",cx)!=0){start=next;}
+        }p=next;
+    }
+    let bounds=Buffers::create();if(start>=0){Buffers::push(bounds,start);Buffers::push(bounds,end);}return bounds;
+}
+fn lsp_manifest_line_insertion(source:i32,position:i32,line:i32)->i32{
+    let value=Buffers::create();let eol=lsp_manifest_eol(source);
+    if(position>0&&Buffers::get(source,position-1)!=10){Buffers::append(value,eol);}
+    Buffers::append(value,line);Buffers::append(value,eol);return lsp_edit(source,position,position,value);
+}
+fn lsp_manifest_key_is(key:i32,expected:&str,cx:&mut CompilerSession)->bool{
+    let probe=overload_copy(key);append(probe," = \"__vyx__\"\n");return lsp_toml_field(lsp_manifest_parse(probe,cx),expected,cx)!=0;
+}
+fn lsp_manifest_deps_bracket(source:i32,bounds:i32,cx:&mut CompilerSession)->i32{
+    var p=Buffers::get(bounds,0);let end=Buffers::get(bounds,1);while(p<end){
+        let e=lsp_manifest_line_end(source,p);let first=lsp_manifest_skip_ws(source,p,e);
+        var q=first;while(q<e&&Buffers::get(source,q)!=61){q+=1;}
+        if(q<e&&lsp_manifest_key_is(doc_trim(source,first,q),"deps",cx)){
+            let bracket=lsp_manifest_skip_ws(source,q+1,e);return if(bracket<e&&Buffers::get(source,bracket)==91){bracket}else{-1};
+        }p=e+1;
+    }return -1;
+}
+fn lsp_manifest_insert_dep(source:i32,bounds:i32,alias:i32,nonempty:bool,cx:&mut CompilerSession)->i32{
+    let bracket=lsp_manifest_deps_bracket(source,bounds,cx);if(bracket<0){return 0;}
+    let end=Buffers::get(bounds,1);var first=bracket+1;
+    while(first<end){let c=Buffers::get(source,first);if(doc_is_space(c)){first+=1;continue;}if(c==35){first=lsp_manifest_line_end(source,first)+1;continue;}break;}
+    if(first>=end){return 0;}let value=Buffers::create();pkg_quote(value,alias);
+    if(nonempty){append(value,",");let line=lsp_manifest_line_start(source,first);if(line>bracket&&lsp_manifest_skip_ws(source,line,first)==first){Buffers::append(value,lsp_manifest_eol(source));Buffers::append_range(value,source,line,first);}else{append(value," ");}}
+    return lsp_edit(source,first,first,value);
+}
+fn lsp_manifest_parts(path:i32)->i32{
+    let parts=Buffers::create();var first=0;var i=0;while(i<=Buffers::len(path)){
+        if(i==Buffers::len(path)||tool_separator(Buffers::get(path,i))){if(i>first){let part=doc_slice(path,first,i);if(!equals(part,".")){Buffers::push(parts,part);}}first=i+1;}i+=1;
+    }return parts;
+}
+fn lsp_manifest_match_parts(pattern:i32,parts:i32,a:i32,b:i32)->bool{
+    // Linear-space wildcard matching with one remembered '**'. No directory
+    // enumeration, and a newly created source can belong to a glob target.
+    var x=a;var y=b;var star=-1;var retry=0;while(y<Buffers::len(parts)){
+        if(x<Buffers::len(pattern)&&equals(Buffers::get(pattern,x),"**")){star=x;x+=1;retry=y;continue;}
+        if(x<Buffers::len(pattern)&&tool_glob_match(Buffers::get(pattern,x),Buffers::get(parts,y))){x+=1;y+=1;continue;}
+        if(star<0){return false;}retry+=1;y=retry;x=star+1;
+    }while(x<Buffers::len(pattern)&&equals(Buffers::get(pattern,x),"**")){x+=1;}return x==Buffers::len(pattern);
+}
+fn lsp_manifest_source_match(root:i32,path:i32,spec:i32,cx:&mut CompilerSession)->bool{
+    let field=lsp_toml_field(spec,"sources",cx);if(field==0||pkg_type(field)!=TomlKind::Array){return false;}
+    var start=Buffers::len(root);while(start<Buffers::len(path)&&lsp_path_separator(Buffers::get(path,start))){start+=1;}
+    let relative=lsp_manifest_parts(doc_slice(path,start,Buffers::len(path)));let rows=pkg_value(field,TomlKind::Array,cx);var i=0;
+    while(i<Buffers::len(rows)){let node=Buffers::get(rows,i);i+=1;if(pkg_type(node)!=TomlKind::Text){continue;}
+        let pat=pkg_value(node,TomlKind::Text,cx);if(Buffers::len(pat)==0||starts(pat,"@build")){continue;}
+        var value=pat;if(lsp_path_under(pat,root)){var at=Buffers::len(root);while(at<Buffers::len(pat)&&lsp_path_separator(Buffers::get(pat,at))){at+=1;}value=doc_slice(pat,at,Buffers::len(pat));}
+        elif(tool_separator(Buffers::get(pat,0))||(Buffers::len(pat)>1&&Buffers::get(pat,1)==58)){continue;}
+        let parts=lsp_manifest_parts(value);if(lsp_manifest_match_parts(parts,relative,0,0)){return true;}
+    }return false;
+}
+fn lsp_manifest_targets(doc:i32,root:i32,path:i32,cx:&mut CompilerSession)->i32{
+    let names=Buffers::create();let targets=lsp_toml_field(doc,"targets",cx);if(targets==0||pkg_type(targets)!=TomlKind::Table){return names;}
+    let rows=pkg_value(targets,TomlKind::Table,cx);var i=0;while(i<Buffers::len(rows)){let row=toml_entry(Buffers::get(rows,i));i+=1;
+        let variant=lsp_toml_get(lsp_toml_field(row.value,"systems",cx),lsp_sdk_host(cx),cx);
+        if(lsp_manifest_source_match(root,path,row.value,cx)||lsp_manifest_source_match(root,path,variant,cx)){Buffers::push(names,row.name);}
+    }return names;
+}
+// A platform-only source owns only the matching systems.<name> sections.
+// Adding the dependency to the base target would otherwise force unrelated
+// ABIs to load platform-specific packages. A base source owns the base target.
+fn lsp_manifest_locations(doc:i32,root:i32,path:i32,cx:&mut CompilerSession)->i32{
+    let locations=Buffers::create();let targets=lsp_toml_field(doc,"targets",cx);if(targets==0||pkg_type(targets)!=TomlKind::Table){return locations;}
+    let rows=pkg_value(targets,TomlKind::Table,cx);var i=0;while(i<Buffers::len(rows)){
+        let row=toml_entry(Buffers::get(rows,i));i+=1;
+        if(lsp_manifest_source_match(root,path,row.value,cx)){Buffers::push(locations,row.name);Buffers::push(locations,0);continue;}
+        let system=lsp_sdk_host(cx);let variant=lsp_toml_get(lsp_toml_field(row.value,"systems",cx),system,cx);if(lsp_manifest_source_match(root,path,variant,cx)){Buffers::push(locations,row.name);Buffers::push(locations,system);}
+    }return locations;
+}
+fn lsp_manifest_has_package(list:i32,deps:i32,id:i32,cx:&mut CompilerSession)->bool{
+    if(list==0||pkg_type(list)!=TomlKind::Array){return false;}let rows=pkg_value(list,TomlKind::Array,cx);var j=0;
+    while(j<Buffers::len(rows)){let v=Buffers::get(rows,j);j+=1;if(pkg_type(v)==TomlKind::Text&&pkg_eq(lsp_sdk_spec_id(lsp_toml_get(deps,pkg_value(v,TomlKind::Text,cx),cx),cx),id)){return true;}}
+    return false;
+}
+fn lsp_manifest_has_dep(list:i32,alias:i32,cx:&mut CompilerSession)->bool{
+    if(list==0||pkg_type(list)!=TomlKind::Array){return false;}let rows=pkg_value(list,TomlKind::Array,cx);var i=0;while(i<Buffers::len(rows)){
+        let v=Buffers::get(rows,i);i+=1;if(pkg_type(v)==TomlKind::Text&&pkg_eq(pkg_value(v,TomlKind::Text,cx),alias)){return true;}
+    }return false;
+}
+fn lsp_manifest_alias(deps:i32,id:i32,targets:i32,cx:&mut CompilerSession)->i32{
+    let rows=if(deps!=0&&pkg_type(deps)==TomlKind::Table){pkg_value(deps,TomlKind::Table,cx)}else{Buffers::create()};
+    var i=0;while(i<Buffers::len(rows)){let row=toml_entry(Buffers::get(rows,i));i+=1;if(pkg_eq(lsp_sdk_spec_id(row.value,cx),id)){return row.name;}}
+    let component=doc_slice(id,4,Buffers::len(id));var alias=component;var n=0;
+    while(lsp_toml_get(deps,alias,cx)!=0||lsp_toml_get(targets,alias,cx)!=0){n+=1;if(n>1000){return 0;}alias=overload_copy(text_bytes("std_"));Buffers::append(alias,component);if(n>1){append(alias,"_");number(alias,n);}}
+    return alias;
+}
+fn lsp_manifest_add(source:i32,root:i32,path:i32,id:i32,cx:&mut CompilerSession)->i32{
+    let doc=lsp_manifest_parse(source,cx);if(doc==0){return 0;}let targets=lsp_toml_field(doc,"targets",cx);let owners=lsp_manifest_locations(doc,root,path,cx);if(Buffers::len(owners)==0){return 0;}
+    var deps=lsp_toml_field(doc,"dependencies",cx);if(deps!=0&&pkg_type(deps)!=TomlKind::Table){return 0;}
+    let alias=lsp_manifest_alias(deps,id,targets,cx);if(alias==0){return 0;}var output=source;
+    if(lsp_toml_get(deps,alias,cx)==0){
+        let line=Buffers::create();var simple=true;var k=0;while(k<Buffers::len(alias)){let c=Buffers::get(alias,k);if(!alpha(c)&&!digit(c)&&c!=45&&c!=95){simple=false;break;}k+=1;}if(simple){Buffers::append(line,alias);}else{pkg_quote(line,alias);}append(line," = ");pkg_quote(line,id);
+        if(deps==0){let section=overload_copy(text_bytes("[dependencies]"));Buffers::append(section,lsp_manifest_eol(output));Buffers::append(section,line);output=lsp_manifest_line_insertion(output,Buffers::len(output),section);deps=pkg_table();lsp_manifest_append_field(doc,text_bytes("dependencies"),deps,cx);}
+        else{let section=lsp_manifest_section(output,0,cx);if(Buffers::len(section)!=2){return 0;}output=lsp_manifest_line_insertion(output,Buffers::get(section,0),line);}
+        if(output==0){return 0;}lsp_manifest_append_field(deps,alias,new_toml_node(TomlKind::Text,id),cx);
+    }
+    var i=0;while(i+1<Buffers::len(owners)){let target=Buffers::get(owners,i);let system=Buffers::get(owners,i+1);i+=2;let base=lsp_toml_get(targets,target,cx);
+        if(system!=0&&lsp_manifest_has_package(lsp_toml_field(base,"deps",cx),deps,id,cx)){continue;}
+        let spec=if(system==0){base}else{lsp_toml_get(lsp_toml_field(base,"systems",cx),system,cx)};var list=lsp_toml_field(spec,"deps",cx);
+        if(lsp_manifest_has_dep(list,alias,cx)){continue;}
+        // Preserve an already chosen alternative alias for the same package.
+        // Never duplicate a target dependency merely because its alias differs.
+        if(lsp_manifest_has_package(list,deps,id,cx)){continue;}if(list!=0&&pkg_type(list)!=TomlKind::Array){return 0;}
+        let section=lsp_manifest_section(output,target,cx,system);if(Buffers::len(section)!=2){return 0;}
+        if(list==0){let line=overload_copy(text_bytes("deps = ["));pkg_quote(line,alias);append(line,"]");output=lsp_manifest_line_insertion(output,Buffers::get(section,0),line);list=new_toml_node(TomlKind::Array,Buffers::create());lsp_manifest_append_field(spec,text_bytes("deps"),list,cx);}
+        else{output=lsp_manifest_insert_dep(output,section,alias,Buffers::len(pkg_value(list,TomlKind::Array,cx))>0,cx);}
+        if(output==0){return 0;}
+        // Insertion is at the beginning of the array. Mirror that exact order
+        // in the reference parse tree; all unrelated data must compare equal.
+        let node=new_toml_node(TomlKind::Text,alias);let rows=pkg_value(list,TomlKind::Array,cx);let previous=overload_copy(rows);Buffers::truncate(rows,0);Buffers::push(rows,node);Buffers::append(rows,previous);
+    }
+    if(!lsp_toml_same(doc,lsp_manifest_parse(output,cx),cx)){return 0;}return output;
+}
+impl LspServer {
+    fn project_manifest(&self,uri:i32)->i32{
+        let path=self.uri_disk_path(uri);let root=self.canonical_root_index(path);if(root<0){return 0;}
+        let boundary=lsp_buffer(self.canonical_roots.at(root as usize));var directory=pkg_root(path);
+        while(lsp_path_under(directory,boundary)){
+            let manifest=lsp_join_path(directory,text_bytes("Vyx.toml"));if(rt_source_kind(manifest)==1){
+                let actual=lsp_real_path(manifest);if(lsp_path_equal(actual,manifest)){return actual;}return 0;
+            }if(lsp_path_equal(directory,boundary)){break;}let parent=pkg_root(directory);if(pkg_eq(parent,directory)){break;}directory=parent;
+        }return 0;
+    }
+    fn manifest_text(&self,path:i32)->i32{let open=self.find_disk(path);return if(open>=0){self.docs.at(open as usize).content()}else{lsp_try_read(path)};}
+    fn sdk_plan(&self,uri:i32,ids:i32,cx:&mut CompilerSession)->LspManifestPlan{
+        if(self.find(uri)<0||lsp_manifest_uri(uri)){return lsp_import_empty();}let path=self.project_manifest(uri);if(path==0){return lsp_import_empty();}
+        let open=self.find_disk(path);if(open>=0&&!self.versioned_edits){return lsp_import_empty();}
+        let before=self.manifest_text(path);if(before==0){return lsp_import_empty();}var after=before;var i=0;
+        while(i<Buffers::len(ids)){let id=Buffers::get(ids,i);i+=1;if(lsp_sdk_manifest(id,cx)==0){return lsp_import_empty();}after=lsp_manifest_add(after,pkg_root(path),self.uri_disk_path(uri),id,cx);if(after==0){return lsp_import_empty();}}
+        return LspManifestPlan{path:path,uri:self.workspace_uri(path),before:before,after:after,version:if(open>=0){self.docs.at(open as usize).version}else{0},opened:open>=0,valid:true};
+    }
+    fn sdk_workspace_edit(&self,plan:LspManifestPlan)->i32{
+        if(!plan.valid||pkg_eq(plan.before,plan.after)){return 0;}let old=plan.before;let next=plan.after;var first=0;let a=Buffers::len(old);let b=Buffers::len(next);
+        while(first<a&&first<b&&Buffers::get(old,first)==Buffers::get(next,first)){first+=1;}
+        var end=a;var new_end=b;while(end>first&&new_end>first&&Buffers::get(old,end-1)==Buffers::get(next,new_end-1)){end-=1;new_end-=1;}
+        // Expand a UTF-8/UTF-16 boundary if a common byte prefix ended inside
+        // a code point, not a character. Preserve newline and all other bytes.
+        while(first>0&&first<a&&((Buffers::get(old,first)&192)==128||(Buffers::get(old,first-1)==13&&Buffers::get(old,first)==10))){first-=1;}
+        while(end<a&&((Buffers::get(old,end)&192)==128||(end>0&&Buffers::get(old,end-1)==13&&Buffers::get(old,end)==10))){end+=1;new_end+=1;}
+        let out=Buffers::create();if(self.versioned_edits){append(out,"{\"documentChanges\":[{\"textDocument\":{\"uri\":");pkg_quote(out,plan.uri);append(out,",\"version\":");if(plan.opened){signed_decimal(out,plan.version);}else{append(out,"null");}append(out,"},\"edits\":[{");}
+        else{append(out,"{\"changes\":{");pkg_quote(out,plan.uri);append(out,":[{");}
+        append(out,"\"range\":");lsp_range(out,old,first,end);append(out,",\"newText\":");pkg_quote(out,doc_slice(next,first,new_end));append(out,if(self.versioned_edits){"}]}]}"}else{"}]}}"});return out;
+    }
+}
+
+// Resolve a module by its installed package declarations. The name of a
+// module need not equal the package directory (std.image -> std:stb_image).
+fn lsp_sdk_module_present(id:i32,module_name:i32,cx:&mut CompilerSession)->bool{
+    let paths=lsp_sdk_package_paths(id,cx);var i=0;while(i<Buffers::len(paths)){
+        let path=Buffers::get(paths,i);i+=1;if(Buffers::last(path)!=120){continue;}
+        let source=lsp_try_read(path);if(source!=0&&pkg_eq(lsp_header_metadata(source,path).module_name,module_name)){return true;}
+    }return false;
+}
+fn lsp_sdk_actual_id(module_name:i32,cx:&mut CompilerSession)->i32{
+    if(!starts(module_name,"std.")){return 0;}var end=4;while(end<Buffers::len(module_name)&&Buffers::get(module_name,end)!=46){end+=1;}
+    let component=doc_slice(module_name,4,end);if(!pkg_name_ok(component)){return 0;}
+    let candidate=overload_copy(text_bytes("std:"));Buffers::append(candidate,component);
+    if(lsp_sdk_manifest(candidate,cx)!=0&&lsp_sdk_module_present(candidate,module_name,cx)){return candidate;}
+    let root=sdk_library_root(cx);if(rt_source_kind(root)!=2){return 0;}let children=rt_source_children(root);var i=0;var found=0;
+    while(i<Buffers::len(children)){let path=Buffers::get(children,i);i+=1;if(rt_source_kind(path)!=2){continue;}
+        let id=overload_copy(text_bytes("std:"));Buffers::append(id,tool_path_name(path));if(pkg_eq(id,candidate)||lsp_sdk_manifest(id,cx)==0){continue;}
+        if(lsp_sdk_module_present(id,module_name,cx)){if(found!=0){found=0;break;}found=id;}
+    }Buffers::release(children);return found;
+}
+fn lsp_complete_sdk_imports(source:i32)->i32{
+    // The ordinary keystroke scans the module header only. Resolve installed
+    // package contents only for a newly completed import, never for each edit
+    // in a function body of a large document.
+    let result=Buffers::create();var lexer=lsp_header_lexer(source,0);var t=lsp_header_next(&mut lexer);
+    if(lsp_header_word(t,"module")){let name=Buffers::create();t=lsp_header_next(&mut lexer);t=lsp_header_path(&mut lexer,t,name);if(t.kind!=SEMI){return result;}t=lsp_header_next(&mut lexer);}
+    while(!lexer.lex_failed){
+        if(lsp_header_word(t,"pub")){t=lsp_header_next(&mut lexer);}
+        if(!lsp_header_word(t,"use")){break;}let name=Buffers::create();t=lsp_header_next(&mut lexer);t=lsp_header_path(&mut lexer,t,name);
+        if(t.kind==ASSIGN){t=lsp_header_next(&mut lexer);Buffers::truncate(name,0);t=lsp_header_path(&mut lexer,t,name);var end=Buffers::len(name);while(end>0&&Buffers::get(name,end-1)!=46){end-=1;}if(end==0){break;}Buffers::truncate(name,end-1);}
+        if(t.kind!=SEMI){break;}if(starts(name,"std.")){lsp_graph_add_module(result,name);}t=lsp_header_next(&mut lexer);
+    }return result;
+}
+fn lsp_sdk_command(out:i32,uri:i32,id:i32)->void{
+    append(out,",\"command\":{\"title\":\"Add Vyx SDK dependency\",\"command\":\"vyx.addSdkDependency\",\"arguments\":[");pkg_quote(out,uri);append(out,",");pkg_quote(out,id);append(out,"]}");
+}
+fn lsp_sdk_request_key(serial:u64)->i32{let key=overload_copy(text_bytes("vyx-sdk-edit-"));lsp_decimal_u64(key,serial);return key;}
+impl LspServer {
+    fn sdk_enqueue(&mut self,uri:i32,id:i32,manual:bool,cx:&mut CompilerSession)->void{
+        if(!self.apply_edits||self.find(uri)<0||lsp_sdk_manifest(id,cx)==0){return;}
+        var i=0usize;while(i<self.import_rejected.len()){
+            let row=self.import_rejected.at(i);if(lsp_matches(&row.uri,uri)&&lsp_matches(&row.id,id)){if(!manual){return;}self.import_rejected.remove(i);break;}i+=1usize;
+        }
+        i=0usize;while(i<self.import_queue.len()){let row=self.import_queue.at(i);if(lsp_matches(&row.uri,uri)&&lsp_matches(&row.id,id)){return;}i+=1usize;}
+        i=0usize;while(i<self.import_active.len()){let row=self.import_active.at(i);if(lsp_matches(&row.uri,uri)&&lsp_matches(&row.id,id)){return;}i+=1usize;}
+        if(self.import_queue.len()<64usize){self.import_queue.push(LspImportIntent{uri:lsp_owned(uri),id:lsp_owned(id)});}
+    }
+    fn sdk_import_changed(&mut self,uri:i32,old:i32,source:i32,cx:&mut CompilerSession)->void{
+        if(!self.apply_edits||lsp_manifest_uri(uri)){return;}
+        let next=lsp_complete_sdk_imports(source);if(Buffers::len(next)==0){return;}let previous=lsp_complete_sdk_imports(old);var i=0;
+        while(i<Buffers::len(next)){let name=Buffers::get(next,i);i+=1;if(!Buffers::contains_text(previous,name)){let id=lsp_sdk_actual_id(name,cx);if(id!=0){self.sdk_enqueue(uri,id,false,cx);}}}
+    }
+    fn sdk_import_clear(&mut self,reject:bool)->void{
+        if(reject){while(!self.import_active.is_empty()&&self.import_rejected.len()<64usize){let row=match self.import_active.remove(0usize){case Some(item)=>item,default=>LspImportIntent{uri:Vec<u8>::new(),id:Vec<u8>::new()}};self.import_rejected.push(row);}}
+        self.import_active.clear();self.import_manifest.clear();self.import_expected.clear();self.import_wait=false;self.import_deadline=0u64;
+    }
+    fn sdk_import_pump(&mut self,cx:&mut CompilerSession)->void{
+        if(self.state!=1||!self.apply_edits){return;}
+        if(!self.import_active.is_empty()){
+            if(self.import_wait){let path=lsp_buffer(&self.import_manifest);let now=self.manifest_text(path);
+                if(now!=0&&lsp_matches(&self.import_expected,now)){self.sdk_import_clear(false);}
+                elif(rt_compiler_clock_ns()>=self.import_deadline){self.sdk_import_clear(true);}
+            }elif(rt_compiler_clock_ns()>=self.import_deadline){self.sdk_import_clear(true);}
+            if(!self.import_active.is_empty()){return;}
+        }
+        while(!self.import_queue.is_empty()){
+            let row=match self.import_queue.remove(0usize){case Some(item)=>item,default=>LspImportIntent{uri:Vec<u8>::new(),id:Vec<u8>::new()}};
+            let uri=lsp_buffer(&row.uri);let ids=Buffers::create();lsp_graph_add_module(ids,lsp_buffer(&row.id));self.import_active.push(row);
+            var i=0usize;while(i<self.import_queue.len()){
+                let item=self.import_queue.at(i);if(lsp_matches(&item.uri,uri)){lsp_graph_add_module(ids,lsp_buffer(&item.id));let taken=match self.import_queue.remove(i){case Some(v)=>v,default=>LspImportIntent{uri:Vec<u8>::new(),id:Vec<u8>::new()}};self.import_active.push(taken);}
+                else{i+=1usize;}
+            }
+            let plan=self.sdk_plan(uri,ids,cx);let edit=self.sdk_workspace_edit(plan);
+            if(edit==0){self.sdk_import_clear(!plan.valid);continue;}
+            self.import_serial+=1u64;self.import_manifest=lsp_owned(plan.path);self.import_expected=lsp_owned(plan.after);self.import_deadline=rt_compiler_clock_ns()+30000000000u64;
+            let request=overload_copy(text_bytes("{\"jsonrpc\":\"2.0\",\"id\":"));pkg_quote(request,lsp_sdk_request_key(self.import_serial));append(request,",\"method\":\"workspace/applyEdit\",\"params\":{\"label\":\"Add Vyx SDK dependency\",\"edit\":");Buffers::append(request,edit);append(request,"}}");lsp_send(request,cx);return;
+        }
+    }
+    fn sdk_import_response(&mut self,json:&LspJson,id:i32,cx:&mut CompilerSession)->bool{
+        if(self.import_active.is_empty()||!pkg_eq(json.text(id),lsp_sdk_request_key(self.import_serial))){return false;}
+        let applied=equals(json.raw(json.field(json.field(0,"result"),"applied")),"true");
+        if(!applied){self.sdk_import_clear(true);return true;}
+        // A closed file is saved by the editor. An open manifest can instead
+        // receive its synchronized didChange before OR after the response.
+        let path=lsp_buffer(&self.import_manifest);let now=self.manifest_text(path);
+        if(now!=0&&lsp_matches(&self.import_expected,now)){self.sdk_import_clear(false);}
+        else{self.import_wait=true;self.import_deadline=rt_compiler_clock_ns()+2000000000u64;}
+        self.generation+=1u64;return true;
+    }
+    fn sdk_code_actions(&self,uri:i32,source:i32,json:&LspJson,params:i32,cx:&mut CompilerSession)->i32{
+        let out=overload_copy(text_bytes("["));let query=json.field(params,"range");let first=lsp_json_offset(json,json.field(query,"start"),source);let last=lsp_json_offset(json,json.field(query,"end"),source);
+        if(first<0||last<first){append(out,"]");return out;}
+        let ast=lsp_direct_ast(source,0);let seen=Buffers::create();var i=0;var count=0;while(i<ast.len()){
+            let row=ast.get(i);i+=1;if(!equals(row.kind,"use")||row.end<first||row.first>last){continue;}
+            let piece=doc_trim(source,row.first,row.end);if(Buffers::len(piece)==0||Buffers::last(piece)!=59){continue;}
+            let imports=Buffers::create();if(!lsp_header_import_piece(piece,0,imports)){continue;}var j=0;
+            while(j<Buffers::len(imports)){let id=lsp_sdk_actual_id(Buffers::get(imports,j),cx);j+=1;if(id==0||Buffers::contains_text(seen,id)){continue;}
+                Buffers::push(seen,id);let ids=Buffers::create();Buffers::push(ids,id);let plan=self.sdk_plan(uri,ids,cx);let edit=self.sdk_workspace_edit(plan);if(edit==0){continue;}
+                if(count>0){append(out,",");}count+=1;let title=overload_copy(text_bytes("Add "));Buffers::append(title,id);append(title," to Vyx.toml");append(out,"{\"title\":");pkg_quote(out,title);append(out,",\"kind\":\"quickfix\",\"isPreferred\":true,\"edit\":");Buffers::append(out,edit);append(out,"}");
+            }
+        }append(out,"]");return out;
+    }
+}

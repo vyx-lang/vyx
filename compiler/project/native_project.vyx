@@ -1,0 +1,886 @@
+module vyxc.core;
+use vyxc.buffers;
+extern "C" { fn rt_project_executable()->i32; }
+
+// Native project planner. Package resolution remains the existing compiler
+// command; build graph, source expansion, diagnostics, compilation and link
+// orchestration are emitted directly by vyxc, without CMake/Ninja.
+derive(Copy)
+struct NativePackageRow { name:i32, manifest:i32, directory:i32, node:i32 }
+derive(Copy)
+struct NativeProjectPlan {
+    packages:CompilerTable<NativePackageRow>, targets:CompilerTable<NativeTarget>,
+    visited:LspMap, edges:i32, home:i32, system:i32, abi:i32, reason:i32, script:bool, defer_sources:bool,
+}
+
+fn np_json_field(json:&LspJson,node:i32,key:i32)->i32 {
+    if(node<0||json.kind(node)!=LSP_JSON_OBJECT){return -1;}
+    var n=json.child(node);
+    while(n>=0){if(pkg_eq(json.rows.get(n).key,key)){return n;}n=json.next(n);}
+    return -1;
+}
+fn np_json_keys(json:&LspJson,node:i32)->i32 {
+    let out=Buffers::create();var n=json.child(node);
+    while(n>=0){let key=json.rows.get(n).key;if(key!=0){Buffers::push(out,key);}n=json.next(n);}
+    return out;
+}
+fn np_text(json:&LspJson,node:i32,key:&str)->i32 {return json.text(json.field(node,key));}
+fn np_json_strings(out:i32,json:&LspJson,node:i32,key:&str)->void {
+    let field=json.field(node,key);var n=json.child(field);
+    while(n>=0){let value=json.text(n);if(value!=0){Buffers::push(out,value);}n=json.next(n);}
+}
+fn np_list_has(list:i32,value:i32)->bool {
+    var i=0;while(i<Buffers::len(list)){if(Buffers::get(list,i)==value){return true;}i+=1;}return false;
+}
+fn np_index(list:i32,value:i32)->void {if(!np_list_has(list,value)){Buffers::push(list,value);}}
+fn np_append_indexes(out:i32,input:i32)->void {
+    var i=0;while(i<Buffers::len(input)){np_index(out,Buffers::get(input,i));i+=1;}
+}
+fn np_reason(reason:i32,message:&str)->void {if(Buffers::len(reason)==0){append(reason,message);}}
+fn np_nonempty(json:&LspJson,node:i32)->bool {return node>=0&&json.child(node)>=0;}
+fn np_pkg_index(packages:CompilerTable<NativePackageRow>,name:i32)->i32 {
+    var i=0;while(i<packages.len()){if(pkg_eq(packages.get(i).name,name)){return i;}i+=1;}return -1;
+}
+fn np_has_byte(value:i32,c:i32)->bool {var i=0;while(i<Buffers::len(value)){if(Buffers::get(value,i)==c){return true;}i+=1;}return false;}
+fn np_ends(value:i32,suffix:&str)->bool {
+    let n=Buffers::len(value);let count=str_len(suffix);if(n<count){return false;}
+    return equals(pkg_part(value,n-count,n),suffix);
+}
+fn np_is_path(value:i32)->bool {
+    var i=0;while(i<Buffers::len(value)){let c=Buffers::get(value,i);if(c==47||c==92||c==58){return true;}i+=1;}return false;
+}
+// Tool aliases such as clang++ and llvm-ar are legitimate symlinks. Resolve
+// the directory but preserve the invocation basename (clang driver mode).
+fn np_tool_path(path:i32)->i32 {
+    if(rt_pkg_exists(path)!=1){return 0;}
+    let canonical=rt_pkg_canonical(path);
+    if(rt_source_kind(canonical)!=1){return 0;}
+    return pkg_join(rt_pkg_canonical(pkg_root(path)),tool_path_name(path));
+}
+fn np_tool(value:i32,directory:i32,cx:&mut CompilerSession,required:bool=true)->i32 {
+    if(value==0){if(required){rt_fatal(text_bytes("project: required native tool is not configured"),cx);}return 0;}
+    if(np_is_path(value)){
+        let candidate=pkg_join(directory,value);
+        let tool=np_tool_path(candidate);if(tool!=0){return tool;}
+    }else{
+        let path=rt_pkg_env(text_bytes("PATH"),cx);let size=Buffers::len(path);
+        let separator=if(rt_windows()!=0){59}else{58};
+        var first=0;var i=0;
+        while(i<=size){
+            if(i==size||Buffers::get(path,i)==separator){
+                var begin=first;var end=i;
+                if(end-begin>=2&&Buffers::get(path,begin)==34&&Buffers::get(path,end-1)==34){begin+=1;end-=1;}
+                if(end>begin){
+                    let base=pkg_part(path,begin,end);let candidate=pkg_join(base,value);
+                    let tool=np_tool_path(candidate);if(tool!=0){return tool;}
+                    if(rt_windows()!=0){let exe=np_tool_path(native_text(candidate,".exe"));if(exe!=0){return exe;}}
+                }first=i+1;
+            }i+=1;
+        }
+    }
+    if(required){pkg_error("project: native tool not found: ",value,cx);}return 0;
+}
+fn np_system(abi:i32)->i32 {
+    if(starts(abi,"nvptx")){return text_bytes("cuda");}
+    if(starts(abi,"wasm")){return text_bytes(if(platform_target_matches(abi,text_bytes("wasi"))){"wasi"}else{"wasm"});}
+    if(platform_target_matches(abi,text_bytes("windows"))){return text_bytes("windows");}
+    if(platform_target_matches(abi,text_bytes("android"))){return text_bytes("android");}
+    if(platform_target_matches(abi,text_bytes("macos"))||platform_target_matches(abi,text_bytes("darwin"))||platform_target_matches(abi,text_bytes("macosx"))){return text_bytes("macos");}
+    if(platform_target_matches(abi,text_bytes("linux"))){return text_bytes("linux");}
+    if(platform_target_matches(abi,text_bytes("freebsd"))){return text_bytes("freebsd");}
+    if(platform_target_matches(abi,text_bytes("netbsd"))){return text_bytes("netbsd");}
+    if(platform_target_matches(abi,text_bytes("openbsd"))){return text_bytes("openbsd");}
+    return text_bytes("unknown");
+}
+fn np_capture(args:i32,cx:&mut CompilerSession)->i32 {
+    let output=Buffers::create();let status=rt_capture_status(args,output,0);
+    if(status!=0){
+        if(Buffers::len(output)>1){let detail=Buffers::get(output,1);if(Buffers::len(detail)>0){rt_stderr(detail);}}
+        let text=Buffers::create();append(text,"project: native tool failed: ");Buffers::append(text,Buffers::get(args,0));append(text," (status ");signed_decimal(text,status);append(text,")");
+        return rt_fatal(text,cx);
+    }
+    if(Buffers::len(output)!=2){return rt_fatal(text_bytes("project: invalid native tool output"),cx);}
+    return Buffers::get(output,0);
+}
+// Environment flags are literal argv, not shell programs. Preserve quoted
+// spaces and Windows separators, with CRT quote/backslash rules and common
+// single-quoted arguments; no substitutions or command evaluation.
+fn np_external_flags(key:&str,cx:&mut CompilerSession)->i32 {
+    let values=Buffers::create();let source=rt_pkg_env(text_bytes(key),cx);if(source==0){return values;}
+    var word=Buffers::create();var active=false;var quote=0;var i=0;
+    while(i<Buffers::len(source)){
+        let c=Buffers::get(source,i);i+=1;
+        if(quote==39){
+            if(c==39){quote=0;}else{Buffers::push(word,c);}continue;
+        }
+        if(c==92){
+            var slashes=1;while(i<Buffers::len(source)&&Buffers::get(source,i)==92){slashes+=1;i+=1;}
+            if(i<Buffers::len(source)&&Buffers::get(source,i)==34){
+                var n=0;while(n<slashes/2){Buffers::push(word,92);n+=1;}
+                i+=1;if(slashes%2!=0){Buffers::push(word,34);}else{quote=if(quote==34){0}else{34};}active=true;continue;
+            }
+            if(rt_windows()==0&&quote==0&&slashes==1&&i<Buffers::len(source)){
+                let next=Buffers::get(source,i);
+                if(next==32||next==9||next==39){Buffers::push(word,next);i+=1;active=true;continue;}
+            }
+            var n=0;while(n<slashes){Buffers::push(word,92);n+=1;}active=true;continue;
+        }
+        if(c==34){quote=if(quote==34){0}else{34};active=true;continue;}
+        if(c==39&&quote==0){quote=39;active=true;continue;}
+        if(quote==0&&(c==32||c==9||c==10||c==13)){
+            if(active){Buffers::push(values,word);word=Buffers::create();active=false;}continue;
+        }
+        if(c==0||c==127||(c<32&&c!=9&&c!=10&&c!=13)){rt_fatal(text_bytes("invalid control character in project environment flags"),cx);}
+        Buffers::push(word,c);active=true;
+    }
+    if(quote!=0){return pkg_error("unclosed quote in project environment flag variable ",text_bytes(key),cx);}
+    if(active){Buffers::push(values,word);}
+    i=0;while(i<Buffers::len(values)){
+        let flag=Buffers::get(values,i);i+=1;
+        if(starts(flag,"--target")||starts(flag,"-target")||starts(flag,"--sysroot")||starts(flag,"-isysroot")||
+            equals(flag,"-m32")||equals(flag,"-m64")||equals(flag,"-o")||starts(flag,"--output")){
+            pkg_error("project: use target ABI/sysroot or the declared output instead of environment flag ",flag,cx);
+        }
+    }
+    return values;
+}
+fn np_cli_tool_flags(args:&DriverArgs,env:i32,script:bool=false)->i32 {
+    let flags=Buffers::create();let level=args.integer(DriverKey::Level,0);let l=overload_copy(text_bytes("-O"));number(l,level);Buffers::push(flags,l);
+    let mir=args.integer(DriverKey::MirLevel,-1);if(mir>=0){let opt=overload_copy(text_bytes("--mir-opt="));number(opt,mir);Buffers::push(flags,opt);}
+    let llvm=args.integer(DriverKey::LlvmLevel,-1);if(llvm>=0){let opt=overload_copy(text_bytes("--llvm-opt="));number(opt,llvm);Buffers::push(flags,opt);}
+    if(!script&&args.cli.has(DriverKey::Debug)){push_text(flags,"--debug");}
+    return flags;
+}
+fn np_codegen_flags(args:&DriverArgs,abi:i32,script:bool=false)->i32 {
+    let flags=Buffers::create();let level=args.integer(DriverKey::LlvmLevel,args.integer(DriverKey::Level,0));let l=overload_copy(text_bytes("-O"));number(l,level);Buffers::push(flags,l);
+    if(level>0){push_text(flags,"-Xclang");push_text(flags,"-disable-llvm-passes");}
+    if(!script&&args.cli.has(DriverKey::Debug)){push_text(flags,"-g");if(target_codeview(abi)){push_text(flags,"-gcodeview");}}
+    return flags;
+}
+
+// Generic project glob: preserves manifest pattern order and stable file
+// order in each match; never follows non-regular directory entries.
+fn np_glob(out:i32,directory:i32,segments:i32,at:i32,cx:&mut CompilerSession,depth:i32)->void {
+    if(depth>128){pkg_error("project: source pattern nesting exceeds 128: ",directory,cx);}
+    if(at==Buffers::len(segments)){if(rt_source_kind(directory)==1){native_unique(out,rt_pkg_canonical(directory));}return;}
+    if(rt_source_kind(directory)!=2){return;}
+    let part=Buffers::get(segments,at);
+    if(equals(part,"**")){
+        np_glob(out,directory,segments,at+1,cx,depth+1);
+        let children=rt_source_children(directory);var i=0;
+        while(i<Buffers::len(children)){
+            let path=Buffers::get(children,i);i+=1;
+            if(rt_source_kind(path)==2&&!tool_skip_directory(tool_path_name(path))){np_glob(out,path,segments,at,cx,depth+1);}
+            elif(at+1==Buffers::len(segments)&&rt_source_kind(path)==1){native_unique(out,rt_pkg_canonical(path));}
+        }Buffers::release(children);return;
+    }
+    var dynamic=false;var i=0;while(i<Buffers::len(part)){if(tool_wildcard(Buffers::get(part,i))){dynamic=true;}i+=1;}
+    if(!dynamic){np_glob(out,pkg_join(directory,part),segments,at+1,cx,depth+1);return;}
+    let children=rt_source_children(directory);i=0;
+    while(i<Buffers::len(children)){
+        let path=Buffers::get(children,i);i+=1;let name=tool_path_name(path);
+        if(!tool_skip_directory(name)&&tool_glob_match(part,name)){np_glob(out,path,segments,at+1,cx,depth+1);}
+    }Buffers::release(children);
+}
+fn np_source_pattern(out:i32,directory:i32,pattern:i32,cx:&mut CompilerSession)->void {
+    let size=Buffers::len(pattern);var base=directory;var first=0;
+    if(size>=2&&Buffers::get(pattern,1)==58){
+        if(size<3||!tool_separator(Buffers::get(pattern,2))){pkg_error("project: drive-relative source path: ",pattern,cx);}
+        base=pkg_part(pattern,0,3);first=3;
+    }elif(size>0&&tool_separator(Buffers::get(pattern,0))){
+        first=1;base=pkg_part(pattern,0,1);
+        if(size>=2&&tool_separator(Buffers::get(pattern,1))&&rt_windows()!=0){
+            first=2;var names=0;while(first<size&&names<2){if(tool_separator(Buffers::get(pattern,first))){names+=1;}first+=1;}
+            base=pkg_part(pattern,0,if(names==2){first-1}else{first});
+        }
+    }
+    let segments=Buffers::create();var i=first;
+    while(i<=size){if(i==size||tool_separator(Buffers::get(pattern,i))){if(i>first){Buffers::push(segments,pkg_part(pattern,first,i));}first=i+1;}i+=1;}
+    let matches=Buffers::create();np_glob(matches,base,segments,0,cx,0);tool_sort_paths(matches);
+    if(Buffers::len(matches)==0){pkg_error("project: no sources match ",pattern,cx);}
+    i=0;while(i<Buffers::len(matches)){
+        let path=Buffers::get(matches,i);i+=1;
+        if(Buffers::contains_text(out,path)){pkg_error("project: duplicate source: ",path,cx);}
+        Buffers::push(out,path);
+    }
+    Buffers::release(segments);Buffers::release(matches);
+}
+fn np_library_values(out:i32,json:&LspJson,node:i32,directory:i32)->void {
+    let paths=Buffers::create();np_json_strings(paths,json,node,"libraries");
+    var i=0;while(i<Buffers::len(paths)){
+        let path=Buffers::get(paths,i);i+=1;
+        Buffers::push(out,if(equals(path,"sdk:parallel")||np_build_ref(path)){path}else{pkg_join(directory,path)});
+    }
+    let libs=Buffers::create();np_json_strings(libs,json,node,"libs");i=0;
+    while(i<Buffers::len(libs)){
+        let lib=Buffers::get(libs,i);i+=1;
+        if(equals(lib,"sdk:parallel")){Buffers::push(out,lib);}
+        elif(np_build_ref(lib)){Buffers::push(out,lib);}
+        elif(np_is_path(lib)){Buffers::push(out,pkg_join(directory,lib));}
+        else{Buffers::push(out,pkg_cat(text_bytes("-l"),lib));}
+    }
+}
+fn np_profile_node(json:&LspJson,node:i32,section:&str,key:i32)->i32 {
+    return np_json_field(json,json.field(node,section),key);
+}
+fn np_target_key(owner:i32,name:i32,plan:NativeProjectPlan,json:&LspJson)->i32 {
+    if(pkg_eq(owner,plan.packages.get(plan.home).name)){return name;}
+    let key=overload_copy(text_bytes("pkg."));Buffers::append(key,owner);append(key,".");Buffers::append(key,name);
+    let home=plan.packages.get(plan.home);
+    if(np_has_byte(owner,46)||np_has_byte(name,46)||np_json_field(json,json.field(home.node,"targets"),key)>=0){
+        let distinct=overload_copy(text_bytes("pkg."));Buffers::append(distinct,owner);append(distinct,"+");Buffers::append(distinct,name);return distinct;
+    }return key;
+}
+fn np_visit(plan:NativeProjectPlan,json:&LspJson,owner:i32,name:i32,cx:&mut CompilerSession,override_spec:i32=-1)->i32 {
+    let package=plan.packages.get(owner);let id=lsp_map_key(package.name,name);let old=plan.visited.get(id);
+    if(old>=0){return old;}
+    if(old==-2){return pkg_error("project: target dependency cycle at ",name,cx);}
+    let spec=if(override_spec>=0){override_spec}else{np_json_field(json,json.field(package.node,"targets"),name)};
+    var cargo=-1;
+    if(spec<0){
+        let dependency=np_json_field(json,json.field(package.node,"dependencies"),name);
+        let buildcargo=np_json_field(json,json.field(package.node,"build-dependencies"),name);
+        if(json.field(dependency,"cargo")>=0){cargo=dependency;}
+        elif(json.field(buildcargo,"cargo")>=0){
+            if(!plan.script){return pkg_error("project: target cannot use build dependency ",name,cx);}
+            cargo=buildcargo;
+        }else{return pkg_error("project: unknown target: ",name,cx);}
+    }
+    plan.visited.set(id,-2);
+    var kind=if(cargo>=0){text_bytes("static")}else{np_text(json,spec,"kind")};if(kind==0){kind=text_bytes("exe");}
+    let gpu=starts(plan.abi,"nvptx");let web=starts(plan.abi,"wasm");
+    if(equals(kind,"wasm")&&!web){return pkg_error("project: kind=wasm requires a WebAssembly target: ",name,cx);}
+    if(equals(kind,"nvptx")&&!gpu){return pkg_error("project: kind=nvptx requires an NVPTX target: ",name,cx);}
+    if((gpu||web)&&(equals(kind,"exe")||equals(kind,"shared"))){return pkg_error("project: incompatible executable/shared target on device ABI: ",name,cx);}
+    if(!pkg_word("exe static shared object prebuilt wasm nvptx",kind)){return pkg_error("project: unsupported target kind ",kind,cx);}
+    let target_system=np_profile_node(json,spec,"systems",plan.system);
+    let deps=Buffers::create();let closure=Buffers::create();let names=Buffers::create();
+    np_json_strings(names,json,spec,"deps");np_json_strings(names,json,target_system,"deps");
+    var i=0;while(i<Buffers::len(names)){
+        let requested=Buffers::get(names,i);i+=1;var dest=owner;var target=requested;
+        var edge=json.child(plan.edges);while(edge>=0){
+            if(pkg_eq(np_text(json,edge,"owner"),package.name)&&pkg_eq(np_text(json,edge,"alias"),requested)){
+                let scope=np_text(json,edge,"scope");
+                if(equals(scope,"build-dependencies")&&!plan.script){return pkg_error("project: target cannot use build dependency ",requested,cx);}
+                if(equals(scope,"dependencies")||(plan.script&&equals(scope,"build-dependencies"))){
+                    dest=np_pkg_index(plan.packages,np_text(json,edge,"package"));target=np_text(json,edge,"target");
+                    if(dest<0||target==0){return rt_fatal(text_bytes("project: invalid resolved dependency edge"),cx);}
+                    break;
+                }
+            }edge=json.next(edge);
+        }
+        let dep=np_visit(plan,json,dest,target,cx);if(dep<0){return dep;}
+        np_index(deps,dep);np_append_indexes(closure,plan.targets.get(dep).closure);
+    }
+    let patterns=Buffers::create();np_json_strings(patterns,json,spec,"sources");np_json_strings(patterns,json,target_system,"sources");
+    let sources=Buffers::create();let deferred=Buffers::create();i=0;
+    while(i<Buffers::len(patterns)){
+        let pattern=Buffers::get(patterns,i);i+=1;
+        if(plan.defer_sources||starts(pattern,"@build/")||starts(pattern,"@build\\")){Buffers::push(deferred,pattern);}
+        else{np_source_pattern(sources,package.directory,pattern,cx);}
+    }
+    if(cargo<0&&!equals(kind,"prebuilt")&&Buffers::len(sources)==0&&Buffers::len(deferred)==0){let detail=native_text(name," on ");Buffers::append(detail,plan.system);return pkg_error("project: missing sources for ",detail,cx);}
+    i=0;while(i<Buffers::len(sources)){
+        let path=Buffers::get(sources,i);i+=1;
+        if(!np_source_supported(path)){np_reason(plan.reason,"non-Vyx/C/C++ source toolchain");return -1;}
+    }
+    let interfaces=Buffers::create();np_json_strings(interfaces,json,spec,"interfaces");np_json_strings(interfaces,json,target_system,"interfaces");
+    i=0;while(i<Buffers::len(interfaces)){
+        let value=Buffers::get(interfaces,i);
+        if(!np_build_ref(value)){let path=pkg_join(package.directory,value);if(rt_source_kind(path)!=1){return pkg_error("project: missing prebuilt interface ",path,cx);}Buffers::set(interfaces,i,rt_pkg_canonical(path));}
+        i+=1;
+    }
+    var artifact=np_text(json,target_system,"artifact");if(artifact==0){artifact=np_text(json,spec,"artifact");}
+    if(equals(kind,"prebuilt")){
+        if(artifact==0){return pkg_error("project: missing prebuilt artifact for ",name,cx);}
+        if(!np_build_ref(artifact)){artifact=pkg_join(package.directory,artifact);if(!native_link_regular(artifact)){return pkg_error("project: missing prebuilt artifact ",artifact,cx);}artifact=rt_pkg_canonical(artifact);}
+    }
+    let libraries=Buffers::create();let link_args=Buffers::create();
+    let owner_system=np_profile_node(json,package.node,"systems",plan.system);let owner_platform=np_profile_node(json,package.node,"platforms",plan.abi);
+    np_library_values(libraries,json,spec,package.directory);np_library_values(libraries,json,target_system,package.directory);
+    np_library_values(libraries,json,package.node,package.directory);np_library_values(libraries,json,owner_system,package.directory);np_library_values(libraries,json,owner_platform,package.directory);
+    np_json_strings(link_args,json,spec,"link_args");np_json_strings(link_args,json,target_system,"link_args");
+    np_json_strings(link_args,json,owner_system,"link_args");np_json_strings(link_args,json,owner_platform,"link_args");
+    let index=plan.targets.len();np_index(closure,index);
+    let key=np_target_key(package.name,name,plan,json);
+    plan.targets.push(NativeTarget{key:key,owner:package.name,name:name,kind:kind,directory:package.directory,sources:sources,interfaces:interfaces,deps:deps,closure:closure,libraries:libraries,link_args:link_args,artifact:artifact,deferred:deferred,cargo:cargo,spec:spec});
+    plan.visited.set(id,index);return index;
+}
+fn np_source_supported(path:i32)->bool {
+    return np_ends(path,".vyx")||np_ends(path,".c")||np_ends(path,".C")||np_ends(path,".cc")||np_ends(path,".cpp")||np_ends(path,".cxx")||np_ends(path,".S");
+}
+fn np_any_hooks(packages:CompilerTable<NativePackageRow>,json:&LspJson)->bool {
+    var i=0;while(i<packages.len()){if(np_nonempty(json,json.field(packages.get(i).node,"hooks"))){return true;}i+=1;}return false;
+}
+fn np_build_ref(path:i32)->bool {return path!=0&&(starts(path,"@build/")||starts(path,"@build\\"));}
+fn np_generated_relative(pattern:i32,cx:&mut CompilerSession)->i32 {
+    let relative=pkg_part(pattern,7,Buffers::len(pattern));let n=Buffers::len(relative);
+    if(n==0||tool_separator(Buffers::get(relative,0))||np_has_byte(relative,58)){return pkg_error("unsafe @build relative source: ",pattern,cx);}
+    var first=0;var i=0;while(i<=n){
+        if(i==n||tool_separator(Buffers::get(relative,i))){
+            if(i==first||equals(pkg_part(relative,first,i),"..")||equals(pkg_part(relative,first,i),".")){return pkg_error("unsafe @build source segment: ",pattern,cx);}first=i+1;
+        }i+=1;
+    }return relative;
+}
+fn np_realize_targets(plan:NativeProjectPlan,cfg:NativeBuildConfig,json:&LspJson,locked:bool,cx:&mut CompilerSession)->bool {
+    var i=0;while(i<plan.targets.len()){
+        let target_index=i;var target=plan.targets.get(i);i+=1;var j=0;
+        // The hook has now materialized all graph-owned inputs. The same
+        // @build rule governs libraries, prebuilt products and interfaces.
+        while(j<Buffers::len(target.libraries)){
+            let value=Buffers::get(target.libraries,j);
+            if(np_build_ref(value)){
+                let path=pkg_join(cfg.work,np_generated_relative(value,cx));
+                if(!native_link_regular(path)){pkg_error("project: missing generated link library: ",path,cx);}
+                Buffers::set(target.libraries,j,rt_pkg_canonical(path));
+            }j+=1;
+        }
+        j=0;while(j<Buffers::len(target.interfaces)){
+            let value=Buffers::get(target.interfaces,j);
+            if(np_build_ref(value)){
+                let path=pkg_join(cfg.work,np_generated_relative(value,cx));
+                if(rt_source_kind(path)!=1){pkg_error("project: missing generated interface: ",path,cx);}
+                Buffers::set(target.interfaces,j,rt_pkg_canonical(path));
+            }j+=1;
+        }
+        if(np_build_ref(target.artifact)){
+            let path=pkg_join(cfg.work,np_generated_relative(target.artifact,cx));
+            if(!native_link_regular(path)){pkg_error("project: missing generated prebuilt artifact: ",path,cx);}
+            target.artifact=rt_pkg_canonical(path);
+        }
+        plan.targets.set(target_index,target);
+        j=0;while(j<Buffers::len(target.deferred)){
+            let pattern=Buffers::get(target.deferred,j);j+=1;
+            if(starts(pattern,"@build/")||starts(pattern,"@build\\")){np_source_pattern(target.sources,cfg.work,np_generated_relative(pattern,cx),cx);}
+            else{np_source_pattern(target.sources,target.directory,pattern,cx);}
+        }
+        if(target.cargo>=0){
+            let result=native_build_cargo(cfg,target.key,target.name,target.cargo,json,target.directory,locked,cx);
+            if(result.binding==0){return false;}
+            native_unique(target.sources,result.binding);Buffers::append(target.libraries,result.libraries);Buffers::append(target.link_args,result.link_args);
+        }
+        j=0;while(j<Buffers::len(target.sources)){
+            let source=Buffers::get(target.sources,j);j+=1;
+            if(!np_source_supported(source)){pkg_error("unsupported native project source: ",source,cx);return false;}
+        }
+    }return true;
+}
+fn np_schema_paths(plan:NativeProjectPlan,json:&LspJson,cx:&mut CompilerSession)->i32 {
+    let schemas=Buffers::create();var i=0;
+    while(i<plan.targets.len()){
+        let target=plan.targets.get(i);i+=1;let owner=np_pkg_index(plan.packages,target.owner);let package=plan.packages.get(owner);
+        let paths=Buffers::create();np_json_strings(paths,json,package.node,"schemas");var j=0;
+        while(j<Buffers::len(paths)){let path=pkg_join(package.directory,Buffers::get(paths,j));j+=1;if(rt_source_kind(path)!=1){pkg_error("project: missing attribute schema ",path,cx);}native_unique(schemas,rt_pkg_canonical(path));}
+    }return schemas;
+}
+fn np_work_hash(key:i32)->i32 {
+    let hash=Buffers::symbol_hash(key);let result=Buffers::create();var i=0;
+    while(i<16){let value=((hash>>((15-i)*4) as u64)&15u64) as i32;Buffers::push(result,if(value<10){48+value}else{97+value-10});i+=1;}return result;
+}
+fn np_identity_item(key:i32,value:i32)->void {
+    if(value==0){append(key,"0:\n");return;}
+    number(key,Buffers::len(value));append(key,":");Buffers::append(key,value);append(key,"\n");
+}
+fn np_identity_file(key:i32,path:i32,cx:&mut CompilerSession)->void {
+    np_identity_item(key,path);if(path!=0&&rt_source_kind(path)==1){let data=rt_read(path,cx);np_identity_item(key,np_work_hash(data));Buffers::release(data);}
+}
+fn np_work_directory(build:i32,abi:i32,key:i32,check_only:bool,cx:&mut CompilerSession)->i32 {
+    let root=pkg_join(build,abi);rt_pkg_mkdir(root);let hash=np_work_hash(key);
+    var attempt=0;while(attempt<100){
+        let component=overload_copy(hash);if(attempt!=0){append(component,"-");number(component,attempt);}
+        let directory=pkg_join(root,component);let work=pkg_join(directory,text_bytes(if(check_only){"check"}else{"work"}));
+        let stamp=pkg_join(directory,text_bytes("native-project.identity"));
+        if(rt_source_kind(directory)==0){rt_pkg_mkdir(directory);native_stable_write(stamp,key,cx);rt_pkg_mkdir(work);return work;}
+        if(rt_source_kind(stamp)==1&&pkg_eq(rt_read(stamp,cx),key)){rt_pkg_mkdir(work);return work;}
+        attempt+=1;
+    }return rt_fatal(text_bytes("project: cannot reserve independent native build directory"),cx);
+}
+fn np_report(prefix:&str,value:i32)->void {
+    let out=overload_copy(text_bytes(prefix));if(value!=0){Buffers::append(out,value);}append(out,"\n");rt_stderr(out);
+}
+fn np_unsupported(reason:i32,cx:&mut CompilerSession)->NativeProjectResult {
+    let message=overload_copy(text_bytes("native project backend: unsupported configuration: "));
+    Buffers::append(message,reason);
+    return NativeProjectResult{handled:true,status:rt_fatal(message,cx)};
+}
+fn np_create_project(args:&DriverArgs,cx:&mut CompilerSession)->i32 {
+    let requested=args.operand(0usize);let kind=rt_source_kind(requested);
+    if(kind!=0&&kind!=2){return pkg_error("new: destination is not a directory: ",requested,cx);}
+    if(kind==2&&Buffers::len(rt_source_children(requested))!=0){return rt_fatal(text_bytes("new expects an empty directory"),cx);}
+    rt_pkg_mkdir(requested);let directory=rt_pkg_canonical(requested);
+    let name=args.text(DriverKey::Name,tool_path_name(directory));
+    if(!pkg_name_ok(name)){return pkg_error("invalid project name: ",name,cx);}
+    let src=pkg_join(directory,text_bytes("src"));rt_pkg_mkdir(src);
+    let manifest=pkg_join(directory,text_bytes("Vyx.toml"));let gitignore=pkg_join(directory,text_bytes(".gitignore"));
+    let main=pkg_join(src,text_bytes("main.vyx"));
+    if(rt_source_kind(manifest)!=0||rt_source_kind(main)!=0||rt_source_kind(gitignore)!=0){return rt_fatal(text_bytes("new expects an empty directory"),cx);}
+    let doc=overload_copy(text_bytes("[project]\nname = \""));Buffers::append(doc,name);append(doc,"\"\nversion = \"0.1.0\"\ndefault = \"");Buffers::append(doc,name);append(doc,"\"\n[targets.\"");Buffers::append(doc,name);append(doc,"\"]\nsources = [\"src/**/*.vyx\"]\n");
+    native_stable_write(main,text_bytes("module app;\nfn main() -> i32 {\n    return 0;\n}\n"),cx);
+    native_stable_write(manifest,doc,cx);native_stable_write(gitignore,text_bytes("/.vyx/\n"),cx);
+    let out=overload_copy(manifest);append(out,"\n");return rt_stdout(out,cx);
+}
+
+fn np_profile_text(json:&LspJson,system:i32,platform:i32,key:&str)->i32 {
+    let selected=np_text(json,platform,key);return if(selected!=0){selected}else{np_text(json,system,key)};
+}
+derive(Copy)
+struct NativeProjectGroup { requested:i32, roots:i32 }
+derive(Copy)
+struct NativePreparedGroup { plan:NativeProjectPlan, targets:CompilerTable<NativeTarget>, selected:i32, cfg:NativeBuildConfig, requested:i32, device:NativeDeviceConfig, needs_runtime:bool, needs_parallel:bool }
+fn np_group_pair(groups:CompilerTable<NativeProjectGroup>,requested:i32,target:i32,host:i32,json:&LspJson,home:i32,cx:&mut CompilerSession)->void{
+    let spec=np_json_field(json,json.field(home,"targets"),target);let kind=np_text(json,spec,"kind");
+    let triple=if(equals(requested,"host")){host}elif(equals(requested,"auto")){
+        if(kind!=0&&equals(kind,"wasm")){text_bytes("wasm32-unknown-unknown")}
+        elif(kind!=0&&equals(kind,"nvptx")){text_bytes("nvptx64-nvidia-cuda")}else{host}
+    }else{requested};
+    var j=0;while(j<Buffers::len(triple)){
+        let c=Buffers::get(triple,j);j+=1;
+        if(!alpha(c)&&!digit(c)&&c!=95&&c!=45&&c!=46){pkg_error("project: invalid target ABI ",triple,cx);}
+    }
+    if(Buffers::len(triple)==0){rt_fatal(text_bytes("project: empty target ABI"),cx);}
+    j=0;while(j<groups.len()){
+        let group=groups.get(j);j+=1;
+        if(pkg_eq(group.requested,triple)){native_unique(group.roots,target);return;}
+    }
+    groups.push(NativeProjectGroup{requested:triple,roots:sdk_one(target)});
+}
+fn np_matrix(args:&DriverArgs,roots:i32,host:i32,json:&LspJson,home:i32,cx:&mut CompilerSession)->CompilerTable<NativeProjectGroup>{
+    let groups=CompilerTable<NativeProjectGroup>::new();let backends=args.all(DriverKey::Backend);
+    if(Buffers::len(backends)>0){
+        var i=0;while(i<Buffers::len(backends)){
+            let pair=Buffers::get(backends,i);i+=1;let n=Buffers::len(pair);var at=0;
+            while(at<n&&Buffers::get(pair,at)!=64){at+=1;}
+            if(at==0||at>=n-1){pkg_error("invalid --backend, expected TARGET@TRIPLE: ",pair,cx);}
+            np_group_pair(groups,pkg_part(pair,at+1,n),pkg_part(pair,0,at),host,json,home,cx);
+        }
+    }else{
+        let triples=args.all(DriverKey::Triple);if(Buffers::len(triples)==0){push_text(triples,"auto");}
+        var i=0;while(i<Buffers::len(roots)){
+            let name=Buffers::get(roots,i);i+=1;var j=0;
+            while(j<Buffers::len(triples)){np_group_pair(groups,Buffers::get(triples,j),name,host,json,home,cx);j+=1;}
+        }
+    }
+    return groups;
+}
+fn np_roots(args:&DriverArgs,action:DriverAction,json:&LspJson,home:i32,reason:i32,cx:&mut CompilerSession)->i32 {
+    let roots=args.all(DriverKey::Target);
+    let backends=args.all(DriverKey::Backend);
+    var i=0;while(i<Buffers::len(backends)){
+        let pair=Buffers::get(backends,i);i+=1;let n=Buffers::len(pair);var at=0;
+        while(at<n&&Buffers::get(pair,at)!=64){at+=1;}
+        if(at==0||at>=n-1){return pkg_error("invalid --backend, expected TARGET@TRIPLE: ",pair,cx);}
+        native_unique(roots,pkg_part(pair,0,at));
+    }
+    let specs=json.field(home,"targets");
+    if(Buffers::len(roots)==0&&action==DriverAction::Test){
+        let names=np_json_keys(json,specs);i=0;
+        while(i<Buffers::len(names)){
+            let name=Buffers::get(names,i);i+=1;let spec=np_json_field(json,specs,name);
+            if(equals(json.raw(json.field(spec,"test")),"true")){native_unique(roots,name);}
+        }
+        if(Buffers::len(roots)==0){
+            let choices=Buffers::create();push_text(choices,"tests");push_text(choices,"test");i=0;
+            while(i<Buffers::len(choices)){
+                let name=Buffers::get(choices,i);i+=1;let spec=np_json_field(json,specs,name);
+                if(spec>=0&&!equals(json.raw(json.field(spec,"test")),"false")){native_unique(roots,name);}
+            }
+        }
+        if(Buffers::len(roots)==0){return rt_fatal(text_bytes("test: no test targets; mark executable targets test=true or pass --target"),cx);}
+    }
+    if(Buffers::len(roots)==0&&action!=DriverAction::CheckSource){
+        let selected=np_text(json,home,"default");if(selected!=0){native_unique(roots,selected);}
+    }
+    if(Buffers::len(roots)==0){let names=np_json_keys(json,specs);i=0;while(i<Buffers::len(names)){native_unique(roots,Buffers::get(names,i));i+=1;}}
+    if(Buffers::len(roots)==0){return rt_fatal(text_bytes("project: no targets selected"),cx);}
+    if(action==DriverAction::Run&&Buffers::len(roots)!=1){return rt_fatal(text_bytes("run requires one executable target"),cx);}
+    if(args.cli.has(DriverKey::Artifact)&&Buffers::len(roots)!=1){return rt_fatal(text_bytes("--artifact-file requires exactly one target"),cx);}
+    i=0;while(i<Buffers::len(roots)){
+        let name=Buffers::get(roots,i);i+=1;let spec=np_json_field(json,specs,name);if(spec<0){return pkg_error("project: unknown target: ",name,cx);}
+        var kind=np_text(json,spec,"kind");if(kind==0){kind=text_bytes("exe");}
+        if((action==DriverAction::Run||action==DriverAction::Test)&&!equals(kind,"exe")){return pkg_error("run/test requires executable target: ",name,cx);}
+    }return roots;
+}
+fn np_find(data:i32,pattern:&str,start:i32)->i32 {
+    let n=Buffers::len(data);let count=str_len(pattern);var i=start;
+    while(i+count<=n){var j=0;while(j<count&&Buffers::get(data,i+j)==str_byte(pattern,j)){j+=1;}
+        if(j==count){return i;}i+=1;
+    }return -1;
+}
+fn np_env(out:i32,key:&str,value:i32)->void {
+    if(value==0){return;}let setting=overload_copy(text_bytes(key));append(setting,"=");Buffers::append(setting,value);Buffers::push(out,setting);
+}
+fn np_environment(compiler:i32,clang:i32,abi:i32,system:i32,flags:i32,cx:&mut CompilerSession)->i32 {
+    let probe=rt_temp();
+    rt_write(probe,text_bytes("const int layout[]={sizeof(void*)*8,_Alignof(void*),_Alignof(__UINT8_TYPE__),_Alignof(__UINT16_TYPE__),_Alignof(__UINT32_TYPE__),_Alignof(__UINT64_TYPE__),_Alignof(float),_Alignof(double)};\n"),cx);
+    let call=sdk_one(clang);Buffers::append(call,flags);push_text(call,"-x");push_text(call,"c");push_text(call,"-S");push_text(call,"-emit-llvm");Buffers::push(call,probe);push_text(call,"-o");push_text(call,"-");
+    let ir=np_capture(call,cx);let mark=np_find(ir,"target datalayout = \"",0);
+    if(mark<0){return rt_fatal(text_bytes("project: target tool did not report LLVM data layout"),cx);}
+    let begin=mark+str_len("target datalayout = \"");var tail=begin;
+    while(tail<Buffers::len(ir)&&Buffers::get(ir,tail)!=34){tail+=1;}
+    if(tail>=Buffers::len(ir)||tail==begin){return rt_fatal(text_bytes("project: invalid LLVM target layout"),cx);}
+    let datalayout=pkg_part(ir,begin,tail);let layout=Buffers::create();
+    let symbol=np_find(ir,"@layout",0);if(symbol<0){return rt_fatal(text_bytes("project: target tool did not report scalar layout"),cx);}
+    let array=np_find(ir,"[8 x i32]",symbol);if(array<0){return rt_fatal(text_bytes("project: invalid target scalar layout"),cx);}
+    var cursor=array+str_len("[8 x i32]");var count=0;
+    while(count<8){
+        let pos=np_find(ir,"i32 ",cursor);if(pos<0){return rt_fatal(text_bytes("project: incomplete target scalar layout"),cx);}
+        cursor=pos+4;let first=cursor;
+        while(cursor<Buffers::len(ir)&&digit(Buffers::get(ir,cursor))){cursor+=1;}
+        if(cursor==first){return rt_fatal(text_bytes("project: nonnumeric target scalar layout"),cx);}
+        if(count>0){append(layout,",");}Buffers::append_range(layout,ir,first,cursor);count+=1;
+    }append(layout,if(equals(system,"windows")){",1"}else{",0"});
+    let env=Buffers::create();np_env(env,"VYX_TARGET_TRIPLE",abi);np_env(env,"VYX_TARGET_DATALAYOUT",datalayout);np_env(env,"VYX_TARGET_LAYOUT",layout);
+    let json=overload_copy(text_bytes("["));var i=0;while(i<Buffers::len(flags)){if(i>0){append(json,",");}pkg_quote(json,Buffers::get(flags,i));i+=1;}append(json,"]");
+    np_env(env,"VYX_TARGET_FLAGS",json);np_env(env,"VYX_CLANG",clang);np_env(env,"VYX_MLIR_OPT",rt_tool(0));np_env(env,"VYX_MLIR_TRANSLATE",rt_tool(1));
+    return env;
+}
+fn np_path_output(value:i32,cwd:i32)->i32 {return pkg_join(cwd,value);}
+fn np_guard_receipt(path:i32,manifest:i32,root:i32,targets:CompilerTable<NativeTarget>,products:i32,cx:&mut CompilerSession)->void {
+    if(rt_same_path(path,manifest)!=0||rt_same_path(path,pkg_join(root,text_bytes("Vyx.lock")))!=0){
+        rt_fatal(text_bytes("project: artifact receipt cannot overwrite manifest or lockfile"),cx);
+    }
+    var i=0;while(i<targets.len()){
+        let t=targets.get(i);let product=Buffers::get(products,i);i+=1;
+        if((t.artifact!=0&&rt_same_path(path,t.artifact)!=0)||rt_same_path(path,product)!=0||
+            rt_same_path(path,pkg_join(t.directory,text_bytes("Vyx.toml")))!=0||
+            rt_same_path(path,pkg_join(t.directory,text_bytes("Vyx.lock")))!=0||
+            rt_same_path(path,native_text(product,".pdb"))!=0){
+            rt_fatal(text_bytes("project: artifact receipt cannot overwrite project inputs or products"),cx);
+        }
+        var j=0;while(j<Buffers::len(t.sources)){
+            if(rt_same_path(path,Buffers::get(t.sources,j))!=0){rt_fatal(text_bytes("project: artifact receipt cannot overwrite project source"),cx);}j+=1;
+        }
+        j=0;while(j<Buffers::len(t.interfaces)){
+            if(rt_same_path(path,Buffers::get(t.interfaces,j))!=0){rt_fatal(text_bytes("project: artifact receipt cannot overwrite prebuilt interface"),cx);}j+=1;
+        }
+    }
+}
+// Prepare every ABI group before starting any compiler or linker job.
+fn np_prepare_group(prepared:CompilerTable<NativePreparedGroup>,group:NativeProjectGroup,packages:CompilerTable<NativePackageRow>,home:i32,json:&LspJson,
+                    action:DriverAction,args:&DriverArgs,compiler:i32,default_clang:i32,host_tool:i32,host:i32,
+                    cwd:i32,manifest:i32,absolute:i32,reason:i32,cx:&mut CompilerSession,script:bool=false,script_spec:i32=-1)->bool{
+    let requested=group.requested;let roots=group.roots;let hp=packages.get(home);
+    let gpu=starts(requested,"nvptx");let web=starts(requested,"wasm");let device=gpu||web;
+    let target_cmd=sdk_one(host_tool);Buffers::push(target_cmd,pkg_cat(text_bytes("--target="),requested));
+    push_text(target_cmd,"-print-target-triple");let expected_abi=pkg_trim_line(np_capture(target_cmd,cx));
+    let system=np_system(expected_abi);if(equals(system,"unknown")){np_reason(reason,"unsupported target system");return false;}
+    if((action==DriverAction::Run||action==DriverAction::Test)&&!pkg_eq(expected_abi,host)){
+        rt_fatal(text_bytes("run/test requires a host executable ABI"),cx);return false;
+    }
+    let plan=NativeProjectPlan{packages:packages,targets:CompilerTable<NativeTarget>::new(),visited:LspMap::new(),edges:json.field(0,"edges"),home:home,system:system,abi:requested,reason:reason,script:script,defer_sources:!script&&np_any_hooks(packages,json)};
+    let selected=Buffers::create();var i=0;
+    while(i<Buffers::len(roots)){
+        let n=np_visit(plan,json,home,Buffers::get(roots,i),cx,if(script){script_spec}else{-1});i+=1;
+        if(n<0){return false;}np_index(selected,n);
+    }
+    let system_profile=np_profile_node(json,hp.node,"systems",system);
+    let platform=np_profile_node(json,hp.node,"platforms",requested);
+    var needs_runtime=false;var needs_parallel=false;var needs_wasm=false;var shared_wasm=false;
+    let exports=Buffers::create();let kernels=Buffers::create();
+    i=0;while(i<plan.targets.len()){
+        let target=plan.targets.get(i);i+=1;
+        if(equals(target.kind,"exe")||equals(target.kind,"shared")){needs_runtime=true;}
+        if(equals(target.kind,"wasm")){needs_wasm=true;}
+        if(Buffers::contains_text(target.libraries,text_bytes("sdk:parallel"))){needs_parallel=true;}
+        if(Buffers::contains_text(target.link_args,text_bytes("--shared-memory"))){shared_wasm=true;}
+        let owner=plan.packages.get(np_pkg_index(packages,target.owner));
+        let spec=target.spec;
+        let ex=json.field(spec,"exports");let list=if(ex<0){0}else{Buffers::create()};
+        if(list!=0){np_json_strings(list,json,spec,"exports");}
+        Buffers::push(exports,list);let items=Buffers::create();np_json_strings(items,json,spec,"kernels");Buffers::push(kernels,items);
+    }
+    if(device&&needs_parallel){rt_fatal(text_bytes("sdk:parallel requires a native CPU target"),cx);return false;}
+    if(device&&args.cli.has(DriverKey::Debug)){rt_fatal(text_bytes("source-level native debugger information requires a CPU target"),cx);return false;}
+    var clang=default_clang;let specified=np_profile_text(json,system_profile,platform,"clang");
+    if(specified!=0&&!script){clang=np_tool(specified,hp.directory,cx);}
+    let test=sdk_one(clang);Buffers::push(test,pkg_cat(text_bytes("--target="),requested));push_text(test,"-print-target-triple");
+    let abi=pkg_trim_line(np_capture(test,cx));
+    if(!pkg_eq(np_system(abi),system)){rt_fatal(text_bytes("project: toolchain changed requested target system"),cx);return false;}
+    var clangxx=0;var cxx_path=np_profile_text(json,system_profile,platform,"clangxx");
+    if(cxx_path==0){cxx_path=rt_pkg_env(text_bytes("VYX_CLANGXX"),cx);}
+    if(cxx_path!=0){clangxx=np_tool(cxx_path,hp.directory,cx);}
+    else{
+        let base=tool_path_name(clang);if(starts(base,"clang")){
+            let name=overload_copy(text_bytes("clang++"));Buffers::append_range(name,base,5,Buffers::len(base));let path=pkg_join(pkg_root(clang),name);
+            clangxx=np_tool_path(path);
+        }if(clangxx==0){clangxx=np_tool(text_bytes("clang++"),cwd,cx,false);}
+    }
+        let arch_spec=np_profile_text(json,system_profile,platform,"archiver");
+    let archiver=if(action==DriverAction::CheckSource){0}else{np_tool(if(arch_spec==0){rt_tool(10)}else{arch_spec},hp.directory,cx)};
+    let nm_spec=np_profile_text(json,system_profile,platform,"nm");var nm=0;
+    if(nm_spec!=0){nm=np_tool(nm_spec,hp.directory,cx);}
+    var runtime=np_profile_text(json,system_profile,platform,"runtime");
+    if(runtime!=0){runtime=pkg_join(hp.directory,runtime);if(!native_link_regular(runtime)){pkg_error("project: target runtime not found: ",runtime,cx);}runtime=rt_pkg_canonical(runtime);}
+    elif(!device&&pkg_eq(abi,host)){runtime=rt_tool(3);}
+    var parallel_runtime=np_profile_text(json,system_profile,platform,"parallel_runtime");
+    if(parallel_runtime!=0){parallel_runtime=pkg_join(hp.directory,parallel_runtime);if(rt_source_kind(parallel_runtime)!=2){pkg_error("project: target parallel runtime prefix not found: ",parallel_runtime,cx);}parallel_runtime=rt_pkg_canonical(parallel_runtime);}
+    if(parallel_runtime==0&&needs_parallel&&!pkg_eq(abi,host)){
+        let prefix=pkg_join(pkg_join(pkg_root(compiler),text_bytes("../lib")),requested);
+        if(rt_source_kind(prefix)==2){parallel_runtime=rt_pkg_canonical(prefix);}
+    }
+    var wasm_ld=0;
+    if(web&&needs_wasm&&action!=DriverAction::CheckSource){
+        var spec=np_profile_text(json,system_profile,platform,"wasm_ld");
+        if(spec==0){spec=rt_pkg_env(text_bytes("VYX_WASM_LD"),cx);}
+        if(spec!=0){wasm_ld=np_tool(spec,hp.directory,cx,false);if(wasm_ld==0){pkg_error("project: target tool not found: ",spec,cx);}}
+        else{
+            let basename=text_bytes(if(rt_windows()!=0){"wasm-ld.exe"}else{"wasm-ld"});
+            wasm_ld=np_tool_path(pkg_join(pkg_root(clang),basename));
+            if(wasm_ld==0){wasm_ld=np_tool(rt_tool(11),cwd,cx,false);}
+            if(wasm_ld==0){wasm_ld=np_tool(basename,cwd,cx);}
+        }
+    }
+    let ptxas_spec=np_profile_text(json,system_profile,platform,"ptxas");
+    let ptxas=if(ptxas_spec==0||action==DriverAction::CheckSource){0}else{np_tool(ptxas_spec,hp.directory,cx)};
+    let ptxas_args=Buffers::create();np_json_strings(ptxas_args,json,system_profile,"ptxas_args");np_json_strings(ptxas_args,json,platform,"ptxas_args");
+    let flags=Buffers::create();Buffers::push(flags,pkg_cat(text_bytes("--target="),requested));
+    let toolflags=Buffers::create();np_json_strings(toolflags,json,system_profile,"toolchain_args");np_json_strings(toolflags,json,platform,"toolchain_args");i=0;
+    while(i<Buffers::len(toolflags)){
+        let flag=Buffers::get(toolflags,i);i+=1;
+        if(starts(flag,"--target")||starts(flag,"-target")||starts(flag,"--sysroot")||starts(flag,"-isysroot")){pkg_error("project: use ABI/sysroot settings rather than toolchain flag ",flag,cx);return false;}
+        Buffers::push(flags,flag);
+    }
+    let cpu=if(script){0}else{args.text(DriverKey::Cpu,np_profile_text(json,system_profile,platform,"cpu"))};
+    var sysroot=if(script){0}else{args.text(DriverKey::Sysroot)};if(sysroot==0){let profile_root=np_profile_text(json,system_profile,platform,"sysroot");if(profile_root!=0){sysroot=pkg_join(hp.directory,profile_root);}}
+    else{sysroot=pkg_join(cwd,sysroot);}
+    if(cpu!=0){Buffers::push(flags,pkg_cat(text_bytes(if(gpu||starts(abi,"x86")||starts(abi,"i386")||starts(abi,"i686")){"-march="}else{"-mcpu="}),cpu));}
+    if(gpu){push_text(flags,"-nocudalib");}
+    if(web&&shared_wasm){push_text(flags,"-matomics");push_text(flags,"-mbulk-memory");}
+    if(sysroot!=0){Buffers::push(flags,pkg_cat(text_bytes("--sysroot="),sysroot));}
+    let cflags=np_external_flags("CFLAGS",cx);let cxxflags=np_external_flags("CXXFLAGS",cx);let ldflags=np_external_flags("LDFLAGS",cx);
+    let environment=np_environment(compiler,clang,abi,system,flags,cx);
+    if(target_codeview(abi)){push_text(flags,"-mno-incremental-linker-compatible");}
+    elif(!device&&!equals(system,"windows")){push_text(flags,"-fPIC");}
+    let compile_options=np_cli_tool_flags(args,environment,script);let codegen_options=np_codegen_flags(args,abi,script);
+    let schemas=np_schema_paths(plan,json,cx);
+    let key=overload_copy(text_bytes("vyx-native-project-v1\n"));np_identity_item(key,manifest);np_identity_item(key,requested);np_identity_item(key,abi);np_identity_file(key,compiler,cx);np_identity_file(key,runtime,cx);np_identity_item(key,parallel_runtime);np_identity_item(key,nm);np_identity_item(key,wasm_ld);np_identity_item(key,ptxas);
+    np_identity_item(key,sdk_library_root(cx));np_identity_item(key,clang);np_identity_item(key,clangxx);np_identity_item(key,archiver);
+    let version=sdk_one(clang);push_text(version,"--version");np_identity_item(key,np_capture(version,cx));
+    i=0;while(i<Buffers::len(flags)){np_identity_item(key,Buffers::get(flags,i));i+=1;}
+    i=0;while(i<Buffers::len(compile_options)){np_identity_item(key,Buffers::get(compile_options,i));i+=1;}
+    native_link_list(key,cflags);native_link_list(key,cxxflags);native_link_list(key,ldflags);
+    let check_only=action==DriverAction::CheckSource;
+    let work=np_work_directory(absolute,requested,key,check_only,cx);let workers=args.integer(DriverKey::Jobs,rt_compiler_workers(0));
+    let cfg=NativeBuildConfig{compiler:compiler,clang:clang,clangxx:clangxx,archiver:archiver,nm:nm,runtime:runtime,parallel_runtime:parallel_runtime,wasm_ld:wasm_ld,ptxas:ptxas,abi:abi,host:host,system:system,work:work,project_dir:hp.directory,sdk_dir:sdk_library_root(cx),flags:flags,cflags:cflags,cxxflags:cxxflags,ldflags:ldflags,compile_options:compile_options,codegen_options:codegen_options,environment:environment,schemas:schemas,check_only:check_only,debug:!script&&args.cli.has(DriverKey::Debug),workers:workers,progress_mode:if(args.cli.has(DriverKey::Quiet)){2}elif(args.cli.has(DriverKey::Verbose)){1}else{0},auxiliary:script};
+    let level=overload_copy(text_bytes("-O"));number(level,args.integer(DriverKey::LlvmLevel,args.integer(DriverKey::Level,0)));
+    let dev=NativeDeviceConfig{wasm_ld:wasm_ld,cpu:cpu,ptxas:ptxas,ptxas_args:ptxas_args,exports:exports,kernels:kernels,level:level,runtime:if(device){runtime}else{0}};
+    prepared.push(NativePreparedGroup{plan:plan,targets:plan.targets,selected:selected,cfg:cfg,requested:requested,device:dev,needs_runtime:needs_runtime,needs_parallel:needs_parallel});
+    return true;
+}
+fn np_check_hook_recursion(root:i32,cx:&mut CompilerSession)->void {
+    let inherited=rt_pkg_env(text_bytes("VYX_HOOK_PROJECTS"),cx);if(inherited==0){return;}
+    let json=LspJson::parse(inherited);if(json.failed||json.kind(0)!=LSP_JSON_ARRAY){rt_fatal(text_bytes("invalid VYX_HOOK_PROJECTS ancestor array"),cx);}
+    var n=json.child(0);while(n>=0){
+        let path=json.text(n);n=json.next(n);if(path==0){rt_fatal(text_bytes("invalid project hook ancestor"),cx);}
+        if(pkg_eq(path,root)||rt_same_path(path,root)!=0){rt_fatal(text_bytes("a build hook cannot recursively build its active project"),cx);}
+    }
+}
+derive(Copy)
+struct NativeHookAlias { owner:i32, target:i32 }
+fn np_hook_alias(plan:NativeProjectPlan,json:&LspJson,owner:i32,name:i32,cx:&mut CompilerSession)->NativeHookAlias{
+    let package=plan.packages.get(owner);var n=json.child(plan.edges);
+    while(n>=0){
+        if(pkg_eq(np_text(json,n,"owner"),package.name)&&pkg_eq(np_text(json,n,"alias"),name)){
+            let destination=np_pkg_index(plan.packages,np_text(json,n,"package"));let key=np_text(json,n,"target");
+            if(destination<0||key==0){pkg_error("invalid hook target dependency: ",name,cx);}
+            return NativeHookAlias{owner:destination,target:key};
+        }n=json.next(n);
+    }
+    return NativeHookAlias{owner:owner,target:name};
+}
+fn np_raw_hook(group:NativePreparedGroup,json:&LspJson,inv:NativeHookInvocation,host_tool:i32,cx:&mut CompilerSession)->i32 {
+    let package=group.plan.packages.get(inv.owner);let source=pkg_join(package.directory,inv.entry);
+    if(rt_source_kind(source)!=1){return pkg_error("project hook source not found: ",source,cx);}
+    let work=pkg_join(pkg_join(pkg_join(group.cfg.work,text_bytes("hooks")),package.name),np_work_hash(inv.entry));rt_pkg_mkdir(work);
+    let exe=pkg_join(work,text_bytes(if(rt_windows()!=0){"hook.exe"}else{"hook"}));
+    var cfg=group.cfg;cfg.work=work;cfg.abi=cfg.host;cfg.clang=host_tool;
+    let flags=sdk_one(pkg_cat(text_bytes("--target="),cfg.host));cfg.environment=np_environment(cfg.compiler,host_tool,cfg.host,np_system(cfg.host),flags,cx);
+    var jobs=nm_new_jobs(work,"hook");
+    let inputs=sdk_one(cfg.compiler);native_unique(inputs,host_tool);nm_content_input(&jobs,inputs,source,cx);
+    let cmd=sdk_one(cfg.compiler);Buffers::push(cmd,rt_pkg_canonical(source));push_text(cmd,"--no-implicit-interface-root");
+    push_text(cmd,"--emit=exe");push_text(cmd,"-o");Buffers::push(cmd,native_text(exe,".tmp"));
+    nm_add_job(&mut jobs,exe,nm_label("Compiling project hook ",inv.entry,""),inputs,0,cfg.environment,sdk_one(cmd),cx);
+    if(nm_execute(&jobs,"hook-tasks.txt",cfg,cx)!=0){return 0;}return exe;
+}
+fn np_hook_executable(group:NativePreparedGroup,json:&LspJson,inv:NativeHookInvocation,args:&DriverArgs,
+                      host_tool:i32,root:i32,cwd:i32,cx:&mut CompilerSession)->i32 {
+    if(inv.spec<0){return np_raw_hook(group,json,inv,host_tool,cx);}
+    let original=group.plan.packages.get(inv.owner);let program=json.field(inv.spec,"program");var owner=inv.owner;var name=0;
+    if(program>=0){name=native_text(text_bytes("__script_"),"");Buffers::append(name,inv.entry);}
+    else{
+        let target=np_text(json,inv.spec,"target");if(target==0){return pkg_error("project hook requires target or sources: ",inv.entry,cx);}
+        let resolved=np_hook_alias(group.plan,json,owner,target,cx);owner=resolved.owner;name=resolved.target;
+    }
+    let scripts=pkg_join(pkg_join(pkg_join(root,text_bytes(".vyx/scripts")),original.name),inv.entry);rt_pkg_mkdir(scripts);
+    let prepared=CompilerTable<NativePreparedGroup>::new();let reason=Buffers::create();
+    let request=NativeProjectGroup{requested:group.cfg.host,roots:sdk_one(name)};
+    let package=group.plan.packages.get(owner);
+    if(!np_prepare_group(prepared,request,group.plan.packages,owner,json,DriverAction::Build,args,group.cfg.compiler,
+                        host_tool,host_tool,group.cfg.host,cwd,package.manifest,rt_pkg_canonical(scripts),reason,cx,true,program)){
+        return pkg_error("native project hook is unsupported: ",reason,cx);
+    }
+    let script=prepared.get(0);var cfg=script.cfg;let target=script.targets.get(Buffers::get(script.selected,0));
+    if(!equals(target.kind,"exe")){return pkg_error("project hook target must be executable: ",name,cx);}
+    if(!np_realize_targets(script.plan,cfg,json,args.cli.has(DriverKey::Locked),cx)){return 0;}
+    let modules=native_compile_modules(script.targets,cfg,cx);if(modules.status!=0){return 0;}
+    var progress=modules.progress;
+    let linked=native_link_targets(script.targets,cfg,modules.objects,&mut progress,cx);if(linked.status!=0){return 0;}
+    native_progress_finish(&progress,cx);
+    return Buffers::get(linked.products,Buffers::get(script.selected,0));
+}
+fn np_phase(group:NativePreparedGroup,json:&LspJson,args:&DriverArgs,event:&str,products:i32,
+            host_tool:i32,root:i32,cwd:i32,cx:&mut CompilerSession)->i32 {
+    let entries=native_hook_entries(group.plan,json,event,cx);if(entries.len()==0){return 0;}
+    let all=Buffers::create();var i=0;while(i<group.targets.len()){Buffers::push(all,i);i+=1;}
+    i=0;while(i<entries.len()){
+        let inv=entries.get(i);i+=1;
+        let exe=np_hook_executable(group,json,inv,args,host_tool,root,cwd,cx);if(exe==0){return 1;}
+        let env=native_hook_environment(group.plan,json,inv,event,group.cfg,group.selected,all,products,root,cx);
+        let owner=group.plan.packages.get(inv.owner);
+        let status=native_hook_run(exe,inv.args,env,owner.directory,cx);
+        if(status!=0){let detail=native_text(inv.entry," (exit ");signed_decimal(detail,status);append(detail,")");np_report("vyxc: project hook failed: ",detail);return 1;}
+    }return 0;
+}
+fn native_project_command(action:DriverAction,args:&DriverArgs,cx:&mut CompilerSession)->NativeProjectResult {
+    let engine=rt_pkg_env(text_bytes("VYX_PROJECT_ENGINE"),cx);
+    if(engine!=0&&equals(engine,"legacy")){return NativeProjectResult{handled:false,status:0};}
+    if(engine!=0&&!equals(engine,"native")&&!equals(engine,"auto")){
+        return NativeProjectResult{handled:true,status:rt_fatal(text_bytes("VYX_PROJECT_ENGINE expects auto, native or legacy"),cx)};
+    }
+    if(action==DriverAction::New){return NativeProjectResult{handled:true,status:np_create_project(args,cx)};}
+    let reason=Buffers::create();
+    let cwd=rt_pkg_canonical(text_bytes("."));
+    var manifest=args.text(DriverKey::Manifest);if(manifest==0){manifest=tool_default_manifest(cx);}else{manifest=pkg_manifest_path(manifest);}
+    let root=pkg_root(manifest);np_check_hook_recursion(root,cx);
+    let image=rt_project_executable();var compiler=0;
+    if(image!=0){compiler=np_tool(image,cwd,cx,false);}
+    if(compiler==0){compiler=np_tool(rt_arg(args.argv,0,cx),cwd,cx);}
+    let default_clang=np_tool(rt_tool(2),cwd,cx);
+    let explicit_host=rt_pkg_env(text_bytes("VYX_HOST_CLANG"),cx);
+    let host_tool=if(explicit_host==0){default_clang}else{np_tool(explicit_host,cwd,cx)};
+    let host_command=sdk_one(host_tool);push_text(host_command,"-print-target-triple");let host=pkg_trim_line(np_capture(host_command,cx));
+    let catalog_command=sdk_one(compiler);push_text(catalog_command,"metadata");push_text(catalog_command,"--manifest");Buffers::push(catalog_command,manifest);
+    if(args.cli.has(DriverKey::Locked)){push_text(catalog_command,"--locked");}
+    let registry=args.text(DriverKey::Registry);if(registry!=0){push_text(catalog_command,"--registry");Buffers::push(catalog_command,registry);}
+    let metadata=np_capture(catalog_command,cx);
+    let json=LspJson::parse(metadata);
+    if(json.failed||json.kind(json.field(0,"packages"))!=LSP_JSON_ARRAY){return NativeProjectResult{handled:true,status:rt_fatal(text_bytes("project: invalid compiler package metadata"),cx)};}
+    let packages=CompilerTable<NativePackageRow>::new();var node=json.child(json.field(0,"packages"));
+    while(node>=0){
+        let name=np_text(&json,node,"name");let path=np_text(&json,node,"manifest");
+        if(name==0||path==0){return NativeProjectResult{handled:true,status:rt_fatal(text_bytes("project: unresolved package metadata"),cx)};}
+        packages.push(NativePackageRow{name:name,manifest:path,directory:pkg_root(path),node:node});node=json.next(node);
+    }
+    let home=np_pkg_index(packages,np_text(&json,0,"root"));
+    if(home<0){return NativeProjectResult{handled:true,status:rt_fatal(text_bytes("project: root missing in package metadata"),cx)};}
+    let hp=packages.get(home);
+    let roots=np_roots(args,action,&json,hp.node,reason,cx);
+    if(Buffers::len(reason)!=0){return np_unsupported(reason,cx);}
+    let groups=np_matrix(args,roots,host,&json,hp.node,cx);
+    var pair_count=0;var i=0;while(i<groups.len()){pair_count+=Buffers::len(groups.get(i).roots);i+=1;}
+    if(groups.len()>1&&(args.cli.has(DriverKey::Cpu)||args.cli.has(DriverKey::Sysroot))){
+        return NativeProjectResult{handled:true,status:rt_fatal(text_bytes("project: --target-cpu and --sysroot require one ABI"),cx)};
+    }
+    if(args.cli.has(DriverKey::Artifact)&&pair_count!=1){
+        return NativeProjectResult{handled:true,status:rt_fatal(text_bytes("--artifact-file requires exactly one target/ABI pair"),cx)};
+    }
+    if(action==DriverAction::Run&&pair_count!=1){
+        return NativeProjectResult{handled:true,status:rt_fatal(text_bytes("run requires one executable target"),cx)};
+    }
+    let build=args.text(DriverKey::BuildDir,pkg_join(root,text_bytes(".vyx/build")));
+    let base=pkg_join(cwd,build);rt_pkg_mkdir(base);let absolute=rt_pkg_canonical(base);
+    let storage=pkg_join(root,text_bytes(".vyx"));rt_pkg_mkdir(storage);rt_pkg_lock(pkg_join(storage,text_bytes("native-build.lock")));
+    let prepared=CompilerTable<NativePreparedGroup>::new();
+    i=0;while(i<groups.len()){
+        let group=groups.get(i);i+=1;
+        if(!np_prepare_group(prepared,group,packages,home,&json,action,args,compiler,default_clang,host_tool,host,cwd,manifest,absolute,reason,cx)){
+            rt_pkg_unlock();return np_unsupported(reason,cx);
+        }
+    }
+    let receipt_arg=args.text(DriverKey::Artifact);let receipt=if(receipt_arg==0){0}else{np_path_output(receipt_arg,cwd)};
+    let output_arg=args.text(DriverKey::OutputDir);let output=if(output_arg==0){0}else{np_path_output(output_arg,cwd)};
+    let manifest_arg=args.text(DriverKey::ArtifactManifest);
+    let artifact_manifest=if(manifest_arg!=0){np_path_output(manifest_arg,cwd)}elif(action==DriverAction::Build&&pair_count>1){pkg_join(absolute,text_bytes("artifacts.json"))}else{0};
+    if(receipt!=0&&artifact_manifest!=0&&na_same(receipt,artifact_manifest,cx)){
+        rt_pkg_unlock();return NativeProjectResult{handled:true,status:rt_fatal(text_bytes("artifact-file and artifact-manifest must be distinct"),cx)};
+    }
+    let records=CompilerTable<NativeArtifactRecord>::new();let all_products=Buffers::create();
+    let launch=Buffers::create();number(launch,Buffers::len(root));append(launch,":");Buffers::append(launch,root);
+    let check_only=action==DriverAction::CheckSource;
+    i=0;while(i<prepared.len()){
+        let group=prepared.get(i);i+=1;var cfg=group.cfg;
+        if(cfg.progress_mode==1){np_report("vyxc: project backend=native; ABI ",cfg.abi);}
+        elif(cfg.progress_mode==0&&prepared.len()>1){
+            let heading=overload_copy(text_bytes("Building "));Buffers::append(heading,cfg.abi);
+            if(!pkg_eq(cfg.abi,group.requested)){append(heading," (requested ");Buffers::append(heading,group.requested);append(heading,")");}
+            append(heading,"\n");rt_stderr(heading);
+        }
+        var phase=np_phase(group,&json,args,"pre-build",0,host_tool,root,cwd,cx);
+        if(phase==0){phase=np_phase(group,&json,args,"pre-configure",0,host_tool,root,cwd,cx);}
+        if(phase!=0){rt_pkg_unlock();return NativeProjectResult{handled:true,status:phase};}
+        if(!np_realize_targets(group.plan,cfg,&json,args.cli.has(DriverKey::Locked),cx)){rt_pkg_unlock();return NativeProjectResult{handled:true,status:1};}
+        phase=np_phase(group,&json,args,"post-configure",0,host_tool,root,cwd,cx);
+        if(phase==0){phase=np_phase(group,&json,args,"pre-compile",0,host_tool,root,cwd,cx);}
+        if(phase!=0){rt_pkg_unlock();return NativeProjectResult{handled:true,status:phase};}
+        let compiled=native_compile_modules(group.targets,cfg,cx);
+        if(compiled.status!=0){rt_pkg_unlock();return NativeProjectResult{handled:true,status:compiled.status};}
+        var progress=compiled.progress;
+        if(check_only){native_progress_finish(&progress,cx);continue;}
+        phase=np_phase(group,&json,args,"post-compile",0,host_tool,root,cwd,cx);
+        if(phase==0){phase=np_phase(group,&json,args,"pre-link",0,host_tool,root,cwd,cx);}
+        if(phase!=0){rt_pkg_unlock();return NativeProjectResult{handled:true,status:phase};}
+        let device=starts(cfg.abi,"nvptx")||starts(cfg.abi,"wasm");
+        let runtime_dir=pkg_join(pkg_root(sdk_library_root(cx)),text_bytes("runtime"));
+        if(!device&&group.needs_runtime&&cfg.runtime==0){
+            cfg.runtime=native_build_runtime(cfg,runtime_dir,cx);
+            if(cfg.runtime==0){rt_pkg_unlock();return NativeProjectResult{handled:true,status:1};}
+        }
+        if(!device&&group.needs_runtime&&group.needs_parallel&&cfg.parallel_runtime==0&&!pkg_eq(cfg.abi,cfg.host)){
+            cfg.parallel_runtime=native_build_parallel_runtime(cfg,runtime_dir,cx);
+            if(cfg.parallel_runtime==0){rt_pkg_unlock();return NativeProjectResult{handled:true,status:1};}
+        }
+        let linked=if(device){native_link_device(group.targets,cfg,compiled.objects,group.device,&mut progress,cx)}else{native_link_targets(group.targets,cfg,compiled.objects,&mut progress,cx)};
+        if(linked.status!=0){rt_pkg_unlock();return NativeProjectResult{handled:true,status:linked.status};}
+        phase=np_phase(group,&json,args,"post-link",linked.products,host_tool,root,cwd,cx);
+        if(phase==0){phase=np_phase(group,&json,args,"post-build",linked.products,host_tool,root,cwd,cx);}
+        if(phase!=0){rt_pkg_unlock();return NativeProjectResult{handled:true,status:phase};}
+        native_progress_finish(&progress,cx);
+        if(receipt!=0||output!=0||artifact_manifest!=0){
+            native_artifact_collect(records,group.targets,cfg,linked.products,group.selected,group.requested,cx);
+        }
+        var j=0;while(j<Buffers::len(group.selected)){
+            let index=Buffers::get(group.selected,j);j+=1;let target=group.targets.get(index);let product=Buffers::get(linked.products,index);
+            Buffers::push(all_products,product);
+            if(action==DriverAction::Test){
+                number(launch,Buffers::len(target.name));append(launch,":");Buffers::append(launch,target.name);number(launch,Buffers::len(product));append(launch,":");Buffers::append(launch,product);
+            }
+        }
+    }
+    if(check_only){rt_pkg_unlock();if(args.cli.has(DriverKey::Verbose)){np_report("vyxc: checked project ",hp.name);}return NativeProjectResult{handled:true,status:0};}
+    if(records.len()>0){
+        native_artifact_protect(records,manifest);
+        native_artifact_guard(records,receipt,output,cx);
+        if(action==DriverAction::Build&&(output!=0||artifact_manifest!=0)){
+            let status=native_artifact_write(records,output,artifact_manifest,cx);
+            if(status!=0){rt_pkg_unlock();return NativeProjectResult{handled:true,status:status};}
+            if(artifact_manifest!=0&&args.cli.has(DriverKey::Verbose)){np_report("vyxc: artifact manifest ",artifact_manifest);}
+        }
+        if(receipt!=0){
+            let row=records.get(0);let product=na_destination(row,row.files.get(0),output,cx);
+            let text=overload_copy(product);append(text,"\n");native_stable_write(receipt,text,cx);
+        }
+    }
+    rt_pkg_unlock();
+    if(action==DriverAction::Run){return NativeProjectResult{handled:true,status:rt_run_project(root,Buffers::get(all_products,0),args.cli.tail_start as i32,args.argc,args.argv)};}
+    if(action==DriverAction::Test){return NativeProjectResult{handled:true,status:run_test_receipt(launch,args,cx)};}
+    // Machine-readable absolute primary paths are published only after
+    // every selected product, export and optional receipt succeeded.
+    if(output!=0||artifact_manifest!=0){
+        i=0;while(i<records.len()){let row=records.get(i);i+=1;let line=overload_copy(na_destination(row,row.files.get(0),output,cx));append(line,"\n");rt_stdout(line,cx);}
+    }else{
+        i=0;while(i<Buffers::len(all_products)){
+            let line=overload_copy(Buffers::get(all_products,i));i+=1;append(line,"\n");rt_stdout(line,cx);
+        }
+    }
+    return NativeProjectResult{handled:true,status:0};
+}

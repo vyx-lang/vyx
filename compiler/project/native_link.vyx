@@ -1,0 +1,388 @@
+module vyxc.core;
+use vyxc.buffers;
+
+// Native host link/archive stage. File fingerprints stream in bounded memory.
+extern "C" { fn fread(dst:rawptr,size:usize,count:usize,stream:rawptr)->usize; }
+
+fn native_link_ends(path:i32,suffix:&str)->bool {
+    let n=Buffers::len(path);let m=str_len(suffix);
+    if(n<m){return false;}
+    var i=0;while(i<m){if(Buffers::get(path,n-m+i)!=str_byte(suffix,i)){return false;}i+=1;}
+    return true;
+}
+fn native_link_u64(out:i32,value:u64)->void {
+    var i=16;while(i>0){i-=1;Buffers::push(out,hex_digit(((value>>(i as u64*4u64))&15u64) as i32));}
+}
+fn native_link_field(out:i32,value:i32)->void {
+    if(value==0){append(out,"0:\n");return;}number(out,Buffers::len(value));append(out,":");Buffers::append(out,value);append(out,"\n");
+}
+fn native_link_list(out:i32,values:i32)->void {
+    if(values==0){append(out,"0\n");return;}number(out,Buffers::len(values));append(out,"\n");
+    var i=0;while(i<Buffers::len(values)){native_link_field(out,Buffers::get(values,i));i+=1;}
+}
+fn native_link_fingerprint(path:i32,cx:&mut CompilerSession)->i32 {
+    if(path==0||rt_pkg_exists(path)!=1){return overload_copy(text_bytes("missing"));}
+    let name=Buffers::c_string(path);let stream=host_open(name.data,false,cx);
+    let scratch=HostBuffer::allocate(65536);
+    var a=14695981039346656037u64;var b=7809847782465536322u64;var length=0u64;
+    var n=fread(scratch.data as rawptr,1usize,65536usize,stream);
+    while(n!=0){
+        var i=0usize;while(i<n){
+            let byte=ptr_read(ptr_offset(scratch.data,i)) as u64;
+            a=(a^byte)*1099511628211u64;b=(b^(byte+1u64))*14029467366897019727u64;
+            i+=1;
+        }
+        length+=n as u64;n=fread(scratch.data as rawptr,1usize,65536usize,stream);
+    }
+    let failed=ferror(stream);let closed=fclose(stream);if(failed!=0||closed!=0){host_file_error(name.data,cx);}
+    let result=Buffers::create();native_link_u64(result,length);native_link_u64(result,a);native_link_u64(result,b);return result;
+}
+fn native_link_input(out:i32,path:i32,cx:&mut CompilerSession)->void {
+    native_link_field(out,path);let digest=native_link_fingerprint(path,cx);
+    native_link_field(out,digest);Buffers::release(digest);
+}
+fn native_link_copy(source:i32,dest:i32,cx:&mut CompilerSession)->void {
+    if(rt_same_path(source,dest)!=0){return;}
+    if(rt_source_kind(dest)==1){
+        let a=native_link_fingerprint(source,cx);let b=native_link_fingerprint(dest,cx);
+        let equal=pkg_eq(a,b);Buffers::release(a);Buffers::release(b);if(equal){return;}
+    }
+    rt_pkg_mkdir(pkg_root(dest));rt_atomic_copy(source,dest);
+}
+fn native_link_prefixed(prefix:&str,key:i32,suffix:&str)->i32 {
+    let name=Buffers::create();append(name,prefix);Buffers::append(name,key);append(name,suffix);return name;
+}
+fn native_link_product(t:NativeTarget,cfg:NativeBuildConfig,cx:&mut CompilerSession)->i32 {
+    if(equals(t.kind,"prebuilt")){return t.artifact;}
+    let win=equals(cfg.system,"windows");let msvc=target_codeview(cfg.abi);
+    var name=t.key;
+    if(equals(t.kind,"exe")&&win){name=native_link_prefixed("",t.key,".exe");}
+    elif(equals(t.kind,"object")){name=native_link_prefixed("",t.key,if(msvc){".obj"}else{".o"});}
+    elif(equals(t.kind,"static")){name=native_link_prefixed(if(msvc){""}else{"lib"},t.key,if(msvc){".lib"}else{".a"});}
+    elif(equals(t.kind,"shared")){name=native_link_prefixed(if(win&&msvc){""}else{"lib"},t.key,if(win){".dll"}elif(equals(cfg.system,"macos")){".dylib"}else{".so"});}
+    elif(!equals(t.kind,"exe")){return pkg_error("native project linker: unsupported target kind ",t.kind,cx);}
+    return pkg_join(pkg_join(cfg.work,text_bytes("out")),name);
+}
+fn native_link_receipt(t:NativeTarget,cfg:NativeBuildConfig,suffix:&str)->i32 {
+    let label=native_link_prefixed("vyx_",t.key,suffix);
+    return pkg_join(pkg_join(cfg.work,text_bytes("products")),label);
+}
+fn native_link_import_name(product:i32,cfg:NativeBuildConfig)->i32 {
+    let base=pkg_part(product,0,Buffers::len(product)-4);
+    return native_text(base,if(target_codeview(cfg.abi)){".lib"}else{".dll.a"});
+}
+// A configured library may intentionally be a SONAME/SDK symlink. Follow
+// only existing file aliases whose canonical destination is regular; retain
+// the caller's spelling for loader-facing names and deployed filenames.
+fn native_link_regular(path:i32)->bool {
+    return path!=0&&rt_pkg_exists(path)==1&&rt_source_kind(rt_pkg_canonical(path))==1;
+}
+fn native_link_dependency(t:NativeTarget,product:i32,cfg:NativeBuildConfig,cx:&mut CompilerSession)->i32 {
+    if(equals(cfg.system,"windows")&&(equals(t.kind,"shared")||(equals(t.kind,"prebuilt")&&native_link_ends(product,".dll")))){
+        let import=native_link_import_name(product,cfg);
+        if(!native_link_regular(import)){return pkg_error("missing Windows import library: ",import,cx);}
+        return import;
+    }
+    return product;
+}
+fn native_link_is_cxx(path:i32)->bool {
+    return native_link_ends(path,".cpp")||native_link_ends(path,".cxx")||native_link_ends(path,".cc")||native_link_ends(path,".C");
+}
+fn native_link_cxx(targets:CompilerTable<NativeTarget>,closure:i32)->bool {
+    var i=0;while(i<Buffers::len(closure)){
+        let row=targets.get(Buffers::get(closure,i));var j=0;
+        while(j<Buffers::len(row.sources)){if(native_link_is_cxx(Buffers::get(row.sources,j))){return true;}j+=1;}
+        i+=1;
+    }return false;
+}
+fn native_link_pathlike(library:i32)->bool {
+    var p=0;while(p<Buffers::len(library)){let c=Buffers::get(library,p);if(c==47||c==92||(p==1&&c==58)){return true;}p+=1;}return false;
+}
+fn native_link_library(inputs:LinkInputs,value:i32,dir:i32)->void {
+    if(starts(value,"-")){Buffers::push(inputs.arguments,value);}
+    elif(native_link_pathlike(value)){inputs.add_path(pkg_join(dir,value));}
+    else{Buffers::push(inputs.arguments,link_argument("-l",value));}
+}
+fn native_link_option(flags:i32,option:i32,cx:&mut CompilerSession)->void {
+    if(starts(option,"LINKER:")){
+        var from=7;var i=from;
+        if(starts(option,"LINKER:SHELL:")){pkg_error("native project linker: LINKER:SHELL options require explicit argv: ",option,cx);return;}
+        while(i<=Buffers::len(option)){
+            if(i==Buffers::len(option)||Buffers::get(option,i)==44){push_text(flags,"-Xlinker");Buffers::push(flags,pkg_part(option,from,i));from=i+1;}i+=1;
+        }
+    }elif(starts(option,"SHELL:")){pkg_error("native project linker: SHELL options require explicit argv: ",option,cx);}
+    else{Buffers::push(flags,option);}
+}
+fn native_link_parallel_find(dirs:i32,name:&str,alternate:&str)->i32 {
+    var i=0;while(i<Buffers::len(dirs)){
+        let dir=Buffers::get(dirs,i);let result=pkg_join(dir,text_bytes(name));if(native_link_regular(result)){return result;}
+        if(str_len(alternate)>0){let alt=pkg_join(dir,text_bytes(alternate));if(native_link_regular(alt)){return alt;}}i+=1;
+    }return 0;
+}
+fn native_link_deploy(source:i32,destination:i32,deployed:i32,reserved:i32,cx:&mut CompilerSession)->void {
+    if(!native_link_regular(source)){pkg_error("native project linker: invalid shared library input: ",source,cx);}
+    if(Buffers::contains_text(reserved,destination)&&rt_same_path(source,destination)==0){pkg_error("native project linker: runtime conflicts with a planned output: ",destination,cx);}
+    if(Buffers::contains_text(deployed,destination)){
+        let a=native_link_fingerprint(source,cx);let b=native_link_fingerprint(destination,cx);
+        let same=pkg_eq(a,b);Buffers::release(a);Buffers::release(b);
+        if(!same){pkg_error("native project linker: conflicting deployed library name: ",destination,cx);}return;
+    }
+    if(rt_source_kind(destination)!=0&&rt_source_kind(destination)!=1){pkg_error("native project linker: cannot replace nonregular runtime: ",destination,cx);}
+    native_link_copy(source,destination,cx);native_unique(deployed,destination);
+}
+fn native_link_deploy_alias(source:i32,alias:i32,out:i32,deployed:i32,reserved:i32,cx:&mut CompilerSession)->void {
+    let candidate=pkg_join(pkg_root(source),alias);
+    if(native_link_regular(candidate)&&rt_same_path(source,candidate)!=0){native_link_deploy(candidate,pkg_join(out,alias),deployed,reserved,cx);}
+}
+// Directory enumeration does not follow symlinks by design. Recognize
+// versioned TBB aliases only if they resolve to the same regular file.
+fn native_link_deploy_version_aliases(source:i32,base:i32,out:i32,deployed:i32,reserved:i32,apple:bool,cx:&mut CompilerSession)->void {
+    let n=Buffers::len(base);var p=0;
+    while(p<n){
+        if(Buffers::get(base,p)==46){
+            if(apple&&p+1<n&&digit(Buffers::get(base,p+1))){
+                native_link_deploy_alias(source,native_text(pkg_part(base,0,p),".dylib"),out,deployed,reserved,cx);
+            }elif(!apple&&p>=3&&equals(pkg_part(base,p-3,p),".so")){
+                native_link_deploy_alias(source,pkg_part(base,0,p),out,deployed,reserved,cx);
+            }elif(!apple&&p>0&&digit(Buffers::get(base,p-1))){
+                native_link_deploy_alias(source,pkg_part(base,0,p),out,deployed,reserved,cx);
+            }
+        }p+=1;
+    }
+}
+fn native_link_shared_file(path:i32)->bool {
+    if(native_link_ends(path,".dll")||native_link_ends(path,".dylib")||native_link_ends(path,".so")){return true;}
+    let n=Buffers::len(path);var i=0;while(i+4<n){
+        if(Buffers::get(path,i)==46&&Buffers::get(path,i+1)==115&&Buffers::get(path,i+2)==111&&Buffers::get(path,i+3)==46){
+            var j=i+4;while(j<n){let c=Buffers::get(path,j);if(!digit(c)&&c!=46){break;}j+=1;}if(j==n){return true;}
+        }i+=1;
+    }return false;
+}
+fn native_link_prebuilt_runtime(path:i32,flags:i32,cfg:NativeBuildConfig,deployed:i32,reserved:i32,cx:&mut CompilerSession)->void {
+    if(!native_link_shared_file(path)){return;}
+    let out=pkg_join(cfg.work,text_bytes("out"));let base=link_basename(path,cx);
+    native_link_deploy(path,pkg_join(out,base),deployed,reserved,cx);
+    if(equals(cfg.system,"windows")){return;}
+    let full=rt_pkg_canonical(path);let realbase=link_basename(full,cx);
+    native_link_deploy(full,pkg_join(out,realbase),deployed,reserved,cx);
+    native_link_deploy_version_aliases(full,realbase,out,deployed,reserved,equals(cfg.system,"macos"),cx);
+    // The local host build may use an explicit SONAME or an install-name
+    // outside our copied aliases. Keep its configured directory discoverable;
+    // portable export remains a separate graph operation.
+    push_text(flags,"-Xlinker");push_text(flags,"-rpath");push_text(flags,"-Xlinker");Buffers::push(flags,pkg_root(path));
+    if(!pkg_eq(pkg_root(path),pkg_root(full))){push_text(flags,"-Xlinker");push_text(flags,"-rpath");push_text(flags,"-Xlinker");Buffers::push(flags,pkg_root(full));}
+}
+fn native_link_parallel(cfg:NativeBuildConfig,deployed:i32,reserved:i32,cx:&mut CompilerSession)->i32 {
+    let dirs=Buffers::create();
+    if(cfg.parallel_runtime!=0){
+        let prefix=cfg.parallel_runtime;Buffers::push(dirs,pkg_join(prefix,text_bytes("lib")));Buffers::push(dirs,pkg_join(prefix,text_bytes("bin")));Buffers::push(dirs,prefix);
+    }else{
+        if(!pkg_eq(cfg.abi,cfg.host)){return rt_fatal(text_bytes("native project linker: cross-target parallel runtime not configured"),cx);}
+        let rt_dir=pkg_root(cfg.runtime);let cc_dir=pkg_root(cfg.compiler);
+        Buffers::push(dirs,rt_dir);Buffers::push(dirs,cc_dir);Buffers::push(dirs,pkg_join(cc_dir,text_bytes("../lib")));Buffers::push(dirs,pkg_join(rt_dir,text_bytes("../bin")));
+    }
+    let win=equals(cfg.system,"windows");let apple=equals(cfg.system,"macos");
+    let binary=native_link_parallel_find(dirs,if(win){"vyx_parallel.dll"}elif(apple){"libvyx_parallel.dylib"}else{"libvyx_parallel.so"},if(win){"libvyx_parallel.dll"}else{""});
+    if(binary==0){return rt_fatal(text_bytes("native project linker: SDK parallel runtime missing"),cx);}
+    let lib=if(win){native_link_parallel_find(dirs,"vyx_parallel.lib","libvyx_parallel.dll.a")}else{binary};
+    if(lib==0){return rt_fatal(text_bytes("native project linker: SDK parallel import library missing"),cx);}
+    let out=pkg_join(cfg.work,text_bytes("out"));let exported=pkg_join(out,link_basename(binary,cx));
+    native_link_deploy(binary,exported,deployed,reserved,cx);
+    if(win){let destination=pkg_join(out,link_basename(lib,cx));native_link_deploy(lib,destination,deployed,reserved,cx);}
+    let entries=rt_source_children(pkg_root(binary));var i=0;
+    while(i<Buffers::len(entries)){
+        let path=Buffers::get(entries,i);let base=tool_path_name(path);i+=1;
+        let tbb=if(win){starts(base,"tbb")&&native_link_ends(base,".dll")}elif(apple){starts(base,"libtbb")&&native_link_ends(base,".dylib")}else{starts(base,"libtbb.so")};
+        if(tbb&&native_link_regular(path)){let target=pkg_join(out,base);native_link_deploy(path,target,deployed,reserved,cx);if(!win){native_link_deploy_version_aliases(path,base,out,deployed,reserved,apple,cx);}}
+    }
+    Buffers::release(entries);
+    if(equals(cfg.system,"android")){
+        var stl=native_link_parallel_find(dirs,"libc++_shared.so","");
+        if(stl==0){
+            let cmd=sdk_one(if(cfg.clangxx!=0){cfg.clangxx}else{cfg.clang});Buffers::append(cmd,cfg.flags);push_text(cmd,"--print-file-name=libc++_shared.so");
+            let path=pkg_trim_line(np_capture(cmd,cx));if(native_link_regular(path)){stl=path;}
+        }
+        if(stl!=0){native_link_deploy(stl,pkg_join(out,text_bytes("libc++_shared.so")),deployed,reserved,cx);}
+    }
+    return lib;
+}
+fn native_link_coff_def(target:NativeTarget,cfg:NativeBuildConfig,objects:i32,cx:&mut CompilerSession)->i32 {
+    let nm_env=rt_pkg_env(text_bytes("VYX_NM"),cx);
+    let basename=text_bytes(if(rt_windows()!=0){"llvm-nm.exe"}else{"llvm-nm"});
+    let candidate=pkg_join(pkg_root(cfg.clang),basename);
+    let nm=if(cfg.nm!=0){cfg.nm}elif(nm_env!=0){nm_env}elif(native_link_regular(candidate)){candidate}else{basename};
+    let cmd=pair(nm,text_bytes("--export-symbols"));Buffers::append(cmd,objects);
+    let capture=Buffers::create();let status=rt_capture_status(cmd,capture,0);
+    if(status!=0||Buffers::len(capture)!=2){return rt_fatal(text_bytes("native project linker: llvm-nm failed to read COFF exports"),cx);}
+    let out=text_bytes("EXPORTS\n");let data=overload_copy(out);Buffers::append(data,Buffers::get(capture,0));
+    let destination=native_link_receipt(target,cfg,".def");native_stable_write(destination,data,cx);return destination;
+}
+fn native_link_outputs(record:i32,primary:i32,companions:i32,cx:&mut CompilerSession)->bool {
+    if(rt_source_kind(primary)!=1){return false;}native_link_input(record,primary,cx);
+    var i=0;while(i<Buffers::len(companions)){
+        let path=Buffers::get(companions,i);if(rt_source_kind(path)!=1){return false;}
+        native_link_input(record,path,cx);i+=1;
+    }return true;
+}
+// Native dSYM receipt lists every actual file, not merely its directory.
+// This also detects a damaged/missing DWARF member before an incremental hit.
+fn native_link_tree_files(files:i32,path:i32,depth:i32,cx:&mut CompilerSession)->void {
+    if(depth>16){pkg_error("native debug tree nesting exceeds 16: ",path,cx);}
+    let children=rt_source_children(path);var i=0;
+    while(i<Buffers::len(children)){
+        let child=Buffers::get(children,i);i+=1;let kind=rt_source_kind(child);
+        if(kind==1){Buffers::push(files,child);}
+        elif(kind==2){native_link_tree_files(files,child,depth+1,cx);}
+        else{pkg_error("unsupported member in native debug tree: ",child,cx);}
+    }Buffers::release(children);
+}
+fn native_link_debug_outputs(record:i32,primary:i32,trees:i32,write_inventory:bool,cx:&mut CompilerSession)->bool {
+    var i=0;while(i<Buffers::len(trees)){
+        let bundle=Buffers::get(trees,i);i+=1;
+        if(rt_debug_bundle_valid(bundle,link_basename(primary,cx))!=1){return false;}
+        let files=Buffers::create();native_link_tree_files(files,bundle,0,cx);tool_sort_paths(files);
+        let inventory=Buffers::create();native_link_field(record,bundle);number(record,Buffers::len(files));append(record,"\n");
+        var j=0;while(j<Buffers::len(files)){
+            let path=Buffers::get(files,j);j+=1;native_link_input(record,path,cx);
+            Buffers::append_range(inventory,path,Buffers::len(bundle)+1,Buffers::len(path));append(inventory,"\n");
+        }
+        if(write_inventory){native_stable_write(native_text(bundle,".members.txt"),inventory,cx);}
+        Buffers::release(files);Buffers::release(inventory);
+    }return true;
+}
+fn native_link_targets(targets:CompilerTable<NativeTarget>,cfg:NativeBuildConfig,objects:i32,progress:&mut NativeBuildProgress,cx:&mut CompilerSession)->NativeLinkResult {
+    let products=Buffers::create();let deployed=Buffers::create();
+    if(cfg.check_only){return NativeLinkResult{status:0,products:products};}
+    rt_pkg_mkdir(pkg_join(cfg.work,text_bytes("out")));rt_pkg_mkdir(pkg_join(cfg.work,text_bytes("products")));
+    let reserved=Buffers::create();var plan=0;
+    while(plan<targets.len()){
+        let target=targets.get(plan);plan+=1;
+        if(!equals(target.kind,"prebuilt")){
+            let path=native_link_product(target,cfg,cx);native_unique(reserved,path);
+            if(equals(cfg.system,"windows")&&equals(target.kind,"shared")){native_unique(reserved,native_link_import_name(path,cfg));}
+        }
+    }
+    let tools=Buffers::create();append(tools,"VYXNATIVE-LINK1\n");
+    native_link_input(tools,cfg.compiler,cx);native_link_input(tools,cfg.clang,cx);
+    if(cfg.clangxx!=0&&!pkg_eq(cfg.clangxx,cfg.clang)){native_link_input(tools,cfg.clangxx,cx);}
+    let archiver=if(cfg.archiver!=0){cfg.archiver}else{rt_tool(10)};
+    if(archiver!=0){native_link_input(tools,archiver,cx);}
+    native_link_field(tools,cfg.abi);native_link_list(tools,cfg.flags);
+    let environment=Buffers::create();push_text(environment,"LIB");push_text(environment,"LIBRARY_PATH");push_text(environment,"LDFLAGS");push_text(environment,"PATH");var ei=0;
+    while(ei<Buffers::len(environment)){let name=Buffers::get(environment,ei);native_link_field(tools,name);let value=rt_pkg_env(name,cx);native_link_field(tools,value);ei+=1;}
+    let runtime=cfg.runtime;let win=equals(cfg.system,"windows");let apple=equals(cfg.system,"macos");
+    var i=0;while(i<targets.len()){
+        let t=targets.get(i);let output=native_link_product(t,cfg,cx);let own=Buffers::get(objects,i);
+        let companions=Buffers::create();let debug_trees=Buffers::create();
+        if(equals(t.kind,"prebuilt")){
+            if(!native_link_regular(output)){pkg_error("missing prebuilt artifact: ",output,cx);}
+            Buffers::push(products,output);native_stable_write(native_link_receipt(t,cfg,".txt"),output,cx);i+=1;continue;
+        }
+        if(Buffers::len(own)==0){pkg_error("native project linker: no object inputs for ",t.key,cx);}
+        let inputs=LinkInputs::new();
+        var j=0;while(j<Buffers::len(own)){inputs.add_path(Buffers::get(own,j));j+=1;}
+        let object=equals(t.kind,"object");let archive=equals(t.kind,"static");let shared=equals(t.kind,"shared");
+        if(object&&Buffers::len(own)!=1){pkg_error("object target requires exactly one module object: ",t.key,cx);}
+        let kind=if(archive){LinkKind::Archive}elif(shared){LinkKind::Shared}else{LinkKind::Executable};
+        let cxx=native_link_cxx(targets,t.closure);
+        let tool=if(archive){archiver}elif(cxx&&cfg.clangxx!=0){cfg.clangxx}else{cfg.clang};
+        let flags=Buffers::create();var import=0;var link_runtime=0;
+        if(!object&&!archive){
+            Buffers::append(flags,cfg.flags);Buffers::append(flags,cfg.ldflags);
+            if(cxx){push_text(flags,"--driver-mode=g++");}
+            if(target_codeview(cfg.abi)){
+                push_text(flags,"-fuse-ld=lld");push_text(flags,"-Xlinker");push_text(flags,"/defaultlib:libcmt");
+                push_text(flags,"-Xlinker");push_text(flags,"/Brepro");
+            }
+            if(apple){push_text(flags,"-Xlinker");push_text(flags,"-rpath");push_text(flags,"-Xlinker");push_text(flags,"@loader_path");}
+            elif(!win){push_text(flags,"-Xlinker");push_text(flags,"-rpath");push_text(flags,"-Xlinker");push_text(flags,"$ORIGIN");}
+            if(shared&&!win&&!apple){push_text(flags,"-Xlinker");push_text(flags,"-soname");push_text(flags,"-Xlinker");Buffers::push(flags,link_basename(output,cx));}
+            if(cfg.debug){push_text(flags,"-g");if(target_codeview(cfg.abi)){push_text(flags,"-gcodeview");native_unique(companions,native_text(output,".pdb"));}elif(apple){native_unique(debug_trees,native_text(output,".dSYM"));}}
+            if(shared&&win){
+                import=native_link_import_name(output,cfg);native_unique(companions,import);
+                if(target_codeview(cfg.abi)){let definition=native_link_coff_def(t,cfg,own,cx);Buffers::push(inputs.paths,definition);push_text(flags,"-Xlinker");Buffers::push(flags,link_argument("/DEF:",definition));}
+            }
+            // Reverse dependency-first index order, with all users before
+            // each static archive they may reference (including diamond DAGs).
+            var d=i;while(d>0){d-=1;var present=false;j=0;
+                while(j<Buffers::len(t.closure)){if(Buffers::get(t.closure,j)==d){present=true;break;}j+=1;}
+                if(present){
+                    let dep=targets.get(d);let product=Buffers::get(products,d);
+                    if(equals(dep.kind,"exe")){pkg_error("native project linker: executable cannot be a link dependency: ",dep.key,cx);}
+                    if(equals(dep.kind,"prebuilt")){native_link_prebuilt_runtime(product,flags,cfg,deployed,reserved,cx);}
+                    inputs.add_path(native_link_dependency(dep,product,cfg,cx));
+                }
+            }
+            // Keep each target's link options and libraries in order; static
+            // dependency archives are linked before their external providers.
+            var owner_index=i+1;while(owner_index>0){owner_index-=1;var relevant=owner_index==i;j=0;
+                while(!relevant&&j<Buffers::len(t.closure)){relevant=Buffers::get(t.closure,j)==owner_index;j+=1;}
+                if(!relevant){continue;}
+                let owner=targets.get(owner_index);j=0;
+                while(j<Buffers::len(owner.libraries)){
+                    let lib=Buffers::get(owner.libraries,j);j+=1;
+                    if(equals(lib,"sdk:parallel")){let path=native_link_parallel(cfg,deployed,reserved,cx);inputs.add_path(path);}
+                    else{native_link_library(inputs,lib,owner.directory);}
+                }
+                // Shared/executable targets own PRIVATE link flags; only
+                // archive/prebuilt link options propagate to their users.
+                if(owner_index==i||equals(owner.kind,"static")||equals(owner.kind,"prebuilt")){
+                    j=0;while(j<Buffers::len(owner.link_args)){native_link_option(flags,Buffers::get(owner.link_args,j),cx);j+=1;}
+                }
+            }
+            if(equals(cfg.system,"linux")){push_text(flags,"-pthread");}
+            link_runtime=runtime;
+        }
+        let key=overload_copy(tools);native_link_field(key,t.kind);native_link_field(key,output);
+        if(Buffers::contains_text(deployed,output)){pkg_error("native project linker: output conflicts with a deployed runtime: ",output,cx);}
+        native_link_field(key,tool);native_link_field(key,link_runtime);native_link_field(key,import);
+        native_link_list(key,flags);native_link_list(key,inputs.arguments);
+        j=0;while(j<Buffers::len(inputs.paths)){native_link_input(key,Buffers::get(inputs.paths,j),cx);j+=1;}
+        if(link_runtime!=0){native_link_input(key,link_runtime,cx);}
+        let stamp=native_link_receipt(t,cfg,".link.check");let base_stamp=native_link_receipt(t,cfg,".link.base");
+        var inventory=0;
+        if(Buffers::len(debug_trees)>0){
+            let bundle=Buffers::get(debug_trees,0);
+            if(!native_debug_repair_owned(output,bundle,cx)){pkg_error("native project linker: unexpected member in dSYM or invalid previous inventory: ",bundle,cx);}
+            inventory=native_debug_repair_inventory(bundle,cx);
+        }
+        let base_attempt=overload_copy(key);let base_valid=native_link_outputs(base_attempt,output,companions,cx);
+        let base_current=base_valid&&rt_source_kind(base_stamp)==1&&pkg_eq(rt_read(base_stamp,cx),base_attempt);
+        let attempt=overload_copy(base_attempt);var valid=base_valid;
+        if(valid){valid=native_link_debug_outputs(attempt,output,debug_trees,false,cx);}
+        var current=valid&&rt_source_kind(stamp)==1&&pkg_eq(rt_read(stamp,cx),attempt);
+        var did_work=false;var label=native_progress_target(if(object){"Publish"}elif(archive){"Archive"}else{"Link"},t.key,output,cfg);
+        if(current){native_stable_write(base_stamp,base_attempt,cx);}
+        if(!current&&base_current&&Buffers::len(debug_trees)>0){
+            let bundle=Buffers::get(debug_trees,0);label=native_progress_target("Repair debug symbols",t.key,bundle,cfg);let status=native_debug_repair(output,bundle,cfg.progress_mode==1,cx);
+            if(status!=0){native_progress_failed(label,status);return NativeLinkResult{status:status,products:products};}
+            let repaired=overload_copy(base_attempt);
+            if(!native_link_debug_outputs(repaired,output,debug_trees,true,cx)){rt_fatal(text_bytes("native project linker: incomplete rebuilt dSYM"),cx);}
+            native_stable_write(stamp,repaired,cx);current=true;did_work=true;
+        }
+        if(!current){
+            if(cfg.progress_mode==1){let message=Buffers::create();append(message,if(object){"Publishing "}elif(archive){"Archiving "}else{"Linking "});Buffers::append(message,t.key);append(message,"\n");rt_stderr(message);}
+            var status=0;
+            if(object){native_link_copy(Buffers::get(own,0),output,cx);}
+            else{
+                let job=LinkJob{kind:kind,tool:tool,flags:flags,inputs:inputs,output:output,triplet:cfg.abi,runtime:link_runtime,import_library:import};
+                status=job.run_owned_debug_report(inventory,cfg.progress_mode==1,cx);
+            }
+            if(status!=0){native_progress_failed(label,status);return NativeLinkResult{status:status,products:products};}
+            let finished_base=overload_copy(key);
+            if(!native_link_outputs(finished_base,output,companions,cx)){rt_fatal(text_bytes("native project linker: missing link output"),cx);}
+            let finished=overload_copy(finished_base);
+            if(!native_link_debug_outputs(finished,output,debug_trees,true,cx)){rt_fatal(text_bytes("native project linker: missing native debug output"),cx);}
+            native_stable_write(base_stamp,finished_base,cx);native_stable_write(stamp,finished,cx);did_work=true;
+        }
+        if(inventory!=0){Buffers::release(inventory);}
+        Buffers::push(products,output);native_stable_write(native_link_receipt(t,cfg,".txt"),output,cx);
+        let list=Buffers::create();j=0;while(j<Buffers::len(companions)){Buffers::append(list,Buffers::get(companions,j));append(list,"\n");j+=1;}
+        native_stable_write(native_link_receipt(t,cfg,".companions.txt"),list,cx);
+        let trees=Buffers::create();j=0;while(j<Buffers::len(debug_trees)){Buffers::append(trees,Buffers::get(debug_trees,j));append(trees,"\n");j+=1;}
+        native_stable_write(native_link_receipt(t,cfg,".debug-trees.txt"),trees,cx);native_progress_complete(progress,label,did_work);i+=1;
+    }
+    let list=Buffers::create();var j=0;while(j<Buffers::len(deployed)){Buffers::append(list,Buffers::get(deployed,j));append(list,"\n");j+=1;}
+    native_stable_write(pkg_join(cfg.work,text_bytes("products/parallel-files.txt")),list,cx);
+    return NativeLinkResult{status:0,products:products};
+}

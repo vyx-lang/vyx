@@ -1,0 +1,257 @@
+module vyxc.core;
+use vyxc.buffers;
+
+// Device linking is host-side orchestration; no CUDA context is created.
+// exports and kernels are indexed by target index. An absent exports
+// handle means --export-all; a present empty list exports no functions.
+derive(Copy)
+struct NativeDeviceConfig {
+    wasm_ld:i32, cpu:i32, ptxas:i32, ptxas_args:i32,
+    exports:i32, kernels:i32, level:i32, runtime:i32,
+}
+fn nd_item(items:i32,index:i32)->i32 {
+    if(items==0||index>=Buffers::len(items)){return 0;}return Buffers::get(items,index);
+}
+fn nd_product(target:NativeTarget,cfg:NativeBuildConfig,cx:&mut CompilerSession)->i32 {
+    if(equals(target.kind,"prebuilt")){return target.artifact;}
+    if(equals(target.kind,"wasm")||equals(target.kind,"nvptx")){
+        return pkg_join(pkg_join(cfg.work,text_bytes("out")),native_text(target.key,if(equals(target.kind,"wasm")){".wasm"}else{".ptx"}));
+    }
+    if(equals(target.kind,"object")&&starts(cfg.abi,"nvptx")){
+        return pkg_join(pkg_join(cfg.work,text_bytes("out")),native_text(target.key,".bc"));
+    }
+    if(equals(target.kind,"object")||equals(target.kind,"static")){return native_link_product(target,cfg,cx);}
+    return pkg_error("unsupported device target kind: ",target.kind,cx);
+}
+fn nd_header(cfg:NativeBuildConfig,name:&str,cx:&mut CompilerSession)->i32 {
+    // Development compilers may be under build/<configuration>, and SDK
+    // compilers under bin/. Both have a runtime/cuda ancestor directory.
+    var dir=pkg_root(cfg.compiler);var i=0;
+    while(i<8){
+        let path=pkg_join(pkg_join(dir,text_bytes("runtime/cuda")),text_bytes(name));
+        if(native_link_regular(path)){return path;}
+        let parent=pkg_root(dir);if(pkg_eq(dir,parent)||Buffers::len(parent)==0){break;}dir=parent;i+=1;
+    }
+    // The same SDK root resolver used by dependency resolution also supports
+    // a development compiler built outside the source checkout, with no
+    // VYX_STDLIB override. This is path discovery only, not a CMake call.
+    let stdlib=sdk_library_root(cx);
+    if(stdlib!=0){
+        let path=pkg_join(pkg_join(pkg_root(stdlib),text_bytes("runtime/cuda")),text_bytes(name));
+        if(native_link_regular(path)){return path;}
+    }
+    return pkg_error("device linker: missing SDK CUDA header ",text_bytes(name),cx);
+}
+fn nd_ident(value:i32)->i32 {
+    let name=overload_copy(text_bytes("vyx_"));var i=0;
+    while(i<Buffers::len(value)){
+        let c=Buffers::get(value,i);Buffers::push(name,if(ptx_ident(c)||ptx_digit(c)){c}else{95});i+=1;
+    }return name;
+}
+fn nd_command_value(command:i32,option:&str,value:i32)->void {
+    push_text(command,option);Buffers::push(command,value);
+}
+fn nd_target_contains(target:NativeTarget,index:i32)->bool {
+    var j=0;while(j<Buffers::len(target.closure)){if(Buffers::get(target.closure,j)==index){return true;}j+=1;}return false;
+}
+fn nd_output_guard(path:i32,inputs:i32,cx:&mut CompilerSession)->void {
+    let k=rt_source_kind(path);if(k!=0&&k!=1){pkg_error("device linker output must be a regular file or absent: ",path,cx);}
+    var i=0;while(i<Buffers::len(inputs)){
+        let input=Buffers::get(inputs,i);i+=1;
+        if(pkg_eq(path,input)||rt_same_path(path,input)!=0){pkg_error("device linker output would overwrite an input: ",path,cx);}
+    }
+}
+fn nd_input(record:i32,path:i32,cx:&mut CompilerSession)->void {
+    if(!native_link_regular(path)){pkg_error("device linker input is missing or not a regular file: ",path,cx);}
+    native_link_input(record,path,cx);
+    // Thin archives refer to external files. Include their contents and names
+    // in the link key, rather than treating the container as a complete input.
+    let filename=Buffers::c_string(path);let stream=host_open(filename.data,false,cx);let data=HostBuffer::allocate(8);
+    let n=fread(data.data as rawptr,1usize,8usize,stream);let error=ferror(stream);let closed=fclose(stream);
+    if(error!=0||closed!=0){host_file_error(filename.data,cx);}
+    if(n!=8usize){return;}
+    let magic=Buffers::create();var p=0usize;
+    while(p<8usize){Buffers::push(magic,ptr_read(ptr_offset(data.data,p)) as i32);p+=1;}
+    if(equals(magic,"!<thin>\n")){
+        // LLVM's archive extraction generally does not handle thin archives
+        // in the PTX helper. Do not accept an input we cannot fingerprint
+        // completely; create ordinary archives with the native archiver.
+        pkg_error("device linker: thin archives are not supported; use a regular archive: ",path,cx);
+    }
+}
+fn nd_add_library(inputs:LinkInputs,lib:i32,dir:i32,gpu:bool,cx:&mut CompilerSession)->bool {
+    if(equals(lib,"sdk:parallel")){pkg_error("sdk:parallel requires a native CPU target: ",lib,cx);}
+    if(starts(lib,"-l")){
+        if(gpu){pkg_error("NVPTX requires a bitcode or archive path: ",lib,cx);}
+        Buffers::push(inputs.arguments,lib);return false;
+    }
+    if(starts(lib,"-")){
+        if(gpu){pkg_error("NVPTX requires a bitcode or archive path: ",lib,cx);}
+        Buffers::push(inputs.arguments,lib);return false;
+    }
+    if(native_link_pathlike(lib)||rt_pkg_exists(pkg_join(dir,lib))==1){
+        inputs.add_path(pkg_join(dir,lib));return true;
+    }
+    if(gpu){pkg_error("NVPTX requires a bitcode or archive path: ",lib,cx);}
+    Buffers::push(inputs.arguments,link_argument("-l",lib));return false;
+}
+fn nd_options(flags:i32,options:i32,cx:&mut CompilerSession)->bool {
+    // Common options are direct linker argv. Never shell-evaluate options,
+    // and do not trust an incremental hit for linker scripts or search paths.
+    var exact=true;var i=0;while(i<Buffers::len(options)){
+        let value=Buffers::get(options,i);i+=1;
+        if(starts(value,"LINKER:")||starts(value,"SHELL:")){
+            pkg_error("device link arguments require explicit argv: ",value,cx);
+        }
+        if(starts(value,"@")||starts(value,"-L")||starts(value,"-l")||starts(value,"--library-path")||starts(value,"--script")||starts(value,"-T")){
+            exact=false;
+        }
+        Buffers::push(flags,value);
+    }return exact;
+}
+fn nd_cuda_build(t:NativeTarget,cfg:NativeBuildConfig,dev:NativeDeviceConfig,inputs:LinkInputs,options:i32,kernels:i32,primary:i32,archiver:i32,headers:i32,companions:i32,cx:&mut CompilerSession)->i32 {
+    let staged=rt_temp();let staged_header=rt_temp();
+    let command=pair(cfg.compiler,text_bytes("ptx-link"));
+    nd_command_value(command,"--clang",cfg.clang);nd_command_value(command,"--ar",archiver);
+    var i=0;while(i<Buffers::len(cfg.flags)){nd_command_value(command,"--flag",Buffers::get(cfg.flags,i));i+=1;}
+    i=0;while(kernels!=0&&i<Buffers::len(kernels)){nd_command_value(command,"--kernel",Buffers::get(kernels,i));i+=1;}
+    if(dev.level!=0){nd_command_value(command,"--link-arg",dev.level);}
+    i=0;while(i<Buffers::len(options)){nd_command_value(command,"--link-arg",Buffers::get(options,i));i+=1;}
+    nd_command_value(command,"-o",staged);Buffers::append(command,inputs.arguments);
+    var status=rt_run_status(command);var cubin=0;
+    if(status==0){
+        let bundle=pair(cfg.compiler,text_bytes("cuda-bundle"));Buffers::push(bundle,staged);
+        nd_command_value(bundle,"-o",staged_header);nd_command_value(bundle,"--name",nd_ident(t.key));
+        status=rt_run_status(bundle);
+    }
+    if(status==0&&dev.ptxas!=0){
+        cubin=rt_temp();let assemble=sdk_one(dev.ptxas);
+        Buffers::push(assemble,link_argument("-arch=",dev.cpu));if(dev.ptxas_args!=0){Buffers::append(assemble,dev.ptxas_args);}
+        Buffers::push(assemble,staged);nd_command_value(assemble,"-o",cubin);
+        status=rt_run_status(assemble);
+    }
+    if(status==0){
+        // Publish only after PTX, bundle and optional machine code all succeed.
+        native_link_copy(staged,primary,cx);native_link_copy(staged_header,Buffers::get(companions,0),cx);
+        native_link_copy(Buffers::get(headers,0),Buffers::get(companions,1),cx);
+        native_link_copy(Buffers::get(headers,1),Buffers::get(companions,2),cx);
+        if(cubin!=0){native_link_copy(cubin,Buffers::get(companions,3),cx);}
+    }
+    return status;
+}
+fn native_link_device(targets:CompilerTable<NativeTarget>,cfg:NativeBuildConfig,objects:i32,dev:NativeDeviceConfig,progress:&mut NativeBuildProgress,cx:&mut CompilerSession)->NativeLinkResult {
+    let products=Buffers::create();
+    if(cfg.check_only){return NativeLinkResult{status:0,products:products};}
+    let out=pkg_join(cfg.work,text_bytes("out"));rt_pkg_mkdir(out);rt_pkg_mkdir(pkg_join(cfg.work,text_bytes("products")));
+    let gpu=starts(cfg.abi,"nvptx");let wasm=starts(cfg.abi,"wasm");
+    if(dev.ptxas!=0&&!gpu){pkg_error("ptxas is only valid for NVPTX: ",cfg.abi,cx);}
+    if(dev.ptxas==0&&dev.ptxas_args!=0&&Buffers::len(dev.ptxas_args)>0){pkg_error("ptxas_args require a configured ptxas tool: ",cfg.abi,cx);}
+    var a=0;while(dev.ptxas_args!=0&&a<Buffers::len(dev.ptxas_args)){
+        let flag=Buffers::get(dev.ptxas_args,a);a+=1;
+        if(!starts(flag,"-")||starts(flag,"-arch")||starts(flag,"--gpu-name")||starts(flag,"-o")||starts(flag,"--output-file")||starts(flag,"--options-file")||starts(flag,"-optf")){
+            pkg_error("ptxas_args must not override the target/output or supply another input: ",flag,cx);
+        }
+    }
+    let archiver=if(cfg.archiver!=0){cfg.archiver}else{rt_tool(10)};
+    let tools=overload_copy(text_bytes("VYXNATIVE-DEVICE1\n"));
+    native_link_input(tools,cfg.compiler,cx);native_link_input(tools,cfg.clang,cx);
+    native_link_field(tools,cfg.abi);native_link_list(tools,cfg.flags);
+    native_link_field(tools,dev.cpu);native_link_field(tools,dev.level);
+    // Record environment which affects host-side tool and library discovery.
+    let env=rt_pkg_env(text_bytes("PATH"),cx);native_link_field(tools,env);
+    let env_lib=rt_pkg_env(text_bytes("LIBRARY_PATH"),cx);native_link_field(tools,env_lib);
+    let reserved=Buffers::create();var z=0;
+    while(z<targets.len()){
+        let planned=targets.get(z);z+=1;if(equals(planned.kind,"prebuilt")){continue;}
+        let path=nd_product(planned,cfg,cx);
+        if(Buffers::contains_text(reserved,path)){pkg_error("duplicate device product: ",path,cx);}native_unique(reserved,path);
+        if(equals(planned.kind,"nvptx")){
+            native_unique(reserved,native_text(path,".h"));
+            if(dev.ptxas!=0){native_unique(reserved,pkg_join(out,native_text(planned.key,".cubin")));}
+        }
+    }
+    let headers=Buffers::create();var i=0;
+    while(i<targets.len()){
+        let t=targets.get(i);let output=nd_product(t,cfg,cx);let own=nd_item(objects,i);
+        let companions=Buffers::create();
+        if(equals(t.kind,"prebuilt")){
+            if(!native_link_regular(output)){pkg_error("missing prebuilt artifact: ",output,cx);}
+            Buffers::push(products,output);native_stable_write(native_link_receipt(t,cfg,".txt"),output,cx);i+=1;continue;
+        }
+        let object=equals(t.kind,"object");let archive=equals(t.kind,"static");
+        let final_gpu=equals(t.kind,"nvptx");let final_wasm=equals(t.kind,"wasm");
+        if((final_gpu&&!gpu)||(final_wasm&&!wasm)){pkg_error("device target ABI does not match target kind: ",t.key,cx);}
+        if(!object&&!archive&&!final_gpu&&!final_wasm){pkg_error("unsupported device target kind: ",t.kind,cx);}
+        if(own==0||Buffers::len(own)==0){pkg_error("device linker: missing input modules for ",t.key,cx);}
+        if(object&&Buffers::len(own)!=1){pkg_error("object target requires exactly one module object: ",t.key,cx);}
+        let inputs=LinkInputs::new();var j=0;
+        while(j<Buffers::len(own)){inputs.add_path(Buffers::get(own,j));j+=1;}
+        let flags=Buffers::create();var exact=true;
+        let key=overload_copy(tools);native_link_field(key,t.kind);native_link_field(key,output);
+        if(archive||final_gpu){native_link_input(key,archiver,cx);}
+        if(final_wasm){
+            if(dev.wasm_ld==0){pkg_error("device linker: target tool not found for ",t.key,cx);}
+            native_link_input(key,dev.wasm_ld,cx);
+            let exports=nd_item(dev.exports,i);
+            if(exports==0){push_text(flags,"--export-all");}else{
+                j=0;while(j<Buffers::len(exports)){Buffers::push(flags,link_argument("--export=",Buffers::get(exports,j)));j+=1;}
+            }
+        }
+        let kernels=nd_item(dev.kernels,i);
+        if(final_gpu){
+            if(Buffers::len(headers)==0){Buffers::push(headers,nd_header(cfg,"vyx_cuda.h",cx));Buffers::push(headers,nd_header(cfg,"vyx_cuda_tma.h",cx));}
+            Buffers::push(companions,native_text(output,".h"));Buffers::push(companions,pkg_join(out,text_bytes("vyx_cuda.h")));Buffers::push(companions,pkg_join(out,text_bytes("vyx_cuda_tma.h")));
+            native_link_input(key,Buffers::get(headers,0),cx);native_link_input(key,Buffers::get(headers,1),cx);
+            native_link_field(key,dev.ptxas);native_link_list(key,kernels);native_link_list(key,dev.ptxas_args);
+            if(dev.ptxas!=0){
+                if(dev.cpu==0){pkg_error("ptxas requires an explicit target CPU for ",t.key,cx);}
+                native_link_input(key,dev.ptxas,cx);Buffers::push(companions,pkg_join(out,native_text(t.key,".cubin")));
+            }
+        }
+        if(final_gpu||final_wasm){
+            var d=i;while(d>0){d-=1;if(!nd_target_contains(t,d)){continue;}
+                let dependency=targets.get(d);
+                if(!equals(dependency.kind,"static")&&!equals(dependency.kind,"object")&&!equals(dependency.kind,"prebuilt")){
+                    pkg_error("device linker dependency must be archive, object or prebuilt: ",dependency.key,cx);
+                }
+                inputs.add_path(Buffers::get(products,d));
+            }
+            var owner=i+1;while(owner>0){owner-=1;if(owner!=i&&!nd_target_contains(t,owner)){continue;}
+                let row=targets.get(owner);j=0;
+                while(j<Buffers::len(row.libraries)){if(!nd_add_library(inputs,Buffers::get(row.libraries,j),row.directory,final_gpu,cx)){exact=false;}j+=1;}
+                if(!nd_options(flags,row.link_args,cx)){exact=false;}
+            }
+            if(dev.runtime!=0){inputs.add_path(dev.runtime);}
+        }
+        native_link_list(key,flags);native_link_list(key,inputs.arguments);
+        j=0;while(j<Buffers::len(inputs.paths)){nd_input(key,Buffers::get(inputs.paths,j),cx);j+=1;}
+        nd_output_guard(output,inputs.paths,cx);j=0;
+        while(j<Buffers::len(companions)){nd_output_guard(Buffers::get(companions,j),inputs.paths,cx);j+=1;}
+        let stamp=native_link_receipt(t,cfg,".device.check");
+        let attempt=overload_copy(key);let valid=native_link_outputs(attempt,output,companions,cx);
+        let label=native_progress_target(if(object){"Publish"}elif(archive){"Archive"}elif(final_gpu){"Link NVPTX"}else{"Link WebAssembly"},t.key,output,cfg);
+        let did_work=!exact||!valid||rt_source_kind(stamp)!=1||!pkg_eq(rt_read(stamp,cx),attempt);
+        if(did_work){
+            if(cfg.progress_mode==1){let message=overload_copy(text_bytes(if(object){"Publishing device object "}elif(archive){"Archiving device modules "}elif(final_gpu){"Linking NVPTX "}else{"Linking WebAssembly "}));Buffers::append(message,t.key);append(message,"\n");rt_stderr(message);}
+            var status=0;
+            if(object){native_link_copy(Buffers::get(own,0),output,cx);}
+            elif(final_gpu){status=nd_cuda_build(t,cfg,dev,inputs,flags,kernels,output,archiver,headers,companions,cx);}
+            else{
+                let job=LinkJob{kind:if(archive){LinkKind::Archive}else{LinkKind::Wasm},tool:if(archive){archiver}else{dev.wasm_ld},flags:flags,inputs:inputs,output:output,triplet:cfg.abi,runtime:0,import_library:0};
+                status=job.run(cx);
+            }
+            if(status!=0){native_progress_failed(label,status);return NativeLinkResult{status:status,products:products};}
+            let finished=overload_copy(key);
+            if(!native_link_outputs(finished,output,companions,cx)){pkg_error("device linker: missing output for ",t.key,cx);}
+            native_stable_write(stamp,finished,cx);
+        }
+        Buffers::push(products,output);native_stable_write(native_link_receipt(t,cfg,".txt"),output,cx);
+        let list=Buffers::create();j=0;while(j<Buffers::len(companions)){Buffers::append(list,Buffers::get(companions,j));append(list,"\n");j+=1;}
+        native_stable_write(native_link_receipt(t,cfg,".companions.txt"),list,cx);
+        native_stable_write(native_link_receipt(t,cfg,".debug-trees.txt"),Buffers::create(),cx);
+        native_progress_complete(progress,label,did_work);i+=1;
+    }
+    native_stable_write(pkg_join(cfg.work,text_bytes("products/parallel-files.txt")),Buffers::create(),cx);
+    return NativeLinkResult{status:0,products:products};
+}
+

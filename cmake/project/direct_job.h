@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -21,6 +22,17 @@ extern char **environ;
 
 namespace direct_job {
 namespace fs = std::filesystem;
+inline std::mutex& log_mutex() { static std::mutex mutex; return mutex; }
+// Serialize runner-owned lines and issue each as one stdio write. Child
+// processes retain their inherited diagnostic streams, including color and
+// multiline diagnostics; do not buffer or reformat them.
+inline bool write_log_locked(const std::string& text) {
+    const bool written=std::fwrite(text.data(),1,text.size(),stderr)==text.size();
+    return std::fflush(stderr)==0&&written;
+}
+inline void write_log(const std::string& text) {
+    std::lock_guard<std::mutex> lock(log_mutex()); write_log_locked(text);
+}
 struct Step { std::vector<std::string> args; };
 struct Record {
     std::string label;
@@ -140,7 +152,8 @@ inline int launch(const Step& step,const Record& record,bool frontend=false) {
     auto exe=wide(step.args[0]);
     if(!CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_UNICODE_ENVIRONMENT,
                        block.data(),nullptr,&si,&pi)){
-        std::cerr<<"cannot start "<<step.args[0]<<" (Win32 "<<GetLastError()<<")\n";return 1;
+        const auto error=GetLastError();
+        write_log("cannot start "+step.args[0]+" (Win32 "+std::to_string(error)+")\n");return 1;
     }
     CloseHandle(pi.hThread);
     auto wait=WaitForSingleObject(pi.hProcess,INFINITE);
@@ -162,7 +175,7 @@ inline int launch(const Step& step,const Record& record,bool frontend=false){
     for(const auto& item:step.args)a.push_back(const_cast<char*>(item.c_str()));a.push_back(nullptr);
     pid_t child;
     auto err=posix_spawn(&child,a[0],nullptr,nullptr,a.data(),e.data());
-    if(err){std::cerr<<"cannot start "<<step.args[0]<<" (errno "<<err<<")\n";return 1;}
+    if(err){write_log("cannot start "+step.args[0]+" (errno "+std::to_string(err)+")\n");return 1;}
     int status;
     while(waitpid(child,&status,0)<0)if(errno!=EINTR)return 1;
     return WIFEXITED(status)?WEXITSTATUS(status):1;
@@ -171,9 +184,8 @@ inline int launch(const Step& step,const Record& record,bool frontend=false){
 inline fs::path temporary(const fs::path& path) {
     auto tmp=path;tmp+=".tmp";return tmp;
 }
-inline int run(const Record& record,const fs::path& output) {
-    static std::mutex log;
-    {std::lock_guard<std::mutex> lock(log);std::cerr<<record.label<<'\n';}
+inline int run(const Record& record,const fs::path& output,bool log_start=true) {
+    if(log_start)write_log(record.label+'\n');
     std::vector<fs::path> outputs;
     for(const auto& side:record.side_outputs)outputs.push_back(fs::u8path(side));
     outputs.push_back(output); // Publish the primary interface last.
@@ -186,8 +198,7 @@ inline int run(const Record& record,const fs::path& output) {
         for(const auto& step:record.steps) {
             if(int status=launch(step,record)){
                 cleanup();
-                std::lock_guard<std::mutex> lock(log);
-                std::cerr<<record.label<<": command failed ("<<status<<"): "<<step.args.front()<<'\n';return status;
+                write_log(record.label+": command failed ("+std::to_string(status)+"): "+step.args.front()+'\n');return status;
             }
         }
         // Check every output before making any of them visible to dependants.

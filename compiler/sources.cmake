@@ -107,6 +107,7 @@ set(vyx_compiler_sources
     ownership/ownership.vyx
     ownership/lifetimes.vyx
     ownership/pointer_loans.vyx
+    ownership/decay_effects.vyx
     ownership/member_lifetimes.vyx
     ownership/writebacks.vyx
     generics/generics.vyx
@@ -133,8 +134,11 @@ set(vyx_compiler_sources
     driver/lsp_catalog.vyx
     driver/lsp_index.vyx
     driver/lsp_semantic.vyx
+    driver/lsp_highlight.vyx
     driver/lsp_workspace.vyx
     driver/lsp_editing.vyx
+    driver/lsp_autoimport.vyx
+    driver/lsp_members.vyx
     driver/lsp_scheduler.vyx
     driver/source_tools.vyx
     driver/fmt.vyx
@@ -153,6 +157,17 @@ set(vyx_compiler_sources
     project/toml.vyx
     project/semver.vyx
     project/registry.vyx
+    project/native_types.vyx
+    project/native_modules.vyx
+    project/native_link.vyx
+    project/native_debug_repair.vyx
+    project/native_runtime.vyx
+    project/native_parallel_runtime.vyx
+    project/native_device.vyx
+    project/native_artifacts.vyx
+    project/native_hooks.vyx
+    project/native_cargo.vyx
+    project/native_project.vyx
 )
 
 set(vyx_buffer_source support/buffers.vyx)

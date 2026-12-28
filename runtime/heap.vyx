@@ -1,5 +1,6 @@
 extern "C" {
     fn malloc(size: usize) -> rawptr;
+    fn calloc(count: usize, size: usize) -> rawptr;
     fn free(address: rawptr) -> void;
     fn atexit(callback: rawptr) -> i32;
     fn abort() -> void;
@@ -30,6 +31,94 @@ fn rt_heap_default_release(env: rawptr, address: rawptr, bytes: usize, alignment
     }
     free(base);
 }
+
+// Counted allocations retain the scalar heap ABI: allocator address is payload,
+// and the release closure follows the contiguous elements. Count metadata is
+// private, sharded and removed before user cleanup callbacks are invoked.
+struct HeapCountNode { payload: rawptr, count: usize, next: *HeapCountNode }
+struct HeapCountBucket { lock: usize, head: *HeapCountNode }
+// A single integral zero uses loader-initialized storage, not a dynamic
+// constructor. Earlier user/runtime static constructors may allocate counted
+// objects without a later registry initializer accidentally erasing them.
+// The lazily allocated 64-bucket registry is process-lifetime infrastructure;
+// only the compare-exchange winner keeps it, and every entry is freed on take.
+static var heap_count_registry_bits: usize = 0usize;
+
+fn heap_count_bucket(address:rawptr)->usize {
+    let bits=ptr_read((ptr_from_ref(&address) as rawptr) as *usize);
+    return ((bits >> 4usize) ^ (bits >> 12usize)) & 63usize;
+}
+fn heap_count_registry(install:bool)->*HeapCountBucket {
+    let slot=ptr_from_ref(&mut heap_count_registry_bits);
+    var bits=ptr_atomic_load(slot,"acquire");
+    if(bits==0usize&&install){
+        let fresh=calloc(64usize,sizeof::<HeapCountBucket>());
+        if(ptr_is_null(fresh)){abort();}
+        let candidate=ptr_read((ptr_from_ref(&fresh) as rawptr) as *usize);
+        if(ptr_atomic_compare_exchange(slot,0usize,candidate,"acq_rel")){
+            bits=candidate;
+        }else{
+            free(fresh);bits=ptr_atomic_load(slot,"acquire");
+        }
+    }
+    let address=ptr_read((ptr_from_ref(&bits) as rawptr) as *rawptr);
+    return address as *HeapCountBucket;
+}
+fn rt_heap_count_record(address:rawptr,count:usize)->void {
+    if(count<=1usize){return;}
+    let item=malloc(sizeof::<HeapCountNode>()) as *HeapCountNode;
+    if(ptr_is_null(item)){abort();}
+    let bucket=heap_count_bucket(address);
+    let registry=heap_count_registry(true);
+    let lock=ptr_from_ref(&mut registry[bucket].lock);
+    let head=ptr_from_ref(&mut registry[bucket].head);
+    while(!ptr_atomic_compare_exchange(lock,0usize,1usize,"acquire")){}
+    let first=ptr_atomic_load(head,"relaxed");
+    ptr_write(item,HeapCountNode{payload:address,count:count,next:first});
+    ptr_atomic_store(head,item,"release");
+    ptr_atomic_store(lock,0usize,"release");
+}
+fn rt_heap_count_take(address:rawptr)->usize {
+    let registry=heap_count_registry(false);
+    if(ptr_is_null(registry)){return 1usize;}
+    let bucket=heap_count_bucket(address);
+    let head=ptr_from_ref(&mut registry[bucket].head);
+    if(ptr_is_null(ptr_atomic_load(head,"acquire"))){return 1usize;}
+    let lock=ptr_from_ref(&mut registry[bucket].lock);
+    while(!ptr_atomic_compare_exchange(lock,0usize,1usize,"acquire")){}
+    var node=ptr_atomic_load(head,"relaxed");
+    var previous:*HeapCountNode=null;
+    while(!ptr_is_null(node)){
+        let row=ptr_read(node);
+        if(row.payload==address){
+            if(ptr_is_null(previous)){ptr_atomic_store(head,row.next,"release");}
+            else{var prior=ptr_read(previous);prior.next=row.next;ptr_write(previous,prior);}
+            ptr_atomic_store(lock,0usize,"release");
+            let n=row.count;free(node as rawptr);return n;
+        }
+        previous=node;node=row.next;
+    }
+    ptr_atomic_store(lock,0usize,"release");
+    return 1usize;
+}
+// Returns zero only when an unrepresentable allocation was requested. The
+// callback has positive size, so a valid nonzero count never needs zero bytes.
+fn rt_heap_count_bytes(count:usize,stride:usize,tail:usize,tail_align:usize,alignment:usize)->usize {
+    let limit=0usize-1usize;
+    if(stride!=0usize){if(count>limit/stride){return 0usize;}}
+    let payload=count*stride;
+    let tail_rem=payload%tail_align;
+    let tail_pad=if(tail_rem==0usize){0usize}else{tail_align-tail_rem};
+    if(payload>limit-tail_pad){return 0usize;}
+    let offset=payload+tail_pad;
+    if(offset>limit-tail){return 0usize;}
+    let end=offset+tail;
+    let end_rem=end%alignment;
+    let end_pad=if(end_rem==0usize){0usize}else{alignment-end_rem};
+    if(end>limit-end_pad){return 0usize;}
+    return end+end_pad;
+}
+
 // Register after each successful static initialization, while the C runtime is live.
 fn rt_register_finalizer(callback: rawptr) -> void {
     if (atexit(callback) != 0) { abort(); }

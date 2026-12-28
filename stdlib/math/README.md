@@ -44,6 +44,67 @@ fn main() -> i32 {
 
 还有 `min`、`max`、`clamp`、`abs`、`lerp`、`pi()`、`radians`、`degrees`、`is_close`、`is_nan` 和 `is_finite`。浮点域错误沿用系统库行为，例如 `acos(2.0)` 和 `log(-1.0)` 得到 NaN，`log(0.0)` 得到负无穷。
 
+## 只使用标准矩阵（不需要额外 BLAS 库）
+
+最小清单中声明依赖并把它添加到目标的 `deps`：
+
+```toml
+[dependencies]
+math = "std:math"
+
+[targets.app]
+kind = "exe"
+sources = ["src/main.vyx"]
+deps = ["math"]
+```
+
+```vyx
+module app;
+use std.math;
+
+fn main() -> i32 {
+    let a = Matrix<f64,2,2>::from([[1,2],[3,4]]);
+    let b = Matrix<f64,2,2>::from([[5,6],[7,8]]);
+    let c = a.matmul(&b);
+    if (c.data[0][0] != 19.0 || c.data[0][1] != 22.0 ||
+        c.data[1][0] != 43.0 || c.data[1][1] != 50.0) { return 1; }
+    return 0;
+}
+```
+
+`Matrix<T,R,C>` 是 `std.math` 导出的带尺寸泛型的结构，底层使用内建 `matrix<T,R,C>`。输入 `Ma` 可获得 Matrix 类型及构造补全；如果 `use std.math;` 尚未加入目标的 SDK 依赖，语言服务器明确提示清单缺失。完整的 BLAS、统计和逐元素数学库才需要再声明 `std:numerics`。
+
+### 矩阵实例、关联函数与补全
+
+`Matrix<f32,3,3>::` 提供真实关联函数 `from(...)`、`zeros()`；`mat.` 提供该具体实例的 `data`、`rows()`、`cols()`、`len()`、`at(i,j)`、`index(i)`、`transpose()`、`matmul(&rhs)`、`reshape::<M,N>()`、`norm()` 等。只有可变实例/独占引用或符合语言规则的临时值才允许 `*_mut` 方法。非方矩阵的形状也在方法签名中代入，例如 `Matrix<f32,2,3>` 的 `transpose` 返回 `Matrix<f32,3,2>`，`matmul` 接受 `&Matrix<f32,3,K>` 并返回 `Matrix<f32,2,K>`。
+
+矩阵暂未提供 `print()` 实例方法。控制台可以使用语言真实内建 `print` 与元素插值：
+
+```vyx
+let mat = Matrix<f32,3,3>{data:[[1,2,3],[4,5,6],[7,8,9]]};
+print("${*mat.at(0,0)} ${*mat.at(0,1)} ${*mat.at(0,2)}\n");
+```
+
+在 IDE 中输入 `mat.` 或 `Matrix<f32,3,3>::` 可获具体类型的成员列表；支持 snippet 的客户端可以直接填完 `matmul` 或 `reshape` 调用参数。已有的括号或显式泛型后缀不会重复插入。
+### UFCS、整数范围与固定精度格式化
+
+Vyx 的 UFCS 可将自由函数第一参数写为接收者：`fn to_string(m: Matrix<f32,3,3>) -> String` 定义后，可用 `mat.to_string()`；真实同名方法优先。`&mat.to_string()` 借用的是调用返回的临时 String，而不是把 `mat` 自动改成引用；编译器仍检查返回借用不能逃出临时生命周期。
+
+```vyx
+use std.math;
+fn to_string(m:Matrix<f32,3,3>) -> String {
+    var result=String::new();
+    for i in 0..3 {
+        for j in 0..3 {
+            result += &format!("{:.2} ",m.data[i][j]);
+        }
+        result += "\n";
+    }
+    return result;
+}
+```
+
+`a..b` 在 `for ... in` 中是半开整数范围（包含 a，不含 b）；两个端点按顺序仅计算一次，倒序/空范围不执行。`format!` 是受检的格式字面量表达式，返回拥有内存的 String，支持顺序 `{}`、浮点固定小数精度 `{:.N}`（0..32）、`{{` 和 `}}` 转义；非字面量、参数数量或类型不匹配、其他格式指定符直接诊断，不是通用 Rust 宏机制。
 ## 数值计算项目示例
 
 ```toml

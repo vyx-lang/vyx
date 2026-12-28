@@ -1,0 +1,181 @@
+module vyxc.core;
+use vyxc.buffers;
+
+// Real Rust ABI extraction remains the SDK's job (Cargo, rustdoc, rustc,
+// dci.py). This stage only orchestrates those tools and publishes validated
+// native dependency products into the compiler-owned project directory.
+derive(Copy)
+struct NativeCargoResult{binding:i32,libraries:i32,link_args:i32}
+
+fn nc_failed()->NativeCargoResult{return NativeCargoResult{binding:0,libraries:Buffers::create(),link_args:Buffers::create()};}
+fn nc_child(path:i32,name:&str)->i32{return pkg_join(path,text_bytes(name));}
+fn nc_bool(json:&LspJson,node:i32,key:&str,fallback:bool)->bool {
+    let value=json.field(node,key);if(value<0){return fallback;}
+    if(json.kind(value)==LSP_JSON_BOOL){return equals(json.raw(value),"true");}
+    return fallback;
+}
+fn nc_absolute(path:i32)->bool {
+    return path!=0&&Buffers::len(path)>0&&(Buffers::get(path,0)==47||Buffers::get(path,0)==92||(Buffers::len(path)>2&&Buffers::get(path,1)==58));
+}
+fn nc_clean(path:i32)->bool {
+    if(path==0||Buffers::len(path)==0){return false;}var i=0;
+    while(i<Buffers::len(path)){let c=Buffers::get(path,i);if(c<32||c==127){return false;}i+=1;}return true;
+}
+fn nc_key_ok(path:i32)->bool {
+    if(!nc_clean(path)||equals(path,".")||equals(path,"..")){return false;}
+    var i=0;while(i<Buffers::len(path)){let c=Buffers::get(path,i);if(!alpha(c)&&!digit(c)&&c!=45&&c!=95&&c!=46&&c!=43){return false;}i+=1;}return true;
+}
+fn nc_directory(path:i32,cx:&mut CompilerSession)->void {
+    let kind=rt_source_kind(path);if(kind!=0&&kind!=2){pkg_error("Cargo dependency: refusing non-directory output ",path,cx);}
+    rt_pkg_mkdir(path);
+}
+fn nc_file(path:i32,cx:&mut CompilerSession)->void {
+    let kind=rt_source_kind(path);if(kind!=0&&kind!=1){pkg_error("Cargo dependency: refusing non-regular output ",path,cx);}
+}
+fn nc_remove(path:i32,cx:&mut CompilerSession)->void {
+    nc_file(path,cx);if(rt_source_kind(path)==1&&rt_remove_temporary(path,0)!=0){pkg_error("Cargo dependency: unable to invalidate ",path,cx);}
+}
+fn nc_bitcode(name:i32)->bool {
+    if(name==0||Buffers::len(name)<8||!starts(name,"dci-")||!native_link_ends(name,".bc")){return false;}
+    var i=4;while(i<Buffers::len(name)-3){let c=Buffers::get(name,i);if(!digit(c)&&(c<97||c>102)){return false;}i+=1;}return true;
+}
+fn nc_magic(path:i32,kind:i32,cx:&mut CompilerSession)->bool {
+    if(rt_source_kind(path)!=1){return false;}
+    let name=Buffers::c_string(path);let stream=host_open(name.data,false,cx);let scratch=HostBuffer::allocate(8);
+    let count=fread(scratch.data as rawptr,1usize,8usize,stream);fclose(stream);
+    if(count<4usize){return false;}let a=ptr_read(scratch.data) as i32;let b=ptr_read(ptr_offset(scratch.data,1usize)) as i32;
+    let c=ptr_read(ptr_offset(scratch.data,2usize)) as i32;let d=ptr_read(ptr_offset(scratch.data,3usize)) as i32;
+    if(kind==0){return a==68&&b==67&&c==73&&d==66;}
+    if(kind==1){return (a==66&&b==67&&c==192&&d==222)||(a==222&&b==192&&c==23&&d==11);}
+    return count==8usize&&a==33&&b==60&&c==97&&d==114&&ptr_read(ptr_offset(scratch.data,4usize))==99&&ptr_read(ptr_offset(scratch.data,5usize))==104&&ptr_read(ptr_offset(scratch.data,6usize))==62&&ptr_read(ptr_offset(scratch.data,7usize))==10;
+}
+fn nc_find_needle(path:i32,word:&str)->i32 {
+    let m=str_len(word);let n=Buffers::len(path);var i=0;
+    while(i+m<=n){var j=0;while(j<m&&Buffers::get(path,i+j)==str_byte(word,j)){j+=1;}if(j==m){return i;}i+=1;}return -1;
+}
+fn nc_replace(path:i32,at:i32,count:i32,word:&str)->i32 {
+    let out=Buffers::create();Buffers::append_range(out,path,0,at);append(out,word);Buffers::append_range(out,path,at+count,Buffers::len(path));return out;
+}
+fn nc_target(abi:i32)->i32 {
+    var out=abi;let linux=nc_find_needle(out,"-pc-linux-");if(linux>=0){out=nc_replace(out,linux,10,"-unknown-linux-");}
+    let mingw=nc_find_needle(out,"-w64-windows-");if(mingw>=0){out=nc_replace(out,mingw,13,"-pc-windows-");}
+    let msvc=nc_find_needle(out,"-msvc");if(msvc>=0){out=pkg_part(out,0,msvc+5);}
+    let macos=nc_find_needle(out,"-apple-macosx");if(macos>=0){out=native_text(pkg_part(out,0,macos),"-apple-darwin");}
+    let darwin=nc_find_needle(out,"-apple-darwin");if(darwin>=0){out=pkg_part(out,0,darwin+13);}
+    if(starts(out,"arm64-")){out=nc_replace(out,0,5,"aarch64");}
+    if(starts(out,"armv7a-")){out=nc_replace(out,0,6,"armv7");}
+    let android=nc_find_needle(out,"android");if(android>=0){var n=Buffers::len(out);while(n>android+7&&digit(Buffers::get(out,n-1))){n-=1;}out=pkg_part(out,0,n);let vendor=nc_find_needle(out,"-unknown-linux-");if(vendor>=0){out=nc_replace(out,vendor,15,"-linux-");}}
+    return out;
+}
+fn nc_tool(cfg:NativeBuildConfig,cwd:i32,cx:&mut CompilerSession)->i32 {
+    let explicit=rt_pkg_env(text_bytes("VYX_DCI_TOOL"),cx);
+    if(explicit!=0){let path=pkg_join(cwd,explicit);if(!native_link_regular(path)){return pkg_error("Cargo dependency requires dci.py: ",path,cx);}return rt_pkg_canonical(path);}
+    let roots=Buffers::create();Buffers::push(roots,pkg_root(pkg_root(cfg.compiler)));Buffers::push(roots,pkg_root(sdk_library_root(cx)));
+    Buffers::push(roots,pkg_root(pkg_root(pkg_root(rt_tool(6)))));
+    var i=0;while(i<Buffers::len(roots)){let path=nc_child(Buffers::get(roots,i),"tools/dci/dci.py");i+=1;if(native_link_regular(path)){return rt_pkg_canonical(path);}}
+    return rt_fatal(text_bytes("Cargo dependency requires dci.py; set VYX_DCI_TOOL"),cx);
+}
+fn nc_version(record:i32,tool:i32,flag:&str,cx:&mut CompilerSession)->void {
+    native_link_input(record,tool,cx);let cmd=pair(tool,text_bytes(flag));let capture=Buffers::create();
+    if(rt_capture_status(cmd,capture,0)!=0||Buffers::len(capture)!=2){pkg_error("Cargo dependency: cannot query tool version: ",tool,cx);}
+    native_link_list(record,capture);
+}
+fn nc_skip(name:i32)->bool {
+    return equals(name,".git")||equals(name,".vyx")||equals(name,"target")||equals(name,"__pycache__")||equals(name,".venv");
+}
+fn nc_snapshot_tree(record:i32,path:i32,depth:i32,sdk:bool,exclude:i32,cx:&mut CompilerSession)->void {
+    if(depth>128){pkg_error("Cargo dependency: input nesting exceeds 128: ",path,cx);}
+    if(exclude!=0&&(pkg_eq(path,exclude)||rt_same_path(path,exclude)!=0)){return;}
+    native_link_field(record,path);let kind=rt_source_kind(path);
+    if(kind==2){
+        append(record,"directory\n");let children=rt_source_children(path);tool_sort_paths(children);
+        var i=0;while(i<Buffers::len(children)){let child=Buffers::get(children,i);i+=1;let name=tool_path_name(child);
+            if(nc_skip(name)){continue;}let k=rt_source_kind(child);
+            if(!sdk||k==2||native_link_ends(name,".py")||native_link_ends(name,".rs")||native_link_ends(name,".json")||native_link_ends(name,".toml")){nc_snapshot_tree(record,child,depth+1,sdk,exclude,cx);}
+        }append(record,"end directory\n");Buffers::release(children);
+    }elif(native_link_regular(path)){native_link_input(record,path,cx);}
+    else{append(record,"missing\n");}
+}
+fn nc_report(directory:i32,report_path:i32,key:i32,work:i32,cx:&mut CompilerSession)->i32 {
+    if(rt_source_kind(report_path)!=1){return 0;}
+    let report=LspJson::parse(rt_read(report_path,cx));
+    if(report.failed||report.kind(0)!=LSP_JSON_OBJECT||report.kind(report.field(0,"inputs"))!=LSP_JSON_ARRAY||report.kind(report.field(0,"environment"))!=LSP_JSON_ARRAY||report.kind(report.field(0,"libraries"))!=LSP_JSON_ARRAY){return 0;}
+    let code=np_text(&report,0,"bitcode");if(code==0){return 0;}if(Buffers::len(code)>0&&!nc_bitcode(code)){return 0;}
+    var libnode=report.child(report.field(0,"libraries"));while(libnode>=0){if(!nc_clean(report.text(libnode))){return 0;}libnode=report.next(libnode);}
+    let binding=nc_child(directory,"bindings.vyx");let contract=nc_child(directory,"api.dcib");let archive=nc_child(directory,"native.a");
+    if(rt_source_kind(binding)!=1||!nc_magic(contract,0,cx)||!nc_magic(archive,2,cx)){return 0;}
+    let record=overload_copy(key);let inputs=Buffers::create();let variables=Buffers::create();
+    var n=report.child(report.field(0,"inputs"));while(n>=0){let path=report.text(n);n=report.next(n);if(!nc_absolute(path)||!nc_clean(path)){return 0;}native_unique(inputs,path);}
+    n=report.child(report.field(0,"environment"));while(n>=0){let name=report.text(n);n=report.next(n);if(!nc_clean(name)){return 0;}native_unique(variables,name);}
+    let fixed=Buffers::create();push_text(fixed,"RUSTFLAGS");push_text(fixed,"CARGO_ENCODED_RUSTFLAGS");push_text(fixed,"CARGO_HOME");push_text(fixed,"RUSTUP_HOME");push_text(fixed,"RUSTUP_TOOLCHAIN");push_text(fixed,"CARGO_BUILD_TARGET");push_text(fixed,"CC");push_text(fixed,"CXX");push_text(fixed,"CFLAGS");push_text(fixed,"CXXFLAGS");push_text(fixed,"AR");push_text(fixed,"RUSTC");push_text(fixed,"RUSTDOC");push_text(fixed,"PATH");push_text(fixed,"LIB");push_text(fixed,"LIBRARY_PATH");push_text(fixed,"SDKROOT");
+    var i=0;while(i<Buffers::len(fixed)){native_unique(variables,Buffers::get(fixed,i));i+=1;}tool_sort_paths(variables);tool_sort_paths(inputs);
+    i=0;while(i<Buffers::len(variables)){let name=Buffers::get(variables,i);i+=1;native_link_field(record,name);native_link_field(record,rt_pkg_env(name,cx));}
+    i=0;while(i<Buffers::len(inputs)){nc_snapshot_tree(record,Buffers::get(inputs,i),0,false,work,cx);i+=1;}
+    native_link_input(record,report_path,cx);native_link_input(record,binding,cx);native_link_input(record,contract,cx);native_link_input(record,archive,cx);
+    if(Buffers::len(code)>0){let bit=pkg_join(directory,code);if(!nc_magic(bit,1,cx)){return 0;}native_link_input(record,bit,cx);}
+    return record;
+}
+fn nc_pending_clean(directory:i32,cx:&mut CompilerSession)->void {
+    nc_remove(nc_child(directory,"bindings.vyx"),cx);nc_remove(nc_child(directory,"api.dcib"),cx);nc_remove(nc_child(directory,"native.a"),cx);
+    let files=rt_source_children(directory);var i=0;while(i<Buffers::len(files)){let file=Buffers::get(files,i);i+=1;if(nc_bitcode(tool_path_name(file))){nc_remove(file,cx);}}Buffers::release(files);
+}
+fn nc_pending(directory:i32,cx:&mut CompilerSession)->i32 {
+    var attempt=0;while(attempt<32){
+        let name=link_argument("pending-",link_basename(rt_temp(),cx));let path=pkg_join(directory,name);attempt+=1;
+        if(rt_source_kind(path)==0){nc_directory(path,cx);return path;}
+    }return rt_fatal(text_bytes("Cargo dependency: unable to reserve fresh pending output directory"),cx);
+}
+fn nc_result(directory:i32,report_path:i32,msvc:bool,cx:&mut CompilerSession)->NativeCargoResult {
+    let report=LspJson::parse(rt_read(report_path,cx));let libraries=Buffers::create();let flags=Buffers::create();
+    Buffers::push(libraries,nc_child(directory,"native.a"));var n=report.child(report.field(0,"libraries"));
+    while(n>=0){let lib=report.text(n);n=report.next(n);if(!nc_clean(lib)){return nc_failed();}
+        if(msvc&&!starts(lib,"-")&&(!native_link_pathlike(lib)||starts(lib,"/"))){Buffers::push(flags,link_argument("LINKER:",lib));}
+        elif(starts(lib,"-")){Buffers::push(libraries,lib);}
+        elif(native_link_pathlike(lib)){Buffers::push(libraries,lib);}
+        else{Buffers::push(libraries,link_argument("-l",lib));}
+    }
+    return NativeCargoResult{binding:nc_child(directory,"bindings.vyx"),libraries:libraries,link_args:flags};
+}
+fn native_build_cargo(cfg:NativeBuildConfig,key:i32,alias:i32,spec:i32,json:&LspJson,owner_dir:i32,locked:bool,cx:&mut CompilerSession)->NativeCargoResult {
+    if(!nc_key_ok(key)){pkg_error("Cargo dependency: unsafe output key ",key,cx);}
+    let configured=np_text(json,spec,"cargo");if(configured==0){pkg_error("missing Cargo manifest for dependency: ",alias,cx);}
+    var manifest=pkg_join(owner_dir,configured);if(rt_pkg_exists(manifest)==2){manifest=nc_child(manifest,"Cargo.toml");}
+    if(!native_link_regular(manifest)){pkg_error("missing Cargo manifest: ",manifest,cx);}manifest=rt_pkg_canonical(manifest);
+    let module_name=if(np_text(json,spec,"module")==0){alias}else{np_text(json,spec,"module")};let package=np_text(json,spec,"package");
+    let options=pair(text_bytes("--manifest-path"),manifest);if(package!=0){push_text(options,"--package");Buffers::push(options,package);}
+    let features=Buffers::create();np_json_strings(features,json,spec,"features");let items=Buffers::create();np_json_strings(items,json,spec,"items");
+    var i=0;while(i<Buffers::len(features)){push_text(options,"--features");Buffers::push(options,Buffers::get(features,i));i+=1;}
+    i=0;while(i<Buffers::len(items)){push_text(options,"--item");Buffers::push(options,Buffers::get(items,i));i+=1;}
+    if(!nc_bool(json,spec,"default-features",true)){push_text(options,"--no-default-features");}
+    if(nc_bool(json,spec,"offline",false)){push_text(options,"--offline");}if(locked||nc_bool(json,spec,"locked",false)){push_text(options,"--locked");}
+    let cwd=rt_pkg_canonical(text_bytes("."));let dci=nc_tool(cfg,cwd,cx);let python_env=rt_pkg_env(text_bytes("VYX_PYTHON"),cx);
+    var python=if(python_env==0){np_tool(text_bytes(if(rt_windows()!=0){"python"}else{"python3"}),cwd,cx,false)}else{np_tool(python_env,cwd,cx)};if(python==0){python=np_tool(text_bytes(if(rt_windows()!=0){"python3"}else{"python"}),cwd,cx);}
+    let cargo=np_tool(text_bytes("cargo"),cwd,cx);let rustdoc_env=rt_pkg_env(text_bytes("RUSTDOC"),cx);let rustdoc=np_tool(if(rustdoc_env==0){text_bytes("rustdoc")}else{rustdoc_env},cwd,cx);let rustc_env=rt_pkg_env(text_bytes("RUSTC"),cx);
+    let rustc=np_tool(if(rustc_env==0){text_bytes("rustc")}else{rustc_env},cwd,cx);let target=nc_target(cfg.abi);let msvc=target_codeview(cfg.abi);
+    let directory=pkg_join(nc_child(cfg.work,"cargo"),key);nc_directory(directory,cx);
+    let binding=nc_child(directory,"bindings.vyx");let contract=nc_child(directory,"api.dcib");let archive=nc_child(directory,"native.a");let report_path=nc_child(directory,"build-info.json");let stamp=nc_child(directory,"inputs.sha256");
+    nc_file(binding,cx);nc_file(contract,cx);nc_file(archive,cx);nc_file(report_path,cx);nc_file(stamp,cx);
+    let identity=Buffers::create();append(identity,"VYX-CARGO-NATIVE1\n");native_link_list(identity,options);native_link_field(identity,module_name);native_link_field(identity,target);native_link_field(identity,directory);
+    nc_version(identity,python,"--version",cx);nc_version(identity,cargo,"--version",cx);nc_version(identity,rustdoc,"--version",cx);nc_version(identity,rustc,"-vV",cx);nc_version(identity,cfg.clang,"--version",cx);
+    native_link_input(identity,cfg.compiler,cx);native_link_input(identity,dci,cx);nc_snapshot_tree(identity,pkg_root(dci),0,true,cfg.work,cx);
+    if(rt_source_kind(stamp)==1){let old=rt_read(stamp,cx);let current=nc_report(directory,report_path,identity,cfg.work,cx);if(current!=0&&pkg_eq(old,current)){return nc_result(directory,report_path,msvc,cx);}}
+    nc_remove(stamp,cx);let pending=nc_pending(directory,cx);
+    let pending_report=nc_child(directory,"pending.json");nc_remove(pending_report,cx);
+    if(cfg.progress_mode!=2){let message=Buffers::create();append(message,"Building Cargo dependency ");Buffers::append(message,alias);append(message," for ");Buffers::append(message,target);append(message,"\n");rt_stderr(message);}
+    let adapter=pair(python,dci);push_text(adapter,"adapter");push_text(adapter,"--language");push_text(adapter,"rust");Buffers::append(adapter,options);
+    push_text(adapter,"--compiler");Buffers::push(adapter,rustc);push_text(adapter,"--target");Buffers::push(adapter,target);
+    push_text(adapter,"--native-lib-out");push_text(adapter,"native.a");push_text(adapter,"--cargo-build-info");Buffers::push(adapter,pending_report);push_text(adapter,"-o");push_text(adapter,"api.dcib");
+    let environment=Buffers::create();push_text(environment,"PYTHONDONTWRITEBYTECODE=1");let unset=Buffers::create();
+    if(rt_run_project_env(pending,adapter,environment,unset)!=0){return nc_failed();}
+    let convert=pair(python,dci);push_text(convert,"convert");push_text(convert,"api.dcib");push_text(convert,"--module");Buffers::push(convert,module_name);push_text(convert,"-o");push_text(convert,"bindings.vyx");
+    if(rt_run_project_env(pending,convert,environment,unset)!=0){return nc_failed();}
+    if(nc_report(pending,pending_report,identity,cfg.work,cx)==0){pkg_error("incomplete or invalid Cargo dependency products: ",alias,cx);}
+    let report=LspJson::parse(rt_read(pending_report,cx));let code=np_text(&report,0,"bitcode");var old_code=0;
+    if(rt_source_kind(report_path)==1){let old=LspJson::parse(rt_read(report_path,cx));if(!old.failed){old_code=np_text(&old,0,"bitcode");}}
+    if(Buffers::len(code)>0){let output=pkg_join(directory,code);nc_file(output,cx);native_link_copy(pkg_join(pending,code),output,cx);}
+    native_link_copy(nc_child(pending,"api.dcib"),contract,cx);native_link_copy(nc_child(pending,"native.a"),archive,cx);native_link_copy(nc_child(pending,"bindings.vyx"),binding,cx);native_link_copy(pending_report,report_path,cx);
+    if(nc_bitcode(old_code)&&!pkg_eq(old_code,code)){nc_remove(pkg_join(directory,old_code),cx);}
+    let current=nc_report(directory,report_path,identity,cfg.work,cx);if(current==0){pkg_error("incomplete published Cargo dependency products: ",alias,cx);}
+    let result=nc_result(directory,report_path,msvc,cx);if(result.binding==0){return result;}
+    native_stable_write(stamp,current,cx);nc_pending_clean(pending,cx);rt_remove_temporary(pending,1);nc_remove(pending_report,cx);return result;
+}

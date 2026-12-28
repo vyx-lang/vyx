@@ -20,7 +20,7 @@ def verify(root, compiler):
 
     def build(label, code, *, cargo, options=()):
         start = time.monotonic()
-        log = run(compiler, "build", "-j4", "--artifact-file", "product.txt", *options)
+        log = run(compiler, "build", "--verbose", "-j4", "--artifact-file", "product.txt", *options)
         print(f"{label} {time.monotonic() - start:.3f}s", flush=True)
         assert ("Building Cargo dependency" in log) == cargo, log
         product = Path((root / "product.txt").read_text().strip())

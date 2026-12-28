@@ -10,6 +10,8 @@ const sdk=require('./sdk');
 let extensionContext,setupPromise,missingPrompted=false;
 let client, output, transition = Promise.resolve(), stopped = false;
 
+function isManifestUri(uri) { return uri?.scheme==='file'&&path.basename(uri.fsPath)==='Vyx.toml'; }
+function isVyxSource(doc) { return doc?.languageId==='vyx'&&!isManifestUri(doc.uri); }
 function config(uri) { return vscode.workspace.getConfiguration('vyx', uri); }
 function compiler(uri, override) {
   return core.resolveCompiler(override || config(uri).get('compilerPath'));
@@ -29,7 +31,23 @@ async function start() {
 
       options: { env:{ ...launch.env,VYX_LSP_WORKERS:String(workers) } } };
     client = new LanguageClient('vyx','Vyx Language Server',server,{
-      documentSelector:[{scheme:'file',language:'vyx'}],
+      // Exact manifest name: versioned buffer synchronization is required before any cross-document edit.
+      documentSelector:[{scheme:'file',language:'vyx'},{scheme:'file',pattern:'**/Vyx.toml'}],
+      middleware:{
+        provideCompletionItem(doc,pos,ctx,token,next){ return isVyxSource(doc) ? next(doc,pos,ctx,token) : undefined; },
+        provideHover(doc,pos,token,next){ return isVyxSource(doc) ? next(doc,pos,token) : undefined; },
+        provideDefinition(doc,pos,token,next){ return isVyxSource(doc) ? next(doc,pos,token) : undefined; },
+        provideReferences(doc,pos,ctx,token,next){ return isVyxSource(doc) ? next(doc,pos,ctx,token) : undefined; },
+        prepareRename(doc,pos,token,next){ return isVyxSource(doc) ? next(doc,pos,token) : undefined; },
+        provideRenameEdits(doc,pos,name,token,next){ return isVyxSource(doc) ? next(doc,pos,name,token) : undefined; },
+        provideDocumentSymbols(doc,token,next){ return isVyxSource(doc) ? next(doc,token) : undefined; },
+        provideDocumentFormattingEdits(doc,opts,token,next){ return isVyxSource(doc) ? next(doc,opts,token) : undefined; },
+        provideSignatureHelp(doc,pos,ctx,token,next){ return isVyxSource(doc) ? next(doc,pos,ctx,token) : undefined; },
+        provideDocumentSemanticTokens(doc,token,next){ return isVyxSource(doc) ? next(doc,token) : undefined; },
+        provideDocumentRangeSemanticTokens(doc,range,token,next){ return isVyxSource(doc) ? next(doc,range,token) : undefined; },
+        provideCodeActions(doc,range,ctx,token,next){ return isVyxSource(doc) ? next(doc,range,ctx,token) : undefined; },
+        handleDiagnostics(uri,diagnostics,next){ if(!isManifestUri(uri)) next(uri,diagnostics); }
+      },
       outputChannel:output,
       diagnosticCollectionName:'vyx'
     });

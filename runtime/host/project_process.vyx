@@ -1,0 +1,243 @@
+module vyxc.host;
+use vyxc.buffers;
+
+// Project hooks are launched with exact argument vectors and a private
+// environment. No shell parsing, global environment mutation or CMake.
+fn pp_error(message:&str)->i32 {
+    let text=Buffers::create();append(text,"vyxc: ");append(text,message);append(text,"\n");
+    Buffers::write_stream(rt_stderr_stream(),text);Buffers::release(text);return -1;
+}
+fn pp_has_nul(value:i32)->bool {
+    if(value==0){return true;}var i=0;while(i<Buffers::len(value)){if(Buffers::get(value,i)==0){return true;}i+=1;}return false;
+}
+fn pp_key_size(value:i32,hidden:bool=false)->i32 {
+    let n=Buffers::len(value);var i=if(hidden&&n>0&&Buffers::get(value,0)==61){1}else{0};
+    while(i<n&&Buffers::get(value,i)!=61){i+=1;}return i;
+}
+fn pp_valid(directory:i32,args:i32,environment:i32,unset:i32)->bool {
+    if(directory==0||args==0||Buffers::len(directory)==0||pp_has_nul(directory)||Buffers::len(args)==0||Buffers::get(args,0)==0||Buffers::len(Buffers::get(args,0))==0){return false;}
+    var i=0;while(i<Buffers::len(args)){if(pp_has_nul(Buffers::get(args,i))){return false;}i+=1;}
+    i=0;while(environment!=0&&i<Buffers::len(environment)){
+        let row=Buffers::get(environment,i);i+=1;if(row==0){return false;}let key=pp_key_size(row);
+        if(row==0||key==0||key==Buffers::len(row)||pp_has_nul(row)){return false;}
+    }
+    i=0;while(unset!=0&&i<Buffers::len(unset)){
+        let row=Buffers::get(unset,i);i+=1;
+        if(row==0||Buffers::len(row)==0||pp_key_size(row)!=Buffers::len(row)||pp_has_nul(row)){return false;}
+    }return true;
+}
+fn pp_key_equal(a:i32,b:i32)->bool {
+    let n=pp_key_size(a);if(n!=pp_key_size(b)){return false;}var i=0;
+    while(i<n){if(Buffers::get(a,i)!=Buffers::get(b,i)){return false;}i+=1;}return true;
+}
+
+@[platform(linux, freebsd, netbsd, openbsd, darwin, macos, ios, tvos, watchos)]
+extern "C" {
+    fn posix_spawn(pid:*i32,program:*u8,actions:rawptr,attributes:rawptr,argv:**u8,environment:**u8)->i32;
+    fn fcntl(fd:i32,command:i32,...)->i32;
+}
+
+@[platform(linux, freebsd, netbsd, openbsd, darwin, macos, ios, tvos, watchos)]
+fn pp_posix_shadowed(row:i32,values:i32)->bool {
+    var i=0;while(values!=0&&i<Buffers::len(values)){if(pp_key_equal(row,Buffers::get(values,i))){return true;}i+=1;}return false;
+}
+@[platform(linux, freebsd, netbsd, openbsd, darwin, macos, ios, tvos, watchos)]
+fn pp_posix_vector(items:i32)->HostBuffer {
+    let count=Buffers::len(items) as usize;
+    if(count>=(0usize-1usize)/sizeof::<rawptr>()){rt_panic("vyxc: too many project hook arguments");}
+    let storage=HostBuffer::allocate((count+1usize)*sizeof::<rawptr>());
+    let array=(storage.data as rawptr) as **u8;var i=0usize;
+    while(i<count){ptr_write(ptr_offset(array,i),move_c_string(Buffers::get(items,i as i32)));i+=1usize;}
+    ptr_write(ptr_offset(array,count),null);return storage;
+}
+@[platform(linux, freebsd, netbsd, openbsd, darwin, macos, ios, tvos, watchos)]
+fn pp_posix_release(array:**u8,count:i32)->void {
+    var i=0;while(i<count){free(ptr_read(ptr_offset(array,i as usize)) as rawptr);i+=1;}
+}
+@[platform(linux, freebsd, netbsd, openbsd, darwin, macos, ios, tvos, watchos)]
+fn pp_run(directory:i32,args:i32,environment:i32,unset:i32)->i32 {
+    let merged=Buffers::create();
+    var inherited=process_environment();while(!ptr_is_null(ptr_read(inherited))){
+        let row=host_text(ptr_read(inherited));inherited=ptr_offset(inherited,1);
+        if(!pp_posix_shadowed(row,unset)&&!pp_posix_shadowed(row,environment)){Buffers::push(merged,row);}
+    }
+    // Last explicit assignment wins without introducing duplicate keys.
+    var i=0;while(environment!=0&&i<Buffers::len(environment)){
+        let row=Buffers::get(environment,i);i+=1;var j=i;var replaced=false;
+        while(j<Buffers::len(environment)){if(pp_key_equal(row,Buffers::get(environment,j))){replaced=true;break;}j+=1;}
+        if(!replaced){Buffers::push(merged,row);}
+    }
+    let arg_owner=pp_posix_vector(args);let env_owner=pp_posix_vector(merged);
+    let argv=(arg_owner.data as rawptr) as **u8;let envp=(env_owner.data as rawptr) as **u8;
+    let root=Buffers::c_string(directory);let here=Buffers::c_string(text_bytes("."));
+    let saved=open(here.data,0);var status=-1;var pid=0;
+    if(saved>=0){
+        // F_SETFD, FD_CLOEXEC. The child never inherits our saved cwd fd.
+        if(fcntl(saved,2,1)==0&&chdir(root.data)==0){
+            // The caller supplies the built absolute executable path. Direct
+            // posix_spawn (not spawnp/execvp) cannot fall back to a shell.
+            // A build hook/adapter is not the requested program. Route its
+            // stdout to the diagnostic channel for both build and run. Save
+            // and restore before waiting (as with the temporary working dir).
+            let out=rt_stdout_stream();fflush(out);let output=stream_fd(out);let error=stream_fd(rt_stderr_stream());
+            let original=duplicate_fd(output);
+            if(original>=0){
+                if(fcntl(original,2,1)==0&&redirect_fd(error,output)>=0){
+                    status=posix_spawn(ptr_from_ref(&mut pid),ptr_read(argv),null,null,argv,envp);
+                    if(redirect_fd(original,output)<0){close_fd(original);return rt_panic("vyxc: cannot restore project stdout after hook");}
+                }
+                close_fd(original);
+            }
+            if(fchdir(saved)!=0){pp_posix_release(argv,Buffers::len(args));pp_posix_release(envp,Buffers::len(merged));close(saved);return rt_panic("vyxc: cannot restore working directory after hook");}
+        }
+        close(saved);
+    }
+    pp_posix_release(argv,Buffers::len(args));pp_posix_release(envp,Buffers::len(merged));
+    if(status!=0){return pp_error("cannot start project hook or enter its directory");}
+    var result=0u32;let output=(ptr_from_ref(&mut result) as rawptr) as *i32;
+    while(waitpid(pid,output,0)<0){if(ptr_read(host_errno())!=HOST_EINTR as i32){return pp_error("cannot wait for project hook");}}
+    let signal=result&127u32;if(signal!=0u32){return 128+signal as i32;}return ((result>>8)&255u32) as i32;
+}
+
+@[platform(windows)]
+@[repr(C)] struct PPStartup {
+    size:u32,reserved:rawptr,desktop:rawptr,title:rawptr,
+    x:u32,y:u32,xsize:u32,ysize:u32,xchars:u32,ychars:u32,fill:u32,flags:u32,
+    show:u16,reserved_size:u16,reserved_bytes:rawptr,input:rawptr,output:rawptr,error:rawptr,
+}
+@[platform(windows)]
+@[repr(C)] struct PPProcess { process:rawptr,thread:rawptr,pid:u32,tid:u32 }
+@[platform(windows)]
+extern "system" {
+    fn GetEnvironmentStringsW()->*u16;
+    fn FreeEnvironmentStringsW(block:*u16)->i32;
+    fn CompareStringOrdinal(a:*u16,an:i32,b:*u16,bn:i32,ignore_case:i32)->i32;
+    fn CreateProcessW(program:*u16,command:*u16,process_security:rawptr,thread_security:rawptr,
+        inherit:i32,flags:u32,environment:rawptr,directory:*u16,startup:rawptr,process:rawptr)->i32;
+    fn WaitForSingleObject(handle:rawptr,milliseconds:u32)->u32;
+    fn GetExitCodeProcess(handle:rawptr,status:*u32)->i32;
+}
+
+@[platform(windows)]
+fn pp_win_units(value:*u16)->i32 {
+    let row=Buffers::create();var p=value;while(ptr_read(p)!=0u16){Buffers::push(row,ptr_read(p) as i32);p=ptr_offset(p,1);}return row;
+}
+@[platform(windows)]
+fn pp_win_from_bytes(value:i32)->i32 {
+    let storage=wide_path(value);return pp_win_units((storage.data as rawptr) as *u16);
+}
+@[platform(windows)]
+fn pp_win_memory(row:i32)->HostBuffer {
+    let n=Buffers::len(row);let storage=HostBuffer::allocate((n as usize+1usize)*2usize);let out=(storage.data as rawptr) as *u16;
+    var i=0;while(i<n){ptr_write(ptr_offset(out,i as usize),Buffers::get(row,i) as u16);i+=1;}
+    ptr_write(ptr_offset(out,n as usize),0u16);return storage;
+}
+@[platform(windows)]
+fn pp_win_compare(a:i32,b:i32)->i32 {
+    let an=pp_key_size(a,true);let bn=pp_key_size(b,true);
+    let av=pp_win_memory(a);let bv=pp_win_memory(b);
+    let code=CompareStringOrdinal((av.data as rawptr) as *u16,an,(bv.data as rawptr) as *u16,bn,1);
+    if(code==0){return rt_panic("vyxc: cannot compare Windows environment keys");}return code;
+}
+@[platform(windows)]
+fn pp_win_remove(rows:i32,key:i32)->void {
+    var i=0;var kept=0;while(i<Buffers::len(rows)){
+        let entry=Buffers::get(rows,i);i+=1;if(pp_win_compare(entry,key)!=2){Buffers::set(rows,kept,entry);kept+=1;}
+    }Buffers::truncate(rows,kept);
+}
+@[platform(windows)]
+fn pp_win_environment(environment:i32,unset:i32)->HostBuffer {
+    let rows=Buffers::create();let start=GetEnvironmentStringsW();
+    if(ptr_is_null(start)){rt_panic("vyxc: cannot read Windows environment");}
+    var p=start;
+    while(ptr_read(p)!=0u16){
+        let row=pp_win_units(p);Buffers::push(rows,row);p=ptr_offset(p,Buffers::len(row) as usize+1usize);
+    }
+    FreeEnvironmentStringsW(start);
+    var i=0;while(unset!=0&&i<Buffers::len(unset)){pp_win_remove(rows,pp_win_from_bytes(Buffers::get(unset,i)));i+=1;}
+    i=0;while(environment!=0&&i<Buffers::len(environment)){
+        let row=pp_win_from_bytes(Buffers::get(environment,i));i+=1;pp_win_remove(rows,row);Buffers::push(rows,row);
+    }
+    // Unicode case-insensitive ordinal key order is the Windows environment
+    // block contract. Keep inherited hidden drive entries (e.g. =C:=...) too.
+    i=1;while(i<Buffers::len(rows)){
+        let row=Buffers::get(rows,i);var j=i;while(j>0&&pp_win_compare(Buffers::get(rows,j-1),row)==3){
+            Buffers::set(rows,j,Buffers::get(rows,j-1));j-=1;
+        }Buffers::set(rows,j,row);i+=1;
+    }
+    var total=1usize;i=0;while(i<Buffers::len(rows)){total+=Buffers::len(Buffers::get(rows,i)) as usize+1usize;i+=1;}
+    if(total==1usize){total=2usize;}
+    let storage=HostBuffer::allocate(total*2usize);let data=(storage.data as rawptr) as *u16;
+    var at=0usize;i=0;while(i<Buffers::len(rows)){
+        let row=Buffers::get(rows,i);i+=1;var j=0;
+        while(j<Buffers::len(row)){ptr_write(ptr_offset(data,at),Buffers::get(row,j) as u16);at+=1usize;j+=1;}
+        ptr_write(ptr_offset(data,at),0u16);at+=1usize;
+    }
+    while(at<total){ptr_write(ptr_offset(data,at),0u16);at+=1usize;}return storage;
+}
+@[platform(windows)]
+fn pp_run(directory:i32,args:i32,environment:i32,unset:i32)->i32 {
+    let program=wide_path(Buffers::get(args,0));let cwd=wide_path(directory);
+    let line=Buffers::create();var i=0;while(i<Buffers::len(args)){
+        if(i>0){Buffers::push(line,32);}let arg=process_argument(Buffers::get(args,i));Buffers::append(line,arg);i+=1;
+    }
+    let command=wide_path(line);let env=pp_win_environment(environment,unset);
+    var info=PPStartup{size:sizeof::<PPStartup>() as u32,reserved:null,desktop:null,title:null,
+        x:0u32,y:0u32,xsize:0u32,ysize:0u32,xchars:0u32,ychars:0u32,fill:0u32,flags:256u32,
+        show:0u16,reserved_size:0u16,reserved_bytes:null,input:GetStdHandle(0u32-10u32),
+        output:GetStdHandle(0u32-12u32),error:GetStdHandle(0u32-12u32)};
+    var process=PPProcess{process:null,thread:null,pid:0u32,tid:0u32};
+    // CREATE_UNICODE_ENVIRONMENT. Child cwd is passed to Win32 and the
+    // parent's process cwd and environment remain untouched.
+    let started=CreateProcessW((program.data as rawptr) as *u16,(command.data as rawptr) as *u16,null,null,1,
+        1024u32,env.data as rawptr,(cwd.data as rawptr) as *u16,ptr_from_ref(&mut info) as rawptr,ptr_from_ref(&mut process) as rawptr);
+    if(started==0){return pp_error("cannot start Windows project hook or enter its directory");}
+    CloseHandle(process.thread);var code=1u32;
+    let wait=WaitForSingleObject(process.process,0u32-1u32);
+    let ok=if(wait==0u32){GetExitCodeProcess(process.process,ptr_from_ref(&mut code))}else{0};
+    CloseHandle(process.process);
+    if(ok==0){return pp_error("cannot wait for Windows project hook");}
+    return if(code>2147483647u32){1}else{code as i32};
+}
+
+// argv[0] may be relative to a different working directory. Resolve the
+// actual loaded process image for compiler/toolchain/cache identity.
+@[platform(windows)]
+extern "system" {
+    fn GetModuleFileNameW(module:rawptr,filename:*u16,size:u32)->u32;
+    fn WideCharToMultiByte(page:u32,flags:u32,src:*u16,chars:i32,dst:*u8,size:i32,default_char:*u8,used_default:*i32)->i32;
+}
+@[platform(windows)]
+fn pp_current_executable()->i32 {
+    let storage=HostBuffer::allocate(65536usize);let wide=(storage.data as rawptr) as *u16;
+    let count=GetModuleFileNameW(null,wide,32768u32);if(count==0u32||count>=32768u32){return 0;}
+    let length=WideCharToMultiByte(65001u32,128u32,wide,count as i32+1,null,0,null,null);
+    if(length<=0){return 0;}let text=HostBuffer::allocate(length as usize);
+    if(WideCharToMultiByte(65001u32,128u32,wide,count as i32+1,text.data,length,null,null)!=length){return 0;}
+    return host_text(text.data);
+}
+@[platform(linux)] fn pp_proc_self_exe()->bool {return true;}
+@[platform(freebsd,netbsd,openbsd)] fn pp_proc_self_exe()->bool {return false;}
+@[platform(linux,freebsd,netbsd,openbsd)]
+fn pp_current_executable()->i32 {
+    let path=Buffers::c_string(text_bytes(if(pp_proc_self_exe()){"/proc/self/exe"}else{"/proc/curproc/file"}));
+    let resolved=canonical_path(path.data);if(ptr_is_null(resolved)){return 0;}
+    let owner=HostBuffer{data:resolved};return host_text(owner.data);
+}
+@[platform(darwin,macos,ios,tvos,watchos)]
+extern "C" {fn _NSGetExecutablePath(buffer:*u8,size:*u32)->i32;}
+@[platform(darwin,macos,ios,tvos,watchos)]
+fn pp_current_executable()->i32 {
+    var count=0u32;_NSGetExecutablePath(null,ptr_from_ref(&mut count));if(count==0u32||count>1048576u32){return 0;}
+    let storage=HostBuffer::allocate(count as usize);
+    if(_NSGetExecutablePath(storage.data,ptr_from_ref(&mut count))!=0){return 0;}
+    return host_text(storage.data);
+}
+
+export "C" {
+    fn rt_project_executable()->i32{return pp_current_executable();}
+    fn rt_run_project_env(directory:i32,args:i32,environment:i32,unset:i32)->i32 {
+        if(!pp_valid(directory,args,environment,unset)){return pp_error("invalid project hook argv or environment (empty key or embedded NUL)");}
+        return pp_run(directory,args,environment,unset);
+    }
+}

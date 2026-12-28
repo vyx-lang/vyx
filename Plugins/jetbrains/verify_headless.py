@@ -7,14 +7,17 @@ p=argparse.ArgumentParser(description=__doc__)
 p.add_argument("--ide",type=Path,required=True)
 p.add_argument("--lsp4ij",type=Path)
 p.add_argument("--compiler",type=Path)
-p.add_argument("--zip",type=Path,default=HERE/"build/vyx-jetbrains-0.4.73.zip")
+p.add_argument("--zip",type=Path,default=HERE/"build/vyx-jetbrains-0.4.74.zip")
 a=p.parse_args()
 root=Path(tempfile.mkdtemp(prefix="headless-",dir=HERE/"build"))
 for name in ("config","system","plugins","logs","appdata","localappdata","temp","project","results"):
     (root/name).mkdir()
 with zipfile.ZipFile(a.zip) as z:z.extractall(root/"plugins")
 if a.lsp4ij:shutil.copytree(a.lsp4ij,root/"plugins/lsp4ij")
-project=root/"project";(project/"main.vyx").write_text("module smoke; fn main()->i32{return 42;}\n",encoding="utf-8")
+project=root/"project";(project/"main.vyx").write_text("module smoke;\nstruct Point { x: i32 }\nfn add(value: i32)->i32 { var total = value; return total; }\nfn main()->i32 { let p = Point { x: 1 }; return add(p.x); }\n",encoding="utf-8")
+if os.environ.get("VYX_EDITOR_PROTOCOL")=="lsp4ij":
+    (project/".idea").mkdir()
+    (project/".idea/workspace.xml").write_text('<project version="4"><component name="VyxWorkspaceSettings"><option name="useLsp4ij" value="true"/></component></project>')
 (project/"Vyx.toml").write_text("[project]\nname=\"smoke\"\ndefault=\"main\"\n[targets.main]\nsources=[\"main.vyx\"]\n")
 # A separate throwaway inspection verifies the actual PSI language and
 # platform highlighter factory after the production ZIP is installed.
@@ -23,10 +26,10 @@ java_home=a.ide/"jbr"
 if not (java_home/"bin").is_dir():java_home=java_home/"Contents/Home"
 javac=java_home/"bin"/("javac.exe" if os.name=="nt" else "javac")
 src=HERE/"src/headless/java/org/vyxlang/probe/VyxSmokeInspection.java"
-subprocess.run([str(javac),"-J-XX:ActiveProcessorCount=2","--release","21","-classpath",str(a.ide/"lib/*"),"-d",str(classes),str(src)],check=True)
+subprocess.run([str(javac),"-J-XX:ActiveProcessorCount=2","--release","21","-classpath",str(a.ide/"lib/*"),"-d",str(classes),str(src),str(src.with_name("VyxLspTestActivity.java"))],check=True)
 probe=root/"plugins/vyx-probe/lib";probe.mkdir(parents=True)
 with zipfile.ZipFile(probe/"vyx-probe.jar","w",zipfile.ZIP_DEFLATED) as jar:
-    jar.writestr("META-INF/plugin.xml",'<idea-plugin><id>org.vyxlang.probe</id><name>Vyx headless test only</name><version>1</version><vendor>Vyx test</vendor><depends>com.intellij.modules.platform</depends><depends>org.vyxlang.jetbrains</depends><extensions defaultExtensionNs="com.intellij"><localInspection language="Vyx" implementationClass="org.vyxlang.probe.VyxSmokeInspection" shortName="VyxSmoke" displayName="Vyx Smoke" groupName="Vyx" enabledByDefault="true" level="WARNING"/></extensions></idea-plugin>')
+    jar.writestr("META-INF/plugin.xml",'<idea-plugin><id>org.vyxlang.probe</id><name>Vyx headless test only</name><version>1</version><vendor>Vyx test</vendor><depends>com.intellij.modules.platform</depends><depends>com.intellij.modules.lsp</depends><extensions defaultExtensionNs="com.intellij"><postStartupActivity implementation="org.vyxlang.probe.VyxLspTestActivity"/><localInspection language="Vyx" implementationClass="org.vyxlang.probe.VyxSmokeInspection" shortName="VyxSmoke" displayName="Vyx Smoke" groupName="Vyx" enabledByDefault="true" level="WARNING"/></extensions></idea-plugin>')
     for file in classes.rglob("*.class"):jar.write(file,file.relative_to(classes))
 profile=root/"profile.xml";profile.write_text('<profile version="1.0"><option name="myName" value="Vyx Probe"/><inspection_tool class="VyxSmoke" enabled="true" level="WARNING" enabled_by_default="true"/></profile>')
 properties=root/"idea.properties"
@@ -57,7 +60,8 @@ for path in logs:
 print("exit",exit_code)
 launcher=(root/"launcher.log").read_text(encoding="utf-8",errors="replace")
 combined="\n".join(f.read_text(encoding="utf-8",errors="replace") for f in logs)
-if exit_code!=0 or "Vyx Language (org.vyxlang.jetbrains, 0.4.73)" not in combined or "Analyzing code in " not in launcher or "main.vyx" not in launcher or "VYX_FORM PASS" not in combined or "VYX_EXISTING_PROJECT PASS" not in combined or "VYX_MODERN_WIZARD PASS" not in combined or "VYX_RUN_CONFIG PASS" not in combined or "VYX_DAP_CONFIG PASS" not in combined or "VYX_WIZARD_REGISTRY PASS" not in combined or "VYX_SMOKE language=Vyx fileType=Vyx highlighter=org.vyxlang.jetbrains.VyxHighlighterFactory" not in combined:
+if exit_code!=0 or "Vyx Language (org.vyxlang.jetbrains, 0.4.74)" not in combined or "Analyzing code in " not in launcher or "main.vyx" not in launcher or "VYX_EDITOR_COLOR PASS" not in combined or "VYX_EDITOR_TYPED_BRACES PASS" not in combined or "VYX_EDITOR_LIVE_TEMPLATES PASS" not in combined or "VYX_EDITOR_LSP_MAPPING PASS" not in combined or "VYX_FORM PASS" not in combined or "VYX_EXISTING_PROJECT PASS" not in combined or "VYX_MODERN_WIZARD PASS" not in combined or "VYX_RUN_CONFIG PASS" not in combined or "VYX_DAP_CONFIG PASS" not in combined or "VYX_WIZARD_REGISTRY PASS" not in combined or "VYX_SMOKE language=Vyx fileType=Vyx highlighter=org.vyxlang.jetbrains.VyxHighlighterFactory" not in combined:
     raise SystemExit("Headless plugin activation/inspection did not pass; see isolated logs.")
+if os.environ.get("VYX_EDITOR_PROTOCOL") and "VYX_EDITOR_PROTOCOL PASS" not in combined:raise SystemExit("Native LSP semantic/completion protocol did not pass.")
 if os.environ.get("VYX_TEST_LIVE_SDK")=="1" and "VYX_LIVE_SDK PASS" not in combined:raise SystemExit("Live SDK transport through actual IDE did not pass.")
 print("Actual IDE loaded Vyx plugin and inspected .vyx source PASS")

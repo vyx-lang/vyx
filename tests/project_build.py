@@ -10,7 +10,7 @@ import tempfile
 
 def verify(compiler, root):
     def run(*args, code=0):
-        result = subprocess.run([compiler, *args], cwd=root, text=True,
+        result = subprocess.run([compiler,*args[:1],*(["--verbose"] if args[0] in ("build","check","run","test") else []),*args[1:]], cwd=root, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if result.returncode != code:
             raise AssertionError(f"{args}: expected {code}, got {result.returncode}\n{result.stdout}")
@@ -83,7 +83,7 @@ post-build = ["post.vyx"]
     # All five are application arguments, even if they look like build syntax.
     run("run", "--", "", "a;b", "COMMAND", "TIMEOUT", "--", code=46)
     timestamp = exe.stat().st_mtime_ns
-    assert "no work to do" in run("build", "-j2")
+    assert "jobs executed 0" in run("build", "-j2")
     assert exe.stat().st_mtime_ns == timestamp
     edited = root / "parts/b.vyx"
     edited.write_text(edited.read_text().replace("38", "39"))

@@ -335,7 +335,14 @@ function(compile_group home t requested script base)
     if(dsymutil)
         set(debug_key "|${dsymutil}|${dsymutil_identity}")
     endif()
-    string(SHA256 hash "${manifest}|${clang}|${clangxx}|${archiver}|${nm}|${wasm_ld}|${ptxas}|${ptxas_args}|${cpu}|${sdk}|${toolchain_args}|${setting_runtime}|${setting_parallel_runtime}|$ENV{CMAKE_BUILD_TYPE}|${compile_options}${debug_key}")
+    # A work tree is bound to the SDK graph source and CMake toolchain,
+    # not merely to the manifest and target ABI. In particular an SDK
+    # installed at a new path must never reconfigure another SDK's
+    # CMakeCache.txt. Keep the previous work tree intact so switching back
+    # can reuse it. CMake's *_FLAGS_INIT also run only on first configure.
+    project_graph_dir(graph_dir)
+    set(work_identity "vyx-project-work-v2|${graph_dir}|${compiler}|${host_runtime}|${opt}|${translate}|${arena}|${CMAKE_COMMAND}|${CMAKE_VERSION}|${ninja}|$ENV{VYX_STDLIB}|$ENV{VYX_MLIR_LIBRARY}|$ENV{CMAKE_TOOLCHAIN_FILE}|$ENV{CFLAGS}|$ENV{CXXFLAGS}|$ENV{LDFLAGS}")
+    string(SHA256 hash "${work_identity}|${manifest}|${clang}|${clangxx}|${archiver}|${nm}|${wasm_ld}|${ptxas}|${ptxas_args}|${cpu}|${sdk}|${toolchain_args}|${setting_runtime}|${setting_parallel_runtime}|$ENV{CMAKE_BUILD_TYPE}|${compile_options}${debug_key}")
     string(SUBSTRING "${hash}" 0 12 hash)
     if(check_only)
         set(work "${base}/${t}/${hash}/check")
@@ -343,6 +350,7 @@ function(compile_group home t requested script base)
         set(work "${base}/${t}/${hash}/work")
     endif()
     file(MAKE_DIRECTORY "${work}")
+    get_filename_component(work "${work}" REALPATH)
     project_libraries(profile_libraries "${dir_${home}}" system_settings platform)
     if(runtime)
         get_filename_component(runtime "${runtime}" ABSOLUTE BASE_DIR "${dir_${home}}")

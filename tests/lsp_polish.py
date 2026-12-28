@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 import tempfile
+import subprocess
 
 from lsp import Client
 
@@ -148,7 +149,23 @@ def verify(compiler, cwd, env):
         assert diagnostics(recv_uri, 6)
         recv_column = qualified_new.splitlines()[2].index("number.") + len("number.")
         recv_items = ask(23, "textDocument/completion", recv_uri, 2, recv_column)["result"]
-        assert recv_items == [], recv_items
+        # UFCS legitimately exposes the imported i32 receiver function, not
+        # the earlier Meter members or unrelated zero-argument globals.
+        assert [x["label"] for x in recv_items] == ["exported"], recv_items
+        assert recv_items[0]["textEdit"]["newText"] == "exported()", recv_items
+        chosen = qualified_new.replace("number.;", "number." + recv_items[0]["textEdit"]["newText"] + ";")
+        notify_change(recv_uri, chosen, 7)
+        assert diagnostics(recv_uri, 7) == []
+        with tempfile.TemporaryDirectory(prefix="vyx-polish-ufcs-") as scratch:
+            isolated = Path(scratch)
+            (isolated / "receiver.vyx").write_text(chosen, encoding="utf-8")
+            (isolated / "dep.vyx").write_text(dep_text, encoding="utf-8")
+            manifest = isolated / "Vyx.toml"
+            manifest.write_text('[project]\nname="ufcs_proof"\ndefault="app"\n'
+                                '[targets.dep]\nkind="static"\nsources=["dep.vyx"]\n'
+                                '[targets.app]\nkind="exe"\nsources=["receiver.vyx"]\ndeps=["dep"]\n', encoding="utf-8")
+            ran = subprocess.run([str(compiler),"run","--manifest",str(manifest),"--target","app","-j","2"],cwd=isolated,env=env,capture_output=True,timeout=90)
+            assert ran.returncode == 2, (ran.returncode,ran.stderr)
         c.notify("textDocument/didClose", {"textDocument": {"uri": recv_uri}})
 
         receiver_probe_uri = (src / "receiver-probe.vyx").as_uri()

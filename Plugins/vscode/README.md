@@ -5,13 +5,17 @@ Desktop VS Code (1.85+) and compatible Node extension hosts. Tested host and ver
 ## Install / uninstall
 
 ```powershell
-code --install-extension dist/vyx-language-0.4.72.vsix
+code --install-extension dist/vyx-language-0.4.78.vsix
 code --uninstall-extension vyx-lang.vyx-language
 ```
 
 Cursor, VSCodium and VS Code forks that support standard VSIX packages can use Extensions: Install from VSIX; their individual hosts have not all been verified. No web-only editor support. Restricted Mode does not invoke this extension.
 
 Open a folder containing Vyx.toml, edit a .vyx or .vyi. TextMate syntax is local; diagnostics, completion, hover, definition, references, rename, formatting and project symbols use the real `vyxc lsp` protocol. Format Document uses the language server. Use Vyx: Restart Language Server if necessary; see Output → Vyx for errors.
+
+## Standard-library auto import (0.4.78)
+
+With the 0.4.78 compiler SDK and plugin, type `use std.math;` or accept the `std.math` module completion. The real language server adds the installed SDK package in `[dependencies]` and its alias to the source target's `deps`, preserving existing aliases and comments and leaving unrelated targets unchanged. A Quick Fix is available for an already-existing `use` statement whose manifest lacks that dependency. The client synchronizes only files named `Vyx.toml` for versioned workspace edits, including dirty/unsaved buffers; no unrelated TOML is synchronized and Vyx features do not appear in TOML content. No dependency download is triggered. Unsupported or ambiguous cases are reported instead of overwriting the manifest. Older compiler SDKs cannot provide this new LSP feature.
 
 ## New project and one-click Run/Debug
 
@@ -51,3 +55,7 @@ If no compiler can be resolved, Vyx opens a native setup picker: Download offici
 The downloader verifies the official .sha256 companion and API digests when present, package size and native binary architecture/version. It rejects unsafe archive paths, links, special files, non-tar formats, and over-limit archives; no shell extraction. Download and extraction progress are cancellable; a failed or cancelled new installation leaves the existing SDK untouched. External host C/C++ toolchain, CMake/Ninja and debugger remain separately installed prerequisites.
 
 **Vyx: Choose Project Debug Settings** uses native VS Code project/manifest and target pickers, executable/working-directory file dialogs, validated JSON argument/environment inputs and debugger backend picker. Or use standard launch.json via native Run and Debug. **Vyx: Select Native Debug Adapter** browses for installed lldb-dap/GDB.
+
+## Syntax highlighting and IntelliSense (extension 0.4.74)
+
+The Vyx TextMate grammar now distinguishes function declarations/calls, method and field access, local bindings, function parameters, struct fields, type names and generics, as well as comments, strings and operators. These context-based lexical scopes remain available with the published 0.4.71 compiler and do not pretend to resolve arbitrary symbol references. With a compiler announcing standard semanticTokens capabilities, the standard vscode-languageclient registers the native full/range providers. Vyx semantic highlighting is enabled by default for Vyx only; standard symbol and modifier classes map to theme-compatible TextMate scopes, including functionCall/mutable. Your theme can customize semantic colors normally; no global fixed theme is installed. The extension also enables Vyx quick suggestions, trigger characters and parameter hints by default. Actual semantic tokens, completion details, snippets and signature help depend on the responding compiler capabilities. The bundled native VS Code snippets provide fn/use/vprint/let/var/struct templates with editable placeholders (vprint expands a print statement; ordinary print completion stays with LSP to avoid duplicating call parentheses), including when using an older compiler. Use tab to advance placeholders.

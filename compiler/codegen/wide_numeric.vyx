@@ -13,11 +13,30 @@ fn emit_wide_divider(cx: &mut CompilerSession) -> void {
     sdk_choose(entry.operations, empty, 1, 2);
     let trap = SdkCode::in_block(region, 1, 0, entry.counter);
     trap.op("llvm.intr.trap", 0, 0); trap.op("llvm.unreachable", 0, 0);
-    let start = SdkCode::in_block(region, 2, 0, entry.counter);
+    let dispatch = SdkCode::in_block(region, 2, 0, entry.counter);
+    // Both operands' high halves must be zero before truncating. Divisor zero
+    // has already trapped in the entry block, including this native path.
+    let half = dispatch.constant(-128, 64);
+    let lhs_high = dispatch.op("arith.shrui", -128, pair(lhs, half));
+    let rhs_high = dispatch.op("arith.shrui", -128, pair(rhs, half));
+    let high = dispatch.op("arith.ori", -128, pair(lhs_high, rhs_high));
+    let fits = dispatch.op("arith.cmpi", -1, pair(high, zero), sdk_one(sdk_int_attribute("predicate", 0)));
+    sdk_choose(dispatch.operations, fits, 3, 6);
+    let native = SdkCode::in_block(region, 3, 0, entry.counter);
+    let low_lhs = native.op("arith.trunci", -64, sdk_one(lhs));
+    let low_rhs = native.op("arith.trunci", -64, sdk_one(rhs));
+    sdk_choose(native.operations, remainder_only, 4, 5);
+    let native_rem = SdkCode::in_block(region, 4, 0, entry.counter);
+    let mod64 = native_rem.op("arith.remui", -64, pair(low_lhs, low_rhs));
+    native_rem.ret(native_rem.op("arith.extui", -128, sdk_one(mod64)));
+    let native_div = SdkCode::in_block(region, 5, 0, entry.counter);
+    let quo64 = native_div.op("arith.divui", -64, pair(low_lhs, low_rhs));
+    native_div.ret(native_div.op("arith.extui", -128, sdk_one(quo64)));
+    let start = SdkCode::in_block(region, 6, 0, entry.counter);
     let args = sdk_three(lhs, zero, zero); Buffers::push(args, width);
-    sdk_jump(start.operations, 3, args);
+    sdk_jump(start.operations, 7, args);
     let inputs = sdk_three(-128, -128, -128); Buffers::push(inputs, -32);
-    let step = SdkCode::in_block(region, 3, inputs, entry.counter);
+    let step = SdkCode::in_block(region, 7, inputs, entry.counter);
     let numerator = step.arg(0); let quotient = step.arg(1); let remainder = step.arg(2); let remaining = step.arg(3);
     let bit = step.op("arith.shrui", -128, pair(numerator, top));
     let shifted = step.op("arith.shli", -128, pair(remainder, one));
@@ -31,11 +50,11 @@ fn emit_wide_divider(cx: &mut CompilerSession) -> void {
     let rest = step.op("arith.shli", -128, pair(numerator, one));
     let count = step.op("arith.subi", -32, pair(remaining, step.constant(-32, 1)));
     let again = step.op("arith.cmpi", -1, pair(count, step.constant(-32, 0)), sdk_one(sdk_int_attribute("predicate", 1)));
-    sdk_choose(step.operations, again, 4, 5);
-    let edge = SdkCode::in_block(region, 4, 0, entry.counter);
+    sdk_choose(step.operations, again, 8, 9);
+    let edge = SdkCode::in_block(region, 8, 0, entry.counter);
     let next = sdk_three(rest, next_quotient, next_remainder); Buffers::push(next, count);
-    sdk_jump(edge.operations, 3, next);
-    let done = SdkCode::in_block(region, 5, 0, entry.counter);
+    sdk_jump(edge.operations, 7, next);
+    let done = SdkCode::in_block(region, 9, 0, entry.counter);
     done.ret(done.op("arith.select", -128, sdk_three(remainder_only, next_remainder, next_quotient)));
     sdk_function(cx.emission.globals, text_bytes("__vyx_wide_udivmod"), params, -128, region, true, sdk_linkage(false));
 }
@@ -55,6 +74,102 @@ fn wide_divide(op: i32, ty: i32, left: i32, right: i32, cx: &mut CompilerSession
     let negative = if (op == REM) { negative_left } else { vx_binary(NE, negative_left, negative_right, cx) };
     return scalar_select(negative, vx_binary(MINUS, zero, result, cx), result, cx);
 }
+
+// The mathematical domain of U128 with a signed integer needs 129 bits
+// to hold both signs. Keep magnitude and sign separately, then check the
+// selected result representation instead of reinterpreting negative values.
+derive(Copy)
+struct NumericWideMagnitude { magnitude:i32, negative:i32 }
+fn numeric_bool_not(value:i32,cx:&mut CompilerSession)->i32 {
+    return vx_binary(EQ,value,vx_literal(BOOL,0,cx),cx);
+}
+fn numeric_wide_magnitude(value:i32,cx:&mut CompilerSession)->NumericWideMagnitude {
+    let ty=value_type(value,cx);
+    if(type_id(ty).is_unsigned()){
+        return NumericWideMagnitude{magnitude:cast_value(value,U128,cx),negative:vx_literal(BOOL,0,cx)};
+    }
+    let signed=cast_value(value,I128,cx);
+    let negative=vx_binary(LT,signed,vx_literal(I128,0,cx),cx);
+    let bits=cast_value(signed,U128,cx);let zero=vx_literal(U128,0,cx);
+    let inverse=vx_binary(MINUS,zero,bits,cx);
+    return NumericWideMagnitude{magnitude:scalar_select(negative,inverse,bits,cx),negative:negative};
+}
+fn numeric_mixed_compare(op:i32,left:i32,right:i32,cx:&mut CompilerSession)->i32 {
+    let a=numeric_wide_magnitude(left,cx);let b=numeric_wide_magnitude(right,cx);
+    let same=vx_binary(EQ,a.negative,b.negative,cx);
+    let normal=vx_binary(op,a.magnitude,b.magnitude,cx);
+    let reversed=vx_binary(op,b.magnitude,a.magnitude,cx);
+    let within=scalar_select(a.negative,reversed,normal,cx);
+    var opposite=vx_literal(BOOL,0,cx);
+    if(op==NE){opposite=vx_literal(BOOL,1,cx);}
+    elif(op==LT||op==LE){opposite=a.negative;}
+    elif(op==GT||op==GE){opposite=b.negative;}
+    return scalar_select(same,within,opposite,cx);
+}
+fn numeric_wide_limit(ty:i32,negative:i32,cx:&mut CompilerSession)->i32 {
+    let limit=integer_domain_limit(ty,negative,cx);
+    return emit_wide_constant(checked_int128(U128,limit,0,cx),cx);
+}
+fn numeric_wide_result(magnitude:i32,negative:i32,ty:i32,cx:&mut CompilerSession)->i32 {
+    let zero=vx_literal(U128,0,cx);
+    let nonzero=vx_binary(NE,magnitude,zero,cx);
+    let signed=mir_instruction(MirOpcode::BitAnd,BOOL,pair(negative,nonzero),cx);
+    let positive_limit=numeric_wide_limit(ty,0,cx);let negative_limit=numeric_wide_limit(ty,1,cx);
+    let limit=scalar_select(signed,negative_limit,positive_limit,cx);
+    let valid=vx_binary(LE,magnitude,limit,cx);numeric_integer_guard(valid,cx);
+    let negative_bits=vx_binary(MINUS,zero,magnitude,cx);
+    return cast_value(scalar_select(signed,negative_bits,magnitude,cx),ty,cx);
+}
+fn numeric_exact_integer(op:i32,left:i32,right:i32,ty:i32,cx:&mut CompilerSession)->i32 {
+    let lw=scalar_width(value_type(left,cx));let rw=scalar_width(value_type(right,cx));
+    let a=numeric_wide_magnitude(left,cx);let b=numeric_wide_magnitude(right,cx);
+    if(op==PLUS||op==MINUS){
+        let sb=if(op==MINUS){numeric_bool_not(b.negative,cx)}else{b.negative};
+        let same=vx_binary(EQ,a.negative,sb,cx);
+        let sum=vx_binary(PLUS,a.magnitude,b.magnitude,cx);
+        // A modular sum is only selected for equal signs. Its wrap is
+        // rejected before it can become a user-visible result.
+        if(lw>64||rw>64){
+            let unwrapped=vx_binary(GE,sum,a.magnitude,cx);
+            numeric_integer_guard(scalar_select(same,unwrapped,vx_literal(BOOL,1,cx),cx),cx);
+        }
+        let a_ge=vx_binary(GE,a.magnitude,b.magnitude,cx);
+        let ab=vx_binary(MINUS,a.magnitude,b.magnitude,cx);
+        let ba=vx_binary(MINUS,b.magnitude,a.magnitude,cx);
+        let difference=scalar_select(a_ge,ab,ba,cx);
+        let difference_sign=scalar_select(a_ge,a.negative,sb,cx);
+        let magnitude=scalar_select(same,sum,difference,cx);
+        let negative=scalar_select(same,a.negative,difference_sign,cx);
+        return numeric_wide_result(magnitude,negative,ty,cx);
+    }
+    let negative=vx_binary(NE,a.negative,b.negative,cx);
+    if(op==STAR){
+        // Multiplication of two <=64-bit magnitudes fits U128. Wider
+        // operands need a pre-multiply magnitude bound; the portable divider
+        // avoids depending on a host-specific 128-bit overflow libcall.
+        if(lw>64||rw>64){
+            let zero=vx_literal(U128,0,cx);let empty=vx_binary(EQ,a.magnitude,zero,cx);
+            let safe=scalar_select(empty,vx_literal(U128,1,cx),a.magnitude,cx);
+            let max=numeric_wide_limit(U128,0,cx);
+            let bound=wide_divide(SLASH,U128,max,safe,cx);
+            let fits=vx_binary(LE,b.magnitude,bound,cx);
+            numeric_integer_guard(fits,cx);
+        }
+        let magnitude=vx_binary(STAR,a.magnitude,b.magnitude,cx);
+        return numeric_wide_result(magnitude,negative,ty,cx);
+    }
+    // Use the native-width unsigned divider when magnitudes can both fit
+    // in 64 bits; otherwise use Vyx's portable 128-bit divider.
+    var magnitude=0;
+    if(lw<=64&&rw<=64){
+        let x=cast_value(a.magnitude,U64,cx);let y=cast_value(b.magnitude,U64,cx);
+        let valid=vx_binary(NE,y,vx_literal(U64,0,cx),cx);numeric_integer_guard(valid,cx);
+        magnitude=cast_value(vx_binary(op,x,y,cx),U128,cx);
+    }else{magnitude=wide_divide(op,U128,a.magnitude,b.magnitude,cx);}
+    let sign=if(op==REM){a.negative}else{negative};
+    return numeric_wide_result(magnitude,sign,ty,cx);
+}
+
 
 fn wide_to_float(value: i32, dst: i32, cx: &mut CompilerSession) -> i32 {
     let zero = vx_literal(I128, 0, cx);

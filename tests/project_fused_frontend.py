@@ -22,7 +22,7 @@ def verify(args,root):
     def build(mode,expected=42):
         path=root/mode;path.mkdir(exist_ok=True)
         env=dict(common,VYX_PROJECT_FUSED_FRONTEND="0" if mode=="split" else "1")
-        p=subprocess.run([args.compiler,"build","-j2","--build-dir",path/"build","--artifact-file",path/"receipt"],
+        p=subprocess.run([args.compiler,"build","--verbose","-j2","--build-dir",path/"build","--artifact-file",path/"receipt"],
                          cwd=project,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
         assert p.returncode==0,p.stdout
         exe=Path((path/"receipt").read_text().strip())

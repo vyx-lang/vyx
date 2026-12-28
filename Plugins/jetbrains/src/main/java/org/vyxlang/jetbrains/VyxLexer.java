@@ -5,11 +5,11 @@ import com.intellij.psi.tree.IElementType;
 import java.util.Set;
 import java.util.ArrayDeque;
 import org.jetbrains.annotations.NotNull;
-public final class VyxLexer extends LexerBase {
+public class VyxLexer extends LexerBase {
   static IElementType type(String n){ return new IElementType(n,VyxLanguage.INSTANCE); }
   public static final IElementType KEYWORD=type("KEYWORD"), TYPE=type("TYPE"), IDENT=type("IDENT"),
       NUMBER=type("NUMBER"), STRING=type("STRING"), CHARACTER=type("CHARACTER"), LINE_COMMENT=type("LINE_COMMENT"),
-      BLOCK_COMMENT=type("BLOCK_COMMENT"), ATTRIBUTE=type("ATTRIBUTE"), OPERATOR=type("OPERATOR"), PUNCT=type("PUNCT");
+      BLOCK_COMMENT=type("BLOCK_COMMENT"), ATTRIBUTE=type("ATTRIBUTE"), OPERATOR=type("OPERATOR"), PUNCT=type("PUNCT"), LPAREN=type("LPAREN"), RPAREN=type("RPAREN"), LBRACK=type("LBRACK"), RBRACK=type("RBRACK"), LBRACE=type("LBRACE"), RBRACE=type("RBRACE");
   private static final Set<String> KW=Set.of("as","async","await","break","case","class","const","continue","default","defer","derive",
     "else","elif","enum","export","extern","false","fn","for","if","impl","in","interface","let","loop","match","module","move","mut",
     "null","pub","return","static","static_assert","struct","trait","true","type","unsafe","use","var","where","while","yield");
@@ -64,7 +64,7 @@ public final class VyxLexer extends LexerBase {
     if(Character.isDigit(c)){boolean prefixed=c=='0'&&"xXbBoO".indexOf(at(end))>=0;while(end<limit){char x=at(end);if(Character.isLetterOrDigit(x)||x=='_'){end++;}
       else if(x=='.'&&Character.isDigit(at(end+1)))end++;else if(!prefixed&&(x=='+'||x=='-')&&(at(end-1)=='e'||at(end-1)=='E'))end++;else break;}token=NUMBER;return;}
     if(c=='@'){token=ATTRIBUTE;return;}
-    if("()[]{};,.:".indexOf(c)>=0){token=PUNCT;return;}
+    if("()[]{};,.:".indexOf(c)>=0){token=switch(c){case '('->LPAREN;case ')'->RPAREN;case '['->LBRACK;case ']'->RBRACK;case '{'->LBRACE;case '}'->RBRACE;default->PUNCT;};return;}
     token="!%&*+-/<=>?^|~".indexOf(c)>=0?OPERATOR:TokenType.BAD_CHARACTER;
   }
   @Override public int getState(){return 0;}

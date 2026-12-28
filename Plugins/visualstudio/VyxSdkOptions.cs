@@ -67,10 +67,11 @@ namespace Vyx.VisualStudio {
    }
   }
   internal void Cancel(){active?.Cancel();}
-  internal void Save(){
+  internal void Save(bool restart=true){
    if(Busy)throw new InvalidOperationException("Wait for or cancel the SDK download.");
-   VyxSdkInstaller.SaveSelected(VyxSdkInstaller.ConfigRoot,Compiler.Text.Trim());
-   CompilerLocator.ExportProcessSelection(Compiler.Text.Trim());
+   string selected=Compiler.Text.Trim();
+   if(restart)ThreadHelper.JoinableTaskFactory.Run(()=>VyxLanguageClient.SaveSdkSelectionAsync(VyxSdkInstaller.ConfigRoot,selected));
+   else VyxLanguageClient.PersistSelection(VyxSdkInstaller.ConfigRoot,selected);
   }
   async Task DownloadSdkAsync(bool useLatest){
    if(Busy)return;
@@ -123,7 +124,7 @@ namespace Vyx.VisualStudio {
     var ok=new Button{Text="Use Compiler",AutoSize=true};var cancel=new Button{Text="Cancel",DialogResult=DialogResult.Cancel,AutoSize=true};
     ok.Click+=(s,e)=>{try{
      if(string.IsNullOrWhiteSpace(content.Compiler.Text))throw new FileNotFoundException("Browse for vyxc.exe or select an official SDK first.");
-     content.Save();dialog.DialogResult=DialogResult.OK;dialog.Close();
+     content.Save(false);dialog.DialogResult=DialogResult.OK;dialog.Close();
     }catch(Exception ex){MessageBox.Show(dialog,ex.Message,"Vyx SDK",MessageBoxButtons.OK,MessageBoxIcon.Warning);}};
     row.Controls.Add(cancel);row.Controls.Add(ok);dialog.Controls.Add(content);dialog.Controls.Add(row);dialog.CancelButton=cancel;
     dialog.FormClosing+=(s,e)=>{if(content.Busy){content.Cancel();e.Cancel=true;}};

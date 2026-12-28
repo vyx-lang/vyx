@@ -63,7 +63,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     # Debug PE images embed the absolute path to their PDB. Compare release
     # compiler binaries so the generation directory is not part of the image.
-    env = dict(os.environ, CMAKE_BUILD_TYPE="Release", VYX_CMAKE=args.cmake,
-               VYX_NINJA=args.ninja, VYX_PYTHON=str(Path(tempfile.gettempdir()) / "vyx-unavailable-python"))
+    # Installed compiler project bootstrap must not invoke either build
+    # program; deliberately poison both paths. The version hook itself is
+    # native Vyx, and no Python dependency is needed for this graph.
+    invalid = Path(tempfile.gettempdir()) / "vyx-unavailable-native-project-tool"
+    env = dict(os.environ, VYX_PROJECT_ENGINE="native", VYX_CMAKE=str(invalid / "cmake"),
+               VYX_NINJA=str(invalid / "ninja"), VYX_PYTHON=str(invalid / "python"))
     with tempfile.TemporaryDirectory(prefix="vyx-bootstrap-") as workspace:
         verify(Path(args.compiler).resolve(strict=True), Path(workspace), env)

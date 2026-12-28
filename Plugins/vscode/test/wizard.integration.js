@@ -11,7 +11,7 @@ async function runTask(command,options){
 }
 async function run(){
  const ext=vscode.extensions.getExtension('vyx-lang.vyx-language');assert.ok(ext);await ext.activate();
- assert.equal(ext.packageJSON.version,'0.4.73');
+ assert.equal(ext.packageJSON.version,'0.4.74');
  const commands=await vscode.commands.getCommands(true);for(const id of ['vyx.installSdk','vyx.selectCompiler','vyx.selectAdapter','vyx.debugConfiguration'])assert.ok(commands.includes(id));
  const cancelledInstall=vscode.commands.executeCommand('vyx.installSdk');await sleep(500);await vscode.commands.executeCommand('workbench.action.closeQuickOpen');await cancelledInstall;
  console.log('PASS real VS Code SDK setup command opened and cancellation returned without installing');
