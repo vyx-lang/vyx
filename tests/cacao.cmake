@@ -49,9 +49,16 @@ file(WRITE "${OUT}/Vyx.toml" "${manifest}")
 execute_process(COMMAND "${COMPILER}" metadata WORKING_DIRECTORY "${OUT}"
                 OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
 file(SHA256 "${OUT}/Vyx.lock" before)
+set(job_args)
+if(NOT "$ENV{VYX_CACAO_TEST_JOBS}" STREQUAL "")
+    if(NOT "$ENV{VYX_CACAO_TEST_JOBS}" MATCHES "^[1-9][0-9]*$")
+        message(FATAL_ERROR "VYX_CACAO_TEST_JOBS must be a positive worker count")
+    endif()
+    list(APPEND job_args -j "$ENV{VYX_CACAO_TEST_JOBS}")
+endif()
 foreach(client IN LISTS clients)
     set(receipt "${OUT}/${client}.txt")
-    execute_process(COMMAND "${COMPILER}" build --locked --target "${client}" --artifact-file "${receipt}" -O2
+    execute_process(COMMAND "${COMPILER}" build --locked --target "${client}" --artifact-file "${receipt}" -O2 ${job_args}
         WORKING_DIRECTORY "${OUT}" COMMAND_ERROR_IS_FATAL ANY)
     file(READ "${receipt}" program)
     string(STRIP "${program}" program)
@@ -70,7 +77,7 @@ foreach(client IN LISTS clients)
         endif()
         file(MAKE_DIRECTORY "${OUT}/run-${api}")
         execute_process(COMMAND "${program}" "${api}" "${tests}/cacao/triangle.slang"
-            "${tests}/../stdlib/cacao/shaders/readback.slang" WORKING_DIRECTORY "${OUT}/run-${api}"
+            "${tests}/../stdlib/cacao/shaders/readback.slang" "${tests}/cacao/portable_instanced.slang" WORKING_DIRECTORY "${OUT}/run-${api}"
             TIMEOUT 90 RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
         if(NOT result EQUAL 42)
             message(FATAL_ERROR "${api} ${client} exited ${result}\n${output}\n${error}")
@@ -79,10 +86,13 @@ foreach(client IN LISTS clients)
             if(NOT output MATCHES "ExecuteNative callback and destructor verified")
                 message(FATAL_ERROR "Missing callback lifetime check for ${api}")
             endif()
-            if(api MATCHES "^(11|12|gl)$" AND
+            if(WIN32 AND
                (NOT output MATCHES "EasyContext acquired, cleared and presented" OR error MATCHES "GetData failed"))
                 message(FATAL_ERROR "Failed Cacao presentation for ${api}\n${output}\n${error}")
             endif()
+        endif()
+        if(client STREQUAL "render" AND NOT output MATCHES "portable one-pipeline instance-rate RGBA oracle: 4096/4096 pixels")
+            message(FATAL_ERROR "Portable instance-rate common shader pixel oracle did not run for ${api}")
         endif()
         if(client STREQUAL "render" AND NOT output MATCHES "explicit DrawIndexed verified after releasing inputs")
             message(FATAL_ERROR "Explicit Cacao command test did not run for ${api}")

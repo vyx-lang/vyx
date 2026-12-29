@@ -39,3 +39,16 @@ endif()
 get_filename_component(file "${library}" NAME)
 execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${sdk}/${library}" "${bin}/${file}"
     COMMAND_ERROR_IS_FATAL ANY)
+
+if(WIN32 AND NOT platform STREQUAL "android")
+    foreach(required IN ITEMS include/D3D12MemAlloc.h include/glad/glad.h
+            include/dawn/webgpu.h lib/dawn.lib)
+        if(NOT EXISTS "${sdk}/${required}")
+            message(FATAL_ERROR "Missing bundled SDK dependency ${required}")
+        endif()
+    endforeach()
+    foreach(file IN ITEMS dxcompiler.dll dxil.dll dawn.dll slang-compiler.dll slang-glslang.dll)
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${sdk}/bin/${file}" "${bin}/${file}"
+            COMMAND_ERROR_IS_FATAL ANY)
+    endforeach()
+endif()

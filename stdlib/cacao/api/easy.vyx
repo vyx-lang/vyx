@@ -20,7 +20,7 @@ pub struct QuickPipeline {
 
 pub struct EasyContext {
     pub instance: Instance, pub adapter: Adapter, pub device: Device, pub surface: Surface,
-    pub swapchain: Swapchain, pub graphicsQueue: Queue, pub sync: Synchronization,
+    pub swapchain: Swapchain, pub graphicsQueue: Queue, pub presentQueue: Queue, pub sync: Synchronization,
     pub compiler: ShaderCompiler, pub limits: DeviceLimits, pub frameIndex: u32,
     pub imageIndex: u32, pub framesInFlight: u32
 }
@@ -52,10 +52,32 @@ impl EasyContext {
         return adapter.CreateDevice(&dci);
     }
 
-    fn create_swapchain(device: &Device, surface: &Surface, config: &EasyConfig) -> Result<Swapchain,CacaoError> {
+    fn create_swapchain(device: &Device, adapter: &Adapter, surface: &Surface, config: &EasyConfig) -> Result<Swapchain,CacaoError> {
+        let modes = surface.GetSupportedPresentModes(adapter)?;
+        var immediate = false;
+        var mailbox = false;
+        for item in &modes {
+            if (*item == PresentMode::Immediate) { immediate = true; }
+            if (*item == PresentMode::Mailbox) { mailbox = true; }
+        }
+        let mode = if (config.vsync) { PresentMode::Fifo } elif (immediate) { PresentMode::Immediate }
+            elif (mailbox) { PresentMode::Mailbox } else { PresentMode::Fifo };
+        let formats = surface.GetSupportedFormats(adapter)?;
+        var bgra = false;
+        var rgba = false;
+        for item in &formats {
+            if (item.colorSpace == ColorSpace::SRGB_NONLINEAR) {
+                if (item.format == Format::BGRA8_UNORM) { bgra = true; }
+                if (item.format == Format::RGBA8_UNORM) { rgba = true; }
+            }
+        }
+        if (!bgra && !rgba) {
+            return Err(CacaoError { code: -1, message: String::from("No common non-sRGB BGRA8/RGBA8 presentable format") });
+        }
+        let format = if (bgra) { Format::BGRA8_UNORM } else { Format::RGBA8_UNORM };
         var builder = SwapchainBuilder::new();
-        let mode = if (config.vsync) { PresentMode::Fifo } else { PresentMode::Mailbox };
-        builder.SetExtent(config.width,config.height).SetFormat(Format::BGRA8_UNORM).SetPresentMode(mode).SetSurface(surface);
+        builder.SetExtent(config.width,config.height).SetFormat(format).SetColorSpace(ColorSpace::SRGB_NONLINEAR);
+        builder.SetPresentMode(mode).SetSurface(surface);
         return device.CreateSwapchain(builder.Build());
     }
 
@@ -66,21 +88,25 @@ impl EasyContext {
         let adapter = Self::first_adapter(&instance)?;
         let limits = adapter.QueryLimits()?;
         let device = Self::create_device(&adapter,&surface)?;
-        let swapchain = Self::create_swapchain(&device,&surface,config)?;
+        let swapchain = Self::create_swapchain(&device,&adapter,&surface,config)?;
         let count = swapchain.GetImageCount()?;
         let frames = if (count > 1) { count - 1 } else { 1u32 };
         let sync = device.CreateSynchronization(frames)?;
-        let backend = instance.GetType()?;
         let queue = device.GetQueue(QueueType::Graphics,0)?;
-        let compiler = ShaderCompiler::Create(backend)?;
+        let selected_present: Result<Queue,CacaoError> = match surface.GetPresentQueue(&device) {
+            case Ok(value) => Ok(value),
+            case Err(e) => if (e.code == -4) { Ok(queue.clone()) } else { Err(e) }
+        };
+        let present = selected_present?;
+        let compiler = instance.CreateShaderCompiler()?;
         return Ok(Self { instance: instance, adapter: adapter, device: device, surface: surface,
-            swapchain: swapchain, graphicsQueue: queue, sync: sync, compiler: compiler, limits: limits,
+            swapchain: swapchain, graphicsQueue: queue, presentQueue: present, sync: sync, compiler: compiler, limits: limits,
             frameIndex: 0, imageIndex: 0, framesInFlight: frames });
     }
 
     pub fn BeginFrame(&mut self) -> Result<CommandBufferEncoder,CacaoError> {
         self.sync.WaitForFrame(self.frameIndex)?;
-        var idx = 0i32;
+        var idx = -1i32;
         let status = self.swapchain.AcquireNextImage(&self.sync,self.frameIndex as i32,&mut idx)?;
         if ((status != SwapchainResult::Success && status != SwapchainResult::Suboptimal) || idx < 0) {
             return Err(CacaoError { code: status.bits as i32, message: String::from("Cannot acquire swapchain image") });
@@ -94,13 +120,20 @@ impl EasyContext {
     pub fn EndFrame(&mut self, cmd: &CommandBufferEncoder) -> Result<(),CacaoError> {
         cmd.End()?;
         self.graphicsQueue.Submit(cmd,&self.sync,self.frameIndex)?;
-        let status = self.swapchain.Present(&self.graphicsQueue,&self.sync,self.frameIndex)?;
+        let status = self.swapchain.Present(&self.presentQueue,&self.sync,self.frameIndex)?;
         if (status != SwapchainResult::Success && status != SwapchainResult::Suboptimal) {
             return Err(CacaoError { code: status.bits as i32, message: String::from("Cannot present swapchain image") });
         }
         self.frameIndex = (self.frameIndex + 1) % self.framesInFlight;
         return Ok(());
     }
+    // A recorded render fence alone does not prove subsequently enqueued presentation completed.
+    pub fn WaitIdle(&self) -> Result<(),CacaoError> {
+        self.graphicsQueue.WaitIdle()?;
+        if (!self.graphicsQueue.SameQueue(&self.presentQueue)?) { self.presentQueue.WaitIdle()?; }
+        return Ok(());
+    }
+    fn drop(&mut self) -> void { self.WaitIdle(); }
     pub fn LoadShader(&self, path: &str, entry: &str, stage: ShaderStage) -> Result<ShaderModule,CacaoError> {
         var info = ShaderCreateInfo::new();
         info.SourcePath = String::from(path);
@@ -114,12 +147,16 @@ impl EasyContext {
         let buffer = self.device.CreateBuffer(builder.Build())?;
         if (!ptr_is_null(data)) {
             let dest = buffer.Map()? as *u8;
-            if (!ptr_is_null(dest)) {
-                let src = data as *u8;
-                var i = 0usize;
-                while (i < size as usize) { dest[i] = src[i]; i += 1; }
+            if (ptr_is_null(dest)) {
+                return Err(CacaoError { code: -1, message: String::from("Could not map upload buffer") });
             }
-            buffer.Unmap()?;
+            let src = data as *u8;
+            var i = 0usize;
+            while (i < size as usize) { dest[i] = src[i]; i += 1; }
+            let flushed = buffer.Flush(0,size);
+            let unmapped = buffer.Unmap();
+            flushed?;
+            unmapped?;
         }
         return Ok(buffer);
     }
@@ -160,9 +197,17 @@ impl EasyContext {
         return self.device.CreatePipelineLayout(pl.Build());
     }
 
-    fn quick_pool(&self) -> Result<DescriptorPool,CacaoError> {
+    fn quick_pool(&self, bindings: &Vec<DescriptorSetLayoutBinding>) -> Result<DescriptorPool,CacaoError> {
         var poolInfo = DescriptorPoolCreateInfo::new();
         poolInfo.MaxSets = self.framesInFlight * 2;
+        for binding in bindings {
+            let count = binding.Count * poolInfo.MaxSets;
+            var found = false;
+            for item in &mut poolInfo.PoolSizes {
+                if (item.Type == binding.Type) { item.Count += count; found = true; break; }
+            }
+            if (!found) { poolInfo.PoolSizes.push(DescriptorPoolSize { Type: binding.Type, Count: count }); }
+        }
         return self.device.CreateDescriptorPool(&poolInfo);
     }
 
@@ -178,7 +223,7 @@ impl EasyContext {
             -> Result<QuickPipeline,CacaoError> {
         let set = self.quick_set(bindings)?;
         let layout = self.quick_layout(&set)?;
-        let pool = self.quick_pool()?;
+        let pool = self.quick_pool(bindings)?;
         let pipeline = self.graphics_pipeline(vs,fs,&layout)?;
         return Ok(QuickPipeline { pipeline: pipeline, layout: layout, descriptorLayout: set, descriptorPool: pool });
     }
@@ -188,12 +233,14 @@ impl EasyContext {
         var info = RenderingInfo::new();
         info.RenderArea = Rect2D { OffsetX: 0, OffsetY: 0, Width: size.width, Height: size.height };
         var color = RenderingAttachmentInfo::new();
-        // Cacao GL presents framebuffer 0. Its swapchain has no texture object.
-        if (self.instance.GetType()? != BackendType::OpenGL) {
-            let target = self.swapchain.GetBackBuffer(self.imageIndex)?;
-            cmd.TransitionImage(&target,ImageTransition::UndefinedToColorAttachment)?;
-            color.Texture = Some(target);
-        }
+        // Every backend, including GL, now exposes the actual swapchain texture.
+        // Do not discard a previously presented image by forcing Undefined.
+        let target = self.swapchain.GetBackBuffer(self.imageIndex)?;
+        let transition = if (target.GetCurrentState()? == ResourceState::Present) {
+            ImageTransition::PresentToColorAttachment
+        } else { ImageTransition::UndefinedToColorAttachment };
+        cmd.TransitionImage(&target,transition)?;
+        color.Texture = Some(target);
         color.ClearValue = ClearValue::ColorFloat(r,g,b,a);
         info.ColorAttachments.push(color);
         cmd.BeginRendering(&info)?;
@@ -205,7 +252,6 @@ impl EasyContext {
     }
     pub fn EndRendering(&self, cmd: &CommandBufferEncoder) -> Result<(),CacaoError> {
         cmd.EndRendering()?;
-        if (self.instance.GetType()? == BackendType::OpenGL) { return Ok(()); }
         let target = self.swapchain.GetBackBuffer(self.imageIndex)?;
         return cmd.TransitionImage(&target,ImageTransition::ColorAttachmentToPresent);
     }

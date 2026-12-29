@@ -4,7 +4,7 @@
 
 [原生声明](native/bindings.vyx) 随包发布，[构建脚本](build/prepare.cmake)按所选 SDK 准备契约。当前图形包的目标配置只覆盖 Windows 和 Linux。编译器的 macOS SDK 不包含 macOS 图形后端。
 
-在 `Vyx.toml` 的 `[dependencies]` 加上 `graphics = "std:cacao"`，在目标的 `deps` 加入 `"graphics"`。导入 `use std.cacao;` 即可按 [Cacao 的 C++ 接口](https://github.com/NGLSG/Cacao/blob/80a315425fa75175c9ecdfe84d073d9a3ebf56cb/include/Cacao.hpp) 使用实例、设备、资源和命令。需要直接操作 `Vec` 和 `Dict` 时加上 `std:collections` 依赖并导入 `std.collections`。
+在 `Vyx.toml` 的 `[dependencies]` 加上 `graphics = "std:cacao"`，在目标的 `deps` 加入 `"graphics"`。导入 `use std.cacao;` 即可按 [Cacao 的 C++ 接口](https://github.com/NGLSG/Cacao/blob/f1e1a0e2a5d6a21cff458a1b4b0b51815c62849f/include/Cacao.hpp) 使用实例、设备、资源和命令。需要直接操作 `Vec` 和 `Dict` 时加上 `std:collections` 依赖并导入 `std.collections`。
 
 ## 运行三角形
 
@@ -102,9 +102,9 @@ fn triangle(ctx: &EasyContext) -> Result<GraphicsPipeline,CacaoError> {
 
 - `Begin()` 后可以执行复制、屏障和计算指令。绘制放在 `BeginRendering()` 和 `EndRendering()` 之间。调用 `End()` 后，`queue.Submit(cmd)?` 消费编码器，命令中引用的管线、纹理、缓冲区、描述符集随命令保留。显式提交不在 Vyx 层自动等待。使用同一个 `queue` 调用 `WaitIdle()?` 再读回。队列离开作用域时也会等待尚未回收的命令。Vulkan 后端按 Cacao 的命令池约束向图形队列提交。
 - `CreateBuffer(&info)` 按描述符直接分配，读取前请先初始化要用的字节。用途可以组合，例如 `BufferUsageFlags::TransferDst | BufferUsageFlags::IndexBuffer`。CPU 可访问的缓冲区用 `var m = buffer.Map()?;` 独占借用，在映射上调用 `read`、`write`、`Flush` 和 `Unmap`。作用域退出会自动解除仍有效的映射。显式 `CopyBuffer` 由调用者指定同步，WebGPU 的偏移与长度须按 4 字节对齐。参见[传输和映射示例](../../tests/stdlib_cacao_buffer.vyx)。
-- `RenderingInfo::new` 默认清屏并保存结果。要保留已绘制的内容，保持颜色附件布局并将 `color_attachment.load_op` 设为 `AttachmentLoadOp::Load`。从 `Undefined` 转换会丢弃原内容。使用 `Viewport::for_target` 可按后端统一图像方向，也可以直接填入 `Viewport` 各字段。参见[索引绘制](../../tests/stdlib_cacao_render.vyx)。
+- `RenderingInfo::new` 默认清屏并保存结果。要保留已绘制的内容，保持颜色附件布局并将 `color_attachment.load_op` 设为 `AttachmentLoadOp::Load`。从 `Undefined` 转换会丢弃原内容。使用 `Viewport::for_target` 或具有正宽高的 `Viewport`；后端负责统一坐标，不需要自行翻转，也不要传负高度。参见[索引绘制](../../tests/stdlib_cacao_render.vyx)。
 - 描述符集按布局写入全部槽位，调用 `Update()` 后绑定。录制命令引用该集期间不可改写。当前每次绑定一个集，`first` 是它在管线布局中的序号。着色器可见性可以写作 `ShaderStage::Vertex | ShaderStage::Fragment`。计算着色器读回使用显式的图形到计算、计算到主机屏障，见 [graphics_readback.vyx](offscreen/graphics_readback.vyx)。
-- 同一设备、队列和关联资源应在创建线程上操作。每个队列对象跟踪自己的提交。多次 `GetQueue` 取得的对象分别等待和回收各自持有的命令。
+- 同一设备、队列和关联资源应在创建线程上操作。每个队列对象跟踪自己的提交。多次 `GetQueue` 取得的对象可能引用同一原生队列，可用主接口 `std.cacao.Queue.SameQueue(&other)?` 比较。`EasyContext.WaitIdle()?` 等待图形和独立呈现队列；它也在析构时尝试排空队列。不需要每帧插入全队列同步。
 
 ### 快捷写法
 
@@ -152,25 +152,25 @@ Vulkan 默认把图像复制到 CPU 可读的暂存缓冲区，恢复渲染目�
 
 示例的 Vulkan 顶点入口使用 `SV_VulkanVertexID`，直接读取 `VertexIndex`。本例从第 0 个顶点开始绘制，设备未启用 Slang 为 Vulkan 上的 `SV_VertexID` 引入的 `DrawParameters`。其他后端沿用默认入口 `mainVS`。
 
-Windows 钩子用 LLVM 的 `llvm-readobj` 检查 Cacao.dll 的原生导出，只为启用的后端生成 DCI 操作。D3D12 头文件引用 `D3D12MemAlloc.h`，默认下载与发布包同一提交的头文件，独立安装的 SDK 可设置 `VYX_D3D12MA_INCLUDE`。
+Windows 钩子用 LLVM 的 `llvm-readobj` 检查 Cacao.dll 的原生导出，只为启用的后端生成 DCI 操作。D3D12 头文件引用 `D3D12MemAlloc.h`，新的 Windows 发布包提供配套头文件；独立安装的 SDK 可设置 `VYX_D3D12MA_INCLUDE`。D3D12 的验证层属于进程级选项，首次创建设备之前应启用，不应在已有非验证设备后重新启用。
 
-Windows 的 OpenGL 4.5 后端用 `Device::open(Backend::OpenGL)?` 打开。Windows 发布包未编入 WGL。使用自建 SDK，或在源码构建时设置 `VYX_CACAO_OPENGL=ON` 启用上游 GL 和 GLAD。已有 SDK 可指定 `VYX_GLAD_INCLUDE`。设备持有隐藏的 WGL 表面，操作前切换到所属上下文。请在创建线程上使用并释放设备和资源。
+Windows 的 OpenGL 4.5 后端用 `Device::open(Backend::OpenGL)?` 打开。新 Windows 发布包已编入 WGL，调用方式与其他四个后端一致。自建源码 SDK 可设置 `VYX_CACAO_OPENGL=ON` 启用上游 GL 和 GLAD。已有 SDK 可指定 `VYX_GLAD_INCLUDE`。设备持有隐藏的 WGL 表面，操作前切换到所属上下文。请在创建线程上使用并释放设备和资源。
 
-五个后端的离屏图像都以左上角为首像素，向右、向下依次排列。像素 `(x, y)` 的红色通道位于 `(y * width + x) * 4`。顶点着色器输出的正 Y 方向朝上。Vulkan 和 D3D12 在设置视口时统一方向，OpenGL 在创建私有上下文时设置裁剪原点。使用旧版本时自行翻转过图像或顶点 Y 的程序，升级后请去掉对应的补偿。
+五个后端的离屏图像都以左上角为首像素，向右、向下依次排列。像素 `(x, y)` 的红色通道位于 `(y * width + x) * 4`。顶点着色器输出的正 Y 方向朝上。Vulkan 在原生后端转换视口；D3D11/D3D12/WebGPU 使用正高度，OpenGL 使用统一的零到一深度裁剪约定。使用旧版本时自行翻转过图像或顶点 Y 的程序，升级后请去掉对应的补偿。
 
-原生 WebGPU 用 `Device::open(Backend::WebGPU)?` 打开。Windows 发布包带有 `dawn.dll`，钩子自动取得匹配的 Dawn 头文件和导入库。使用自建 SDK 时，DCI 从 `VYX_DAWN_SDK` 或 SDK 内 `_deps/dawn-src` 读取匹配的 `include/dawn/webgpu.h` 与 `lib/dawn.lib`。像素复制使用 Cacao 的编码器和队列，等待 Dawn 映射完成后再读取。浏览器 WebGPU 由独立的 Web 构建目标提供。
+原生 WebGPU 用 `Device::open(Backend::WebGPU)?` 打开。Windows 发布包同时带有 `dawn.dll`、匹配的 Dawn 头文件和导入库。使用自建 SDK 时，DCI 从 SDK 本身、`VYX_DAWN_SDK` 或 SDK 内 `_deps/dawn-src` 读取匹配的 `include/dawn/webgpu.h` 与 `lib/dawn.lib`；指定外部 Dawn 时必须带相同的运行库进行 SHA-256 比对。像素复制使用 Cacao 的编码器和队列，等待 Dawn 映射完成后再读取。浏览器 WebGPU 由独立的 Web 构建目标提供。
 
 ## 构建与依赖
 
-默认从 [Cacao Releases · prebuilt-80a315425fa7](https://github.com/NGLSG/Cacao/releases/tag/prebuilt-80a315425fa7) 下载与目标匹配的预编译 SDK。版本对应 [master 提交 `80a3154`](https://github.com/NGLSG/Cacao/commit/80a315425fa75175c9ecdfe84d073d9a3ebf56cb)。[`releases.cmake`](build/releases.cmake) 固定提交、归档和 SHA-256。`pre-build` 在项目的目标构建目录缓存归档与解压内容，重用前核对归档摘要。升级时同步更新校验值和原生声明。
+默认从 [Cacao Releases · prebuilt-f1e1a0e2a5d6](https://github.com/NGLSG/Cacao/releases/tag/prebuilt-f1e1a0e2a5d6) 下载与目标匹配的预编译 SDK。版本对应 [master 提交 `f1e1a0e`](https://github.com/NGLSG/Cacao/commit/f1e1a0e2a5d6a21cff458a1b4b0b51815c62849f)。[`releases.cmake`](build/releases.cmake) 固定提交、归档和 SHA-256。`pre-build` 在项目的目标构建目录缓存归档与解压内容，重用前核对归档摘要。升级时同步更新校验值和原生声明。
 
 | 目标 | 发布文件 | 编译和部署 |
 | --- | --- | --- |
-| Windows x64 MSVC | `Cacao-windows-x64.zip` | D3D11、D3D12、Vulkan、WebGPU。钩子补齐 D3D12MA 头文件、Dawn 开发包和 DXC 运行库。 |
+| Windows x64 MSVC | `Cacao-windows-x64.zip` | D3D11、D3D12、Vulkan、OpenGL 4.5、WebGPU。发布包包含匹配的 D3D12MA/GLAD/Dawn 开发文件与 DXC 运行库。 |
 | Linux x86-64 GNU | `Cacao-linux-x64.tar.gz` | 使用 Xlib 和 Vulkan 开发头文件，钩子补齐 GLAD 头文件。与程序一起分发 `libCacao.so` 和 Slang 的全部 `.so*`。 |
 | Android arm64-v8a，API 29 起 | `Cacao-android-arm64.tar.gz` | Vulkan、OpenGL ES。使用 NDK 和 Vulkan-Hpp，打包 `out/` 下的动态库。 |
 
-上表中的附加下载也校验 SHA-256。Windows 会比对 Dawn 包和 Cacao 包中的 `dawn.dll`。可用 `VYX_DAWN_SDK`、`VYX_DXC_BIN` 指定本地依赖。其他目标没有匹配的发布包时，构建会报告目标三元组。
+上表中的发布归档和 Linux 所需的附加头文件均校验 SHA-256。Windows 使用发布包内的 Dawn 和 DXC；指定外部 Dawn 时会比对运行库。可用 `VYX_DAWN_SDK`、`VYX_DXC_BIN` 指定本地依赖。其他目标没有匹配的发布包时，构建会报告目标三元组。
 
 已有本地 SDK 或需要自选后端时，在运行 `vyxc build` 或 `vyxc run` 前设置下列变量。
 
@@ -219,7 +219,7 @@ Windows 钩子将运行时 DLL 放在项目输出目录。Linux 在构建目录�
 
 在具备无绑定资源、稀疏纹理、二级可变着色率和时间戳查询的 D3D12 设备上，设置 `VYX_CACAO_TESTS=12` 和 `VYX_CACAO_EXTENDED_TESTS=12` 可运行[扩展测试](../../tests/stdlib_cacao_advanced.vyx)。在 RTX 5080 上实测了无绑定采样器管理、稀疏纹理映射、两轮着色率图像上传和 GPU 计时。默认 Windows 发布包可直接运行这组测试。
 
-表中的像素读回和提交前释放输入对象由 `std.cacao.offscreen` 测试。直接调用 `std.cacao` 的程序也在五个后端编译 Slang、绘制、提交队列，并检查多阶段反射、回调的执行和释放。D3D11、D3D12、OpenGL 额外验证隐藏窗口的交换链。Vulkan 还提交同时包含两张颜色附件和一张 D32F 深度附件的渲染通道。Linux 的 XCB、Xlib、Wayland 组合验证了 Vulkan 离屏运行，未覆盖桌面窗口呈现。光线追踪、稀疏驻留、可变着色率等接口需要对应的 SDK 和硬件，测试不代表每台设备都支持这些功能。
+表中的像素读回和提交前释放输入对象由 `std.cacao.offscreen` 测试。直接调用 `std.cacao` 的程序也在五个后端编译 Slang、绘制、提交队列，并检查多阶段反射、回调的执行和释放。Windows 的五个后端额外验证窗口交换链、FIFO 与无垂直同步模式选择及多帧重用。`EasyContext` 在 `vsync=false` 时依支持情况优先 Immediate（D3D12 支持时允许 tearing）、再 Mailbox、最后 FIFO；`GetPresentMode()` 可读取实际模式。见[共同实例化管线](../../tests/cacao/portable_instanced.slang)，显式顶点和实例输入不需要后端专用着色器入口。Vulkan 还提交同时包含两张颜色附件和一张 D32F 深度附件的渲染通道。Linux 的 XCB、Xlib、Wayland 组合验证了 Vulkan 离屏运行，未覆盖桌面窗口呈现。光线追踪、稀疏驻留、可变着色率等接口需要对应的 SDK 和硬件，测试不代表每台设备都支持这些功能。
 
 运行 `build.cacao` 前设置 `VYX_CACAO_TESTS=vk`，或在 Windows 上从 `vk,12,11,gl,wgpu` 中选择 SDK 支持的后端。测试会核对三角形的方向和逐像素颜色、清屏后每个像素的四个通道、非对齐行宽、再次绘制以及设备切换。Vulkan 还会交替使用原生复制和计算着色器，对比同一帧的每个字节。未选择后端时该测试会跳过。另可运行 `language.dci_members` 在无 GPU 环境下验证共享对象、虚方法和异常路径。
 

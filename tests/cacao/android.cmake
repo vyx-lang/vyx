@@ -26,8 +26,15 @@ sources = [\"${CMAKE_CURRENT_LIST_DIR}/android.vyx\"]
 deps = [\"graphics\"]
 link_args = [\"-Wl,--no-undefined\"]
 ")
+set(job_args)
+if(NOT "$ENV{VYX_CACAO_TEST_JOBS}" STREQUAL "")
+    if(NOT "$ENV{VYX_CACAO_TEST_JOBS}" MATCHES "^[1-9][0-9]*$")
+        message(FATAL_ERROR "VYX_CACAO_TEST_JOBS must be a positive worker count")
+    endif()
+    list(APPEND job_args -j "$ENV{VYX_CACAO_TEST_JOBS}")
+endif()
 execute_process(COMMAND "${COMPILER}" build --triplet aarch64-linux-android29 --target app
-    --artifact-file "${OUT}/artifact.txt" -O2 WORKING_DIRECTORY "${OUT}" COMMAND_ERROR_IS_FATAL ANY)
+    --artifact-file "${OUT}/artifact.txt" -O2 ${job_args} WORKING_DIRECTORY "${OUT}" COMMAND_ERROR_IS_FATAL ANY)
 file(READ "${OUT}/artifact.txt" app)
 string(STRIP "${app}" app)
 get_filename_component(bin "${app}" DIRECTORY)
