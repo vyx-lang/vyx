@@ -8,10 +8,13 @@ from lsp import Client
 HERE=Path(__file__).resolve().parent
 BASE='''module editor_rtti;
 use std.any;
+use std.reflect;
+struct Probe { @[reflect] pub value:i32 }
 fn main()->i32 {
     let source = 42i32;
     let info = typeof(source);
     let boxed = source as Any;
+    let table = indexedFields::<Probe>();
     let count = info.typeSize;
     let restored = boxed as i32;
     return restored;
@@ -22,10 +25,11 @@ name="editor_rtti"
 default="app"
 [dependencies]
 any="std:any"
+std="std:std"
 [targets.app]
 kind="exe"
 sources=["main.vyx"]
-deps=["any"]
+deps=["any","std"]
 '''
 PROPERTIES={"typeName","typeid","abiName","typeSize","alignSize","bitsSize"}
 
@@ -79,7 +83,12 @@ def verify(compiler, root, env):
         assert "get_mut" not in methods,methods
         mutable=completion(BASE.replace("let boxed","var boxed").replace("info.typeSize;","boxed.;"),"boxed.",".")
         assert "get_mut" in mutable and "get::<" in mutable["get"]["insertText"],mutable
-        print("Real LSP RTTI six readonly fields, generic/partial completion, builtin snippet/highlight and Any methods PASS",flush=True)
+        indexed=completion(BASE.replace("info.typeSize;","table.;"),"table.",".")
+        assert {"find","at","count","iter"}<=set(indexed),indexed
+        assert not {"members","buckets","bucket_count"}&set(indexed),indexed
+        index_factory=completion(BASE.replace("indexedFields::<Probe>();","indexedF;"),"= indexedF")
+        assert "indexedFields" in index_factory,index_factory
+        print("Real LSP RTTI six readonly fields, generic/partial completion, builtin snippet/highlight, Any and IndexedMembers methods PASS",flush=True)
     finally:
         if client.proc.poll() is None:
             try:

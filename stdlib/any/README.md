@@ -32,6 +32,12 @@ The owner is move-only and not transferable via a generic Send/Sync promise.
 It uses a single payload allocation and immutable per-concrete-type metadata.
 A candidate must match the type identity, complete ABI spelling and
 canonical type name, size and alignment; only then is typed access allowed.
+A different 128-bit type ID is rejected immediately. After the layout and
+both text lengths agree, identical immutable ABI/name byte-span addresses
+are exact witnesses. Separately compiled modules can use different addresses;
+those cases use exact byte comparisons, including optimized builds. No
+local-static initialization of a candidate is necessary. Hash collisions
+cannot authorize a reinterpretation of a different owned payload.
 This is not a foreign ABI/ODR compatibility check for independently built
 incompatible code.
 

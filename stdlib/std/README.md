@@ -66,3 +66,12 @@ fn main() -> i32 {
 字段和方法用 `@[reflect]` 登记。可直接查看[编译期记录与运行时调用](../../Effect.md#6-反射的编译期与运行期)和[按成员 ID 绑定的示例](../../tests/stdlib_inventory.vyx)。
 
 `use std.reflect;` 导入 `fields::<T>()`、`methods::<T>()` 和 `abiName::<T>()`。成员表可以通过 `find(name)` 查找已登记的公开成员，详见 [反射回归示例](../../tests/stdlib_reflect.vyx)。
+
+普通 `Members<T>` 保持原 ABI 和按声明顺序的公开成员视图；短名字先比较长度，再在有效字节范围内比较。大型重复查找可显式使用 `indexedFields::<T>()` / `indexedMethods::<T>()`，返回 `IndexedMembers<T>`，同样提供 `count`、`at`、`iter`、`find`。当前少于 32 个（含历史别名）时仍使用小表线性扫描，较大的表由编译器只读构建开放寻址索引，不进行运行时分配。哈希只是候选定位：准确比较完整名字后才返回，包含别名、重载首选及可见性语义，哈希碰撞不会误命中。
+
+```vyx
+let members = indexedFields::<MyRecord>();
+let found = members.find("someField");
+```
+
+`Type.of(T).findField` / `findMethod` 保留原首匹配顺序，并在命中后停止；常见短名字生成有长度守卫、未对齐安全的直接字节比较，而不是调用运行时排序比较。

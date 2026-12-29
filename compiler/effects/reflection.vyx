@@ -170,7 +170,7 @@ fn reflection_members(owner: i32, methods: bool, cx: &mut CompilerSession, publi
 // Rows expose names and stable handles, never storage offsets or method addresses.
 // Canonical rows come first. Historical field spellings are lookup-only rows.
 derive(Copy)
-struct ReflectionTable { owner: i32, methods: bool, members: i32, rows: i32 }
+struct ReflectionTable { owner: i32, methods: bool, members: i32, rows: i32, names:i32, index_slots:i32 }
 
 fn reflection_table(id: i32) -> ReflectionTable {
     return ptr_read(Buffers::record::<ReflectionTable>(id, CompilerRecordKind::ReflectionTable));
@@ -179,7 +179,7 @@ fn reflection_table(id: i32) -> ReflectionTable {
 derive(Copy)
 struct ReflectionPublicRow { name: i32, ordinal: i32 }
 
-fn reflection_public_table(owner: i32, methods: bool, cx: &mut CompilerSession) -> i32 {
+fn reflection_public_table(owner: i32, methods: bool, cx: &mut CompilerSession, indexed:bool=false) -> i32 {
     let tables = cx.emission.reflection_tables;
     var index = 0; var cached = 0;
     while (index < Buffers::len(tables) && cached == 0) {
@@ -210,16 +210,52 @@ fn reflection_public_table(owner: i32, methods: bool, cx: &mut CompilerSession) 
                 i = i + 1;
             }
         }
+        let names=Buffers::create();var k=0;while(k<rows.len()){Buffers::push(names,rows.get(k).name);k+=1;}
         cached = Buffers::new_record(ReflectionTable { owner: owner, methods: methods, members: members.len(),
-            rows: rows.len() }, CompilerRecordKind::ReflectionTable);
+            rows: rows.len(), names:names, index_slots:0 }, CompilerRecordKind::ReflectionTable);
         Buffers::push(tables, cached); reflection_emit_rows(index, rows, cx);
     }
     let entry = tuple_type(pair(STR, I32), cx); let ptr = pointer_type(entry, cx);
     let address = mir_address(reflection_table_name(index), ptr, cx);
     let types = pair(I32, I32); Buffers::push(types, ptr);
-    let table = reflection_table(cached);
+    var table = reflection_table(cached);
     let values = pair(vx_literal(I32, table.members, cx), vx_literal(I32, table.rows, cx));
-    Buffers::push(values, address); return construct_aggregate(tuple_type(types, cx), values, cx);
+    Buffers::push(values, address);
+    if(indexed){
+        // Small tables stay linear. Large indices are emitted only on request;
+        // the existing public table tuple and Members<T> ABI do not change.
+        if(table.index_slots==0&&table.rows>=32&&table.rows<=4194304){
+            table.index_slots=reflection_emit_index(index,table.names,cx);
+            ptr_write(Buffers::record::<ReflectionTable>(cached,CompilerRecordKind::ReflectionTable),table);
+        }
+        let bucket_pointer=pointer_type(I32,cx);Buffers::push(types,I32);Buffers::push(types,bucket_pointer);
+        Buffers::push(values,vx_literal(I32,table.index_slots,cx));
+        let buckets=if(table.index_slots==0){zero_value(bucket_pointer,cx)}else{mir_address(reflection_index_name(index),bucket_pointer,cx)};
+        Buffers::push(values,buckets);
+    }
+    return construct_aggregate(tuple_type(types, cx), values, cx);
+}
+fn reflection_index_name(index:i32)->i32 {let symbol=Buffers::create();append(symbol,"__vyx_reflect_index_");number(symbol,index);return symbol;}
+fn reflection_name_hash(bytes:i32)->u32 {
+    var hash=2166136261u32;var i=0;
+    while(i<Buffers::len(bytes)){hash=(hash^(Buffers::get(bytes,i) as u32))*16777619u32;i+=1;}return hash;
+}
+fn reflection_emit_index(index:i32,names:i32,cx:&mut CompilerSession)->i32 {
+    // Open addressing with <=50% load, zero sentinel and row ordinal + 1.
+    // Insertion preserves original lookup priority for duplicate spellings.
+    let n=Buffers::len(names);var size=1;while(size<n*2){size*=2;}
+    let slots=Buffers::create();var i=0;while(i<size){Buffers::push(slots,0);i+=1;}i=0;
+    while(i<n){
+        let bytes=Buffers::get(cx.emission.strings,Buffers::get(names,i));
+        var bucket=(reflection_name_hash(bytes)&((size-1) as u32)) as i32;
+        while(Buffers::get(slots,bucket)!=0){bucket=(bucket+1)&(size-1);}
+        Buffers::set(slots,bucket,i+1);i+=1;
+    }
+    let ty=sdk_three(SDK_ARRAY,-32,size);let region=Buffers::create();let code=SdkCode::entry(region,0);
+    var value=code.op("llvm.mlir.undef",ty,0);i=0;
+    while(i<size){let item=code.constant(-32,Buffers::get(slots,i));value=code.insert(ty,value,item,i);i+=1;}
+    code.ret(value,true);let attrs=sdk_one(sdk_attribute(SDK_UNIT,"constant",0));
+    sdk_global(cx.emission.globals,reflection_index_name(index),ty,"#llvm.linkage<private>",region,attrs);return size;
 }
 fn reflection_table_name(index: i32) -> i32 {
     let symbol = Buffers::create(); append(symbol, "__vyx_reflect_"); number(symbol, index); return symbol;
@@ -274,30 +310,64 @@ fn reflection_borrow_public(owner: i32, wanted: i32, cx: &mut CompilerSession) -
     jump(done, cx); label(done, cx); let result = load_place(result_slot, cx); assign_node(result, node, cx);
     Buffers::truncate(cx.ownership.temp_loans, mark); track_value_loans(result, origin(result, cx), cx); return result;
 }
+// Reflection names are immutable literal byte spans. Check length before
+// every load. Comparing equal-width chunks from both spans avoids host-endian
+// assumptions, permits unaligned slices, and gives LLVM literal immediates.
+// No load can cross the end of a valid UTF-8 view, including empty names.
+fn reflection_literal_branch(name:i32, data:i32, length:i32, hit:i32, miss:i32, cx:&mut CompilerSession)->void {
+    let n=Buffers::len(name);let inspect=next_label(cx);
+    choose(vx_binary(EQ,length,vx_literal(USIZE,n,cx),cx),inspect,miss,cx);label(inspect,cx);
+    if(n==0){jump(hit,cx);return;}
+    let literal=mir_address(string_global_name(intern_text_literal(name,cx)),RAWPTR,cx);
+    var offset=0;
+    // Long identifiers use a bounded eight-byte loop instead of generating
+    // linear-size code or calling the lexicographic runtime comparator.
+    if(n>64){
+        let full=n-(n%8);let cursor=allocate_slot(USIZE,cx);store_slot(cursor,vx_literal(USIZE,0,cx),cx);
+        let again=next_label(cx);let compare=next_label(cx);let advance=next_label(cx);let tail=next_label(cx);
+        jump(again,cx);label(again,cx);let pos=load_place(cursor,cx);
+        choose(vx_binary(LT,pos,vx_literal(USIZE,full,cx),cx),compare,tail,cx);label(compare,cx);
+        let left=mir_gep(RAWPTR,-8,pair(data,pos),sdk_one(SDK_DYNAMIC_INDEX),cx);
+        let right=mir_gep(RAWPTR,-8,pair(literal,pos),sdk_one(SDK_DYNAMIC_INDEX),cx);
+        let a=mir_load(left,U64,cx,sdk_alignment(1));let b=mir_load(right,U64,cx,sdk_alignment(1));
+        choose(vx_binary(EQ,a,b,cx),advance,miss,cx);label(advance,cx);
+        store_slot(cursor,vx_binary(PLUS,pos,vx_literal(USIZE,8,cx),cx),cx);jump(again,cx);label(tail,cx);offset=full;
+    }
+    var same=vx_literal(BOOL,1,cx);
+    while(offset<n){
+        let left=mir_gep_at(RAWPTR,-8,data,offset,cx);let right=mir_gep_at(RAWPTR,-8,literal,offset,cx);
+        let remain=n-offset;let width=if(remain>=8){8}elif(remain>=4){4}elif(remain>=2){2}else{1};
+        let ty=if(width==8){U64}elif(width==4){U32}elif(width==2){U16}else{U8};
+        let a=mir_load(left,ty,cx,sdk_alignment(1));let b=mir_load(right,ty,cx,sdk_alignment(1));
+        same=mir_instruction(MirOpcode::BitAnd,BOOL,pair(same,vx_binary(EQ,a,b,cx)),cx);offset+=width;
+    }
+    choose(same,hit,miss,cx);
+}
 fn reflection_lookup(owner: i32, rows: SymbolTable<ReflectionMember>, key: i32, methods: bool, cx: &mut CompilerSession) -> i32 {
-    var result = vx_literal(I32, -1, cx); var i = rows.len();
-    while (i > 0) {
-        i = i - 1;
-        let row = rows.get(i); let name = string_value(row.value().name, cx);
-        var same = derive_text_call(name, key, D_EQ, cx);
-        let index = vx_literal(I32, row.value().index, cx);
-        if (!methods) {
-            let aliases = record_info(owner, cx).aliases; var j = 0;
-            while (j < aliases.len()) {
-                let alias = aliases.get(j);
-                if (alias.value().index == row.value().index) {
-                    let matches = derive_text_call(string_value(alias.value().name, cx), key, D_EQ, cx);
-                    same = mir_instruction(MirOpcode::BitOr, BOOL, pair(same, matches), cx);
-                }
-                j = j + 1;
+    if(rows.len()==0){return vx_literal(I32,-1,cx);}
+    let data=text_data(key,cx);let length=text_length(key,cx);
+    let result=allocate_slot(I32,cx);store_slot(result,vx_literal(I32,-1,cx),cx);
+    let done=next_label(cx);var i=0;
+    // Declaration order is the historical Select chain's first-match order.
+    // A canonical name and its migration aliases share the same result.
+    while(i<rows.len()){
+        let row=rows.get(i).value();let hit=next_label(cx);let next=next_label(cx);
+        reflection_literal_branch(row.name,data,length,hit,next,cx);label(next,cx);
+        if(!methods){
+            let aliases=record_info(owner,cx).aliases;var j=0;
+            while(j<aliases.len()){
+                let alias=aliases.get(j).value();
+                if(alias.index==row.index){let following=next_label(cx);reflection_literal_branch(alias.name,data,length,hit,following,cx);label(following,cx);}
+                j+=1;
             }
         }
-        result = mir_instruction(MirOpcode::Select, I32, sdk_three(same, index, result), cx);
+        let following=next_label(cx);jump(following,cx);label(hit,cx);
+        store_slot(result,vx_literal(I32,row.index,cx),cx);jump(done,cx);label(following,cx);i+=1;
     }
-    return result;
+    jump(done,cx);label(done,cx);return load_place(result,cx);
 }
 fn reflection_query_name(name: i32) -> bool {
-    return equals(name, "borrowPublicField") || equals(name, "publicFieldTable") || equals(name, "publicMethodTable")
+    return equals(name, "borrowPublicField") || equals(name, "publicFieldTable") || equals(name, "publicMethodTable") || equals(name,"publicFieldIndex") || equals(name,"publicMethodIndex")
         || equals(name, "abiName") || equals(name, "fieldCount") || equals(name, "methodCount") || equals(name, "field")
         || equals(name, "bind") || equals(name, "method") || equals(name, "findMethod") || equals(name, "findField");
 }
@@ -305,8 +375,8 @@ fn reflection_query(info: i32, wanted: i32, cx: &mut CompilerSession) -> i32 {
     let owner = Buffers::get(record_args(info, cx), 0);
     vx_need(46, cx); let op = vx_read_name(cx); vx_need(LPAREN, cx);
     if (equals(op, "borrowPublicField")) { return reflection_borrow_public(owner, wanted, cx); }
-    if (equals(op, "publicFieldTable") || equals(op, "publicMethodTable")) {
-        vx_need(RPAREN, cx); return reflection_public_table(owner, equals(op, "publicMethodTable"), cx);
+    if (equals(op, "publicFieldTable") || equals(op, "publicMethodTable") || equals(op,"publicFieldIndex") || equals(op,"publicMethodIndex")) {
+        vx_need(RPAREN, cx);return reflection_public_table(owner,equals(op,"publicMethodTable")||equals(op,"publicMethodIndex"),cx,equals(op,"publicFieldIndex")||equals(op,"publicMethodIndex"));
     }
     if (equals(op, "abiName")) {
         vx_need(RPAREN, cx); let name = Buffers::create(); ItaniumMangler::new(name).write_type(owner, cx); return string_value(name, cx);

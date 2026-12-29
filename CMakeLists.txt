@@ -737,6 +737,9 @@ if(BUILD_TESTING)
                 add_test(NAME build.rtti_any COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/rtti_any.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
                 set_tests_properties(build.rtti_any PROPERTIES FIXTURES_REQUIRED bootstrapped)
+                add_test(NAME build.reflection_lookup COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/reflection_lookup.py" --compiler "${stage2}" --clang "${VYX_CLANG}")
+                set_tests_properties(build.reflection_lookup PROPERTIES FIXTURES_REQUIRED bootstrapped)
                 add_test(NAME build.project_native_modules COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_native_modules.py" --compiler "${stage2}"
                     --runner $<TARGET_FILE:vyx-jobs> --clang "${VYX_CLANG}")

@@ -50,4 +50,13 @@ Only the selected compile-time branch is instantiated, including inside a
 generic function. Both `if comptime (...)` and `comptime if (...)` work in
 statement and value positions. The condition must be a compile-time value.
 See [std.any](../stdlib/any/README.md) for safe runtime type erasure rather
-than compile-time inspection.
+than compile-time inspection. `typeid` is a stable 128-bit fingerprint, not
+an assertion of collision-free identity. `Any` preserves the full exact
+type witness for type-safe unboxing across modules.
+
+Registered runtime members can be found with `Type.of(T).findField(name)`
+or `findMethod(name)`. These short-circuit at the first matching member and
+compare actual bytes only after validating their length. For large public
+member tables, [std.reflect](../stdlib/std/README.md#反射) provides optional
+compile-time indexed lookup; existing `Members<T>` ABI and ordering remain
+unchanged.
