@@ -70,8 +70,23 @@ fn main() -> i32 {
 普通 `Members<T>` 保持原 ABI 和按声明顺序的公开成员视图；短名字先比较长度，再在有效字节范围内比较。大型重复查找可显式使用 `indexedFields::<T>()` / `indexedMethods::<T>()`，返回 `IndexedMembers<T>`，同样提供 `count`、`at`、`iter`、`find`。当前少于 32 个（含历史别名）时仍使用小表线性扫描，较大的表由编译器只读构建开放寻址索引，不进行运行时分配。哈希只是候选定位：准确比较完整名字后才返回，包含别名、重载首选及可见性语义，哈希碰撞不会误命中。
 
 ```vyx
-let members = indexedFields::<MyRecord>();
-let found = members.find("someField");
+module reflection_example;
+use std.reflect;
+
+struct MyRecord { @[reflect] pub someField: i32 }
+impl MyRecord {
+    @[reflect] pub fn read(&self) -> i32 { return self.someField; }
+}
+
+fn main() -> i32 {
+    let members = indexedFields::<MyRecord>();
+    let methods = indexedMethods::<MyRecord>();
+    let found = members.find("someField");
+    if (match methods.find("read") { case Some(_) => false, case None => true, }) {
+        return 1;
+    }
+    return match found { case Some(field) => field.id, case None => 2, };
+}
 ```
 
 `Type.of(T).findField` / `findMethod` 保留原首匹配顺序，并在命中后停止；常见短名字生成有长度守卫、未对齐安全的直接字节比较，而不是调用运行时排序比较。
